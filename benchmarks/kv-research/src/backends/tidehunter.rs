@@ -130,8 +130,6 @@ struct ExternalLiveNvmeof {
     max_inflight_bytes: usize,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
-    #[serde(default = "default_resident_first")]
-    inline_reads: bool,
     #[serde(default)]
     queue_geometry: tidehunter::distributed::tcp::LiveQueueGeometry,
     #[serde(default)]
@@ -174,13 +172,7 @@ struct ExternalPreparationInput {
     #[serde(default)]
     coordinator_read_memory_allowance_bytes: Option<usize>,
     #[serde(default)]
-    read_lanes: Option<usize>,
-    #[serde(default)]
-    read_grants_per_lane: Option<usize>,
-    #[serde(default)]
-    read_pins_per_lane: Option<usize>,
-    #[serde(default = "default_pin_read_lanes")]
-    pin_read_lanes: bool,
+    read_grants_per_owner: Option<usize>,
     owner_wal_member_read: tidehunter::distributed::storage::WalMemberReadPolicy,
     /// Tier written into every owner launch file; absent means the native tier.
     #[serde(default)]
@@ -200,15 +192,14 @@ struct ExternalPreparationInput {
 fn default_resident_first() -> bool {
     true
 }
-fn default_pin_read_lanes() -> bool {
-    false
-}
 
-/// Engine live read constants: `remote_db.rs` `validate_lane_memory` charges
-/// `LIVE_READ_CACHE_CAPACITY` grant rings, `tcp/live_read.rs` sets the capacity,
-/// and an omitted `read_lanes` never exceeds `MAX_AUTO_READ_LANES` per owner.
-const LIVE_READ_CACHE_CAPACITY: usize = 8;
-const MAX_AUTO_READ_LANES: usize = 16;
+/// Engine direct-read constants: one private ring per pending read, one
+/// owner-wide grant table and one owner-wide pin table.
+const LIVE_READ_GRANT_METADATA_BYTES: usize = 8192 + 256;
+const LIVE_READ_PIN_METADATA_BYTES: usize = 128;
+const OWNER_LIVE_PIN_CAPACITY: usize = 1024 - 64;
+const DEFAULT_PENDING_READS: usize = 256;
+const READ_RING_RETAIN_BYTES: usize = 64 * 1024;
 const READ_PENDING_BYTES: usize = 64 * 1024 * 1024;
 const MIN_COORDINATOR_READ_ALLOWANCE_BYTES: usize = 512 * 1024 * 1024;
 
@@ -218,18 +209,19 @@ const MIN_COORDINATOR_READ_ALLOWANCE_BYTES: usize = 512 * 1024 * 1024;
 /// automatic case budget the maximum. An explicit smaller input value fails the
 /// admission below instead of being raised silently.
 fn coordinator_read_allowance(input: &ExternalPreparationInput) -> usize {
-    let lanes = input.read_lanes.unwrap_or(MAX_AUTO_READ_LANES);
-    let rings = if input.live_nvmeof.queue_geometry.poll_queues > 0 {
-        2
-    } else {
-        1
-    };
-    let per_lane = LIVE_READ_CACHE_CAPACITY
-        .saturating_mul(rings)
-        .saturating_mul(input.live_nvmeof.max_inflight_bytes);
-    lanes
-        .saturating_mul(input.addresses.len())
-        .saturating_mul(per_lane)
+    let owners = input.addresses.len();
+    let grants = input.read_grants_per_owner.unwrap_or(
+        tidehunter::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER,
+    );
+    let ring_bytes = 32 * 1024 + 2 * READ_RING_RETAIN_BYTES;
+    let owner_bytes = grants
+        .saturating_mul(LIVE_READ_GRANT_METADATA_BYTES)
+        .saturating_add(
+            OWNER_LIVE_PIN_CAPACITY.saturating_mul(LIVE_READ_PIN_METADATA_BYTES),
+        );
+    DEFAULT_PENDING_READS
+        .saturating_mul(ring_bytes)
+        .saturating_add(owners.saturating_mul(owner_bytes))
         .saturating_add(input.coordinator_cache_bytes)
         .saturating_add(READ_PENDING_BYTES)
         .max(MIN_COORDINATOR_READ_ALLOWANCE_BYTES)
@@ -360,8 +352,8 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         || input.max_admitted_batches == 0
         || input.max_admitted_batches > 1_000_000
         || input
-            .read_lanes
-            .is_some_and(|lanes| !(1..=1024).contains(&lanes))
+            .read_grants_per_owner
+            .is_some_and(|grants| !(1..=256).contains(&grants))
         || input
             .coordinator_cache_bytes
             .checked_add(READ_PENDING_BYTES)
@@ -379,9 +371,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     }
     let live = &input.live_nvmeof;
     live.queue_geometry.validate()?;
-    if live.queue_geometry.poll_queues > 0 && !live.inline_reads {
-        return Err("polled live reads require inline reads".into());
-    }
     if live
         .archive_io_queues
         .is_some_and(|queues| !(1..=16).contains(&queues))
@@ -505,7 +494,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         connect_timeout_ms: live.connect_timeout_ms,
         io_timeout_ms: live.io_timeout_ms,
         leased_durability: input.durability_tier,
-        inline_reads: live.inline_reads,
         queue_geometry: live.queue_geometry,
         archive_io_queues: live.archive_io_queues,
         archive_queue_size: live.archive_queue_size,
@@ -520,7 +508,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         input.max_admitted_batches,
         input.transport.clone(),
         &owner_transports,
-        input.read_lanes,
         input.owner_wal_member_read,
         input.polling,
         DurabilityConfig::with_tier(input.durability_tier),
@@ -531,13 +518,8 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     let remote_path = prepared.join("remote.yaml");
     let mut remote: tidehunter::distributed::remote_db::RemoteDatabaseConfig =
         serde_yaml::from_slice(&fs::read(&remote_path)?)?;
-    remote.pin_read_lanes = input.pin_read_lanes;
-    remote.read_lanes = input.read_lanes;
-    if let Some(grants) = input.read_grants_per_lane {
-        remote.read_grants_per_lane = grants;
-    }
-    if let Some(pins) = input.read_pins_per_lane {
-        remote.read_pins_per_lane = pins;
+    if let Some(grants) = input.read_grants_per_owner {
+        remote.read_grants_per_owner = grants;
     }
     remote.read_cache_bytes = input.coordinator_cache_bytes;
     remote.read_memory_allowance_bytes = coordinator_allowance;
@@ -1104,8 +1086,7 @@ async fn open_with_shape_and_index(
             "leased_min_batches_per_frame": remote_config.leased_min_batches_per_frame,
             "read_cache_bytes": remote_config.read_cache_bytes,
             "read_memory_allowance_bytes": remote_config.read_memory_allowance_bytes,
-            "read_lanes": remote_config.effective_read_lanes(),
-            "pin_read_lanes": remote_config.pin_read_lanes,
+            "read_grants_per_owner": remote_config.read_grants_per_owner,
             "max_pending_reads": remote_config.max_pending_reads,
             "max_pending_read_bytes": remote_config.max_pending_read_bytes,
             "write_profile_limit": remote_config.write_profile_limit
@@ -1147,7 +1128,6 @@ async fn open_with_shape_and_index(
     effective_configuration["live_polled_writes"] = serde_json::json!(live.polled_writes);
     let live_write_evidence = serde_json::json!({
         "leased_durability": live.leased_durability,
-        "inline_reads": live.inline_reads,
         "acknowledgement_contract": tidehunter::distributed::tcp::LiveClientConfig::acknowledgement(options.durability_tier),
         "recovery_outcome": "an operation with a lost acknowledgement can be present after recovery: unknown outcome, not exactly-once",
     });

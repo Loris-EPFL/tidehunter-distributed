@@ -70,8 +70,7 @@ pub const MAX_ARCHIVE_QUEUE_SIZE: u32 = 128;
 
 /// Bounded initiator resources. The permanent per-owner export's namespace
 /// identity is computed from the WAL file index.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LiveClientConfig {
     pub host_nqn: String,
     /// Stable initiator UUID; must remain the same across authority reopen.
@@ -96,15 +95,12 @@ pub struct LiveClientConfig {
     pub io_timeout_ms: u64,
     /// Every granted extent must match this tier.
     pub leased_durability: crate::distributed::durability::DurabilityTier,
-    #[serde(default = "default_inline_reads")]
+    #[serde(default = "default_lease_ahead")]
     pub lease_ahead: bool,
     /// Use IOPOLL for leased writes; requires a controller poll queue.
     /// IOPOLL rings cannot submit Fsync, so polled writes keep per-frame FUA.
     #[serde(default)]
     pub polled_writes: bool,
-    /// Disable caller-inline reads without changing lane-worker reads.
-    #[serde(default = "default_inline_reads")]
-    pub inline_reads: bool,
     #[serde(default)]
     pub queue_geometry: LiveQueueGeometry,
     /// Optional explicit archive I/O queue count. Absent uses
@@ -123,8 +119,104 @@ pub struct LiveClientConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_read_io_cap: Option<u32>,
 }
-fn default_inline_reads() -> bool {
+fn default_lease_ahead() -> bool {
     true
+}
+
+/// Mirror of [`LiveClientConfig`] used only to give the removed
+/// `inline_reads` key a named failure while the unknown-field check still
+/// rejects every other stale key.
+#[derive(Deserialize)]
+#[serde(remote = "LiveClientConfig", deny_unknown_fields)]
+struct LiveClientConfigDef {
+    host_nqn: String,
+    host_id: [u8; 16],
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    owner_identities: std::collections::BTreeMap<u32, LiveInitiatorIdentity>,
+    max_inflight_requests: usize,
+    #[serde(default)]
+    leased_write_window: Option<usize>,
+    #[serde(default)]
+    leased_sync: LeasedSync,
+    #[serde(default = "LiveClientConfig::default_leased_flush_min_frame_bytes")]
+    leased_flush_min_frame_bytes: usize,
+    max_inflight_bytes: usize,
+    connect_timeout_ms: u64,
+    io_timeout_ms: u64,
+    leased_durability: crate::distributed::durability::DurabilityTier,
+    #[serde(default = "default_lease_ahead")]
+    lease_ahead: bool,
+    #[serde(default)]
+    polled_writes: bool,
+    #[serde(default)]
+    queue_geometry: LiveQueueGeometry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_io_queues: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_queue_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_read_io_cap: Option<u32>,
+}
+
+struct LiveClientConfigRemovedKeys<A>(A);
+
+impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de>
+    for LiveClientConfigRemovedKeys<A>
+{
+    type Error = A::Error;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: serde::de::DeserializeSeed<'de>,
+    {
+        let Some(key) = self.0.next_key::<String>()? else {
+            return Ok(None);
+        };
+        if key == "inline_reads" {
+            let _: serde::de::IgnoredAny = self.0.next_value()?;
+            return Err(<A::Error as serde::de::Error>::custom(
+                "live_nvme.inline_reads was removed: every read runs directly on the calling thread's private ring; remove the key",
+            ));
+        }
+        seed.deserialize(serde::de::value::StringDeserializer::<A::Error>::new(key))
+            .map(Some)
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        self.0.next_value_seed(seed)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.0.size_hint()
+    }
+}
+
+struct LiveClientConfigVisitor;
+
+impl<'de> serde::de::Visitor<'de> for LiveClientConfigVisitor {
+    type Value = LiveClientConfig;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a LiveClientConfig map")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        LiveClientConfigDef::deserialize(serde::de::value::MapAccessDeserializer::new(
+            LiveClientConfigRemovedKeys(map),
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for LiveClientConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(LiveClientConfigVisitor)
+    }
 }
 
 /// Retained frame bytes per owner worker: two write windows, so one adoption
@@ -247,7 +339,6 @@ impl LiveClientConfig {
             leased_durability: self.leased_durability,
             lease_ahead: self.lease_ahead,
             polled_writes: self.polled_writes,
-            inline_reads: self.inline_reads,
             queue_geometry: self.queue_geometry,
             archive_io_queues: self.archive_io_queues,
             archive_queue_size: self.archive_queue_size,
@@ -279,9 +370,7 @@ impl LiveClientConfig {
         if self.polled_writes && self.queue_geometry.poll_queues == 0 {
             return Err("polled live writes require a poll queue");
         }
-        if self.queue_geometry.poll_queues > 0 && !self.inline_reads {
-            return Err("polled live reads require inline reads");
-        }
+
         if self
             .archive_io_queues
             .is_some_and(|queues| !(1..=16).contains(&queues))
@@ -319,26 +408,6 @@ impl LiveClientConfig {
         }
         Ok(())
     }
-}
-
-/// Per-owner queue CPU lists for lane pinning. Either controller may be
-/// absent when its lease is not cached at open.
-#[derive(Clone)]
-pub(crate) struct LanePinQueues {
-    pub archive: Option<Vec<Vec<usize>>>,
-    pub current: Option<Vec<Vec<usize>>>,
-}
-
-#[cfg(test)]
-thread_local! {
-    static LANE_PIN_QUEUES_OVERRIDE: std::cell::RefCell<Option<LanePinQueues>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Test only: replace the lane pin queue CPU lists for the current thread.
-#[cfg(test)]
-pub(crate) fn set_lane_pin_queues_override(queues: Option<LanePinQueues>) {
-    LANE_PIN_QUEUES_OVERRIDE.with(|slot| *slot.borrow_mut() = queues);
 }
 
 pub(crate) struct LiveWriteQueue {
@@ -1581,58 +1650,6 @@ impl super::Client {
         pool: std::sync::Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>,
     ) {
         self.live_pool = Some(pool);
-    }
-
-    fn lane_controller_nqns(&self) -> Option<(String, String)> {
-        let epoch = self.live_exports.as_ref()?.0;
-        let database = self.expected.inventory.database;
-        let partition = self.expected.partition;
-        let archive_nqn = crate::distributed::nvmeof::live_storage::archive_shard_nqn(
-            database, partition, epoch, 0,
-        );
-        let current_nqn = crate::distributed::nvmeof::live_storage::wal_export_name(
-            crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
-            database,
-            partition,
-            epoch,
-            0,
-        )
-        .nqn;
-        Some((archive_nqn, current_nqn))
-    }
-
-    /// Read the archive and current queue CPU lists once for this owner. Each
-    /// list is `None` when its controller lease is not cached or its queue CPU
-    /// list is not readable. Returns `None` only when neither list is readable.
-    pub(crate) fn lane_pin_queues(&self) -> Option<LanePinQueues> {
-        #[cfg(test)]
-        if let Some(queues) = LANE_PIN_QUEUES_OVERRIDE.with(|slot| slot.borrow().clone()) {
-            return Some(queues);
-        }
-        let pool = self.live_pool.as_ref()?;
-        let (archive_nqn, current_nqn) = self.lane_controller_nqns()?;
-        let current_queues = pool.cached_lease(&current_nqn).and_then(|lease| {
-            crate::distributed::nvmeof::live_connect::queue_cpus(&lease.binding().namespace_path)
-                .ok()
-        });
-        let archive_shards = self.archive_plan.map_or(0, |plan| plan.archive_shards);
-        let archive_queues = if archive_shards == 0 {
-            None
-        } else {
-            pool.cached_lease(&archive_nqn).and_then(|lease| {
-                crate::distributed::nvmeof::live_connect::queue_cpus(
-                    &lease.binding().namespace_path,
-                )
-                .ok()
-            })
-        };
-        if archive_queues.is_none() && current_queues.is_none() {
-            return None;
-        }
-        Some(LanePinQueues {
-            archive: archive_queues,
-            current: current_queues,
-        })
     }
 
     pub(crate) fn set_live_metrics(

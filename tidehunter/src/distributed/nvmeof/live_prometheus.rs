@@ -147,12 +147,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Most non-FUA frames one submitted namespace flush captured",
         ),
         (
-            "read_lane_pin_failures_total",
-            c.read_lane_pin_failures,
-            false,
-            "Read lane affinity failures",
-        ),
-        (
             "leased_bytes_total",
             c.leased_bytes,
             false,
@@ -809,12 +803,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.grant_evictions,
             false,
             "Steady-state cached subsystem grants evicted by the per-lane grant capacity",
-        ),
-        (
-            "lane_poll_unsupported_grants_total",
-            c.lane_poll_unsupported_grants,
-            false,
-            "Lane grants whose block device has queue/io_poll=0 and used the interrupt ring",
         ),
         (
             "copy_bytes_avoided_total",

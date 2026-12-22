@@ -148,40 +148,74 @@ fn sui_open_remote_off_linux_child() {
 }
 
 #[test]
-fn read_lanes_default_to_parallelism_and_validate_bounds() {
+fn read_grants_per_owner_defaults_and_validates_bounds() {
     let fixture = Fixture::new();
     let mut serialized = serde_json::to_value(&fixture.config).unwrap();
-    serialized.as_object_mut().unwrap().remove("read_lanes");
+    serialized
+        .as_object_mut()
+        .unwrap()
+        .remove("read_grants_per_owner");
     let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
-    assert_eq!(config.read_lanes, None);
     assert_eq!(
-        config.effective_read_lanes(),
-        RemoteDatabaseConfig::auto_read_lanes(crate::parallelism::available()),
-        "an absent read_lanes takes half the host CPUs for every owner"
+        config.read_grants_per_owner,
+        RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER
     );
-    assert!(
-        serde_json::to_value(&config)
-            .unwrap()
-            .get("read_lanes")
-            .is_none()
-    );
-    // An explicit count wins over the automatic per-owner share. The allowance
-    // covers every lane so that this test covers the count bounds only.
     config.read_memory_allowance_bytes = usize::MAX;
-    config.read_pins_per_lane = 1;
-    for lanes in [1, 1024] {
-        config.read_lanes = Some(lanes);
-        assert_eq!(
-            config.effective_read_lanes(),
-            lanes,
-            "an explicit lane count is not shared between owners"
-        );
+    for grants in [1, 256] {
+        config.read_grants_per_owner = grants;
         config.validate().unwrap();
     }
-    for lanes in [0, 1025] {
-        config.read_lanes = Some(lanes);
-        assert!(config.validate().is_err());
+    for grants in [0, 257] {
+        config.read_grants_per_owner = grants;
+        let error = config
+            .validate()
+            .expect_err("an out-of-range grant table must refuse the open")
+            .to_string();
+        assert!(error.contains("read_grants_per_owner"), "{error}");
     }
+}
+
+#[test]
+fn removed_read_lane_settings_fail_with_named_errors() {
+    let fixture = Fixture::new();
+    let base = serde_json::to_value(&fixture.config).unwrap();
+    for (key, value) in [
+        ("read_lanes", serde_json::json!(1)),
+        ("read_grants_per_lane", serde_json::json!(32)),
+        ("read_pins_per_lane", serde_json::json!(64)),
+        ("max_inline_reads_per_lane", serde_json::json!(8)),
+        ("pin_read_lanes", serde_json::json!(true)),
+    ] {
+        let mut value_map = base.clone();
+        value_map[key] = value;
+        let error = serde_json::from_value::<RemoteDatabaseConfig>(value_map)
+            .expect_err("a removed read-lane key must fail at parse")
+            .to_string();
+        assert!(
+            error.contains(key) && error.contains("was removed"),
+            "{key}: {error}"
+        );
+    }
+    let mut nested = base;
+    nested["live_nvme"]["inline_reads"] = serde_json::json!(true);
+    let error = serde_json::from_value::<RemoteDatabaseConfig>(nested)
+        .expect_err("the removed inline route selector must fail at parse")
+        .to_string();
+    assert!(
+        error.contains("inline_reads") && error.contains("was removed"),
+        "{error}"
+    );
+    let serialized = serde_json::to_value(&fixture.config).unwrap();
+    for key in [
+        "read_lanes",
+        "read_grants_per_lane",
+        "read_pins_per_lane",
+        "max_inline_reads_per_lane",
+        "pin_read_lanes",
+    ] {
+        assert!(serialized.get(key).is_none(), "removed key {key} is written");
+    }
+    assert!(serialized["live_nvme"].get("inline_reads").is_none());
 }
 
 #[test]
@@ -195,59 +229,6 @@ fn owner_live_pin_capacity_leaves_non_lane_reserve_below_owner_cap() {
         "the shared owner pin set counts distinct files below the owner cap"
     );
     config.validate().unwrap();
-}
-
-#[test]
-fn auto_read_lanes_take_half_the_host_cpus_for_every_owner() {
-    for (cores, lanes) in [
-        (1, 1),
-        (2, 1),
-        (3, 1),
-        (4, 2),
-        (16, 8),
-        (31, 15),
-        (32, 16),
-        (64, 16),
-        (128, 16),
-    ] {
-        assert_eq!(
-            RemoteDatabaseConfig::auto_read_lanes(cores),
-            lanes,
-            "{cores} cores"
-        );
-    }
-    // The count is per owner: a five-owner fleet keeps the same eight lanes
-    // per owner that a two-owner fleet gets on the same coordinator.
-    assert_eq!(RemoteDatabaseConfig::auto_read_lanes(16), 8);
-}
-
-#[test]
-fn inline_reads_per_lane_default_to_eight_and_validate_bounds() {
-    let fixture = Fixture::new();
-    let mut serialized = serde_json::to_value(&fixture.config).unwrap();
-    serialized
-        .as_object_mut()
-        .unwrap()
-        .remove("max_inline_reads_per_lane");
-    let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
-    assert_eq!(
-        config.max_inline_reads_per_lane,
-        RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
-        "an absent bound keeps the multi-flight default"
-    );
-    config.validate().unwrap();
-    for reads in [1, RemoteDatabaseConfig::MAX_INLINE_READS_PER_LANE] {
-        config.max_inline_reads_per_lane = reads;
-        config.validate().unwrap();
-    }
-    for reads in [0, RemoteDatabaseConfig::MAX_INLINE_READS_PER_LANE + 1] {
-        config.max_inline_reads_per_lane = reads;
-        let error = config
-            .validate()
-            .expect_err("an out-of-range inline bound must refuse the open")
-            .to_string();
-        assert!(error.contains("max_inline_reads_per_lane"), "{error}");
-    }
 }
 
 #[test]
@@ -333,190 +314,50 @@ fn leased_seal_policy_defaults_parse_and_validate() {
 }
 
 #[test]
-fn owner_connection_budget_covers_the_automatic_lane_cap() {
-    let auto = RemoteDatabaseConfig::generated_owner_connection_limit(None).unwrap();
+fn owner_connection_budget_covers_two_read_connections() {
     assert_eq!(
-        auto,
-        2 * (RemoteDatabaseConfig::MAX_AUTO_READ_LANES
+        RemoteDatabaseConfig::generated_owner_connection_limit().unwrap(),
+        2 * (RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER
             + RemoteDatabaseConfig::NON_READ_CONNECTIONS
             + 1),
-        "an automatic coordinator must fit two session sets plus the owner pin-control session"
+        "each owner connection budget covers two session sets plus the pin-control session"
     );
-    assert_eq!(
-        RemoteDatabaseConfig::generated_owner_connection_limit(Some(
-            RemoteDatabaseConfig::MAX_AUTO_READ_LANES
-        ))
-        .unwrap(),
-        auto,
-        "an explicit count at the cap needs the same budget"
-    );
-    assert_eq!(
-        RemoteDatabaseConfig::generated_owner_connection_limit(Some(1)).unwrap(),
-        2 * (1 + RemoteDatabaseConfig::NON_READ_CONNECTIONS + 1),
-        "one lane still owns both session sets plus the pin-control session"
-    );
-    assert!(
-        RemoteDatabaseConfig::generated_owner_connection_limit(Some(124)).is_ok(),
-        "124 lanes keep two session sets plus the pin session within the owner ceiling"
-    );
-    let error = RemoteDatabaseConfig::generated_owner_connection_limit(Some(125))
-        .expect_err("125 lanes exceed the owner max_connections ceiling")
-        .to_string();
-    assert!(error.contains("ceiling 256"), "{error}");
 }
 
 #[test]
-fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
+fn read_ring_memory_charge_refuses_an_oversized_ring_pool() {
     let fixture = Fixture::new();
     let mut config = fixture.config.clone();
     config.read_cache_bytes = 0;
+    config.max_pending_reads = 256;
     config.max_pending_read_bytes = 16 * 1024 * 1024;
-    config.live_nvme.max_inflight_bytes = 4 * 1024 * 1024;
-    config.read_lanes = Some(2);
+    config.read_grants_per_owner =
+        RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER;
     let owners = config.endpoints.len();
-    let grant_meta = crate::distributed::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES;
-    let pin_meta = crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
-    let meta = config.read_grants_per_lane * grant_meta;
-    let lane_bytes = config.live_nvme.max_inflight_bytes + meta;
-    let owner_pin_bytes = config.owner_live_pin_capacity() * pin_meta;
-    let direct_bytes = config.max_pending_reads * config.direct_read_ring_bytes();
-    let need = 2 * owners * lane_bytes
-        + owners * owner_pin_bytes
-        + direct_bytes
+    let ring_bytes = 32 * 1024 + 2 * crate::distributed::nvmeof::live_io::READ_RING_RETAIN_BYTES;
+    let grants = config.read_grants_per_owner
+        * crate::distributed::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES;
+    let pins = config.owner_live_pin_capacity()
+        * crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
+    let need = config.max_pending_reads * ring_bytes
+        + owners * (grants + pins)
         + config.max_pending_read_bytes;
     config.read_memory_allowance_bytes = need;
     assert!(
         config.validate().is_ok(),
-        "the exact shared-ring and metadata charge fits the allowance"
+        "the exact ring-pool and metadata charge fits the allowance"
     );
     config.read_memory_allowance_bytes = need - 1;
     let error = config
         .validate()
-        .expect_err("one byte less than the lane charge must refuse the open")
+        .expect_err("one byte less than the ring-pool charge must refuse the open")
         .to_string();
     assert!(
-        error.contains("read lanes exceed the coordinator read memory allowance"),
+        error.contains("read rings exceed the coordinator read memory allowance"),
         "{error}"
     );
-    assert!(
-        error.contains(&format!("2 lanes per owner x {owners} owners")),
-        "{error}"
-    );
-    assert!(
-        error.contains("x 1 shared rings per lane x 4194304 bytes per ring"),
-        "{error}"
-    );
-    config.read_lanes = Some(8);
-    config.read_memory_allowance_bytes = need;
-    let error = config
-        .validate()
-        .expect_err("a high explicit lane count must fail at open, not be clamped")
-        .to_string();
-    assert!(
-        error.contains(&format!("8 lanes per owner x {owners} owners")),
-        "{error}"
-    );
-    // A poll queue adds the dedicated inline ring, so the same lanes need
-    // one more ring per lane.
-    config.read_lanes = Some(2);
-    config.live_nvme.queue_geometry.poll_queues = 2;
-    let polled_lane = 2 * config.live_nvme.max_inflight_bytes + meta;
-    let polled_need = 2 * owners * polled_lane
-        + owners * owner_pin_bytes
-        + direct_bytes
-        + config.max_pending_read_bytes;
-    config.read_memory_allowance_bytes = polled_need;
-    assert!(
-        config.validate().is_ok(),
-        "the doubled ring count fits the doubled need"
-    );
-    config.read_memory_allowance_bytes = polled_need - 1;
-    let error = config
-        .validate()
-        .expect_err("a polled grant set must charge both rings")
-        .to_string();
-    assert!(error.contains("x 2 shared rings per lane"), "{error}");
-}
-
-#[test]
-fn campaign_lanes8_five_owner_cell_fits_its_planned_allowance() {
-    // The reviewed perf cell `lanes8`: five owners, eight lanes per owner, a
-    // 32-request live ring of 16 MiB and no read cache. The campaign plans
-    // 5 GiB + 64 MiB for it; the engine must accept exactly that budget.
-    let fixture = Fixture::new();
-    let mut config = fixture.config.clone();
-    config.read_cache_bytes = 0;
-    config.max_pending_read_bytes = 64 * 1024 * 1024;
-    config.live_nvme.max_inflight_bytes = 16 * 1024 * 1024;
-    config.read_lanes = Some(8);
-    let planned = 5 * 1024 * 1024 * 1024_u64 + 64 * 1024 * 1024;
-    assert_eq!(config.endpoints.len(), 5, "the perf cell has five owners");
-    let owner_pin_bytes = config.owner_live_pin_capacity()
-        * crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
-    let need = (8 * 5 * config.read_lane_bytes()
-        + 5 * owner_pin_bytes
-        + config.max_pending_reads * config.direct_read_ring_bytes()
-        + config.max_pending_read_bytes) as u64;
-    assert!(
-        need < planned,
-        "shared rings make the reviewed cell fit well inside its planned allowance"
-    );
-    config.read_memory_allowance_bytes = planned as usize;
-    assert!(
-        config.validate().is_ok(),
-        "the reviewed lanes8 cell opens at its planned allowance"
-    );
-    config.read_memory_allowance_bytes = need as usize;
-    assert!(
-        config.validate().is_ok(),
-        "the exact shared-ring charge opens"
-    );
-    config.read_memory_allowance_bytes = need as usize - 1;
-    assert!(
-        config.validate().is_err(),
-        "one byte below the shared-ring charge must refuse the cell"
-    );
-}
-
-#[test]
-fn open_refuses_an_oversized_lane_count_before_authority_mutation() {
-    let temp = tempdir::TempDir::new("remote-open-lane-budget").unwrap();
-    let path = temp.path().join("coordinator");
-    let mut config = super::pipeline_tests::coordinator_config(
-        1,
-        16,
-        2,
-        TlsFiles {
-            transport: Default::default(),
-            ca: std::path::PathBuf::new(),
-            cert: std::path::PathBuf::new(),
-            key: std::path::PathBuf::new(),
-            server_name: "lane-budget".into(),
-        },
-    );
-    config.endpoints.push(RemoteEndpoint {
-        partition: 0,
-        address: "127.0.0.1:1".into(),
-        server_name: "lane-budget".into(),
-    });
-    let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
-    // 900 lanes of one shared ring need well above the 512 MiB default;
-    // one pin per lane stays below the non-lane pin reserve so the memory
-    // validation is what refuses this configuration.
-    config.read_lanes = Some(900);
-    config.read_pins_per_lane = 1;
-    let Err(error) = RemoteDatabase::open(&path, &shape, config, recovery_metrics()) else {
-        panic!("an oversized lane count opened the database");
-    };
-    let error = error.to_string();
-    assert!(
-        error.contains("read lanes exceed the coordinator read memory allowance"),
-        "{error}"
-    );
-    assert!(
-        !path.exists(),
-        "the refused open must not create its directory"
-    );
+    assert!(error.contains("256 rings x"), "{error}");
+    assert!(error.contains("read_grants_per_owner"), "{error}");
 }
 
 /// Open keeps the caller's key shape: relocation filters and compactors are
@@ -1099,7 +940,6 @@ fn live_frame_can_fill_one_fragment() {
         connect_timeout_ms: 1000,
         io_timeout_ms: 1000,
         leased_durability: super::super::durability::DurabilityTier::Native,
-        inline_reads: true,
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
@@ -1133,7 +973,7 @@ fn live_frame_can_fill_one_fragment() {
 fn unusable_read_capacity_is_rejected_before_authority_mutation() {
     let mut fixture = Fixture::new();
     fixture.config.max_pending_reads = 1;
-    fixture.config.max_pending_read_bytes = ReadService::MIN_FLIGHT_BYTES + 4096;
+    fixture.config.max_pending_read_bytes = super::pending_read::MIN_FLIGHT_BYTES + 4096;
     fixture.config.read_cache_bytes = 0;
     for existing in [false, true] {
         if existing {
@@ -1150,7 +990,7 @@ fn unusable_read_capacity_is_rejected_before_authority_mutation() {
         let before = existing.then(|| fs::read(root.join(MANIFEST)).unwrap());
         for (requests, bytes) in [
             (0, fixture.config.max_pending_read_bytes),
-            (1, ReadService::MIN_FLIGHT_BYTES - 1),
+            (1, super::pending_read::MIN_FLIGHT_BYTES - 1),
         ] {
             let mut config = fixture.config.clone();
             config.max_pending_reads = requests;

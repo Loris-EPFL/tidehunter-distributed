@@ -16,7 +16,7 @@ fn synthetic_input() -> serde_json::Value {
         "transport":{"kind":"tcp-trusted"}, "owner_wal_geometry":"research",
         "max_batches_per_partition":16384,"max_admitted_batches":16384,
         "coordinator_cache_bytes":0,"owner_wal_member_read":"async",
-        "read_lanes":2,"polling":"adaptive",
+        "polling":"adaptive",
         "live_nvmeof":test_live_nvmeof(1)
     })
 }
@@ -112,8 +112,7 @@ fn automatic_preparation_keeps_runtime_counts_out_of_generated_configs() {
     let guard = temp();
     let root = guard.path();
     let input = root.join("input.json");
-    let mut config = synthetic_input();
-    config.as_object_mut().unwrap().remove("read_lanes");
+    let config = synthetic_input();
     fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
     let mut previous = None;
     for name in ["first", "second"] {
@@ -136,54 +135,27 @@ fn automatic_preparation_keeps_runtime_counts_out_of_generated_configs() {
 }
 
 #[test]
-fn generated_owner_connection_budget_covers_auto_and_explicit_lanes_with_overlap() {
+fn generated_owner_connection_budget_covers_both_read_sessions() {
     use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
     let guard = temp();
     let root = guard.path();
     let input = root.join("input.json");
-    let mut config = synthetic_input();
-    // The explicit 100-lane case needs room for its whole grant cache.
-    config["coordinator_read_memory_allowance_bytes"] =
-        serde_json::json!(8 * 1024_u64 * 1024 * 1024);
-    for (name, lanes, expected) in [("auto", None, 40), ("explicit", Some(100), 208)] {
-        if let Some(lanes) = lanes {
-            config["read_lanes"] = serde_json::json!(lanes);
-            // Keep the generated run inside the owner's 1024 live-pin cap;
-            // the auto case keeps the default and fits exactly at 16 lanes.
-            config["read_pins_per_lane"] = serde_json::json!(8);
-        } else {
-            config.as_object_mut().unwrap().remove("read_lanes");
-            config.as_object_mut().unwrap().remove("read_pins_per_lane");
-        }
-        fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
-        let output = root.join(name);
-        prepare_external_case_file(&input, &output).unwrap();
-        let launch: serde_yaml::Value =
-            serde_yaml::from_slice(&fs::read(output.join("node-0/launch.yaml")).unwrap()).unwrap();
-        assert_eq!(launch["limits"]["max_connections"].as_u64(), Some(expected));
-        let remote: serde_json::Value =
-            serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-        assert!(
-            remote["live_nvme"].get("archive_io_queues").is_none(),
-            "the unset archive queue count is not serialized"
-        );
-        assert_eq!(
-            expected,
-            2 * (lanes.unwrap_or(RemoteDatabaseConfig::MAX_AUTO_READ_LANES as u64)
-                + RemoteDatabaseConfig::NON_READ_CONNECTIONS as u64
-                + 1)
-        );
-    }
-    config["read_lanes"] = serde_json::json!(127);
+    let config = synthetic_input();
     fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
-    let rejected = root.join("rejected");
-    let error = prepare_external_case_file(&input, &rejected)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("read_lanes=127"));
-    assert!(error.contains("require 262 connections"));
-    assert!(error.contains("ceiling 256"));
-    assert!(!rejected.exists());
+    let output = root.join("generated");
+    prepare_external_case_file(&input, &output).unwrap();
+    let launch: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(output.join("node-0/launch.yaml")).unwrap()).unwrap();
+    let expected = 2 * (RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER
+        + RemoteDatabaseConfig::NON_READ_CONNECTIONS
+        + 1);
+    assert_eq!(launch["limits"]["max_connections"].as_u64(), Some(expected as u64));
+    let remote: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
+    assert!(
+        remote["live_nvme"].get("archive_io_queues").is_none(),
+        "the unset archive queue count is not serialized"
+    );
 }
 
 #[test]
@@ -230,8 +202,7 @@ fn external_live_replay_preparation_preserves_three_table_domains_and_atomic_out
         value["live_nvmeof"] = serde_json::json!({
             "addresses":["127.0.0.1"],"transport":"tcp","service":4420+2*id,"port_id":1000+2*id,
             "max_inflight_requests":16,"max_inflight_bytes":8388608,"connect_timeout_ms":10000,"io_timeout_ms":30000,
-            "leased_write_window":1,"leased_sync":"per_frame_fua",
-            "inline_reads":true
+            "leased_write_window":1,"leased_sync":"per_frame_fua"
         });
         let input = root.join(format!("input-{id}.json"));
         fs::write(&input, serde_json::to_vec(&value).unwrap()).unwrap();

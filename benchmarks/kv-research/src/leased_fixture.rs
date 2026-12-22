@@ -253,7 +253,7 @@ impl FixtureSpec {
             "max_inflight_requests": 16, "max_inflight_bytes": 2 * frame + 4 * PAGE,
             "connect_timeout_ms": 10_000, "io_timeout_ms": 60_000,
             "leased_durability": self.tier_name(),
-            "lease_ahead": true, "inline_reads": true, "polled_writes": false,
+            "lease_ahead": true, "polled_writes": false,
         });
         if let Some(window) = self.live.write_window {
             live["leased_write_window"] = json!(window);
@@ -284,7 +284,7 @@ impl FixtureSpec {
             "max_pending_bytes": coordinator.max_pending_bytes,
             "owner_append_occupancy": 16, "read_cache_bytes": 0,
             "read_memory_allowance_bytes": coordinator.read_memory_allowance_bytes,
-            "read_lanes": 2, "max_pending_reads": 64, "max_pending_read_bytes": 16 * MIB,
+            "max_pending_reads": 64, "max_pending_read_bytes": 16 * MIB,
             "leased_seal_mode": "adaptive",
             "live_nvme": live,
         });

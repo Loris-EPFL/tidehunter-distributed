@@ -265,8 +265,6 @@ fn remote_config(
         "pipelined_writes": true,
         "read_cache_bytes": 0,
         "read_memory_allowance_bytes": 128 * 1024 * 1024,
-        "read_lanes": 2,
-        "pin_read_lanes": false,
         "max_pending_reads": 64,
         "max_pending_read_bytes": 16 * 1024 * 1024,
         "write_profile_limit": 0,
@@ -284,7 +282,6 @@ fn remote_config(
             "leased_write_window": 1,
             "leased_sync": "per_frame_fua",
             "leased_flush_min_frame_bytes": 0,
-            "inline_reads": true,
             "lease_ahead": true,
             "polled_writes": false
         }

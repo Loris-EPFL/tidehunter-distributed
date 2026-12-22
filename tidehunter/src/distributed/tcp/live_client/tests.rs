@@ -111,7 +111,6 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
         connect_timeout_ms: 1000,
         io_timeout_ms: 1000,
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
-        inline_reads: true,
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
@@ -169,12 +168,6 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
     polled.leased_durability = crate::distributed::durability::DurabilityTier::Synchronous;
     polled.leased_sync = LeasedSync::GroupFlush;
     assert!(polled.validate().is_ok());
-    config.inline_reads = false;
-    assert_eq!(
-        config.validate(),
-        Err("polled live reads require inline reads")
-    );
-    config.inline_reads = true;
     config.queue_geometry.io_queues = 0;
     assert_eq!(config.validate(), Err("invalid live queue geometry"));
     config.queue_geometry = LiveQueueGeometry::default();
@@ -229,7 +222,6 @@ fn archive_geometry_knobs_parse_default_and_validate() {
         connect_timeout_ms: 1000,
         io_timeout_ms: 1000,
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
-        inline_reads: true,
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,

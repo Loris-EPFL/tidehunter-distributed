@@ -423,10 +423,8 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
             config.timeout = Duration::from_secs(5);
             leased::configure(config, leased::profile(4));
             // Publication can cache an acknowledged frame before owner adoption.
-            // This test must read that frame through the live lane instead.
+            // This test must read that frame through the owner control path.
             config.read_cache_bytes = 0;
-            // One read lane, warmed below.
-            config.read_lanes = Some(1);
         },
         |_| {},
     )
@@ -546,10 +544,8 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
             config.timeout = Duration::from_secs(5);
             leased::configure(config, leased::profile(4));
             // Publication can cache an acknowledged frame before owner adoption.
-            // This test must read that frame through the live lane instead.
+            // This test must read that frame through the owner control path.
             config.read_cache_bytes = 0;
-            // One read lane, never warmed: its first request is the read below.
-            config.read_lanes = Some(1);
         },
         |_| {},
     )

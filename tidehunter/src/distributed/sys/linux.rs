@@ -31,11 +31,6 @@ pub(crate) fn direct_io_flag() -> io::Result<libc::c_int> {
     Ok(libc::O_DIRECT)
 }
 
-/// Largest CPU index plus one that [`set_thread_affinity`] accepts.
-pub(crate) fn affinity_cpu_limit() -> usize {
-    libc::CPU_SETSIZE as usize
-}
-
 /// A new nonblocking, close-on-exec eventfd with counter 0.
 pub(crate) fn eventfd() -> io::Result<OwnedFd> {
     // SAFETY: eventfd has plain value arguments. Check its result before taking ownership.
@@ -91,33 +86,6 @@ pub(crate) fn signal_eventfd(fd: RawFd) -> io::Result<()> {
         return Err(io::Error::other("short eventfd write"));
     }
     Err(io::ErrorKind::Interrupted.into())
-}
-
-/// Pin only the calling thread to `cpu`, which must be below
-/// [`affinity_cpu_limit`]. Failure leaves its existing affinity unchanged.
-pub(crate) fn set_thread_affinity(cpu: usize) -> io::Result<()> {
-    if cpu >= affinity_cpu_limit() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "CPU outside affinity mask",
-        ));
-    }
-    // SAFETY: `cpu_set_t` is a plain integer bitset, so the all-zero value is
-    // valid and initialized; it is the empty CPU set, so no `CPU_ZERO` is
-    // needed.
-    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    // SAFETY: cpu is inside cpu_set_t's bounds (checked above), so `CPU_SET`
-    // only flips one bit in the initialized mask.
-    unsafe {
-        libc::CPU_SET(cpu, &mut mask);
-    }
-    // SAFETY: the mask is initialized and lives for the whole syscall; pid 0
-    // changes only the calling thread's affinity.
-    let result = unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &mask) };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// The `major:minor` form sysfs uses for a device number.

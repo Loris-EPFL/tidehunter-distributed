@@ -41,8 +41,7 @@ mod inventory;
 pub(crate) use generation_control::OwnerTrimCrash;
 mod live_client;
 pub(crate) use live_client::{BreakKind, ResumeReaper};
-#[cfg(test)]
-pub(crate) use live_client::{LanePinQueues, set_lane_pin_queues_override};
+
 mod progress_wait;
 pub(crate) use progress_wait::WakeFd;
 #[cfg(test)]
@@ -336,12 +335,12 @@ impl Default for TcpLimits {
     fn default() -> Self {
         Self {
             max_frame_bytes: 16 * 1024 * 1024,
-            // Two automatic coordinator session sets (MAX_AUTO_READ_LANES read lanes,
-            // the dedicated owner pin client, and the append/control and operational
-            // connections each), so a coordinator that omits `read_lanes` can open,
-            // and reopen while old sessions drain, against default limits.
+            // Two coordinator session sets (the pin client, the owner control
+            // client, and the append/control and operational connections), so
+            // a coordinator can open and reopen while old sessions drain
+            // against default limits.
             max_connections: 2
-                * (super::remote_db::RemoteDatabaseConfig::MAX_AUTO_READ_LANES
+                * (super::remote_db::RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER
                     + super::remote_db::RemoteDatabaseConfig::NON_READ_CONNECTIONS
                     + 1),
             max_reads: 256,
@@ -2048,25 +2047,21 @@ pub struct Client {
     late_namespace_wait: Option<std::sync::Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
 }
 impl Client {
-    /// Read counters and the transport I/O timeout a live read lane captures
-    /// once, so an inline submission never takes this client's lock.
+    /// Read counters, pool and connect timeout captured once when the owner
+    /// control actor starts.
     #[allow(
         clippy::type_complexity,
-        reason = "the four values are one lane's immutable read context"
+        reason = "the three values are one direct read service's immutable context"
     )]
-    pub(crate) fn read_lane_context(
+    pub(crate) fn read_context(
         &self,
     ) -> (
         Option<Arc<super::nvmeof::live_metrics::LiveNvmeCounters>>,
-        Option<Duration>,
         Option<Arc<super::nvmeof::live_pool::LiveControllerPool>>,
         u64,
     ) {
         (
             self.live_counters.clone(),
-            self.live_config
-                .as_ref()
-                .map(|config| Duration::from_millis(config.io_timeout_ms)),
             self.live_pool.clone(),
             self.live_config
                 .as_ref()

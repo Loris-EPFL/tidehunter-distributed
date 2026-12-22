@@ -71,14 +71,13 @@ fn largest_research_batch_fits_native_group_and_fragment() {
 }
 
 #[test]
-fn external_live_options_default_inline_and_reject_unknown_fields() {
+fn external_live_options_default_and_reject_unknown_fields() {
     let mut input = serde_json::json!({
         "addresses": ["10.1.0.1"], "transport": "rdma", "service": 4420, "port_id": 4420,
         "max_inflight_requests": 8, "max_inflight_bytes": 8388608,
         "connect_timeout_ms": 10000, "io_timeout_ms": 10000
     });
     let parsed: ExternalLiveNvmeof = serde_json::from_value(input.clone()).unwrap();
-    assert!(parsed.inline_reads);
     assert_eq!(parsed.max_databases, 1);
     assert_eq!(
         parsed.leased_sync,
@@ -98,12 +97,6 @@ fn external_live_options_default_inline_and_reject_unknown_fields() {
             .unwrap()
             .leased_flush_min_frame_bytes,
         0
-    );
-    input["inline_reads"] = serde_json::json!(false);
-    assert!(
-        !serde_json::from_value::<ExternalLiveNvmeof>(input.clone())
-            .unwrap()
-            .inline_reads
     );
     input["leased_durability"] = serde_json::json!("native");
     assert!(serde_json::from_value::<ExternalLiveNvmeof>(input).is_err());
@@ -304,7 +297,7 @@ fn controller_live_preparation_input() -> serde_json::Value {
         "live_nvmeof": {
             "addresses": ["10.20.15.197"],
             "connect_timeout_ms": 30000,
-            "inline_reads": true, "io_timeout_ms": 30000,
+            "io_timeout_ms": 30000,
             "max_inflight_bytes": 16777216, "max_inflight_requests": 32,
             "port_id": 1000,
             "queue_geometry": {"io_queues": 1, "poll_queues": 0, "queue_size": 32},
@@ -467,9 +460,9 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
         let remote: serde_json::Value =
             serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
         assert_eq!(remote["live_nvme"]["leased_durability"], "native");
-        assert_eq!(remote["pin_read_lanes"], false);
+        assert_eq!(remote["read_grants_per_owner"], 32);
         assert!(remote.get("read_lanes").is_none());
-        assert_eq!(remote["live_nvme"]["inline_reads"], true);
+        assert!(remote["live_nvme"].get("inline_reads").is_none());
         assert_eq!(remote["live_nvme"]["lease_ahead"], true);
         assert_eq!(remote["live_nvme"]["polled_writes"], false);
         assert_eq!(remote["live_nvme"]["leased_sync"], "group_flush");
@@ -500,11 +493,6 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
                 Some(4421 + 2 * partition)
             );
         }
-        // The automatic lane count is per owner, so the 16-owner colocated
-        // shape would outgrow the reviewed 8 GiB declaration on a wide
-        // coordinator. Pin it: this loop proves the colocated owner identities
-        // and port bases, not lane sizing.
-        config["read_lanes"] = serde_json::json!(2);
         for count in [1, 2, 4, 16] {
             config["addresses"] = serde_json::json!(
                 (0..count)
@@ -553,31 +541,24 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
             serde_json::json!(["10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4", "10.1.0.5"]);
         config["live_nvmeof"]["queue_geometry"] =
             serde_json::json!({"io_queues": 4, "queue_size": 32, "poll_queues": 0});
-        config["pin_read_lanes"] = serde_json::json!(true);
-        config["read_lanes"] = serde_json::json!(4);
         for tier in ["native", "synchronous"] {
-            for inline_reads in [true, false] {
-                config["live_nvmeof"]["inline_reads"] = serde_json::json!(inline_reads);
-                config["durability_tier"] = serde_json::json!(tier);
-                write_input(&config);
-                let output = root.join(format!("live-{tier}-{inline_reads}"));
-                prepare_external_case_file(&input, &output).unwrap();
-                let remote: serde_json::Value =
-                    serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-                assert_eq!(remote["live_nvme"]["leased_durability"], tier);
-                assert_eq!(remote["pin_read_lanes"], true);
-                assert_eq!(remote["read_lanes"], 4);
-                assert_eq!(remote["live_nvme"]["inline_reads"], inline_reads);
-                assert_eq!(
-                    remote["live_nvme"]["queue_geometry"],
-                    config["live_nvmeof"]["queue_geometry"]
-                );
-                let client: tidehunter::distributed::tcp::LiveClientConfig =
-                    serde_json::from_value(remote["live_nvme"].clone()).unwrap();
-                assert_eq!(client.queue_geometry.io_queues, 4);
-                assert_eq!(client.queue_geometry.queue_size, 32);
-                assert_eq!(client.queue_geometry.poll_queues, 0);
-            }
+            config["durability_tier"] = serde_json::json!(tier);
+            write_input(&config);
+            let output = root.join(format!("live-{tier}"));
+            prepare_external_case_file(&input, &output).unwrap();
+            let remote: serde_json::Value =
+                serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
+            assert_eq!(remote["live_nvme"]["leased_durability"], tier);
+            assert!(remote["live_nvme"].get("inline_reads").is_none());
+            assert_eq!(
+                remote["live_nvme"]["queue_geometry"],
+                config["live_nvmeof"]["queue_geometry"]
+            );
+            let client: tidehunter::distributed::tcp::LiveClientConfig =
+                serde_json::from_value(remote["live_nvme"].clone()).unwrap();
+            assert_eq!(client.queue_geometry.io_queues, 4);
+            assert_eq!(client.queue_geometry.queue_size, 32);
+            assert_eq!(client.queue_geometry.poll_queues, 0);
         }
         config["addresses"][1] = config["addresses"][0].clone();
         write_input(&config);

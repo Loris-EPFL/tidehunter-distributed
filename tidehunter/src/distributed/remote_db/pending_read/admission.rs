@@ -381,6 +381,7 @@ impl Admission {
     }
 
     /// Bytes charged to `owner` now. Acquire pairs with the release.
+    #[cfg(test)]
     fn retained_owner_bytes(&self, owner: usize) -> usize {
         self.owner_usage.get(owner).map_or(0, |counter| {
             Self::packed_bytes(counter.load(Ordering::Acquire))
@@ -393,6 +394,7 @@ impl Admission {
     }
 
     /// Byte charges reserved now. Acquire pairs with the release.
+    #[cfg(test)]
     fn retained_bytes(&self) -> usize {
         Self::packed_bytes(self.retained.load(Ordering::Acquire))
     }
@@ -456,6 +458,7 @@ impl Drop for AdmissionWaiter<'_> {
 /// The last owner of this credit releases the reservation. Consumers keep it
 /// until they no longer hold the completed payload, so the charge covers the
 /// retained result too.
+#[cfg(test)]
 pub(super) struct Credit {
     // Read by the flight and request holders in the parent module.
     pub(super) state: Arc<State>,
@@ -482,6 +485,7 @@ pub(super) struct Reservation {
 
 impl Reservation {
     /// Publish this reservation as the charge of an admitted read.
+    #[cfg(test)]
     pub(super) fn into_credit(mut self) -> Arc<Credit> {
         self.committed = true;
         Arc::new(Credit {
@@ -513,6 +517,7 @@ impl Drop for Reservation {
     }
 }
 
+#[cfg(test)]
 impl Drop for Credit {
     fn drop(&mut self) {
         if !self
@@ -597,6 +602,7 @@ impl State {
     /// A refused reservation is backpressure, not failure: the caller retries
     /// against the same deadline. Every exit path that discards the returned
     /// reservation refunds it silently, so a refusal never signals progress.
+    #[cfg(test)]
     pub(super) fn reserve(
         self: &Arc<Self>,
         requests: usize,
@@ -671,21 +677,17 @@ impl State {
     }
 
     /// Byte charges reserved now. Acquire pairs with the release.
+    #[cfg(test)]
     pub(super) fn retained_bytes(&self) -> usize {
         self.admission.retained_bytes()
     }
 
     /// Bytes charged to `owner` now. Acquire pairs with the release.
+    #[cfg(test)]
     pub(super) fn retained_owner_bytes(&self, owner: usize) -> usize {
         self.admission.retained_owner_bytes(owner)
     }
 
-    /// Byte share of one owner: the global cap divided by the owner count,
-    /// rounded down. It is a fairness reservation, not a cap of its own; the
-    /// global cap remains the hard limit.
-    pub(super) fn owner_byte_share(&self, max_bytes: usize) -> usize {
-        max_bytes / self.admission.owner_usage.len()
-    }
 
     /// Current admission progress counter.
     ///

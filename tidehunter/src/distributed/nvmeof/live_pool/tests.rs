@@ -875,13 +875,6 @@ fn delete_runs_without_the_pool_lock_and_failure_keeps_an_unusable_entry() {
         Err(e) if e.kind() == io::ErrorKind::InvalidData
     ));
 
-    // Poison cleanup must not retry another lane's uncertain delete.
-    pool.drain_idle(deadline).unwrap();
-    assert!(matches!(
-        pool.state.lock().unwrap().entries.get(&key),
-        Some(Entry::Ready { usable: false, .. })
-    ));
-
     // Retry through shutdown deletes it and removes the entry.
     pool.shutdown(deadline).unwrap();
     assert!(pool.state.lock().unwrap().entries.is_empty());

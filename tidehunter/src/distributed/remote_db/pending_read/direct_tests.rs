@@ -106,7 +106,6 @@ impl Case {
             server_name: fixture.tls.server_name.clone(),
         }];
         config.tls = fixture.tls.clone();
-        config.read_lanes = Some(1);
         config.max_pending_reads = max_pending_reads;
         config.max_pending_read_bytes = 16 * 1024 * 1024;
         config.timeout = WAIT;
@@ -253,7 +252,6 @@ fn put_key(batch: &CompleteBatch) -> Bytes {
 #[test]
 fn direct_batch_and_scalar_reads_return_values_in_input_order() {
     let case = Case::new(8);
-    assert!(case.reads.has_direct_reads(), "direct reads are built");
     let order = [3usize, 0, 5, 3, 1];
     let rows: Vec<(Bytes, VersionPosition)> = order
         .iter()
@@ -395,7 +393,6 @@ fn direct_read_resumes_after_controller_loss_single_key() {
     case.reads
         .direct
         .as_ref()
-        .expect("direct reads are built")
         .force_next_controller_loss_for_test()
         .expect("inject lost controller");
     let resumed = case
@@ -521,8 +518,7 @@ impl MultiOwnerCase {
             clients.push(control);
             fixtures.push(fixture);
         }
-        let mut config = config.expect("at least one owner config");
-        config.read_lanes = Some(1);
+        let config = config.expect("at least one owner config");
         let reads = Arc::new(
             ReadService::from_clients(
                 &config,
@@ -560,7 +556,6 @@ fn direct_read_resumes_after_controller_loss_across_owners() {
     case.reads
         .direct
         .as_ref()
-        .expect("direct reads are built")
         .force_next_controller_loss_for_test()
         .expect("inject lost controllers");
     let resumed = case
@@ -625,7 +620,7 @@ fn direct_read_refuses_after_session_loss_without_submitting() {
         .resolve_address(&case.locations)
         .expect("position resolves");
     let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
-    case.reads.owner_pins[0].mark_session_lost_for_test();
+    case.reads.direct.mark_session_lost_for_test(0);
     let error = case
         .reads
         .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
@@ -651,7 +646,6 @@ fn direct_short_read_on_a_live_controller_stops_the_database() {
     case.reads
         .direct
         .as_ref()
-        .expect("direct reads are built")
         .arm_next_completion_result_for_test(512);
     let error = case
         .reads
@@ -689,11 +683,7 @@ fn direct_short_read_on_a_lost_controller_recovers() {
     assert_eq!(first[0], case.frames[0], "first read returns the member");
     let file = address.offset / case._fixture.config.partition.wal_file_bytes;
     register_reconnect_target(&case.pool, &case._fixture, file);
-    let direct = case
-        .reads
-        .direct
-        .as_ref()
-        .expect("direct reads are built");
+    let direct = case.reads.direct.as_ref();
     direct
         .force_next_controller_loss_for_test()
         .expect("inject lost controller");
@@ -734,7 +724,6 @@ fn direct_eio_is_retried_by_the_ring_without_poisoning() {
     case.reads
         .direct
         .as_ref()
-        .expect("direct reads are built")
         .arm_next_completion_result_for_test(-libc::EIO);
     let frames = case
         .reads
@@ -765,7 +754,6 @@ fn direct_eagain_enter_is_retried_without_poisoning() {
     case.reads
         .direct
         .as_ref()
-        .expect("direct reads are built")
         .arm_next_enter_result_for_test(libc::EAGAIN);
     let frames = case
         .reads
@@ -928,12 +916,12 @@ fn direct_byte_budget_splits_a_page_and_preserves_order() {
         let offset = address.offset % wal_file_bytes;
         let start = offset / block * block;
         let end = offset + u64::from(address.len);
-        let aligned_end = (end + block - 1) / block * block;
+        let aligned_end = end.div_ceil(block) * block;
         let plan = usize::try_from(aligned_end - start).expect("plan length") + 4095;
         512 + super::member_charge(address).expect("member charge") + plan
     };
     let limit = single_charge(&addresses[0]).max(single_charge(&addresses[1]));
-    case.reads.set_limits_for_test(Some(limit), None);
+    case.reads.set_limits_for_test(Some(limit));
     let fresh = case.new_reader(WAIT);
     let rows = vec![
         (case.key.clone(), case.positions[0]),

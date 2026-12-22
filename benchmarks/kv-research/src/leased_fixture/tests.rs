@@ -38,7 +38,7 @@ fn benchmark_spec_translates_to_the_leased_per_owner_route() {
         assert_eq!(live.leased_durability, tier);
         assert_eq!(live.leased_write_window, Some(1));
         assert_eq!(live.leased_sync, LeasedSync::PerFrameFua);
-        assert!(live.lease_ahead && live.inline_reads && !live.polled_writes);
+        assert!(live.lease_ahead && !live.polled_writes);
         assert_eq!(live.host_id, spec.host_id);
         assert_eq!(config.read_cache_bytes, 0);
         assert_eq!(config.max_admitted_batches, 262_144);

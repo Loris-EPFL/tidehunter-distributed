@@ -252,11 +252,7 @@ impl Fixture {
             tracker_linger_us: 200,
             read_cache_bytes: 0,
             read_memory_allowance_bytes: 128 * 1024 * KIB as usize,
-            read_lanes: Some(1),
-            read_grants_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_LANE,
-            read_pins_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_PINS_PER_LANE,
-            max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
-            pin_read_lanes: false,
+            read_grants_per_owner: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER,
             cpu_dma_latency: false,
             max_pending_reads: 64,
             max_pending_read_bytes: 16 * 1024 * KIB as usize,
@@ -281,7 +277,6 @@ impl Fixture {
                 connect_timeout_ms: PROGRESS_CAP.as_millis() as u64,
                 io_timeout_ms: PROGRESS_CAP.as_millis() as u64,
                 leased_durability: tier,
-                inline_reads: true,
                 queue_geometry: Default::default(),
                 archive_io_queues: None,
                 archive_queue_size: None,
@@ -751,8 +746,7 @@ fn a_pinned_serving_file_is_retired_only_after_its_session_closes() {
 /// the pass revokes and unlinks the victim.
 #[test]
 fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
-    let mut fixture = Fixture::new(DurabilityTier::Native);
-    fixture.config.live_nvme.inline_reads = false;
+    let fixture = Fixture::new(DurabilityTier::Native);
     let db = fixture.open();
     let generation = db.epoch;
     churn(&db, 0, KEYS);
@@ -846,8 +840,7 @@ fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
 /// to the relocated copy.
 #[test]
 fn a_closed_counter_makes_the_value_path_retry_to_the_relocated_value() {
-    let mut fixture = Fixture::new(DurabilityTier::Native);
-    fixture.config.live_nvme.inline_reads = false;
+    let fixture = Fixture::new(DurabilityTier::Native);
     let db = fixture.open();
     let generation = db.epoch;
     churn(&db, 0, KEYS);

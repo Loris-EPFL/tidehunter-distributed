@@ -69,7 +69,6 @@ pub(super) fn configure(config: &mut RemoteDatabaseConfig, profile: LeasedCase) 
         },
         lease_ahead: true,
         polled_writes: false,
-        inline_reads: false,
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,

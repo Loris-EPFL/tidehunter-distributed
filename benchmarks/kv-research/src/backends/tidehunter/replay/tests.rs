@@ -55,14 +55,13 @@ fn remote_config(id: u16, address: &str) -> RemoteDatabaseConfig {
         "tls":tls(),"timeout":{"secs":30,"nanos":0},"max_admitted_batches":8192,
         "max_pending_batches":64,"max_pending_bytes":33554432,"owner_append_occupancy":16,
         "pipelined_writes":true,"read_cache_bytes":0,"read_memory_allowance_bytes":134217728,
-        "read_lanes":2,"pin_read_lanes":false,
         "max_pending_reads":64,"max_pending_read_bytes":16777216,"write_profile_limit":0,
         "live_nvme":{
             "host_nqn":format!("nqn.2026-01.test:mainnet-replay-{id}"),"host_id":vec![id as u8+1;16],
             "max_inflight_requests":16,"max_inflight_bytes":4194304,"connect_timeout_ms":10000,"io_timeout_ms":30000,
             "leased_durability":"native",
             "leased_write_window":1,"leased_sync":"per_frame_fua","leased_flush_min_frame_bytes":0,
-            "inline_reads":true,"lease_ahead":true,"polled_writes":false
+            "lease_ahead":true,"polled_writes":false
         }
     }))
     .unwrap()

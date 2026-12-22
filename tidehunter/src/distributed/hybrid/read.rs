@@ -20,10 +20,7 @@ use super::location::LocationTable;
 use super::position::VersionPosition;
 use crate::db::decode_record_frame;
 use crate::distributed::hybrid::table::ResolvedValue;
-use crate::distributed::remote_db::pending_read::{
-    LaneWorkPriority, ReadBatch, ReadRequest, ReadService, admission_error, deadline_error,
-    lane_inline_refusal,
-};
+use crate::distributed::remote_db::pending_read::{ReadBatch, ReadService};
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
@@ -406,49 +403,12 @@ impl ValueReader {
     fn fetch(&self, position: VersionPosition, extra_bytes: usize) -> Result<Bytes, LocalDbError> {
         let (node, address) = self.resolve(position)?;
         let deadline = Instant::now() + self.read_timeout;
-        if self.lanes.has_direct_reads() {
-            let mut frames =
-                self.lanes
-                    .read_member_before(node, &address, extra_bytes, deadline, None)?;
-            return frames
-                .pop()
-                .ok_or_else(|| LocalDbError::new("direct member read returned no value"));
-        }
-        let mut lane_priority: Option<LaneWorkPriority> = None;
-        loop {
-            let generation = self.lanes.admission_generation();
-            if lane_priority.is_none()
-                && let Some(mut frames) =
-                    self.lanes
-                        .read_inline_before(node, &address, extra_bytes, deadline)?
-            {
-                return frames
-                    .pop()
-                    .ok_or_else(|| LocalDbError::new("inline member read returned no value"));
-            }
-            match self.lanes.submit_member_before(node, address, deadline) {
-                Ok(request) => {
-                    drop(lane_priority.take());
-                    return request.finish_member();
-                }
-                Err(error) if lane_inline_refusal(&error) => {
-                    if lane_priority.is_none() {
-                        lane_priority = self.lanes.lane_work_priority(node);
-                    }
-                    let Some(priority) = lane_priority.as_mut() else {
-                        return Err(deadline_error("remote read admission deadline expired"));
-                    };
-                    if !self.lanes.wait_lane_work_ready(node, priority, deadline) {
-                        return Err(deadline_error("remote read admission deadline expired"));
-                    }
-                }
-                Err(error) if admission_error(&error) => {
-                    lane_priority = None;
-                    self.lanes.wait_admission(generation, Some(deadline))?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        let mut frames =
+            self.lanes
+                .read_member_before(node, &address, extra_bytes, deadline, None)?;
+        frames
+            .pop()
+            .ok_or_else(|| LocalDbError::new("direct member read returned no value"))
     }
 
     /// Resolve several values of one keyspace, preserving input order.
@@ -654,13 +614,9 @@ impl ValueReader {
             .iter()
             .fold(0usize, |bytes, task| bytes.saturating_add(task.frame.len()));
         if !worth_pooling(payload) || self.decode_pool.worker_count() == 0 {
-            self.lanes.note_decode_inline_batch();
             return decode_inline(desc, &tasks);
         }
-        let (outcomes, wait_ns) = self.decode_pool.decode(desc, tasks);
-        self.lanes.note_decode_pool_batch();
-        self.lanes.note_decode_pool_wait(wait_ns);
-        outcomes
+        self.decode_pool.decode(desc, tasks).0
     }
 
     /// Resolves a position to its owner lane and full owner address with one
@@ -674,49 +630,7 @@ impl ValueReader {
 
     /// Run a read page on the calling thread's private ring.
     fn drain(&self, batch: &mut ReadBatch) -> Result<(), LocalDbError> {
-        if self.lanes.has_direct_reads() {
-            return batch.read_direct(&self.lanes);
-        }
-        let deadline = batch.deadline();
-        let mut lane_priority: Option<(usize, LaneWorkPriority)> = None;
-        while !batch.complete() {
-            let generation = self.lanes.admission_generation();
-            match batch.dispatch(&self.lanes) {
-                Ok(()) => {
-                    if batch.is_idle() {
-                        if let Some(node) = batch.take_lane_inline_refusal() {
-                            if !matches!(
-                                lane_priority.as_ref(),
-                                Some((owner, _)) if *owner == node
-                            ) {
-                                lane_priority = self
-                                    .lanes
-                                    .lane_work_priority(node)
-                                    .map(|priority| (node, priority));
-                            }
-                            let Some((_, priority)) = lane_priority.as_mut() else {
-                                return Err(deadline_error("remote read deadline expired"));
-                            };
-                            if !self.lanes.wait_lane_work_ready(node, priority, deadline) {
-                                return Err(deadline_error("remote read deadline expired"));
-                            }
-                        } else {
-                            lane_priority = None;
-                            self.lanes.wait_admission(generation, Some(deadline))?;
-                        }
-                    } else {
-                        lane_priority = None;
-                        batch.finish_one()?;
-                    }
-                }
-                Err(error) if admission_error(&error) => {
-                    lane_priority = None;
-                    self.lanes.wait_admission(generation, Some(deadline))?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
+        batch.read_direct(&self.lanes)
     }
 
     pub(crate) fn cache_hits(&self) -> u64 {
@@ -785,7 +699,7 @@ fn decode_member_entry(
 /// byte is copied on a read.
 ///
 /// Where the frame comes from, and what keeping a slice of it costs, is
-/// documented once on [`ReadRequest::finish_member`].
+/// documented once on [`ValueReader::fetch`].
 pub(super) fn decode_entry_at(
     desc: &KeySpaceDesc,
     indexed_key: &[u8],
@@ -847,62 +761,6 @@ fn member_error(position: VersionPosition, what: &str) -> LocalDbError {
             position.operation_index(),
         ),
     )
-}
-
-/// A single-member read kept for callers that already own one position.
-impl ReadService {
-    #[cfg(test)]
-    pub(crate) fn submit_member(
-        &self,
-        node: usize,
-        position: PhysicalValueAddress,
-    ) -> Result<ReadRequest, LocalDbError> {
-        self.submit_positions(node, std::slice::from_ref(&position), None)
-    }
-    /// Submit one member under the caller's absolute deadline.
-    pub(crate) fn submit_member_before(
-        &self,
-        node: usize,
-        position: PhysicalValueAddress,
-        deadline: Instant,
-    ) -> Result<ReadRequest, LocalDbError> {
-        self.submit_positions_before(node, std::slice::from_ref(&position), None, deadline)
-    }
-}
-
-impl ReadRequest {
-    /// Frame ownership, the one statement of it (the decode docs point here).
-    ///
-    /// Every `Bytes` a read hands back is a refcounted slice of a lane read block
-    /// that the lane **lent** with `Bytes::from_owner(MemberBuffer)`
-    /// (`nvmeof/live_io.rs`, the read completion). It is not a separately
-    /// allocated copy and it is not a window the lane may refill: the block goes
-    /// back to the lane's pool only when the last slice of it drops
-    /// (`MemberBuffer::drop`), so the bytes of a frame, and of the key and value
-    /// decoded as slices of it, never change while a handle exists, whatever else
-    /// the lane reads meanwhile. The inline path returns the lane's `Bytes` as
-    /// is, the lane path stores it in the request slot and `finish` clones the
-    /// handle (a refcount bump); no step copies the payload before decode.
-    ///
-    /// Lending releases the block's charge from the lane's byte budget, so the
-    /// lane never stalls on retained results and allocates a fresh block for the
-    /// next read. The cost is that the budget does not bound memory held by
-    /// callers: it is the lane budget plus every block still referenced by a
-    /// retained result, and a small retained value pins its whole read block. The
-    /// value cache copies on fill and never pins one. Tests:
-    /// `live_io::tests::a_retained_read_is_never_overwritten_and_its_block_returns_after_the_drop`
-    /// (the lane) and `a_decoded_member_shares_the_fetched_allocation` (decode).
-    pub(crate) fn finish_member(self) -> Result<Bytes, LocalDbError> {
-        let mut values = self.finish()?;
-        if values.len() != 1 {
-            return Err(LocalDbError::new(
-                "single member read returned the wrong count",
-            ));
-        }
-        values
-            .pop()
-            .ok_or_else(|| LocalDbError::new("single member read returned no value"))
-    }
 }
 
 #[cfg(test)]

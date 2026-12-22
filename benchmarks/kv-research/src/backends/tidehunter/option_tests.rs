@@ -103,8 +103,6 @@ fn external_document() -> serde_json::Value {
         "pipelined_writes": true,
         "read_cache_bytes": 0,
         "read_memory_allowance_bytes": 134_217_728,
-        "read_lanes": 2,
-        "pin_read_lanes": false,
         "max_pending_reads": 64,
         "max_pending_read_bytes": 16_777_216,
         "write_profile_limit": 0,
@@ -119,7 +117,6 @@ fn external_document() -> serde_json::Value {
             "leased_write_window": 1,
             "leased_sync": "per_frame_fua",
             "leased_flush_min_frame_bytes": 0,
-            "inline_reads": true,
             "lease_ahead": true,
             "polled_writes": false
         }
@@ -211,8 +208,7 @@ fn ill_aligned_local_geometry_is_refused_at_admission() {
 #[test]
 fn perf_cell_knobs_reach_the_engine_configuration() {
     let mut document = external_document();
-    document["read_lanes"] = serde_json::json!(8);
-    document["pin_read_lanes"] = serde_json::json!(true);
+    document["read_grants_per_owner"] = serde_json::json!(16);
     document["read_memory_allowance_bytes"] = serde_json::json!(4_362_076_160_usize);
     document["live_nvme"]["queue_geometry"] =
         serde_json::json!({"io_queues": 16, "queue_size": 128, "poll_queues": 2});
@@ -235,8 +231,7 @@ fn perf_cell_knobs_reach_the_engine_configuration() {
         remote.read_cache_bytes, 4_294_967_296,
         "read cache override"
     );
-    assert_eq!(remote.read_lanes, Some(8), "read lanes");
-    assert!(remote.pin_read_lanes, "lane pinning");
+    assert_eq!(remote.read_grants_per_owner, 16, "owner grant cache");
     assert_eq!(
         remote.read_memory_allowance_bytes, 4_362_076_160,
         "read allowance"

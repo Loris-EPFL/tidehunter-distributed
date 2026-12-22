@@ -41,13 +41,12 @@ pub fn prepare_external_case(
     max_admitted_batches: usize,
     transport: Transport,
     owner_transports: &[Transport],
-    read_lanes: Option<usize>,
     wal_member_read_policy: tidehunter::distributed::storage::WalMemberReadPolicy,
     polling: PollingPolicy,
     durability: DurabilityConfig,
     live_nvme: LiveClientConfig,
 ) -> Result<()> {
-    let max_connections = RemoteDatabaseConfig::generated_owner_connection_limit(read_lanes)?;
+    let max_connections = RemoteDatabaseConfig::generated_owner_connection_limit()?;
     if !guest_root.is_absolute()
         || addresses.len() != storage.partitions.len()
         || owner_transports.len() != addresses.len()
@@ -213,11 +212,7 @@ pub fn prepare_external_case(
         tracker_linger_us: 200,
         read_cache_bytes: 8 * 1024 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
-        read_lanes,
-        read_grants_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_LANE,
-        read_pins_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_PINS_PER_LANE,
-        max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
-        pin_read_lanes: false,
+        read_grants_per_owner: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER,
         cpu_dma_latency: false,
         max_pending_reads: 256,
         max_pending_read_bytes: 64 * 1024 * 1024,

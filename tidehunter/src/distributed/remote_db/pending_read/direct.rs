@@ -628,6 +628,7 @@ impl Drop for ActiveCall<'_> {
 pub(super) struct DirectReads {
     state: Arc<State>,
     owners: Arc<Box<[OwnerControl]>>,
+    clients: Box<[Arc<Mutex<Client>>]>,
     io_timeouts: Box<[Option<Duration>]>,
     slab: Arc<RingSlab>,
     reaper: Arc<ReaperShared>,
@@ -668,6 +669,7 @@ impl DirectReads {
         let mut control_threads = Vec::with_capacity(owners_count);
         let mut io_timeouts = Vec::with_capacity(owners_count);
         let mut live_counters: Option<Arc<LiveNvmeCounters>> = None;
+        let mut profile_clients = Vec::with_capacity(owners_count);
         for (node, OwnerStartup { client, owner_pins }) in startup.into_iter().enumerate() {
             let snapshot = Arc::new(ArcSwap::from_pointee(GrantSnapshot::default()));
             let session = Arc::new(AtomicU64::new(0));
@@ -675,16 +677,15 @@ impl DirectReads {
             let wait = Arc::new(WaitNotify::new());
             let mailbox = Arc::new(Mailbox::new(mailbox_capacity));
             let mut cache = LiveReadCache::for_control();
-            let (counters, io_timeout, pool, connect_timeout_ms) = {
+            let (counters, connect_timeout_ms) = {
                 let client_guard = client.lock();
-                client_guard.read_lane_context()
+                let (counters, _pool, connect_timeout_ms) = client_guard.read_context();
+                (counters, connect_timeout_ms)
             };
             if live_counters.is_none() {
                 live_counters.clone_from(&counters);
             }
-            cache
-                .set_lane_context(counters, io_timeout, pool, connect_timeout_ms)
-                .map_err(transport_error)?;
+            cache.set_read_context(counters, connect_timeout_ms);
             cache.set_wal_file_bytes(wal_file_bytes);
             cache.set_grant_capacity(grant_capacity);
             cache.set_owner_pins(Arc::clone(&owner_pins));
@@ -705,7 +706,7 @@ impl DirectReads {
                             .map_err(transport_error)?;
                     }
                     let connect_deadline =
-                        Instant::now() + Duration::from_millis(cache.lane_connect_timeout_ms());
+                        Instant::now() + Duration::from_millis(cache.connect_timeout_ms());
                     if exports.is_ok() {
                         cache.prefetch_current_grants(&mut client_guard, epoch, connect_deadline);
                     }
@@ -732,6 +733,7 @@ impl DirectReads {
             };
             owners.push(owner_control);
             io_timeouts.push(io_timeout);
+            profile_clients.push(Arc::clone(&client));
             let authority = Arc::clone(&state.serving_generation);
             let mailbox_for_thread = Arc::clone(&mailbox);
             let wait_for_thread = Arc::clone(&wait);
@@ -785,6 +787,7 @@ impl DirectReads {
         Ok(Self {
             state,
             owners,
+            clients: profile_clients.into_boxed_slice(),
             io_timeouts: io_timeouts.into_boxed_slice(),
             slab,
             reaper,
@@ -891,7 +894,7 @@ impl DirectReads {
                     // clean shutdown clean as long as failed/stopped is set.
                     if !self.state.failed.load(Ordering::Acquire)
                         && !self.state.stopped.load(Ordering::SeqCst)
-                        && super::read_error_poisons(&local, true, false)
+                        && super::read_error_poisons(&local, true)
                     {
                         super::super::record_first_failure(
                             &self.state.first_failure,
@@ -1022,7 +1025,7 @@ impl DirectReads {
     }
 
     /// Check whether a failed direct read lost its controller, with the same
-    /// bounded short-read probe as the lane path.
+    /// bounded short-read probe as the old lane path did.
     fn lost_verdict(
         resolved: &[(Arc<FileSlot>, usize)],
         error: &io::Error,
@@ -1559,6 +1562,35 @@ impl DirectReads {
         }
     }
 
+    pub(super) fn owner_count(&self) -> usize {
+        self.owners.len()
+    }
+
+    pub(super) fn profiles(
+        &self,
+        enabled: bool,
+        reset: bool,
+    ) -> Result<Vec<crate::distributed::tcp::ConnectionProfile>, LocalDbError> {
+        self.clients
+            .iter()
+            .map(|client| {
+                let mut client = client.lock();
+                client
+                    .connection_profile(enabled, reset)
+                    .map_err(LocalDbError::component)
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_archive_for_test(
+        &self,
+        epoch: u64,
+    ) -> Option<crate::distributed::tcp::ClientLiveArchive> {
+        let client = self.clients.first()?.lock();
+        client.live_archive(epoch).cloned()
+    }
+
     #[cfg(test)]
     pub(super) fn rings_created_for_test(&self) -> usize {
         self.slab.created.load(Ordering::Relaxed)
@@ -1574,6 +1606,13 @@ impl DirectReads {
     #[cfg(test)]
     pub(super) fn arm_next_enter_result_for_test(&self, errno: i32) {
         self.slab.arm_enter(errno);
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_session_lost_for_test(&self, node: usize) {
+        if let Some(owner) = self.owners.get(node) {
+            owner.pins.mark_session_lost_for_test();
+        }
     }
 
     /// Make the next read fail as a lost controller on every owner and fail
