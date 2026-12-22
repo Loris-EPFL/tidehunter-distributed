@@ -215,6 +215,23 @@ def identifiers():
     return frozenset(names | _lock_counters())
 
 
+@functools.lru_cache(maxsize=None)
+def read_profile_counters():
+    """`read_profile_*` names the engine itself writes.
+
+    The benchmark runners still name profile counters that the engine no
+    longer writes, so `identifiers` cannot tell these apart.
+    """
+    names = set()
+    for path in (ENGINE_ROOT / "tidehunter/src").rglob("*.rs"):
+        relative = path.relative_to(ENGINE_ROOT)
+        if "test" not in path.stem and "tests" not in relative.parts:
+            names.update(re.findall(r'"(read_profile_[a-z_0-9]+)"', source(str(relative))))
+    if not names:
+        raise EngineSourceError("the engine writes no read_profile_* counter")
+    return frozenset(names)
+
+
 def effective_configuration_keys(section):
     """Keys the kv-research adapter records in `effective_configuration[section]`."""
     text = source(KV + "/backends/tidehunter.rs")
