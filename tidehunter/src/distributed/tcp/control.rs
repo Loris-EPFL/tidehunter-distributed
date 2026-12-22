@@ -2597,6 +2597,9 @@ impl ControlContext {
                         }
                         TcpError::component(error)
                     })?;
+                // A close that asks for a successor is not replayed after a
+                // lost reply, and the client never re-issues this pair, so no
+                // prelease can split the close from its successor grant.
                 let next = if lease_next {
                     Some(self.lease_live_published(
                         epoch,
