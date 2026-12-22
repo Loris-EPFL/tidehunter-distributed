@@ -2699,12 +2699,6 @@ impl Client {
             || receipt.version != batch.version()
             || receipt.digest != batch.digest()
             || receipt.id.database != self.expected.inventory.database
-            || self
-                .expected
-                .inventory
-                .partition_for(receipt.id)
-                .map_err(TcpError::component)?
-                != self.expected.partition
             || address.partition != self.expected.partition
             || address.segment_generation != receipt.version.epoch
             || usize::try_from(address.len).ok() != batch.encoded().len().checked_add(8)
