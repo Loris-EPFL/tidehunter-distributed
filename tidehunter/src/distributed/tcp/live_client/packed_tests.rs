@@ -1789,7 +1789,11 @@ fn adoption_releases_the_last_frame_of_an_idle_page() {
     client
         .resume_after_break(super::resume::BreakKind::Data)
         .expect("the resume rewrites the retained page");
-    assert_eq!(read_extent(&client).0, written, "the resume wrote other bytes");
+    assert_eq!(
+        read_extent(&client).0,
+        written,
+        "the resume wrote other bytes"
+    );
 }
 
 /// Frames that end inside the last page of an extent are followed by the tail
@@ -1825,7 +1829,11 @@ fn marker_in_the_last_page(resume: bool) {
             .drain_leased_flights(&mut released, None)
             .expect("the page write acknowledges its frame");
     }
-    let current = client.live_leased.current.as_ref().expect("a leased extent");
+    let current = client
+        .live_leased
+        .current
+        .as_ref()
+        .expect("a leased extent");
     let (cursor, extent) = (current.cursor(), &current.lease.extent);
     assert!(
         cursor % 4096 != 0 && packed::page_ceil(cursor) == extent.end,
@@ -1858,7 +1866,8 @@ fn marker_in_the_last_page(resume: bool) {
         .open(&path)
         .expect("owner WAL file");
     let mut marked = vec![0; 4096];
-    file.read_exact_at(&mut marked, at).expect("the marker page");
+    file.read_exact_at(&mut marked, at)
+        .expect("the marker page");
     let header = usize::try_from(cursor - page).expect("inside the page");
     assert_eq!(
         &marked[header..header + 8],
