@@ -26,6 +26,7 @@ mod dependencies;
 mod drop_cells;
 mod floor;
 pub(super) mod inflight;
+pub(super) mod operation_hash;
 #[cfg(test)]
 mod outcome_deadline_tests;
 pub(super) mod owner_queue;

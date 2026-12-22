@@ -422,8 +422,7 @@ impl WriteCore {
     ) -> Result<Arc<Self>, LocalDbError> {
         let parallelism = crate::parallelism::available();
         let admission = concurrent::Admission::for_open(&open);
-        let hash = RandomState::new();
-        let in_flight = InFlight::new(parallelism, hash.clone());
+        let in_flight = InFlight::new(parallelism);
         // The actor re-stores this on every advance; a reopen starts from the
         // recovered frontier (an empty epoch 0 before any publication).
         let published_next = open.publisher.published_next;
@@ -495,7 +494,7 @@ impl WriteCore {
             #[cfg(test)]
             test_hooks: Mutex::new(TestHooks::default()),
             sequencer: Sequencer::new(capacity),
-            dependencies: DependencyRegistry::new(parallelism, hash),
+            dependencies: DependencyRegistry::new(parallelism, RandomState::new()),
             in_flight,
             receipts,
             publisher,
