@@ -407,7 +407,7 @@ impl ReadService {
         for _ in 0..owners {
             let pin_client = clients.next().expect("sized client list");
             recovery_stats.add_connection(pin_client.connect_profile());
-            if let Some(pool) = pin_client.read_context().1 {
+            if let Some(pool) = pin_client.read_context().2 {
                 *state.live_pool.lock() = Some(pool);
             }
             let owner_pins = Arc::new(

@@ -677,10 +677,11 @@ impl DirectReads {
             let wait = Arc::new(WaitNotify::new());
             let mailbox = Arc::new(Mailbox::new(mailbox_capacity));
             let mut cache = LiveReadCache::for_control();
-            let (counters, connect_timeout_ms) = {
+            let (counters, io_timeout, connect_timeout_ms) = {
                 let client_guard = client.lock();
-                let (counters, _pool, connect_timeout_ms) = client_guard.read_context();
-                (counters, connect_timeout_ms)
+                let (counters, io_timeout, _pool, connect_timeout_ms) =
+                    client_guard.read_context();
+                (counters, io_timeout, connect_timeout_ms)
             };
             if live_counters.is_none() {
                 live_counters.clone_from(&counters);

@@ -2047,21 +2047,25 @@ pub struct Client {
     late_namespace_wait: Option<std::sync::Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
 }
 impl Client {
-    /// Read counters, pool and connect timeout captured once when the owner
-    /// control actor starts.
+    /// Read counters, I/O timeout, pool and connect timeout captured once when
+    /// the owner control actor starts.
     #[allow(
         clippy::type_complexity,
-        reason = "the three values are one direct read service's immutable context"
+        reason = "the four values are one direct read service's immutable context"
     )]
     pub(crate) fn read_context(
         &self,
     ) -> (
         Option<Arc<super::nvmeof::live_metrics::LiveNvmeCounters>>,
+        Option<Duration>,
         Option<Arc<super::nvmeof::live_pool::LiveControllerPool>>,
         u64,
     ) {
         (
             self.live_counters.clone(),
+            self.live_config
+                .as_ref()
+                .map(|config| Duration::from_millis(config.io_timeout_ms)),
             self.live_pool.clone(),
             self.live_config
                 .as_ref()
