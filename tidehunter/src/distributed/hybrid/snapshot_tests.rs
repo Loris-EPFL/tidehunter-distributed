@@ -14,7 +14,8 @@ use super::config::HybridIndexConfig;
 use super::loader::CutSources;
 use super::region::snapshot_due;
 use super::snapshot::{
-    SnapshotBoundary, inject_snapshot_fault, rebuild_control_region, stored_serving_replay_from,
+    SnapshotBoundary, inject_snapshot_fault, rebuild_control_region, snapshot_pass_due,
+    stored_serving_replay_from,
 };
 use super::table::HybridTable;
 use crate::crc::CrcFrame;
@@ -22,6 +23,7 @@ use crate::distributed::durability::DurabilityTier;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordKind};
 use crate::key_shape::{KeyShape, KeyType};
 use crate::metrics::Metrics;
+use crate::wal::position::IndexCut;
 use minibytes::Bytes;
 use std::sync::Arc;
 
@@ -526,8 +528,8 @@ fn a_latch_below_the_stored_cut_does_not_lower_a_clean_cell() {
     // only when that value is not below the cell's own, so a held latch cannot
     // lower the cut: the cadence pass is an unmoved cut (no store, no deferral)
     // and a forced pass is a forced re-cover at the stored cut, not an error.
-    // The typed `CutBelowStored` error needs a dirty cell below the stored cut
-    // at the snapshot step of a FORCED pass, which the forced flush rules out.
+    // A dirty cell below the stored cut with a concurrent latch is handled by
+    // the forced pass's after-head deferral, never a fatal error.
     let fixture = Fixture::eager("hybrid-snapshot-low-latch");
     fixture.put(3);
     fixture.advance(4);
@@ -702,7 +704,7 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     assert_eq!(advanced.cut, version(5));
     assert_eq!(advanced.promotion_cut, version(5));
 
-    // A frontier above the stored head is refused before any work.
+    // A frontier above the published waterline is a caller defect.
     let error = rebuild_control_region(&fixture.table, true, Some(version(9)), &[])
         .expect_err("a clamp above the head must fail");
     assert!(
@@ -714,6 +716,74 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     let error = rebuild_control_region(&fixture.table, true, None, &[])
         .expect_err("a forced store needs a frontier");
     assert!(error.to_string().contains("requires a promotion frontier"));
+}
+
+#[test]
+fn a_none_latch_before_the_head_read_defers_a_forced_store() {
+    let fixture = Fixture::new("hybrid-snapshot-none-before-head");
+    fixture.put(2);
+    fixture.advance(3);
+    let baseline =
+        rebuild_control_region(&fixture.table, true, Some(version(3)), &[]).expect("baseline");
+    assert!(baseline.stored);
+    let stored = fixture.table.stored_cut();
+    fixture.put(4);
+    fixture.advance(5);
+    let latch = fixture.cuts.pin_cut(<BatchVersion as IndexCut>::NONE);
+    let deferred = rebuild_control_region(&fixture.table, true, Some(version(5)), &[])
+        .expect("a NONE latch defers the forced store");
+    assert!(!deferred.stored && !deferred.forced, "{deferred:?}");
+    assert_eq!(
+        fixture.table.stored_cut(),
+        stored,
+        "the previous region stays authoritative"
+    );
+    drop(latch);
+    let retry = rebuild_control_region(&fixture.table, true, Some(version(5)), &[])
+        .expect("the next pass stores");
+    assert!(retry.stored, "{retry:?}");
+    assert_eq!(retry.cut, version(5));
+}
+
+#[test]
+fn a_none_latch_between_the_head_read_and_flush_defers_a_forced_store() {
+    let fixture = Fixture::new("hybrid-snapshot-none-after-head");
+    fixture.put(2);
+    fixture.advance(3);
+    let baseline =
+        rebuild_control_region(&fixture.table, true, Some(version(3)), &[]).expect("baseline");
+    assert!(baseline.stored);
+    let stored = fixture.table.stored_cut();
+    // A dirty re-pointed cell below the stored cut: the after-head latch can
+    // make the forced cut fall below stored, which must defer instead of error.
+    fixture.put_key(2, 9, 300);
+    fixture.put(4);
+    fixture.advance(5);
+    let (entered, resume) = fixture.table.pause_next_pass();
+    std::thread::scope(|scope| {
+        let pass =
+            scope.spawn(|| rebuild_control_region(&fixture.table, true, Some(version(5)), &[]));
+        entered
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the pass parked after choosing its head");
+        let latch = fixture.cuts.pin_cut(<BatchVersion as IndexCut>::NONE);
+        resume.send(()).expect("resume the parked pass");
+        let deferred = pass
+            .join()
+            .expect("snapshot thread")
+            .expect("a NONE latch defers the forced store");
+        assert!(!deferred.stored && !deferred.forced, "{deferred:?}");
+        assert_eq!(
+            fixture.table.stored_cut(),
+            stored,
+            "the previous region stays authoritative"
+        );
+        drop(latch);
+    });
+    let retry = rebuild_control_region(&fixture.table, true, Some(version(5)), &[])
+        .expect("the next pass stores");
+    assert!(retry.stored, "{retry:?}");
+    assert_eq!(retry.cut, version(5));
 }
 
 #[test]
@@ -1272,5 +1342,28 @@ fn reopened_value_byte_seed_does_not_trigger_the_cadence() {
     assert!(
         !snapshot_due(next.owner_stream_tail_bytes(), 0, 4096),
         "the seeded value-byte counter must not drive the cadence"
+    );
+}
+
+/// Native `relocation/mod.rs:78-93` and `db.rs:801-824`: while relocation
+/// runs, the byte trigger is off and only the timed root runs, because the
+/// pass's own copies advance the tails.
+#[test]
+fn relocation_turns_off_only_the_byte_trigger() {
+    assert!(
+        !snapshot_pass_due(false, true, 10_000, 0, 4096),
+        "a relocating pass must not run the byte-triggered snapshot"
+    );
+    assert!(
+        snapshot_pass_due(true, true, 0, 0, 4096),
+        "the timed root still runs while relocation is active"
+    );
+    assert!(
+        snapshot_pass_due(false, false, 8192, 0, 4096),
+        "without relocation the byte trigger runs past the window"
+    );
+    assert!(
+        !snapshot_pass_due(false, false, 4096, 0, 4096),
+        "the window is exclusive, as native's comparison"
     );
 }

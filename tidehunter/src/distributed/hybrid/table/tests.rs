@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 mod anchor;
 mod boundary;
+mod health_waits;
 mod index_blob_cache;
 mod layout;
 mod parallel_insert;
@@ -1488,6 +1489,71 @@ fn an_untagged_or_v4_blob_is_refused_by_load_and_both_readers() {
     assert!(
         scan_error.to_string().contains("no V5 format tag"),
         "{scan_error}"
+    );
+}
+
+#[test]
+fn a_file_path_blob_validates_its_own_tag_after_the_row_lock() {
+    let dir = tempdir::TempDir::new("hybrid-blob-file-tag").expect("scratch directory");
+    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let config = HybridIndexConfig {
+        frag_size: 4096,
+        wal_file_size: 16 * 1024,
+        max_maps: 3,
+        max_index_maps: Some(3),
+        ..HybridIndexConfig::default()
+    };
+    let table = HybridTable::open(dir.path(), shape(), &config, cuts, Metrics::new(), &[0])
+        .expect("open table");
+    let desc = table.shape().iter_ks().next().expect("keyspace");
+    let ks = desc.id();
+    let loader = table.loader();
+    let mut data = IndexTable::<VersionPosition>::default();
+    data.insert(
+        Bytes::copy_from_slice(&[7; 4]),
+        varied(11, 1_000, 3, 0x1234_5678),
+    );
+    let valid_at = loader.flush(ks, &data).expect("valid tagged blob");
+    let body = desc.index_format().serialize_index(&data, desc);
+    let bad_at = write_raw_index_blob(&table, ks, body);
+    assert_ne!(valid_at, bad_at, "each blob has its own position");
+    // Move the index writer past the mmap window so both readers take the
+    // syscall path, where the tag is not read under the row lock.
+    let target = 6 * config.frag_size;
+    while loader.index_writer().position() < target {
+        loader.flush(ks, &data).expect("churn the index window");
+    }
+    let reader = loader.index_reader(valid_at).expect("open valid reader");
+    let found = desc
+        .index_format()
+        .lookup_unloaded::<VersionPosition>(desc, &reader, &[7; 4], table.metrics())
+        .expect("the file-backed valid reader finds its key");
+    assert_eq!(
+        found.batch(),
+        version(11),
+        "the file-backed blob reads its body"
+    );
+
+    let _bad_reader = loader
+        .index_reader(bad_at)
+        .expect("a file-backed blob opens without reading its tag under the row lock");
+    let _bad_scan = loader
+        .index_scan_reader(bad_at)
+        .expect("a file-backed scan opens without reading its tag under the row lock");
+    let context = table.contexts().ks_context(ks);
+    let cell = table.shape().ks(ks).cell_id(&[7; 4]);
+    table
+        .large_table()
+        .with_entry_for_test(context, &cell, |entry| {
+            entry.set_levels_for_test(crate::index::levels::IndexLevels::single(bad_at));
+        });
+    let error = table
+        .get(ks, &[7; 4], version(3))
+        .expect_err("a table read of the untagged blob returns a typed refusal");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    assert!(
+        error.message().contains("no V5 format tag"),
+        "the deferred refusal names the missing tag: {error}"
     );
 }
 

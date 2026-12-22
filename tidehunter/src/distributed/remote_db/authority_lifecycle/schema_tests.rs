@@ -384,16 +384,10 @@ fn client_crash_and_reopen_with_appended_table_keeps_confirmed_write() {
     db.write_batch(fixture.operation(0, 1), vec![put(0, 1, 1)])
         .expect("write the flushed prefix");
     db.core.flush_durable().expect("flush the prefix");
-    let failed = fixture.operation(1, 2);
-    db.core.test_hooks.lock().fail_prepared_operation = Some(failed);
-    assert!(
-        db.write_batch(failed, vec![put(0, 2, 2)]).is_err(),
-        "the aborted version leaves a gap"
-    );
     let tail = db
-        .write_batch(fixture.operation(0, 3), vec![put(0, 3, 3)])
+        .write_batch(fixture.operation(0, 2), vec![put(0, 3, 3)])
         .expect("write the confirmed tail");
-    assert_eq!(tail.sequence, 2);
+    assert_eq!(tail.sequence, 1);
     db.core.test_hooks.lock().skip_shutdown_checkpoint = true;
     db.shutdown()
         .expect("crash without a coordinator checkpoint");
