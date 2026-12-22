@@ -233,6 +233,10 @@ pub(crate) struct TableInner {
     /// whole `BatchVersion` published through the cut cell. Raised before the
     /// first cell clear and read after all cells are captured, so a stored
     /// region cannot omit a clear that the durable cut does not cover.
+    ///
+    /// Recovery replay does not raise this floor: the owner fence seals and
+    /// syncs replayed DropCells bytes before the coordinator replays them, so
+    /// a replayed clear is already device-durable and cannot be lost.
     drop_cells_floor: CutFront,
     /// Older-generation rows written without a known durable end (carried, not
     /// advanced). The coordinator seeds a position for every retained
@@ -1644,7 +1648,9 @@ impl TableInner {
     }
 
     /// The exclusive version through which a stored region must be durable
-    /// after any `DropCells` clear already applied to the index.
+    /// after any `DropCells` clear already applied to the index. Recovery
+    /// replay does not raise it: the owner fence and seal sync replayed
+    /// DropCells bytes before the coordinator reads them.
     pub(crate) fn drop_cells_floor(&self) -> BatchVersion {
         self.drop_cells_floor.get()
     }

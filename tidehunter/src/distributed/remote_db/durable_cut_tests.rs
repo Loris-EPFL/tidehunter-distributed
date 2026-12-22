@@ -148,6 +148,94 @@ fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
     db.shutdown().unwrap();
 }
 
+/// A slow owner during a DropCells snapshot pass defers the pass without
+/// stopping the database; the next pass stores once the owner sync completes.
+#[test]
+fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
+    let mut fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-slow-drop-snapshot").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.durable_cut = quiet();
+            config.storage.fragment_bytes = 64 * 1024;
+            config.storage.wal_file_bytes = 1024 * 1024;
+            config.timeout = Duration::from_secs(2);
+        },
+        |_| {},
+    );
+    let mut db = fixture.open();
+    let epoch = db.epoch();
+    let baseline = db
+        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.core
+        .await_copies_durable(baseline)
+        .expect("sync the baseline batch");
+    db.core.flush_index().expect("store the initial region");
+    let ks = fixture.shape.iter_ks().next().expect("one keyspace");
+    let cell = ks.cell_id(&10u32.to_be_bytes());
+    let dropped = db
+        .core
+        .write_drop_cells(
+            fixture.operation(0, 2),
+            Mutation::DropCells {
+                keyspace: ks.id(),
+                first_cell: cell.clone(),
+                last_cell: cell,
+            },
+        )
+        .unwrap();
+    let drop_end = {
+        let address = db
+            .core
+            .durable_receipt(dropped.sequence)
+            .expect("the drop has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let (entered, resume) = log.pause_persist_covering(drop_end);
+    let deferred = db
+        .core
+        .snapshot_table()
+        .expect("a slow owner defers the pass instead of failing");
+    assert!(
+        !deferred.stored,
+        "a timed-out owner sync must not store the pass: {deferred:?}"
+    );
+    assert_eq!(
+        deferred.deferred_sync,
+        Some(BatchVersion {
+            epoch: dropped.epoch,
+            sequence: dropped.sequence.saturating_add(1),
+        }),
+        "the deferred pass reports the drop floor"
+    );
+    assert!(
+        entered.try_recv().is_ok(),
+        "the pass nudged the owner sync into its pause"
+    );
+    assert_eq!(
+        value(&mut db, 10),
+        Some(1),
+        "the deferred pass leaves the database serving"
+    );
+    resume.send(()).expect("release the owner persist");
+    let stored = db
+        .core
+        .snapshot_table()
+        .expect("the next pass stores after the owner sync");
+    assert!(
+        stored.stored,
+        "the next pass stores once the floor is durable"
+    );
+    db.shutdown().unwrap();
+}
+
 /// Shutdown without the checkpoint: the tail stays in the owner WALs.
 fn crash(db: RemoteDatabase) {
     db.core.test_hooks.lock().skip_shutdown_checkpoint = true;

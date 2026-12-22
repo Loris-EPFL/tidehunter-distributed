@@ -43,8 +43,10 @@ impl WriteCore {
     ) -> Result<StoredSnapshot, LocalDbError> {
         let next = self.sequencer.next();
         self.wait_published_before(next)?;
-        let result = self.snapshot_table();
-        if let Err(error) = &result {
+        let result = self.snapshot_table_with_timeout(true);
+        if let Err(error) = &result
+            && error.kind() != std::io::ErrorKind::TimedOut
+        {
             self.fail(LocalDbError::new(error.message()));
         }
         result
@@ -55,18 +57,36 @@ impl WriteCore {
     pub(in crate::distributed::remote_db) fn snapshot_table(
         &self,
     ) -> Result<StoredSnapshot, LocalDbError> {
+        self.snapshot_table_with_timeout(false)
+    }
+
+    /// One bounded sync attempt and one retry per snapshot pass. A slow owner
+    /// leaves the previous region and files in place as a deferred pass (the
+    /// next cadence check retries); a terminal owner or store failure is
+    /// returned as an error. An explicit `flush_index` asks for the timeout as
+    /// its caller's error instead.
+    fn snapshot_table_with_timeout(
+        &self,
+        timeout_is_error: bool,
+    ) -> Result<StoredSnapshot, LocalDbError> {
+        let mut synced = false;
         loop {
             let snapshot = self.table.snapshot_with(&self.older_streams()?)?;
             let Some(target) = snapshot.deferred_sync else {
                 return Ok(snapshot);
             };
+            if synced {
+                // The floor moved again while this pass waited. Defer to the
+                // next cadence check rather than looping without a bound.
+                return Ok(snapshot);
+            }
             // A DropCells clear captured by this pass is not yet proven on the
-            // owners. Sync through its version and retry the pass; no snapshot
-            // lock is held while waiting.
+            // owners. Sync through its version and retry the pass once; no
+            // snapshot lock is held while waiting. A Synchronous race can see
+            // the floor before advance_applied sets its durable front; return
+            // the pass as deferred so the next check stores it.
             let Some(cut) = self.durable_cut.get() else {
-                return Err(LocalDbError::new(format!(
-                    "snapshot requires a durable cut through {target:?}, but the tier has no durable cut"
-                )));
+                return Ok(snapshot);
             };
             if target.epoch != self.epoch {
                 return Err(LocalDbError::new(format!(
@@ -76,7 +96,13 @@ impl WriteCore {
             }
             let lag = Duration::from_millis(self.config.durable_cut.lag_ms);
             let renudge = lag.min(DURABLE_PROGRESS_MAX_WAIT);
-            cut.wait_through(target.sequence, self.config.timeout, renudge)?;
+            match cut.wait_through(target.sequence, self.config.timeout, renudge) {
+                Ok(()) => synced = true,
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut && !timeout_is_error => {
+                    return Ok(snapshot);
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 
