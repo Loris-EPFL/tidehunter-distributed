@@ -122,10 +122,13 @@ impl RetirementGate {
         &mut self,
         shadowed: &[(VersionPosition, BatchVersion)],
         locations: &LocationTable,
-    ) {
+    ) -> Result<(), LocalDbError> {
         for &(position, shadowing) in shadowed {
             let Some(entry) = locations.resolve(position.location_id()) else {
-                continue;
+                return Err(LocalDbError::new(format!(
+                    "retirement witness position names location {} outside the table",
+                    position.location_id()
+                )));
             };
             let offset = position.offset();
             let witness = self
@@ -142,6 +145,7 @@ impl RetirementGate {
             self.shadows.len() <= crate::distributed::hybrid::region::MAX_REGION_STREAMS,
             "retirement witness grew past the control-region stream bound"
         );
+        Ok(())
     }
 
     /// Drops every witness no held read cut can still name, then returns the

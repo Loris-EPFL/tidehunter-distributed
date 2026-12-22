@@ -570,7 +570,7 @@ impl ConcurrentRemoteDatabase {
         // retire, and the next pass may not target this stream at all.
         if !shadowed.is_empty() {
             let locations = core.table.locations();
-            core.retirement.lock().merge(&shadowed, locations);
+            core.retirement.lock().merge(&shadowed, locations)?;
         }
         let callback_starts: BTreeMap<(u32, u64), u64> = targets
             .iter()

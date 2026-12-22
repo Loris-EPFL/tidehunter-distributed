@@ -158,6 +158,31 @@ fn owner_wal_files(fixture: &Fixture, owner: usize) -> usize {
     owner_wal_paths(fixture, owner).len()
 }
 
+/// File index encoded in one owner WAL path name.
+fn owner_wal_file_index(path: &std::path::Path) -> Option<u64> {
+    path.file_name()?
+        .to_str()?
+        .strip_prefix("wal_")
+        .and_then(|index| u64::from_str_radix(index, 16).ok())
+}
+
+/// Every scanned owner stream must have at least the bytes the test assumes.
+fn assert_stream_volume(report: &RelocationReport, minimum: u64, label: &str) {
+    assert!(
+        !report.streams.is_empty(),
+        "{label}: no streams: {report:?}"
+    );
+    for stream in &report.streams {
+        assert!(
+            stream.stream_end > minimum,
+            "{label}: stream {} generation {} ended at {} <= {minimum}: {report:?}",
+            stream.partition,
+            stream.fencing_generation,
+            stream.stream_end,
+        );
+    }
+}
+
 /// One batch of at most four puts, the fixture's operation limit.
 fn put_batch(db: &Arc<SuiDb>, ks: KeySpace, pairs: &[(Vec<u8>, Vec<u8>)]) {
     let mut batch = db.write_batch();
@@ -453,6 +478,7 @@ fn an_index_based_byte_limit_processes_only_the_reclaimable_prefix() {
         .map(|owner| owner_wal_files(&fixture, owner))
         .sum();
     let report = hybrid_pass(&hybrid, "hybrid/limit-pass-1");
+    assert_stream_volume(&report, 2 * OWNER_FILE, "limit-pass-1");
     assert_eq!(
         report.gate,
         RelocationGate::DidWork,
@@ -704,6 +730,7 @@ fn index_based_removals_of_a_filtered_keyspace_match_native() {
     hybrid.flush().expect("flush before the pass");
     let native_before = native_floor(&native);
     let report = hybrid_pass(&hybrid, "hybrid/filtered-pass");
+    assert_stream_volume(&report, OWNER_FILE, "filtered-pass");
     assert_eq!(report.gate, RelocationGate::DidWork, "{report:?}");
     assert!(
         report.copied_survivors > 0,
@@ -830,6 +857,7 @@ fn a_stop_keeps_every_skipped_value_readable() {
         .map(|owner| owner_wal_files(&fixture, owner))
         .sum();
     let report = hybrid_pass(&hybrid, "hybrid/stop-pass");
+    assert_stream_volume(&report, OWNER_FILE, "stop-pass");
     assert_eq!(
         report.copied_survivors, 0,
         "the stop ends the cell's walk before any survivor is copied: {report:?}"
@@ -978,6 +1006,7 @@ fn a_write_between_the_copy_and_the_re_point_survives_an_index_based_pass() {
     }
     hybrid.flush().expect("flush before the second pass");
     let report = hybrid_pass(&hybrid, "hybrid/after-rewrite");
+    assert_stream_volume(&report, OWNER_FILE, "after-rewrite");
     assert!(report.copied_survivors > 0, "{report:?}");
     let after = read_one(&hybrid, ks, &rewritten_key);
     assert_eq!(
@@ -1157,9 +1186,10 @@ fn a_crash_after_an_index_based_capture_keeps_the_model_on_reopen() {
             "a crash before pruning must retire no owner file of owner {owner}: {missing:?}"
         );
     }
-    let files_after: Vec<usize> = (0..fixture.nodes.len())
-        .map(|owner| owner_wal_files(&fixture, owner))
+    let paths_after_crash: Vec<Vec<std::path::PathBuf>> = (0..fixture.nodes.len())
+        .map(|owner| owner_wal_paths(&fixture, owner))
         .collect();
+    let files_after: Vec<usize> = paths_after_crash.iter().map(Vec::len).collect();
 
     // Reopen: the capture is durable even though no prune ran.
     drop(hybrid);
@@ -1182,26 +1212,61 @@ fn a_crash_after_an_index_based_capture_keeps_the_model_on_reopen() {
             hex(key)
         );
     }
-    // The next pass retires the files the crash left behind. New serving
-    // generation files can replace a retired file in the total count, so
-    // check that old files from before the crash are gone from every owner.
+    // The first pass retires the files below the scanned target; the sealed
+    // generation's partial last file needs a second pass. Check the crash
+    // baseline paths, not the total count (new-generation prepared files can
+    // replace retired files in the count).
     hybrid.flush().expect("flush after reopen");
     let report = hybrid_pass(&hybrid, "hybrid/after-crash");
+    assert_stream_volume(&report, OWNER_FILE, "after-crash");
     assert_eq!(report.gate, RelocationGate::DidWork, "{report:?}");
     let paths_retired: Vec<Vec<std::path::PathBuf>> = (0..fixture.nodes.len())
         .map(|owner| owner_wal_paths(&fixture, owner))
         .collect();
-    let files_retired: Vec<usize> = paths_retired.iter().map(Vec::len).collect();
-    assert!(
-        files_before
+    for (owner, after) in paths_retired.iter().enumerate() {
+        let stream = report
+            .streams
             .iter()
-            .zip(&paths_retired)
-            .all(|(before, after)| before.iter().any(|path| !after.contains(path))),
-        "the pass after the crash must retire the old generation: before={:?} after={:?} \
-         retired={:?} report={report:?}",
-        files_before.iter().map(Vec::len).collect::<Vec<_>>(),
-        files_after,
-        files_retired,
-    );
+            .find(|stream| stream.partition == owner as u32 && stream.fencing_generation == 1)
+            .unwrap_or_else(|| panic!("owner {owner}: no generation-1 stream: {report:?}"));
+        let remaining: Vec<&std::path::PathBuf> = paths_after_crash[owner]
+            .iter()
+            .filter(|path| {
+                owner_wal_file_index(path)
+                    .is_some_and(|index| index * OWNER_FILE < stream.rounded_target)
+            })
+            .filter(|path| after.contains(path))
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "owner {owner}: files below target {} must retire: remaining={remaining:?} \
+             before={:?} after={:?} report={report:?}",
+            stream.rounded_target,
+            files_after,
+            after.len(),
+        );
+    }
+    let second = hybrid_pass(&hybrid, "hybrid/after-crash-2");
+    let paths_after_second: Vec<Vec<std::path::PathBuf>> = (0..fixture.nodes.len())
+        .map(|owner| owner_wal_paths(&fixture, owner))
+        .collect();
+    for (owner, after) in paths_after_second.iter().enumerate() {
+        let stream = report
+            .streams
+            .iter()
+            .find(|stream| stream.partition == owner as u32 && stream.fencing_generation == 1)
+            .expect("generation-1 report stream");
+        let last_file = stream.stream_end.saturating_sub(1) / OWNER_FILE;
+        let remaining: Vec<&std::path::PathBuf> = paths_after_crash[owner]
+            .iter()
+            .filter(|path| owner_wal_file_index(path).is_some_and(|index| index <= last_file))
+            .filter(|path| after.contains(path))
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "owner {owner}: sealed generation files through {last_file} must retire after the \
+             second pass: remaining={remaining:?} report={second:?}",
+        );
+    }
     hybrid.wait_for_background_threads_to_finish().unwrap();
 }

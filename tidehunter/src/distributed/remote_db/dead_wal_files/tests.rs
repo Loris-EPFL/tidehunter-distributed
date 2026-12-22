@@ -568,7 +568,8 @@ fn the_witness_merges_per_stream_survives_passes_and_prunes_when_covered() {
             (position(4, 7, 512, version(6, 5)), version(6, 500)),
         ],
         &locations,
-    );
+    )
+    .expect("merge witness");
 
     // Under a latch at the lower shadowing version both streams are capped at
     // their own file: 0 for stream (3, 2). The lowest floor wins over the higher
@@ -622,7 +623,8 @@ fn the_witness_merges_per_stream_survives_passes_and_prunes_when_covered() {
     gate.merge(
         &[(position(5, 1, file, version(9, 95)), version(9, 95))],
         &locations,
-    );
+    )
+    .expect("merge witness");
     assert_eq!(
         gate.caps(None, version(9, 95), file).get(&(5, 1)),
         Some(&file),

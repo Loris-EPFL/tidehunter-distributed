@@ -764,22 +764,19 @@ fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
     let db = fixture.open();
     let generation = db.epoch;
     churn(&db, 0, KEYS);
-    let (cut, pin) = db.hybrid_table().pin_checkpoint();
     let stale = db
         .hybrid_table()
-        .get(KeySpace(0), &key(0), cut)
+        .get(KeySpace(0), &key(0), db.hybrid_table().live_cut())
         .unwrap()
         .unwrap();
     assert_eq!(
         stale.offset() / FILE_BYTES,
         0,
-        "premise: the pinned cut names WAL file 0"
+        "premise: the captured position names WAL file 0"
     );
-    // This test exercises the owner resolve-vs-retire race, not the held
-    // checkpoint rule: on the extras branch a held checkpoint caps retirement
-    // so file 0 would never be a victim. Release the checkpoint pin and read
-    // the captured file-0 position directly after the pass.
-    drop(pin);
+    // A held checkpoint keeps its files; this test exercises the owner
+    // resolve-vs-retire race by reading the captured file-0 position directly
+    // while the retirement pass is parked before it reserves the victims.
     // Rewrite every key so file 0 is dead and the pass proposes it.
     churn(&db, KEYS, 7 * KEYS);
     let busy_before = fixture.node().file_maintenance_stats().busy_retirements;
@@ -842,7 +839,7 @@ fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
             assert_eq!(
                 fetched.to_vec(),
                 value(0),
-                "the resumed read returns the write its cut names"
+                "the resumed read returns the captured write"
             );
             true
         });
@@ -1246,7 +1243,6 @@ fn a_latch_whose_positions_are_all_above_the_victims_does_not_block_retirement()
         db.retirement_pin_caps() > 0,
         "premise: the pass saw shadowed re-points and capped the watermark"
     );
-    let mut surviving = 0;
     for sequence in 0..KEYS {
         let position = db
             .hybrid_table()
@@ -1254,16 +1250,13 @@ fn a_latch_whose_positions_are_all_above_the_victims_does_not_block_retirement()
             .unwrap()
             .expect("the pinned cut names a position");
         let file = position.offset() / FILE_BYTES;
-        let pinned = pipeline_tests::read_at_cut(&db, KeySpace(0), &key(sequence), cut).unwrap();
-        if !fixture.wal_files(generation).contains(&file) {
-            assert!(
-                pinned.is_none(),
-                "key {sequence}: a retired file answers absent"
-            );
-            continue;
-        }
-        surviving += 1;
-        let pinned_value = pinned.expect("a surviving file answers its pinned position");
+        assert!(
+            fixture.wal_files(generation).contains(&file),
+            "key {sequence}: file {file} named by the held cut must survive"
+        );
+        let pinned_value = pipeline_tests::read_at_cut(&db, KeySpace(0), &key(sequence), cut)
+            .unwrap()
+            .expect("a held-cut file answers its pinned position");
         let bytes = pinned_value.to_vec();
         let written_at = u64::from_be_bytes(
             bytes[..8]
@@ -1280,10 +1273,6 @@ fn a_latch_whose_positions_are_all_above_the_victims_does_not_block_retirement()
             "key {sequence}: the pinned cut resolves a write below the pin"
         );
     }
-    assert!(
-        surviving > 0,
-        "at least one cut file survives the pass; otherwise the test is vacuous"
-    );
     drop(pin);
     db.shutdown().unwrap();
 }
