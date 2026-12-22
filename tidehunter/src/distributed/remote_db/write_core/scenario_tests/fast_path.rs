@@ -51,6 +51,47 @@ fn event_ns(
         .map(|event| event.elapsed_ns)
 }
 
+/// What both orders of a failed publication of `base` end in: the cut stays at
+/// `base`, the injection is the first failure, and the reopen replays the
+/// warm-up (key 90), `base` (key 1) and its successor (keys 1 and 2) once each.
+fn assert_base_failure_replays_once(
+    fixture: &Fixture,
+    db: RemoteDatabase,
+    core: Arc<WriteCore>,
+    base: u64,
+) {
+    assert_eq!(
+        core.published_next(),
+        base,
+        "a failed publication never advances the cut"
+    );
+    assert_eq!(core.published_floor(), base);
+    assert!(core.ensure_healthy().is_err());
+    assert!(
+        core.first_failure.get().is_some_and(|failure| failure
+            .to_string()
+            .contains("injected publication callback failure")),
+        "the first failure is {:?}",
+        core.first_failure.get().map(ToString::to_string)
+    );
+    let epoch = core.epoch;
+    assert!(core.shutdown().is_err());
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    // The submitted frames are durable at their owner: recovery replays them
+    // once under the epoch the failed coordinator opened.
+    assert_eq!(
+        reopened.recovery_stats().tail_batches,
+        3,
+        "the warm-up, the unpublished batch and its successor replay once each under epoch {epoch}"
+    );
+    assert_eq!(value(&mut reopened, 90), Some(vec![0; 32]));
+    assert_eq!(value(&mut reopened, 1), Some(vec![12; 32]));
+    assert_eq!(value(&mut reopened, 2), Some(vec![12; 32]));
+    reopened.shutdown().unwrap();
+}
+
 /// A publication failure after the next frame was submitted fail-stops with
 /// both generations unknown, and the submitted frame is in the owner WAL: it is
 /// replayed exactly once by the reopen rather than lost with the publication.
@@ -67,7 +108,13 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
         .client
         .lock()
         .leased_test_hold(HeldWrite::Frame(0));
-    core.test_hooks.lock().fail_publication = Some(base);
+    {
+        let mut hooks = core.test_hooks.lock();
+        hooks.fail_publication = Some(base);
+        // The successor's frame goes out, but its publication is held, so it
+        // cannot apply before the failure of `base` is recorded.
+        hooks.hold_publication = Some(base + 1);
+    }
     let first_operation = operation(91);
     let next_operation = operation(92);
     let first_sample = core.write_timeline.begin(1);
@@ -83,9 +130,6 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
     if let Some(sample) = next_sample {
         core.write_timeline.operation(sample, next_operation);
     }
-    // Same-key successor: the dependency gate parks it behind the first
-    // batch, so it is applied only after the publication failure is recorded
-    // and must return an unknown error, never Ok.
     let next = spawn_traced(
         &core,
         next_operation,
@@ -116,25 +160,9 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
             "sequence {sequence} must be unknown after the fail-stop"
         );
     }
-    assert_eq!(
-        core.published_next(),
-        base,
-        "a failed publication never advances the cut"
-    );
-    assert_eq!(core.published_floor(), base);
-    assert!(core.ensure_healthy().is_err());
 
-    // The first failure is the publication injection, not a submission or
-    // transport failure: the successor's frame was already submitted when the
-    // publisher failed base, which is the ordering this test pins.
-    assert!(
-        core.first_failure.get().is_some_and(|failure| failure
-            .to_string()
-            .contains("injected publication callback failure")),
-        "the first failure is {:?}",
-        core.first_failure.get().map(ToString::to_string)
-    );
-
+    // The successor's frame was already submitted when the publisher failed
+    // base, which is the ordering this test pins.
     let export = core.write_timeline.finish().unwrap();
     assert!(
         event_ns(
@@ -149,21 +177,44 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
         event_ns(&export, version(&core, base), WriteTimelineStage::Published).is_none(),
         "the injected failure publishes nothing"
     );
+    assert_base_failure_replays_once(&fixture, db, core, base);
+}
 
-    let epoch = core.epoch;
-    assert!(core.shutdown().is_err());
-    drop(core);
-    drop(db);
-    let mut reopened = fixture.open();
-    // The submitted frame is durable at its owner: recovery replays it once
-    // under the epoch the failed coordinator opened.
+/// The other order: the successor applies and is confirmed while `base` is
+/// still unpublished, then the publication of `base` fails. The `Ok` stands: the
+/// reopen holds the successor's value once.
+#[test]
+fn a_publication_failure_below_a_confirmed_successor_keeps_it() {
+    let fixture = single_flight_fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let operation = |seed: u64| fixture.operation(0, seed);
+    let warmup = core.write(operation(90), vec![put(90, 0)], None).unwrap();
+    let base = warmup.sequence + 1;
+    let (entered_sender, entered) = mpsc::sync_channel(1);
+    let (resume, resume_receiver) = mpsc::sync_channel(1);
+    {
+        let mut hooks = core.test_hooks.lock();
+        hooks.pause_after_claim = Some((entered_sender, resume_receiver));
+        hooks.fail_publication = Some(base);
+    }
+    let first = spawn_traced(&core, operation(91), vec![put(1, 11)], None);
+    // The caller of `base` holds its claim, before the index insert.
+    entered.recv_timeout(WAIT).unwrap();
+    let next = spawn_traced(&core, operation(92), vec![put(1, 12), put(2, 12)], None);
+    let confirmed = next.recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(confirmed, version(&core, base + 1));
+    resume.send(()).unwrap();
+    let error = first.recv_timeout(WAIT).unwrap().unwrap_err();
     assert_eq!(
-        reopened.recovery_stats().tail_batches,
-        3,
-        "the warm-up, the unpublished batch and the submitted successor replay once each under epoch {epoch}"
+        error.uncertain_version,
+        Some(version(&core, base)),
+        "{error}"
     );
-    assert_eq!(value(&mut reopened, 90), Some(vec![0; 32]));
-    assert_eq!(value(&mut reopened, 1), Some(vec![12; 32]));
-    assert_eq!(value(&mut reopened, 2), Some(vec![12; 32]));
-    reopened.shutdown().unwrap();
+    assert_eq!(core.sequencer.resolution(base), Some(Resolution::Unknown));
+    assert_eq!(
+        core.sequencer.resolution(base + 1),
+        Some(Resolution::Published)
+    );
+    assert_base_failure_replays_once(&fixture, db, core, base);
 }
