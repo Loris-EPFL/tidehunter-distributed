@@ -74,6 +74,7 @@ impl ExternalPreparation {
     }
 
     /// Whether this stream is a live owner with no native deletion path.
+    #[cfg(feature = "experimental-distributed")]
     pub(super) fn is_live_owner(&self) -> bool {
         self.live_owner
     }
