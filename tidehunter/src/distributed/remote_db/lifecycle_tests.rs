@@ -271,6 +271,56 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
     reopened.shutdown().unwrap();
 }
 
+/// The documented loss of writing one key in any order: the newer write is
+/// confirmed while the older one has not landed, then the coordinator is lost.
+/// Recovery keeps exactly the prefix below the older write, so the newer one is
+/// dropped with everything after the hole, and a retry of either writes again.
+#[test]
+fn a_crash_before_the_older_write_lands_drops_the_confirmed_newer_one() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    db.write_batch(fixture.operation(1, 39), vec![put_key(1, 9)])
+        .unwrap();
+    let connection = Arc::clone(&db.core.clients[0].client);
+    let held = connection.lock();
+    let older = fixture.operation(0, 40);
+    let newer = fixture.operation(1, 41);
+    let older_version = db.submit(older, vec![put_key(1, 1)]).unwrap();
+    let newer_version = db.write_batch(newer, vec![put_key(1, 2)]).unwrap();
+    db.write_batch(fixture.operation(2, 42), vec![put_key(3, 3)])
+        .unwrap();
+    let read = |db: &RemoteDatabase, key: u32| {
+        db.get(KeySpace(0), &key.to_be_bytes())
+            .unwrap()
+            .map(|value| value.to_vec())
+    };
+    assert_eq!(
+        read(&db, 1),
+        Some(vec![2; 32]),
+        "the newer write is confirmed"
+    );
+    assert_eq!(held.leased_flights_in_flight(), 0);
+    db.core
+        .begin_failure(&LocalDbError::new("injected coordinator loss"));
+    drop(held);
+    drop(db);
+    // A client clone keeps the live connection registry (and its lock) alive.
+    drop(connection);
+
+    let reopened = fixture.open();
+    assert_eq!(reopened.recovery_stats().cut_discarded_batches, 2);
+    assert_eq!(read(&reopened, 1), Some(vec![9; 32]), "exactly the prefix");
+    assert_eq!(read(&reopened, 3), None, "above the hole");
+    for (operation, marker, lost) in [(older, 1, older_version), (newer, 2, newer_version)] {
+        let retried = reopened
+            .write_batch(operation, vec![put_key(1, marker)])
+            .unwrap();
+        assert!(retried.epoch > lost.epoch, "the retry is a new write");
+        assert_eq!(read(&reopened, 1), Some(vec![marker; 32]));
+    }
+    reopened.shutdown().unwrap();
+}
+
 /// A missing earlier batch stops recovery at that prefix even when later
 /// disjoint batches on another owner were acknowledged: those later batches
 /// are dropped, and retrying them after reopen takes a new epoch.

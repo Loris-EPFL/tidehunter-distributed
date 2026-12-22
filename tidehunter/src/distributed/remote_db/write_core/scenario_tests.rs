@@ -2402,6 +2402,68 @@ fn same_key_writes_across_owners_do_not_wait_for_a_held_owner_and_keep_the_newes
     reopened.shutdown().unwrap();
 }
 
+/// A put held on its owner, a `DropCells` of its cell, then a put of the same
+/// key: the later put waits behind the range, so the drop removes the first put
+/// and the second survives, live and after a crash and reopen.
+#[test]
+fn a_drop_between_two_writes_of_one_key_removes_only_the_first() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |_| {});
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let held_client = Arc::clone(&core.clients[0].client);
+    let held = held_client.lock();
+    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(11, 1)]);
+    wait_for("the first put is allocated", || core.next_sequence() == 1);
+    let operation = fixture.operation(1, 2);
+    let drop_mutation = Mutation::DropCells {
+        keyspace: KeySpace(0),
+        first_cell: CellId::Integer(0),
+        last_cell: CellId::Integer(0),
+    };
+    let dropping = spawn(&core, move |core| {
+        core.write_drop_cells(operation, drop_mutation)
+    });
+    wait_for("the drop is durable behind the held put", || {
+        core.sequencer.resolution(1) == Some(Resolution::Durable)
+    });
+    let second = spawn_write(&core, fixture.operation(2, 3), vec![put(1, 2)]);
+    wait_for("the second put is durable behind the drop", || {
+        core.sequencer.resolution(2) == Some(Resolution::Durable)
+    });
+    for writer in [&first, &dropping, &second] {
+        assert!(
+            matches!(writer.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "nothing returns ahead of the held put"
+        );
+    }
+    assert_eq!(value(&mut db, 1), None, "the second put waits for the drop");
+    drop(held);
+    for (sequence, writer) in [first, dropping, second].into_iter().enumerate() {
+        assert_eq!(
+            writer.recv_timeout(WAIT).unwrap().unwrap(),
+            version(&core, sequence as u64)
+        );
+    }
+    let check = |db: &mut RemoteDatabase, state: &str| {
+        assert_eq!(
+            value(db, 11),
+            None,
+            "{state}: the drop removed the first put"
+        );
+        assert_eq!(value(db, 1), Some(vec![2; 32]), "{state}: the second put");
+    };
+    core.wait_settled().unwrap();
+    check(&mut db, "live");
+    core.fail(LocalDbError::new("injected crash"));
+    drop(core);
+    drop(db);
+    // A client clone keeps the live connection registry (and its lock) alive.
+    drop(held_client);
+    let mut reopened = fixture.open();
+    check(&mut reopened, "reopened");
+    reopened.shutdown().unwrap();
+}
+
 #[test]
 fn sixty_four_callers_finish_while_one_large_insert_is_paused() {
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {

@@ -167,9 +167,13 @@ configuration that names `visibility` fails to parse.
 
 Two behaviours follow, both as single-node. A live reader can see a newer
 batch's value of a shared key before an older, overlapping batch's other keys.
-An acknowledged overwrite is lost in a crash while the older write of the key is
-not yet durable: recovery stops at the first missing version, so the key returns
-to its value before the older write, as for writes of different keys.
+A confirmed overwrite can also be lost: a coordinator crash alone, or the
+fail-stop of one owner (a failed owner write fail-stops the database with no
+crash), drops every later confirmed write above the first write that never
+landed in its owner's log, now also a later write of the same key. Recovery
+keeps exactly the version-order prefix below that hole, so the key returns to
+its value before the older write. The older write can still be queued, so this
+window is longer than single-node's, which is one half-copied frame.
 
 There is no table-wide insert gate or fence. A multi-mutation batch stages
 every member in its cell's `PendingTable` under one `LargeTable` row lock per

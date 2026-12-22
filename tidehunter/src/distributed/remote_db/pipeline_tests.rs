@@ -2137,6 +2137,10 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
             })
             .collect();
         drop(pin);
+        assert!(
+            visible.windows(2).all(|pair| pair[0] || !pair[1]),
+            "a pinned cut is a prefix of the version order"
+        );
         visible.iter().filter(|visible| **visible).count()
     };
     let paused = visible_prefix(&db);
