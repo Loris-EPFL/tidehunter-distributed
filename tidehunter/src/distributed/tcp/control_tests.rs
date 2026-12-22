@@ -3941,6 +3941,12 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
             live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
             Response::Status(_)
         ));
+        // Let the fenced epoch's first export finish before stopping the
+        // preparer, so the twin and the failing node start from the same
+        // configfs state regardless of worker scheduling.
+        let next = node.log_for_test(2);
+        live_fencing::wait_prepared(&next, 1);
+        drop(next);
         node.stop_file_preparers_for_test();
         node
     };
