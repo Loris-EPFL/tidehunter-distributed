@@ -153,7 +153,9 @@ fn detach_replaces_maps_past_a_removed_victim_file() {
     let writer = wal.writer_after(None).expect("first owner writer");
     assert_eq!(wait_for_full_lookahead(&wal).len(), INITIAL_MAPS_BUFFER + 1);
     let preparer = writer.external_file_preparer();
-    preparer.ensure(WalFileId(1)).expect("create successor file");
+    preparer
+        .ensure(WalFileId(1))
+        .expect("create successor file");
     let detached = preparer
         .detach_retired_files(vec![WalFileId(0)], WalFileId(1))
         .expect("detach the retired victim while the map id lags");
@@ -190,11 +192,7 @@ fn detach_defers_a_passed_current_file() {
     let error = preparer
         .detach_retired_files(vec![WalFileId(0)], WalFileId(1))
         .expect_err("the current file has no successor yet");
-    assert_eq!(
-        error.kind(),
-        std::io::ErrorKind::WouldBlock,
-        "{error}"
-    );
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
     assert!(
         wal.files.load().get_checked(WalFileId(0)).is_some(),
         "a deferred detach keeps the current file"
