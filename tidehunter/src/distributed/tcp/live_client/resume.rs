@@ -846,6 +846,17 @@ impl Client {
             return Err(error);
         }
         self.live_leased.probe_bound_lease = false;
+        #[cfg(test)]
+        if let Some((entered, release)) = self
+            .live_leased
+            .probe_entry_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take())
+        {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let remaining = ceiling.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TcpError::with_kind(
