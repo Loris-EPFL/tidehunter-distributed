@@ -246,6 +246,9 @@ pub(crate) struct TableInner {
     /// promotion shard. Producers push after commit and after releasing the
     /// row lock; the promotion thread drains before taking a row lock.
     pending_queues: Box<[DirtyQueue<(usize, usize)>]>,
+    /// Native `commit_pool_size` pool: parallel shard-group staging for one
+    /// multi-mutation batch; `None` means sequential on the publishing thread.
+    commit_pool: Option<rayon::ThreadPool>,
     /// See [`HybridTable::set_after_pin_sample`].
     #[cfg(test)]
     after_pin_sample: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -404,6 +407,19 @@ impl HybridTable {
         let pending_queues = (0..num_promotion_shards)
             .map(|_| DirtyQueue::new(pending_flag_count))
             .collect::<Box<[_]>>();
+        let commit_pool = if config.commit_pool_size > 0 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(config.commit_pool_size)
+                    .thread_name(|idx| format!("commit-pool-{}", idx))
+                    .build()
+                    .map_err(|error| {
+                        LocalDbError::new(format!("build hybrid commit pool: {error}"))
+                    })?,
+            )
+        } else {
+            None
+        };
         let (senders, receivers): (Vec<_>, Vec<_>) = (0..config.num_flusher_threads)
             .map(|_| mpsc::channel())
             .unzip();
@@ -467,6 +483,7 @@ impl HybridTable {
             pending_flag_offsets: pending_flag_offsets.into_boxed_slice(),
             pending_flags,
             pending_queues,
+            commit_pool,
             #[cfg(test)]
             after_pin_sample: Mutex::new(None),
             #[cfg(test)]
@@ -1526,18 +1543,28 @@ impl TableInner {
             self.table
                 .apply_pending_batch(context, mutex, &ops, &transaction);
         };
-        for (group, &range) in ranges.iter().enumerate() {
-            let _ = group;
-            apply_range(range);
-            #[cfg(test)]
-            {
-                if self.fail_insert_member.swap(u64::MAX, Ordering::Relaxed) < range.1 as u64 {
-                    // Simulates a member failure after the earlier groups
-                    // were staged: dropping `transaction` reverts every
-                    // staged entry; it is never committed.
-                    return Err(LocalDbError::new("injected insert member failure"));
+        if let Some(pool) = &self.commit_pool {
+            use rayon::prelude::*;
+            pool.install(|| {
+                ranges
+                    .par_iter()
+                    .with_min_len(1)
+                    .for_each(|&range| apply_range(range));
+            });
+        } else {
+            for (group, &range) in ranges.iter().enumerate() {
+                let _ = group;
+                apply_range(range);
+                #[cfg(test)]
+                {
+                    if self.fail_insert_member.swap(u64::MAX, Ordering::Relaxed) < range.1 as u64 {
+                        // Simulates a member failure after the earlier groups
+                        // were staged: dropping `transaction` reverts every
+                        // staged entry; it is never committed.
+                        return Err(LocalDbError::new("injected insert member failure"));
+                    }
+                    self.run_insert_member_pause(group);
                 }
-                self.run_insert_member_pause(group);
             }
         }
         transaction.commit();
