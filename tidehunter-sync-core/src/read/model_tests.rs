@@ -28,17 +28,16 @@ fn long_deadline() -> Instant {
     Instant::now() + Duration::from_secs(3_600)
 }
 
-/// One reader and the retirer race: if the reader entered before the retirer
-/// observed a nonzero active count, the retirer must defer; the reader's
-/// release must then report the completion notice. If retirement wins first,
-/// the reader must not enter.
+/// One reader and the retirer race. A retirer that observed an active count,
+/// entered or about to back off, must be noticed by the release that drops the
+/// last reference.
 fn retirement_handshake_is_total() {
     let gate = Arc::new(RetireGate::new());
     let reader = {
         let gate = Arc::clone(&gate);
         thread::spawn(move || {
-            let acquired = gate.try_enter() == Acquire::Entered;
-            let released = if acquired { Some(gate.release()) } else { None };
+            let acquired = gate.try_enter();
+            let released = (acquired == Acquire::Entered).then(|| gate.release());
             (acquired, released)
         })
     };
@@ -49,17 +48,21 @@ fn retirement_handshake_is_total() {
     let (acquired, released) = join(reader);
     let retire = join(retirer);
     match retire {
+        // A release that raced the retirer may also see the retirement and
+        // notify: the owner then finds nothing left to do.
         Retire::Retired => {
             assert!(
-                released.is_none() || matches!(released, Some(Release::Released { notify: false })),
-                "a retired gate noticed a reader after release"
+                released != Some(Release::Underflow),
+                "a retired gate released an unheld reference"
             );
         }
+        // The last release is the reader's own, or the back-off's inside
+        // `try_enter`.
         Retire::Deferred => {
-            assert!(acquired, "retirement deferred without an active reader");
             assert!(
-                matches!(released, Some(Release::Released { notify: true })),
-                "the last reader missed the retirement notice: {released:?}"
+                acquired == (Acquire::Retiring { notify: true })
+                    || released == Some(Release::Released { notify: true }),
+                "the last release missed the retirement notice: {acquired:?}, {released:?}"
             );
         }
     }
@@ -82,6 +85,12 @@ fn back_off_and_completion_use_the_same_release() {
             // path. Both paths return through `release`.
             let second = gate.try_enter();
             let mut notices = 0u64;
+            // A back-off released its reference inside `try_enter`.
+            for acquired in [first, second] {
+                if acquired == (Acquire::Retiring { notify: true }) {
+                    notices += 1;
+                }
+            }
             if first == Acquire::Entered
                 && matches!(gate.release(), Release::Released { notify: true })
             {
@@ -109,17 +118,19 @@ fn back_off_and_completion_use_the_same_release() {
     }
 }
 
-/// Injected bug: release never checks `retiring`. The model detects a
-/// deferred retirement with no completion notice.
+/// Injected bug: release reads `retiring` before it decrements. The model
+/// detects a deferred retirement with no completion notice.
 fn buggy_release_without_retiring_check_is_detected() {
     let active = Arc::new(AtomicUsize::new(0));
     let retiring = Arc::new(AtomicBool::new(false));
     let reader = {
         let active = Arc::clone(&active);
+        let retiring = Arc::clone(&retiring);
         thread::spawn(move || {
             active.fetch_add(1, Ordering::SeqCst);
-            // Buggy decrement: no read of `retiring` after the store.
-            active.fetch_sub(1, Ordering::SeqCst) == 1
+            // Buggy order: the flag is read before the decrement.
+            let seen = retiring.load(Ordering::SeqCst);
+            active.fetch_sub(1, Ordering::SeqCst) == 1 && seen
         })
     };
     let retirer = {
