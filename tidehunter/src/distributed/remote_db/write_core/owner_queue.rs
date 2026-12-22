@@ -40,7 +40,8 @@ pub(crate) struct OwnerQueue {
 }
 
 pub(super) struct LockedOwnerOrders<'a> {
-    owners: Vec<(usize, &'a OwnerQueue, MutexProbe<'a, u64>)>,
+    /// Inline for the one or two owners a put or small window locks.
+    owners: SmallVec<[(usize, &'a OwnerQueue, MutexProbe<'a, u64>); 2]>,
 }
 
 impl LockedOwnerOrders<'_> {
@@ -81,7 +82,7 @@ impl OwnerQueue {
         owners: &[(usize, &Self)],
         allocate: impl FnOnce(&mut LockedOwnerOrders<'_>) -> T,
     ) -> T {
-        let mut owners = owners.to_vec();
+        let mut owners: SmallVec<[(usize, &Self); 2]> = SmallVec::from_slice(owners);
         owners.sort_unstable_by_key(|entry| entry.0);
         owners.dedup_by_key(|entry| entry.0);
         let owners = owners

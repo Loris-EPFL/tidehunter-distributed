@@ -64,7 +64,7 @@ pub(crate) use live_client::{CompletionHold, HeldWrite};
 pub use live_client::{
     DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity, MAX_ARCHIVE_QUEUE_SIZE,
 };
-pub(crate) use live_client::{LeasedMembers, LeasedSubmit, LiveGroupBudget};
+pub(crate) use live_client::{LeasedMembers, LeasedSubmit, LiveGroupBudget, Receipts};
 pub(crate) use reactor::HostClient;
 pub(crate) mod live_archive;
 mod live_control;

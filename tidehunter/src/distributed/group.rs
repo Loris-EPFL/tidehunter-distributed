@@ -69,10 +69,37 @@ pub struct CompleteGroup {
     encoded: Bytes,
 }
 
+/// The batches of one frame or owner group, inline for a lone put.
+pub(crate) type FrameBatches = SmallVec<[Arc<CompleteBatch>; 1]>;
+
+/// The inputs a frame takes. Production passes [`FrameBatches`] through.
+pub(crate) trait IntoFrameBatches {
+    fn into_frame_batches(self) -> FrameBatches;
+}
+
+impl IntoFrameBatches for FrameBatches {
+    fn into_frame_batches(self) -> FrameBatches {
+        self
+    }
+}
+
+impl IntoFrameBatches for Vec<Arc<CompleteBatch>> {
+    fn into_frame_batches(self) -> FrameBatches {
+        FrameBatches::from_vec(self)
+    }
+}
+
+#[cfg(test)]
+impl IntoFrameBatches for Vec<CompleteBatch> {
+    fn into_frame_batches(self) -> FrameBatches {
+        self.into_iter().map(Arc::new).collect()
+    }
+}
+
 /// Validated live members without an intermediate encoded payload.
 pub(crate) struct LiveFrame {
     /// Shared with the slot that publishes them.
-    batches: Vec<Arc<CompleteBatch>>,
+    batches: FrameBatches,
     len: usize,
     /// Exact-length frame (`FORMAT_VERSION` header, no block tail). The block
     /// layout keeps `LIVE_FORMAT_VERSION` and its rounded tail.
@@ -82,12 +109,11 @@ pub(crate) struct LiveFrame {
 impl LiveFrame {
     pub(crate) fn new(
         shape: &KeyShape,
-        batches: Vec<impl Into<Arc<CompleteBatch>>>,
+        batches: impl IntoFrameBatches,
         batch_limits: BatchLimits,
         limits: GroupLimits,
     ) -> Result<Self, GroupError> {
-        // Collected in place when the input already holds `Arc`s.
-        let batches: Vec<Arc<CompleteBatch>> = batches.into_iter().map(Into::into).collect();
+        let batches = batches.into_frame_batches();
         limits.validate()?;
         batch_limits.validate()?;
         check_count(batches.len(), limits)?;
@@ -111,12 +137,11 @@ impl LiveFrame {
     /// the packed layout of design `local://ParLeased.md` §15.1.
     pub(crate) fn new_exact(
         shape: &KeyShape,
-        batches: Vec<impl Into<Arc<CompleteBatch>>>,
+        batches: impl IntoFrameBatches,
         batch_limits: BatchLimits,
         limits: GroupLimits,
     ) -> Result<Self, GroupError> {
-        // Collected in place when the input already holds `Arc`s.
-        let batches: Vec<Arc<CompleteBatch>> = batches.into_iter().map(Into::into).collect();
+        let batches = batches.into_frame_batches();
         limits.validate()?;
         batch_limits.validate()?;
         check_count(batches.len(), limits)?;
@@ -162,7 +187,7 @@ impl LiveFrame {
         &self.batches
     }
 
-    pub(crate) fn into_batches(self) -> Vec<Arc<CompleteBatch>> {
+    pub(crate) fn into_batches(self) -> FrameBatches {
         self.batches
     }
 

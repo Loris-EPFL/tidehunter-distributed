@@ -135,7 +135,7 @@ pub(crate) struct RangeMemberDescriptor {
 /// batch carries one member and zero record descriptors.
 #[derive(Clone, Debug)]
 enum BatchDescriptors {
-    Points(Vec<RecordDescriptor>),
+    Points(Descriptors),
     DropCells(
         // The validated framing of the one member. Readers need only the
         // decoded cells; the codec tests check the framing.
@@ -149,7 +149,7 @@ enum BatchDescriptors {
 
 /// The point members of an encoded batch, as slices of `encoded`: construction
 /// already checked the descriptors, so rebasing needs no parsing.
-fn canonical_mutations(encoded: &Bytes, descriptors: &[RecordDescriptor]) -> Vec<Mutation> {
+fn canonical_mutations(encoded: &Bytes, descriptors: &[RecordDescriptor]) -> PointMutations {
     descriptors
         .iter()
         .map(|descriptor| {
@@ -177,7 +177,7 @@ pub struct CompleteBatch {
     version: BatchVersion,
     digest: PayloadDigest,
     /// Point members slice `encoded`: no constructor retains caller buffers.
-    mutations: Vec<Mutation>,
+    mutations: PointMutations,
     descriptors: BatchDescriptors,
     encoded: Bytes,
     /// CRC-32 of each point member's native entry, as construction hashed it.
@@ -189,6 +189,9 @@ pub struct CompleteBatch {
 }
 
 type MemberCrcs = SmallVec<[u32; 4]>;
+/// Inline for a single put.
+type PointMutations = SmallVec<[Mutation; 1]>;
+type Descriptors = SmallVec<[RecordDescriptor; 1]>;
 
 /// Combining a known CRC-32 costs about 35 ns for each set bit of the length
 /// (`crc32fast` 1.5 `Hasher::combine`), hashing about 0.09 ns per byte
@@ -395,14 +398,14 @@ impl CompleteBatch {
                 version,
                 digest,
                 // A DropCells member owns its cell identities.
-                mutations: mutations.to_vec(),
+                mutations: mutations.iter().cloned().collect(),
                 descriptors: BatchDescriptors::DropCells(descriptor),
                 encoded: encoded.freeze().into(),
                 member_crcs: MemberCrcs::new(),
                 encoded_crc: None,
             });
         }
-        let mut descriptors = Vec::with_capacity(mutations.len());
+        let mut descriptors = Descriptors::with_capacity(mutations.len());
         for (operation_index, mutation) in mutations.iter().enumerate() {
             let entry = mutation.native_entry();
             let offset = encoded.len();
@@ -596,15 +599,15 @@ impl CompleteBatch {
                 id,
                 version,
                 digest,
-                mutations: vec![mutation],
+                mutations: smallvec::smallvec![mutation],
                 descriptors: BatchDescriptors::DropCells(descriptor),
                 encoded,
                 member_crcs: MemberCrcs::new(),
                 encoded_crc: None,
             });
         }
-        let mut mutations = Vec::with_capacity(count);
-        let mut descriptors = Vec::with_capacity(count);
+        let mut mutations = PointMutations::with_capacity(count);
+        let mut descriptors = Descriptors::with_capacity(count);
         for operation_index in 0..count {
             let offset = cursor.position;
             let len = cursor.u32()? as usize;

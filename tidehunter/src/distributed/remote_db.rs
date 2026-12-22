@@ -13,6 +13,7 @@
 
 use super::codec::{CompleteBatch, Mutation};
 use super::durability::DurableCutConfig;
+use super::group::FrameBatches;
 pub use super::hybrid::HybridIndexConfig;
 use super::hybrid::StoredSnapshot;
 use super::hybrid::loader::CutLatch;
@@ -31,7 +32,7 @@ use super::storage::{
 use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig};
 use super::tcp::{
     Client, DEFAULT_ARCHIVE_QUEUE_SIZE, MAX_ARCHIVE_QUEUE_SIZE, NodeStatus, OwnerGenerationState,
-    TlsFiles,
+    Receipts, TlsFiles,
 };
 use super::types::{BatchId, BatchVersion, MutationVersion};
 use super::write_timeline::{WriteTimeline, WriteTimelineSample, WriteTimelineStage, WriteWait};
@@ -3697,7 +3698,7 @@ enum Command {
 /// carries Command, which cannot carry a batch or a per-write reply channel.
 /// A group is nonempty and all its batches share one fencing generation.
 enum WorkerItem {
-    Append(Vec<Arc<CompleteBatch>>, GroupCompletion),
+    Append(FrameBatches, GroupCompletion),
     Control(Command),
 }
 fn trace_worker_dequeue(timeline: &WriteTimeline, partition: u32, command: &WorkerItem) {
@@ -3800,8 +3801,8 @@ type LeasedMembers = crate::distributed::tcp::LeasedMembers;
 /// and leave it in `WriteCore::on_durable`, which runs on this worker inside
 /// `reply.send`, so the handoff never needs a hint.
 fn release_leased_replies(
-    released: &mut Vec<(u64, Vec<DurableBatch>)>,
-    members: Vec<(u64, LeasedMembers)>,
+    released: &mut Vec<(u64, Receipts)>,
+    members: impl IntoIterator<Item = (u64, LeasedMembers)>,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
     // One release walk fills both lists, so their frame ids are in the same
@@ -3839,10 +3840,7 @@ fn release_leased_replies(
 }
 
 /// Hands one group's receipts to publication.
-fn hand_off(
-    reply: GroupCompletion,
-    receipts: Vec<DurableBatch>,
-) -> Result<(), super::tcp::TcpError> {
+fn hand_off(reply: GroupCompletion, receipts: Receipts) -> Result<(), super::tcp::TcpError> {
     match reply.send(Ok(receipts)) {
         Ok(
             write_core::publisher_actor::Offered::Accepted
@@ -3858,14 +3856,14 @@ fn hand_off(
 /// `prepare_leased_command` for the same step.
 fn settle_leased_for_control(
     client: &mut Client,
-    released: &mut Vec<(u64, Vec<DurableBatch>)>,
+    released: &mut Vec<(u64, Receipts)>,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
     if !client.live_nvme_configured() {
         return Ok(());
     }
     client.wait_leased_control(released, Some(write_timeline))?;
-    let members = client.take_released_members();
+    let members = client.drain_released_members();
     release_leased_replies(released, members, write_timeline)
 }
 

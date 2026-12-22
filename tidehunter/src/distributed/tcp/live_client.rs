@@ -540,11 +540,16 @@ enum PendingTarget {
 ///
 /// It rides the frame's [`Slot`] from seal to release, so the worker keeps no
 /// parallel submission-order deque of its own.
-pub(crate) type LeasedMembers = Vec<(
-    crate::distributed::codec::BatchVersion,
-    usize,
-    crate::distributed::remote_db::write_core::completion::GroupCompletion,
-)>;
+pub(crate) type LeasedMembers = SmallVec<
+    [(
+        crate::distributed::codec::BatchVersion,
+        usize,
+        crate::distributed::remote_db::write_core::completion::GroupCompletion,
+    ); 1],
+>;
+
+/// One frame's receipts, inline for a lone put.
+pub(crate) type Receipts = SmallVec<[super::DurableBatch; 1]>;
 
 /// One reserved frame, from seal until its receipts are released.
 ///
@@ -557,7 +562,7 @@ struct Slot {
     start: u64,
     end: u64,
     prefix: LeasedPrefix,
-    receipts: Vec<super::DurableBatch>,
+    receipts: Receipts,
     members: LeasedMembers,
     deadline: Instant,
     submitted_at: Instant,
@@ -798,7 +803,7 @@ impl Extent {
 
 pub(crate) enum LeasedSubmit {
     Submitted(u64),
-    Deferred(Vec<Arc<super::CompleteBatch>>),
+    Deferred(crate::distributed::group::FrameBatches),
 }
 
 /// One write of one encoded frame: the identity its CQE returns, where it lands,
@@ -1772,7 +1777,7 @@ impl super::Client {
     /// An error retains the queue so its buffers and namespace remain owned.
     pub(crate) fn drain_live_writer(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         if !self.live_write_failed {
@@ -1829,7 +1834,7 @@ impl super::Client {
     #[cfg(test)]
     pub(crate) fn close_live_writer(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let deadline = Instant::now() + self.timeout;
@@ -1840,7 +1845,7 @@ impl super::Client {
     /// queue rebind during the close.
     pub(crate) fn close_live_writer_until(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
         deadline: Instant,
     ) -> Result<(), super::TcpError> {
@@ -2725,7 +2730,7 @@ impl super::Client {
 
     pub(crate) fn wait_leased_control(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let result = self.leased_step(BreakKind::Session, "wait_control", |client| {
@@ -2741,7 +2746,7 @@ impl super::Client {
 
     pub(crate) fn settle_leased_extent(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let started = Instant::now();
@@ -2770,7 +2775,7 @@ impl super::Client {
 
     pub(crate) fn close_leased_extent(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         self.close_leased_extent_inner(released, timeline, false)
@@ -2781,7 +2786,7 @@ impl super::Client {
     /// stall can be attributed to adoption instead of to its own work.
     pub(crate) fn close_leased_extent_for_control(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         self.close_leased_extent_inner(released, timeline, true)
@@ -2789,7 +2794,7 @@ impl super::Client {
 
     fn close_leased_extent_inner(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
         control_wait: bool,
     ) -> Result<(), super::TcpError> {
@@ -3183,7 +3188,7 @@ impl super::Client {
     pub(crate) fn submit_and_drain_leased_group(
         &mut self,
         epoch: u64,
-        batches: Vec<impl Into<Arc<super::CompleteBatch>>>,
+        batches: impl crate::distributed::group::IntoFrameBatches,
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
     ) -> Result<Vec<super::DurableBatch>, super::TcpError> {
@@ -3197,7 +3202,7 @@ impl super::Client {
         if released.len() != 1 || released[0].0 != id {
             return Err(super::TcpError::new("test group release differs"));
         }
-        Ok(released.remove(0).1)
+        Ok(released.remove(0).1.into_vec())
     }
 
     pub(crate) fn set_worker_wake(&mut self, fd: std::os::fd::RawFd) {
@@ -3788,8 +3793,9 @@ impl super::Client {
 
     /// The caller groups of the frames released since the last call, in the
     /// same order as the receipts that release walk returned.
-    pub(crate) fn take_released_members(&mut self) -> Vec<(u64, LeasedMembers)> {
-        std::mem::take(&mut self.live_leased.released_members)
+    /// Draining keeps the buffer's capacity for the next release walk.
+    pub(crate) fn drain_released_members(&mut self) -> std::vec::Drain<'_, (u64, LeasedMembers)> {
+        self.live_leased.released_members.drain(..)
     }
 
     /// Every caller group this writer still owes an answer for: released but
@@ -3810,7 +3816,7 @@ impl super::Client {
 
     pub(crate) fn progress_leased_flights(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let result = self.progress_leased_flights_inner(released, timeline);
@@ -3825,7 +3831,7 @@ impl super::Client {
     /// poisons the writer for a break the resume healed.
     fn progress_leased_flights_inner(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let mut resumes = 0u32;
@@ -3853,7 +3859,7 @@ impl super::Client {
 
     fn progress_leased_flights_once(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         use crate::distributed::nvmeof::live_io::LiveIoResult;
@@ -4333,7 +4339,7 @@ impl super::Client {
 
     pub(crate) fn drain_leased_flights(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let result = (|| {
@@ -4631,7 +4637,7 @@ impl super::Client {
             start: cursor,
             end: cursor,
             prefix,
-            receipts: Vec::new(),
+            receipts: Receipts::new(),
             members: Vec::new(),
             deadline,
             submitted_at,
@@ -4857,14 +4863,13 @@ impl super::Client {
     pub(crate) fn submit_leased_group(
         &mut self,
         epoch: u64,
-        batches: Vec<impl Into<Arc<super::CompleteBatch>>>,
+        batches: impl crate::distributed::group::IntoFrameBatches,
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
         queue_empty: bool,
         sampled: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
-        // Collected in place when the input already holds `Arc`s.
-        let batches = batches.into_iter().map(Into::into).collect();
+        let batches = batches.into_frame_batches();
         let result =
             self.submit_leased_group_inner(epoch, batches, timeline, owner, queue_empty, sampled);
         if result.is_err() {
@@ -4876,7 +4881,7 @@ impl super::Client {
     fn submit_leased_group_inner(
         &mut self,
         epoch: u64,
-        batches: Vec<Arc<super::CompleteBatch>>,
+        batches: crate::distributed::group::FrameBatches,
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
         queue_empty: bool,
@@ -5185,7 +5190,7 @@ impl super::Client {
         let position = crate::WalPosition::new(cursor, frame_len as u32);
         let mut prefix = current.reserved;
         prefix.end = end;
-        let mut receipts = Vec::with_capacity(group.batches().len());
+        let mut receipts = Receipts::with_capacity(group.batches().len());
         let receipt_config = self
             .live_leased
             .receipt_config

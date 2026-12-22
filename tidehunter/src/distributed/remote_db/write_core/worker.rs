@@ -145,7 +145,7 @@ impl ClientWorker {
                 let mut controls: VecDeque<OrderedCommand> =
                     VecDeque::with_capacity(queue_capacity);
                 let mut disconnected = false;
-                let mut deferred: Option<(u64, Vec<Arc<CompleteBatch>>, LeasedMembers)> = None;
+                let mut deferred: Option<(u64, FrameBatches, LeasedMembers)> = None;
                 // First turn a ready stage found no free flight below
                 // `K_target`. Read only when `max_wait_us` is non-zero.
                 let mut seal_wait_since: Option<Instant> = None;
@@ -153,7 +153,7 @@ impl ClientWorker {
                 let prepare_leased_command =
                     |client: &mut Client,
                      command: &WorkerItem,
-                     released: &mut Vec<(u64, Vec<DurableBatch>)>| {
+                     released: &mut Vec<(u64, Receipts)>| {
                         if !client.live_nvme_configured() {
                             return true;
                         }
@@ -190,7 +190,7 @@ impl ClientWorker {
                         let result = result.and_then(|()| {
                             release_leased_replies(
                                 released,
-                                client.take_released_members(),
+                                client.drain_released_members(),
                                 &write_timeline,
                             )
                         });
@@ -528,8 +528,8 @@ impl ClientWorker {
                                 seal_wait_since = None;
                             }
                             if seal_now {
-                                let mut merged = Vec::new();
-                                let mut members: LeasedMembers = Vec::with_capacity(take);
+                                let mut merged = FrameBatches::new();
+                                let mut members = LeasedMembers::with_capacity(take);
                                 for _ in 0..take {
                                     let Some(WorkerItem::Append(batches, reply)) =
                                         queued.pop_front()
@@ -616,7 +616,7 @@ impl ClientWorker {
                                         deferred = Some((epoch, batches, members));
                                     }
                                     Err(error) => {
-                                        deferred = Some((epoch, Vec::new(), members));
+                                        deferred = Some((epoch, FrameBatches::new(), members));
                                         client.record_live_write_error();
                                         let stage = leased_failure_stage(&mut client, "live_group");
                                         record_first_failure(
@@ -636,7 +636,7 @@ impl ClientWorker {
                         // F1a moved in front of it.
                         if let Err(error) = release_leased_replies(
                             &mut released,
-                            client.take_released_members(),
+                            client.drain_released_members(),
                             &write_timeline,
                         ) {
                             record_first_failure(
@@ -876,7 +876,7 @@ impl ClientWorker {
                                 deferred = Some((epoch, batches, members));
                             }
                             Err(error) => {
-                                deferred = Some((epoch, Vec::new(), members));
+                                deferred = Some((epoch, FrameBatches::new(), members));
                                 client.record_live_write_error();
                                 let stage = leased_failure_stage(&mut client, "live_group");
                                 record_first_failure(

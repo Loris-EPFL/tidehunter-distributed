@@ -4,7 +4,8 @@ use super::super::{
 };
 use super::completion::{AppendCompletion, DrainStop, GroupCompletion, WorkerAccounting};
 use super::owner_queue::{HeadStop, OwnerQueue};
-use crate::distributed::group::{CompleteGroup, GROUP_HEADER_LEN};
+use crate::distributed::group::{CompleteGroup, FrameBatches, GROUP_HEADER_LEN};
+use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -87,8 +88,8 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
     let mut payload = GROUP_HEADER_LEN;
     let mut records = 0usize;
     let mut charge = 64usize;
-    let mut batches = Vec::new();
-    let mut sequences = Vec::new();
+    let mut batches = FrameBatches::new();
+    let mut sequences = SmallVec::<[u64; 1]>::new();
     let mut sampled = false;
     let mut rejected = false;
     let mut credit_blocked = false;
