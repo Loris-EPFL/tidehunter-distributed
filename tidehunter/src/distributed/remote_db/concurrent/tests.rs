@@ -1447,6 +1447,23 @@ fn a_waiter_stopped_by_its_share_leaves_the_queue_of_all_owners() {
 }
 
 #[test]
+fn a_full_ring_parks_a_write_until_the_prefix_frees_a_slot() {
+    let mut admission = owner_admission(8, 32);
+    Arc::get_mut(&mut admission).unwrap().bounds.ring = 3;
+    let mut versions = reserve_now(&admission, owner_grant(1, 3)).unwrap();
+    versions.hand_to_slot(&owner_grant(1, 3));
+    assert!(reserve_now(&admission, owner_grant(2, 1)).is_none());
+    let waiting = queue(&admission, owner_grant(2, 1));
+    // Their terminal states return the owner charge, not their ring slots.
+    let mut terminal = owner_grant(1, 3);
+    terminal.slots = 0;
+    admission.release(&terminal).unwrap();
+    assert_eq!(state(&waiting), WAITER_QUEUED);
+    admission.return_slots(1).unwrap();
+    assert_eq!(state(&waiting), WAITER_GRANTED);
+}
+
+#[test]
 fn a_waiter_moved_to_its_owner_queue_keeps_its_arrival_order() {
     let admission = owner_admission(2, 3);
     let freed = reserve_now(&admission, owner_grant(1, 2)).unwrap();

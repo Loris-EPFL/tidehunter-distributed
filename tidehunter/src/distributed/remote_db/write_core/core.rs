@@ -631,6 +631,16 @@ impl WriteCore {
         Some(self.publisher.shared.resident_bytes() + self.in_flight.try_resident_bytes()?)
     }
 
+    /// How long a stop waits for harvesters, handoffs and the publication
+    /// drain.
+    pub(super) fn stop_timeout(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.test_hooks.lock().stop_timeout {
+            return timeout;
+        }
+        self.config.timeout
+    }
+
     pub(super) fn release_sequence(&self, sequence: u64) -> Result<(), LocalDbError> {
         let slots = self.sequencer.complete_release(sequence);
         self.admission.return_slots(slots).inspect_err(|error| {
@@ -934,16 +944,6 @@ impl WriteCore {
     /// Allocated generations whose slot has not yet returned to the ring.
     pub(in crate::distributed::remote_db) fn retained_slots(&self) -> u64 {
         self.sequencer.next() - self.sequencer.reuse_next()
-    }
-
-    /// How long a stop waits for harvesters, handoffs and the publication
-    /// drain.
-    pub(super) fn stop_timeout(&self) -> std::time::Duration {
-        #[cfg(test)]
-        if let Some(timeout) = self.test_hooks.lock().stop_timeout {
-            return timeout;
-        }
-        self.config.timeout
     }
 
     /// Retained generations that are not yet PUBLISHED.

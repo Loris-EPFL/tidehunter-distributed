@@ -210,8 +210,11 @@ impl WriteCredit {
 }
 
 impl Drop for WriteCredit {
+    #[expect(
+        clippy::expect_used,
+        reason = "a credit that holds more than the ledger is a programmer error, not backpressure"
+    )]
     fn drop(&mut self) {
-        // Violating ownership is a programmer error, not backpressure.
         self.admission
             .release(&self.charge)
             .expect("a credit holds its charge");
