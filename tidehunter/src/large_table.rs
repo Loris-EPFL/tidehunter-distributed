@@ -3548,16 +3548,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         if self.value_lru.is_some() {
             let lru_value = lru_value.expect("lru_value must be provided if LRU is configured");
             let delta: i64 = (k.len() + full_key.len() + lru_value.len()) as i64;
-            // A published value is a slice of its encoded batch: caching the
-            // slice would keep the whole batch resident while the LRU charges
-            // the value alone. `into_owned` copies unless the value owns at
-            // most 128 bytes more than it holds.
-            let lru_value = lru_value.clone().into_owned();
             let previous = {
                 let Some(value_lru) = &mut self.value_lru else {
                     unreachable!()
                 };
-                value_lru.push(k, (full_key, lru_value))
+                value_lru.push(k, (full_key, lru_value.clone()))
             };
             self.apply_lru_change(previous, delta);
         }

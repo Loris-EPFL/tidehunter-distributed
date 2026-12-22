@@ -1542,7 +1542,7 @@ impl TableInner {
                         .ks_config
                         .value_cache_size()
                         .is_some()
-                        .then(|| (key, value.clone())),
+                        .then(|| (key, cached_value(value))),
                 },
                 (RecordKind::Put, None) => {
                     return Err(LocalDbError::new("published put carries no resident value"));
@@ -1669,14 +1669,20 @@ impl TableInner {
         let key = Bytes::copy_from_slice(mutation.key);
         let reduced = context.ks_config.reduced_key_bytes(key.clone());
         match (mutation.kind, mutation.value) {
-            (RecordKind::Put, Some(value)) => self.table.insert(
-                context,
-                reduced,
-                key,
-                mutation.position,
-                value,
-                self.loader.as_ref(),
-            ),
+            (RecordKind::Put, Some(value)) => {
+                let cached = context
+                    .ks_config
+                    .value_cache_size()
+                    .map(|_| cached_value(value));
+                self.table.insert(
+                    context,
+                    reduced,
+                    key,
+                    mutation.position,
+                    cached.as_ref().unwrap_or(value),
+                    self.loader.as_ref(),
+                )
+            }
             (RecordKind::Put, None) => {
                 Err(LocalDbError::new("published put carries no resident value"))
             }
@@ -1793,6 +1799,15 @@ fn drop_index_rows_and_cached_values(
     }
     *changed = true;
     keys
+}
+
+/// The copy of `value` a value cache keeps. A published value is a slice of its
+/// encoded batch, so caching the slice would keep the whole batch resident while
+/// the cache charges the value alone. `Bytes::into_owned` copies when the slice
+/// owns more than 128 bytes beyond the value, so an entry retains at most its
+/// charge plus 128 bytes. Callers copy before they take a row lock.
+fn cached_value(value: &Bytes) -> Bytes {
+    value.clone().into_owned()
 }
 
 /// An all-empty snapshot container for a directory without a control region.
