@@ -326,6 +326,10 @@ fn dropping_a_cell_clears_its_resident_values() {
         fixture.lookup(0, version(3)).is_none(),
         "a dropped cell never serves its cached value",
     );
+    assert!(
+        fixture.lookup(0, fixture.table.live_cut()).is_none(),
+        "a live read of a dropped cell reads the value cache first and finds nothing",
+    );
     assert_eq!(
         fixture.resident_value(255, version(3)).as_deref(),
         Some(&b"right"[..]),
@@ -357,6 +361,10 @@ fn a_relocation_filter_drop_leaves_no_stale_resident_value() {
     assert!(
         fixture.lookup(1, version(3)).is_none(),
         "a filtered key is not-found before the LRU is consulted",
+    );
+    assert!(
+        fixture.lookup(1, fixture.table.live_cut()).is_none(),
+        "the filter drop evicted the key a live read would answer from",
     );
 }
 
