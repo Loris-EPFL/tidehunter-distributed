@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import threading
@@ -14,6 +15,16 @@ import analyze
 import cloud_campaign
 import next_fleet_campaign
 import sui_restore_case as sui
+
+
+
+def _write_native_stores(restore_root):
+    """The store directories a native formal-snapshot restore creates."""
+    for name in sui.RESTORE_OPENS:
+        store = Path(restore_root) / name
+        store.mkdir(parents=True, exist_ok=True)
+        (store / "config.yaml").write_text("{}\n")
+        (store / "shape_v2.yaml").write_text("key_spaces: []\n")
 
 
 class SuiRestoreParsingTest(unittest.TestCase):
@@ -538,6 +549,7 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
 
             def fake_restore(*args, **kwargs):
                 restore_calls.append((args, kwargs))
+                _write_native_stores(args[5])
                 receipt = args[10]
                 receipt["restore"] = {"strict_verify": {"guard": {"triggered": False}},
                                       "timed_out": False, "watchdog_triggered": False}
@@ -599,6 +611,7 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
                 input_root.mkdir(parents=True, exist_ok=True)
                 return input_root, 1, 10
             def fake_restore(*args, **kwargs):
+                _write_native_stores(args[5])
                 receipt = args[10]
                 receipt["restore"] = {"strict_verify": {"guard": {"triggered": False}},
                                       "timed_out": False, "watchdog_triggered": False}
@@ -779,6 +792,62 @@ class SuiEffectiveSettingsCollectionTest(unittest.TestCase):
             self.assertEqual(distributed["environment"], {"TH_SETTING": "1"})
             self.assertEqual(native["kind"], "native")
             self.assertEqual(native["database"], "live/checkpoints")
+
+
+class StoreUseEvidenceTest(unittest.TestCase):
+    JOB = {"databases": ["live/store/perpetual", "live/checkpoints", "live/store/epoch_1"],
+           "epoch": 1, "network": "testnet", "verify": "strict", "sui_tool_sha256": "a" * 64}
+
+    def collect(self, temp, stores, unused_rows):
+        root = Path(temp)
+        _write_native_stores(root / "restore_root")
+        for name in sui.RESTORE_OPENS:
+            if name not in stores:
+                shutil.rmtree(root / "restore_root" / name)
+        receipt = {"teardown": {"owners": [{"host_index": 0, "unused": unused_rows}]}}
+        return sui._collect_effective_settings(
+            self.JOB, root / "restore_root", root, receipt, owner_hosts=1)
+
+    def owner_row(self, temp, events=(), write=False):
+        node = Path(temp) / "node"
+        store = node / "storage"
+        store.mkdir(parents=True)
+        (store / "identity").write_text("unused")
+        entry = {"namespace": "live/store/epoch_1", "role": "storage-0",
+                 "launch": str(node / "launch.yaml"), "root": str(store),
+                 "ready_state": sui._root_state(store)}
+        (node / "launch.owner-events.json").write_text(
+            json.dumps({"dropped": 0, "events": [{"kind": kind} for kind in events]}))
+        if write:
+            (store / "wal_0").write_bytes(b"x")
+        return sui._unused_owner_use(entry)
+
+    def test_used_stores_with_settings_and_an_untouched_unused_store_pass(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.collect(temp, sui.RESTORE_OPENS, [self.owner_row(temp)])
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["opened"], ["live/store/perpetual", "live/checkpoints"])
+        self.assertEqual(result["unused"], ["live/store/epoch_1"])
+
+    def test_a_used_store_without_evidence_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.collect(temp, ("live/store/perpetual",), [self.owner_row(temp)])
+        self.assertEqual(result["missing"], ["live/checkpoints"])
+        self.assertTrue(result["errors"])
+
+    def test_an_unused_store_with_a_request_or_a_write_fails(self):
+        for events, write in ((["control_received"], False), ([], True)):
+            with self.subTest(events=events, write=write), \
+                    tempfile.TemporaryDirectory() as temp:
+                result = self.collect(temp, sui.RESTORE_OPENS,
+                                      [self.owner_row(temp, events, write)])
+                self.assertEqual(len(result["errors"]), 1)
+                self.assertIn("declared unused", result["errors"][0])
+
+    def test_an_unused_store_without_an_owner_report_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.collect(temp, sui.RESTORE_OPENS, [])
+        self.assertIn("0 of 1 owners", result["errors"][0])
 
 
 if __name__ == "__main__":

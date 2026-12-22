@@ -58,7 +58,7 @@ fn python_kernel_prepare_input_and_multi_database_pool_pass_the_cli() {
             "import json, sys\n\
              from local_dry_run_targets import _kernel_live_prepare_input\n\
              print(json.dumps(_kernel_live_prepare_input(sys.argv[1], '127.0.0.1:9400',\n\
-                 'tcp', '127.0.0.1', 4420, 1000, 'native', 8 * 1024**2)))",
+                 'tcp', '127.0.0.1', 4420, 1000, 8 * 1024**2)))",
         ])
         .arg(root.join("guest"))
         .output()

@@ -248,9 +248,11 @@ def _postcheck_restore(job, receipt):
     if teardown is not None and not teardown.get("complete"):
         raise RuntimeError(f"{case}: owner teardown failed {teardown}")
     settings = receipt.get("effective_settings") or {}
+    opened = settings.get("opened") or ()
     if (receipt.get("effective_settings_error") or settings.get("errors")
-            or settings.get("missing")
-            or len(settings.get("databases", ())) != len(job["databases"])):
+            or settings.get("missing") or not opened
+            or sorted(settings.get("databases", ()))
+            != sorted(name.replace("/", "__") + ".json" for name in opened)):
         raise RuntimeError(
             f"{case}: settings evidence incomplete "
             f"{receipt.get('effective_settings_error') or settings}")
