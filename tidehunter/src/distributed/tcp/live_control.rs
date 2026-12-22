@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::distributed::nvmeof::live_storage::{
-    LiveCommitWitness, LiveTargetBinding, LiveWalSegment, archive_export_name, archive_shard_nqn,
+    LiveTargetBinding, LiveWalSegment, archive_export_name, archive_shard_nqn,
 };
 use crate::distributed::tcp::live_wire::{ArchiveShardState, LiveArchiveEntry, LiveArchiveShard};
 use std::collections::BTreeMap;
@@ -566,27 +566,12 @@ impl Client {
         close: bool,
         lease_next: bool,
     ) -> Result<LiveAdopted, TcpError> {
-        self.adopt_live_extent_witnessed(epoch, token, through, close, lease_next, None)
-    }
-
-    /// `adopt_live_extent` with the coordinator's committed-prefix witness, so
-    /// the owner adopts and verifies only the committed prefix.
-    pub(crate) fn adopt_live_extent_witnessed(
-        &mut self,
-        epoch: u64,
-        token: [u8; 16],
-        through: u64,
-        close: bool,
-        lease_next: bool,
-        witness: Option<LiveCommitWitness>,
-    ) -> Result<LiveAdopted, TcpError> {
         let response = self.request(Request::AdoptLiveExtent {
             epoch,
             token,
             through,
             close,
             lease_next,
-            witness,
         })?;
         self.validate_live_adoption(response, epoch, token, through, close, lease_next, false)
     }
@@ -612,7 +597,6 @@ impl Client {
             through,
             close: false,
             lease_next: false,
-            witness: None,
         })?;
         self.validate_live_adoption(response, epoch, token, through, false, false, true)
     }
@@ -624,7 +608,6 @@ impl Client {
         through: u64,
         close: bool,
         lease_next: bool,
-        witness: Option<LiveCommitWitness>,
     ) -> Result<bool, TcpError> {
         let request = Request::AdoptLiveExtent {
             epoch,
@@ -632,7 +615,6 @@ impl Client {
             through,
             close,
             lease_next,
-            witness,
         };
         self.submit_control(&request, Instant::now() + request.timeout(self.timeout))
     }

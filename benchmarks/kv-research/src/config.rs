@@ -8,11 +8,6 @@ use crate::backend::BackendResult;
 /// `value_wal_group_barrier` and Valkey `appendfsync always`;
 /// `Native` matches only the native `page_cache` cohort.
 pub use tidehunter::distributed::durability::DurabilityTier;
-/// Coordinator live-visibility mode and recovery contract, re-used so the
-/// harness cannot drift from the engine. Both default to the native contract
-/// of single-host Tidehunter; `global_prefix` and `committed_witness` are the
-/// explicit opt-in arms and are never mixed in one comparison.
-pub use tidehunter::distributed::remote_db::{RecoveryContract, VisibilityMode};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -506,34 +501,6 @@ impl RunConfig {
         }
     }
 
-    /// Requested live-visibility mode. The explicit `backend.options.visibility`
-    /// key wins; otherwise the prepared `external_remote_config.visibility`
-    /// decides, and an absent key is the engine's `native` default. `None` for
-    /// other backends, whose visibility contract is fixed by their own options.
-    pub fn visibility(&self) -> BackendResult<Option<VisibilityMode>> {
-        if self.backend.kind != "tidehunter" {
-            return Ok(None);
-        }
-        match self.requested_mode("visibility")? {
-            Some(value) => Ok(Some(VisibilityMode::deserialize(&value)?)),
-            None => Ok(Some(VisibilityMode::Native)),
-        }
-    }
-
-    /// Requested recovery contract of a crashed owner stream. The explicit
-    /// `backend.options.recovery` key wins; otherwise the prepared
-    /// `external_remote_config.recovery` decides, and an absent key is the
-    /// engine's `native` default. `None` for other backends.
-    pub fn recovery(&self) -> BackendResult<Option<RecoveryContract>> {
-        if self.backend.kind != "tidehunter" {
-            return Ok(None);
-        }
-        match self.requested_mode("recovery")? {
-            Some(value) => Ok(Some(RecoveryContract::deserialize(&value)?)),
-            None => Ok(Some(RecoveryContract::Native)),
-        }
-    }
-
     /// The raw value of a mode key: the run option first, else the prepared
     /// external config document. A prepared config is authoritative only for
     /// keys the run does not override.
@@ -569,11 +536,15 @@ impl RunConfig {
                 "backend.options.durability_tier must be \"native\" or \"synchronous\"",
             );
         }
-        if self.visibility().is_err() {
-            return invalid("backend.options.visibility must be \"native\" or \"global_prefix\"");
+        if self.requested_mode("visibility")?.is_some() {
+            return invalid(
+                "backend.options.visibility was removed from the main line; the only visibility is native. Remove the key.",
+            );
         }
-        if self.recovery().is_err() {
-            return invalid("backend.options.recovery must be \"native\" or \"committed_witness\"");
+        if self.requested_mode("recovery")?.is_some() {
+            return invalid(
+                "backend.options.recovery was removed from the main line; the only recovery contract is native. Remove the key. The stronger contract is on feat/nvmeof-extras.",
+            );
         }
         if let Some(namespace) = &self.key_namespace_hex
             && (namespace.len() != 32

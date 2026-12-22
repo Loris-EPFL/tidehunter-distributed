@@ -1,6 +1,6 @@
 //! Frozen owner-protocol wire tags. Bincode encodes an enum variant as its
 //! declaration index, so the ordered variant list below *is* the tag table of
-//! protocol 43. Changing it requires a protocol bump.
+//! protocol 44. Changing it requires a protocol bump.
 
 use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, TcpError, WireError, wire_codec};
 use bincode::Options;
@@ -53,8 +53,8 @@ fn variants<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
 }
 
 #[test]
-fn protocol_43_request_tags_are_frozen() {
-    assert_eq!(PROTOCOL, 43);
+fn protocol_44_request_tags_are_frozen() {
+    assert_eq!(PROTOCOL, 44);
     assert_eq!(
         variants::<Request>(),
         [
@@ -103,7 +103,7 @@ fn protocol_43_request_tags_are_frozen() {
 }
 
 #[test]
-fn protocol_43_response_tags_are_frozen() {
+fn protocol_44_response_tags_are_frozen() {
     assert_eq!(
         variants::<Response>(),
         [

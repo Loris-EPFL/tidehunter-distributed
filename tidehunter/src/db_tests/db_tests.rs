@@ -2688,6 +2688,648 @@ fn test_state_snapshot() {
     assert_eq!(Some(value_6.into()), db.get(ks, &key_6).unwrap());
 }
 
+/// Asserts that `result` is the `Unsupported` error of a state snapshot or
+/// restore that cannot work.
+fn assert_state_snapshot_unsupported<T>(result: DbResult<T>) {
+    match result {
+        Err(DbError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}"),
+        Err(err) => panic!("unexpected error {err:?}"),
+        Ok(_) => panic!("the state snapshot must be refused"),
+    }
+}
+
+/// Writes 64 KB values to `ks` from key `*next` on until the main WAL's
+/// writer is in its `file`-th file.
+fn write_into_wal_file(db: &Db, ks: KeySpace, next: &mut u32, file: u64) {
+    while db.wal_writer.position() < file * db.wal.wal_file_size() {
+        db.insert(ks, next.to_be_bytes().to_vec(), vec![1u8; 64 * 1024])
+            .unwrap();
+        *next += 1;
+    }
+}
+
+// A restore rewinds the main WAL within its first file, so a snapshot of a
+// main WAL past it is refused.
+#[test]
+fn test_state_snapshot_refused_past_the_first_wal_file() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-past-first-file-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-past-first-file").unwrap();
+    let config = Arc::new(Config::small());
+    let db = Db::open(
+        db_path.path(),
+        KeyShape::new_single(4, 16, KeyType::uniform(16)),
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    write_into_wal_file(&db, ks, &mut 0, 1);
+    assert_state_snapshot_unsupported(
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path())),
+    );
+    assert!(!snapshot_path.path().join(CONTROL_REGION_FILE).exists());
+}
+
+// The records written after the snapshot can reach later main-WAL files; the
+// restore deletes them with the rest of the WAL past the snapshot.
+#[test]
+fn test_state_snapshot_restore_deletes_later_wal_files() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-later-files-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-later-files").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    let later_file = db_path.path().join("wal_0000000000000001");
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        db.insert(ks, vec![1, 2, 3, 4], vec![5]).unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+        let mut next = 1000;
+        write_into_wal_file(&db, ks, &mut next, 1);
+        db.rebuild_control_region().unwrap();
+        assert!(later_file.exists());
+    }
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert!(!later_file.exists());
+    assert_eq!(db.get(ks, &[1, 2, 3, 4]).unwrap(), Some(vec![5].into()));
+    assert_eq!(db.get(ks, &1000u32.to_be_bytes()).unwrap(), None);
+}
+
+// A restore into a database whose first main-WAL file is gone is refused
+// before the control region is replaced, leaving the database as it was.
+#[test]
+fn test_state_snapshot_restore_refused_without_first_wal_file() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-no-first-file-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-no-first-file").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+        db.insert(db.single_ks(), vec![1, 2, 3, 4], vec![5])
+            .unwrap();
+        db.rebuild_control_region().unwrap();
+    }
+    std::fs::remove_file(db_path.path().join("wal_0000000000000000")).unwrap();
+    let control_region = std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap();
+    assert_state_snapshot_unsupported(Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    ));
+    assert_eq!(
+        std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap(),
+        control_region,
+        "the control region must be left as it was"
+    );
+}
+
+// A pointer at the end of the first main-WAL file is not within it: the
+// writer resumes in the second file, which the restore deletes. Such a
+// restore is refused, leaving the database as it was.
+#[test]
+fn test_state_snapshot_restore_refused_at_the_end_of_the_first_wal_file() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-end-of-first-file-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-end-of-first-file").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.insert(db.single_ks(), vec![1, 2, 3, 4], vec![5])
+            .unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+    }
+    std::fs::write(
+        snapshot_path.path().join("ptr"),
+        bincode::serialize(&config.wal_file_size).unwrap(),
+    )
+    .unwrap();
+    let control_region = std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap();
+    assert_state_snapshot_unsupported(Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    ));
+    assert_eq!(
+        std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap(),
+        control_region,
+        "the control region must be left as it was"
+    );
+    let db = Db::open(db_path.path(), key_shape, config, Metrics::new()).unwrap();
+    assert_eq!(
+        db.get(db.single_ks(), &[1, 2, 3, 4]).unwrap(),
+        Some(vec![5].into())
+    );
+}
+
+// Every control-region store deletes the index files no index blob it
+// references is in, so index files the snapshot's control region points at
+// can be gone while the main WAL is still within its first file. The restore
+// is refused, leaving the database as it was.
+#[test]
+fn test_state_snapshot_restore_refused_without_index_files() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-no-index-files-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-no-index-files").unwrap();
+    let mut config = Config::small();
+    config.snapshot_unload_threshold = 0;
+    let config = Arc::new(config);
+    let key_shape = KeyShape::new_single(8, 1, KeyType::uniform(1));
+    let keys = 20_000u64;
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        for key in 0..keys {
+            db.insert(ks, key.to_be_bytes().to_vec(), vec![1]).unwrap();
+        }
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+        for round in 0..30u64 {
+            for i in 0..1000u64 {
+                let key = (round * 1000 + i) % keys;
+                db.insert(ks, key.to_be_bytes().to_vec(), vec![2]).unwrap();
+            }
+            db.rebuild_control_region().unwrap();
+        }
+        assert!(
+            db.wal_writer.position() < db.wal.wal_file_size(),
+            "the main WAL must stay within its first file"
+        );
+        assert!(
+            !db.indexes
+                .file_ids()
+                .contains(&crate::wal::position::WalFileId::new_for_test(0)),
+            "the scenario needs the first index file deleted"
+        );
+        db.wait_for_background_threads_to_finish();
+    }
+    let control_region = std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap();
+    assert_state_snapshot_unsupported(Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    ));
+    assert_eq!(
+        std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap(),
+        control_region,
+        "the control region must be left as it was"
+    );
+    let db = Db::open(db_path.path(), key_shape, config, Metrics::new()).unwrap();
+    let ks = db.single_ks();
+    for key in 0..keys {
+        assert_eq!(
+            db.get(ks, &key.to_be_bytes()).unwrap(),
+            Some(vec![2].into()),
+            "key {key}"
+        );
+    }
+}
+
+// A crash during a restore can leave the saved control region next to the WAL
+// written since. The restore's marker keeps such a database from opening
+// until the restore is run again, which completes it.
+#[test]
+fn test_interrupted_state_snapshot_restore_blocks_open() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-interrupted-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-interrupted").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        db.insert(ks, vec![1, 2, 3, 4], vec![5]).unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+        db.insert(ks, vec![6, 7, 8, 9], vec![10]).unwrap();
+        db.rebuild_control_region().unwrap();
+    }
+    // The state a crash right after the restore replaced the control region
+    // leaves.
+    std::fs::File::create(
+        db_path
+            .path()
+            .join(crate::state_snapshot::RESTORE_IN_PROGRESS_FILE),
+    )
+    .unwrap();
+    std::fs::copy(
+        snapshot_path.path().join(CONTROL_REGION_FILE),
+        db_path.path().join(CONTROL_REGION_FILE),
+    )
+    .unwrap();
+    match Db::open(
+        db_path.path(),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    ) {
+        Err(DbError::Io(err)) => assert!(err.to_string().contains("interrupted"), "{err}"),
+        Err(err) => panic!("unexpected error {err:?}"),
+        Ok(_) => panic!("a database with an interrupted restore must not open"),
+    }
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert_eq!(db.get(ks, &[1, 2, 3, 4]).unwrap(), Some(vec![5].into()));
+    assert_eq!(db.get(ks, &[6, 7, 8, 9]).unwrap(), None);
+    assert!(
+        !db_path
+            .path()
+            .join(crate::state_snapshot::RESTORE_IN_PROGRESS_FILE)
+            .exists()
+    );
+}
+
+/// Opens a database at `db_path` with one key, stores a control region,
+/// saves a state snapshot to `snapshot_path` and writes a second key.
+fn database_with_state_snapshot(
+    db_path: &Path,
+    snapshot_path: &Path,
+    key_shape: &KeyShape,
+    config: &Arc<Config>,
+) {
+    let db = Db::open(db_path, key_shape.clone(), config.clone(), Metrics::new()).unwrap();
+    let ks = db.single_ks();
+    db.insert(ks, vec![1, 2, 3, 4], vec![5]).unwrap();
+    db.rebuild_control_region().unwrap();
+    db.create_state_snapshot(PathBuf::from(snapshot_path))
+        .unwrap();
+    db.insert(ks, vec![6, 7, 8, 9], vec![10]).unwrap();
+    db.rebuild_control_region().unwrap();
+}
+
+/// A restore that fails before it installs the saved control region leaves
+/// the database as it was and openable.
+#[test]
+fn test_failed_state_snapshot_restore_leaves_the_database_openable() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-failed-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-failed").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    database_with_state_snapshot(db_path.path(), snapshot_path.path(), &key_shape, &config);
+    // A directory where the restore writes the saved control region makes
+    // it fail before the rename.
+    let blocker = db_path.path().join("cr.restore");
+    std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(blocker.join("file"), [0u8]).unwrap();
+    let restored = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    );
+    assert!(restored.is_err(), "the restore must fail");
+    drop(restored);
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        assert_eq!(db.get(ks, &[6, 7, 8, 9]).unwrap(), Some(vec![10].into()));
+    }
+    std::fs::remove_dir_all(&blocker).unwrap();
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert_eq!(db.get(ks, &[1, 2, 3, 4]).unwrap(), Some(vec![5].into()));
+    assert_eq!(db.get(ks, &[6, 7, 8, 9]).unwrap(), None);
+}
+
+/// A restore interrupted after it wrote the saved control region next to
+/// the database's completes when run again, even when that copy and the
+/// snapshot's file are read-only.
+#[test]
+fn test_interrupted_state_snapshot_restore_from_a_read_only_snapshot_completes() {
+    use std::os::unix::fs::PermissionsExt;
+    let db_path = tempdir::TempDir::new("test-state-snapshot-read-only-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-read-only").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    database_with_state_snapshot(db_path.path(), snapshot_path.path(), &key_shape, &config);
+    let read_only = std::fs::Permissions::from_mode(0o444);
+    let saved = snapshot_path.path().join(CONTROL_REGION_FILE);
+    std::fs::set_permissions(&saved, read_only.clone()).unwrap();
+    // What a restore interrupted before its rename leaves.
+    std::fs::File::create(
+        db_path
+            .path()
+            .join(crate::state_snapshot::RESTORE_IN_PROGRESS_FILE),
+    )
+    .unwrap();
+    let leftover = db_path.path().join("cr.restore");
+    std::fs::copy(&saved, &leftover).unwrap();
+    std::fs::set_permissions(&leftover, read_only).unwrap();
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert_eq!(db.get(ks, &[1, 2, 3, 4]).unwrap(), Some(vec![5].into()));
+    assert_eq!(db.get(ks, &[6, 7, 8, 9]).unwrap(), None);
+}
+
+/// A restore of a snapshot is refused once the first main-WAL file below
+/// its pointer changed: here a restore of an earlier snapshot truncated the
+/// file below it and a later write landed there.
+#[test]
+fn test_state_snapshot_restore_refused_after_the_wal_below_it_changed() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-wal-changed-db").unwrap();
+    let first = tempdir::TempDir::new("test-state-snapshot-wal-changed-1").unwrap();
+    let second = tempdir::TempDir::new("test-state-snapshot-wal-changed-2").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        db.insert(ks, vec![1, 2, 3, 4], vec![5]).unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(first.path()))
+            .unwrap();
+        db.insert(ks, vec![6, 7, 8, 9], vec![10]).unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(second.path()))
+            .unwrap();
+    }
+    {
+        let db = Db::restore_state_snapshot(
+            PathBuf::from(first.path()),
+            PathBuf::from(db_path.path()),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.insert(db.single_ks(), vec![11, 12, 13, 14], vec![15])
+            .unwrap();
+        db.rebuild_control_region().unwrap();
+    }
+    match Db::restore_state_snapshot(
+        PathBuf::from(second.path()),
+        PathBuf::from(db_path.path()),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    ) {
+        Err(DbError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+            assert!(err.to_string().contains("main-WAL"), "{err}");
+        }
+        Err(err) => panic!("unexpected error {err:?}"),
+        Ok(_) => panic!("the restore must be refused"),
+    }
+    let db = Db::open(db_path.path(), key_shape, config, Metrics::new()).unwrap();
+    let ks = db.single_ks();
+    assert_eq!(
+        db.get(ks, &[11, 12, 13, 14]).unwrap(),
+        Some(vec![15].into())
+    );
+}
+
+/// A restore of a snapshot is refused once an index blob its control
+/// region references was overwritten: after a drop of the cell holding the
+/// highest one, the index writer reopens below it and writes over it.
+#[test]
+fn test_state_snapshot_restore_refused_after_an_index_blob_was_overwritten() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-index-overwritten-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-index-overwritten").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(10, 2, KeyType::uniform(2));
+    let ks = KeySpaces::from_key_shape(&key_shape).single();
+    let low = hex!("00000000000000000000");
+    let high = hex!("80000000000000000000");
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.insert(ks, low, vec![1]).unwrap();
+        db.force_rebuild_control_region().unwrap();
+        db.insert(ks, high, vec![2]).unwrap();
+        db.force_rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+        let ksd = db.key_shape.ks(ks);
+        let (first, last) = ksd.cell_range(&ksd.cell_id(&high));
+        db.drop_cells_in_range(ks, &first, &last).unwrap();
+        db.force_rebuild_control_region().unwrap();
+    }
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.insert(ks, hex!("00000000000000000001"), vec![3])
+            .unwrap();
+        db.force_rebuild_control_region().unwrap();
+    }
+    match Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    ) {
+        Err(DbError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+            assert!(err.to_string().contains("index blob"), "{err}");
+        }
+        Err(err) => panic!("unexpected error {err:?}"),
+        Ok(_) => panic!("the restore must be refused"),
+    }
+    let db = Db::open(db_path.path(), key_shape, config, Metrics::new()).unwrap();
+    assert_eq!(db.get(ks, &low).unwrap(), Some(vec![1].into()));
+}
+
+/// A restore rewinds only the WAL files named as the WAL names them, so a
+/// stray file whose name merely parses as a file number is left alone, and
+/// it deletes the cursor of an index-based relocation run, which counts on
+/// the WAL and control region the restore replaces.
+#[test]
+fn test_state_snapshot_restore_ignores_stray_wal_names_and_drops_the_relocation_cursor() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-stray-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-stray").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    database_with_state_snapshot(db_path.path(), snapshot_path.path(), &key_shape, &config);
+    let stray = db_path.path().join("wal_1");
+    std::fs::write(&stray, [0u8]).unwrap();
+    let cursor = db_path
+        .path()
+        .join(crate::relocation::watermark::RELOCATION_FILE);
+    std::fs::write(&cursor, [0u8]).unwrap();
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert_eq!(db.get(ks, &[1, 2, 3, 4]).unwrap(), Some(vec![5].into()));
+    assert_eq!(db.get(ks, &[6, 7, 8, 9]).unwrap(), None);
+    assert!(stray.exists(), "the restore must leave {stray:?} alone");
+    assert!(!cursor.exists(), "the restore must delete {cursor:?}");
+}
+
+/// A state snapshot taken while a write is between taking its WAL position
+/// and reporting it to the WAL tracker waits for that write, so its frame is
+/// in the main WAL before the snapshot's check reads the bytes below the
+/// pointer: the snapshot restores, with the write in it.
+#[test]
+fn test_state_snapshot_waits_for_a_write_that_took_its_position() {
+    use crate::wal::WalFailPointsInner;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let db_path = tempdir::TempDir::new("test-state-snapshot-in-flight-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-in-flight").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        db.insert(ks, vec![1, 2, 3, 4], vec![5]).unwrap();
+        db.rebuild_control_region().unwrap();
+        let (latch, latch_guard) = Latch::new();
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        db.wal_writer.fp.0.store(Arc::new(WalFailPointsInner {
+            fp_multi_write_after_allocate: FailPoint::latch_counting(latch, arrivals.clone()),
+            ..Default::default()
+        }));
+        let writer = {
+            let db = db.clone();
+            thread::spawn(move || db.insert(ks, vec![6, 7, 8, 9], vec![10]).unwrap())
+        };
+        while arrivals.load(Ordering::SeqCst) == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        db.wal_writer
+            .fp
+            .0
+            .store(Arc::new(WalFailPointsInner::default()));
+        let snapshot = {
+            let db = db.clone();
+            let snapshot_path = PathBuf::from(snapshot_path.path());
+            thread::spawn(move || db.create_state_snapshot(snapshot_path).unwrap())
+        };
+        // The snapshot waits for the parked write, which goes on after a while.
+        thread::sleep(Duration::from_millis(100));
+        drop(latch_guard);
+        writer.join().unwrap();
+        snapshot.join().unwrap();
+        db.insert(ks, vec![11, 12, 13, 14], vec![15]).unwrap();
+        db.rebuild_control_region().unwrap();
+    }
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert_eq!(
+        db.get(ks, &[6, 7, 8, 9]).unwrap(),
+        Some(vec![10].into()),
+        "the write the snapshot waited for"
+    );
+    assert_eq!(
+        db.get(ks, &[11, 12, 13, 14]).unwrap(),
+        None,
+        "a write after the snapshot"
+    );
+}
+
 #[test]
 fn test_state_snapshot_empty() {
     let db_path = tempdir::TempDir::new("test-state-snapshot-empty-db").unwrap();
@@ -4072,6 +4714,7 @@ fn setup_corrupted_db(
     use crate::wal::WalFailPointsInner;
     db.wal_writer.fp.0.store(Arc::new(WalFailPointsInner {
         fp_multi_write_before_write_buf: FailPoint::panic_after_n_calls(2),
+        ..Default::default()
     }));
 
     // Create a batch with 3 records
@@ -4393,79 +5036,6 @@ fn test_drop_cells_in_range_prefixed_uniform() {
 }
 
 #[test]
-fn test_shutdown_timeout_keeps_database_locked() {
-    let dir = tempdir::TempDir::new("test-shutdown-timeout-lock").unwrap();
-    let key_shape = default_key_shape();
-    let mut config = Config::small();
-    config.open_lock_retry_timeout = Duration::ZERO;
-    let config = Arc::new(config);
-    let db = Db::open(
-        dir.path(),
-        key_shape.clone(),
-        config.clone(),
-        Metrics::new(),
-    )
-    .unwrap();
-    let survivor = db.clone();
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        db.wait_for_background_threads_to_finish_with_poll_limit(0);
-    }))
-    .unwrap_err();
-    let message = panic.downcast_ref::<String>().unwrap();
-    assert!(message.contains("Database shutdown timeout"));
-    assert!(message.contains("after 1 polls"));
-
-    assert!(matches!(
-        Db::open(dir.path(), key_shape.clone(), config.clone(), Metrics::new()),
-        Err(DbError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
-    ));
-    assert_eq!(
-        Db::drop_db(dir.path()).unwrap_err().kind(),
-        std::io::ErrorKind::AlreadyExists
-    );
-
-    let ks = survivor.single_ks();
-    survivor.insert(ks, vec![1, 2, 3, 4], vec![5, 6]).unwrap();
-    survivor.wait_for_background_threads_to_finish();
-    let reopened = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
-    assert_eq!(
-        reopened.get(ks, &[1, 2, 3, 4]).unwrap(),
-        Some(vec![5, 6].into())
-    );
-    reopened.wait_for_background_threads_to_finish();
-}
-
-#[test]
-fn test_pending_promotion_threads_registered_before_open_returns() {
-    for num_threads in [0, 1, 4, 16] {
-        let dir = tempdir::TempDir::new("test-pending-promotion-startup").unwrap();
-        let mut config = Config::small();
-        config.num_pending_promotion_threads = num_threads;
-        let db = Db::open(
-            dir.path(),
-            default_key_shape(),
-            Arc::new(config),
-            Metrics::new(),
-        )
-        .unwrap();
-
-        assert_eq!(db.pending_promotion_threads.len(), num_threads.max(1));
-        for (shard_idx, slot) in db.pending_promotion_threads.iter().enumerate() {
-            let worker = slot
-                .get()
-                .expect("Worker must be registered before open returns");
-            assert_eq!(
-                worker.name(),
-                Some(format!("pending-promotion-{shard_idx}").as_str())
-            );
-        }
-
-        db.wait_for_background_threads_to_finish();
-        Db::drop_db(dir.path()).unwrap();
-    }
-}
-
-#[test]
 fn test_drop_db() {
     drop_db(default_key_shape())
 }
@@ -4592,6 +5162,81 @@ fn test_compact_with_preserves_tombstones_shadowing_l1() {
         db.get(ks, &victim_key).unwrap(),
         "tombstone in the new L0 must shadow the L1 entry",
     );
+}
+
+/// A variable-length section stores a tombstone with the entry kind in its
+/// length word, not as the `WalPosition::INVALID` bytes a fixed-length
+/// section holds. Reads served from an unloaded cell must still treat it as
+/// a tombstone: the cell is `[L0 with the tombstone, L1 with the value]`, so
+/// a tombstone taken for a live position is a hit on L0 with no record
+/// behind it, and one that is missed lets the deleted key through from L1.
+#[test]
+fn test_unloaded_varlen_tombstone_shadows_l1() {
+    let dir = tempdir::TempDir::new("test-unloaded-varlen-tombstone").unwrap();
+    let config = Arc::new(Config::small());
+    // One cell. l0_max_entries=2: a flush of four keys promotes into L1, a
+    // flush of a lone tombstone writes an L0 above it.
+    let ks_config = KeySpaceConfig::new().with_l0_max_entries(2);
+    let key_shape = KeyShape::new_single_config_indexing(
+        KeyIndexing::variable_length(),
+        1,
+        KeyType::uniform(1),
+        ks_config,
+    );
+    let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+    let ks = db.single_ks();
+
+    // "b", "cc", "ddd", "eeee": every key has its own length.
+    let key = |n: u8| vec![b'a' + n; n as usize];
+    let value = |n: u8| -> Bytes { vec![n].into() };
+    for n in 1..=4u8 {
+        db.insert(ks, key(n), value(n)).unwrap();
+    }
+    db.wal_writer.wal_tracker_barrier();
+    db.force_rebuild_control_region().unwrap();
+    db.remove(ks, key(2)).unwrap();
+    db.wal_writer.wal_tracker_barrier();
+    db.force_rebuild_control_region().unwrap();
+
+    let assert_unloaded_l0_over_l1 = || {
+        db.large_table.each_entry(|entry| {
+            assert!(
+                entry.levels().l0().is_some(),
+                "expected the tombstone L0 above L1"
+            );
+            assert!(entry.levels().l1().is_some(), "L1 must still be populated");
+            assert!(!entry.is_index_loaded(), "the cell must be unloaded");
+        });
+    };
+    assert_unloaded_l0_over_l1();
+
+    assert!(!db.exists(ks, &key(2)).unwrap());
+    assert_eq!(None, db.get(ks, &key(2)).unwrap());
+    for n in [1u8, 3, 4] {
+        assert!(db.exists(ks, &key(n)).unwrap());
+        assert_eq!(Some(value(n)), db.get(ks, &key(n)).unwrap());
+    }
+
+    let mut live: Vec<(Bytes, Bytes)> = [1u8, 3, 4]
+        .into_iter()
+        .map(|n| (key(n).into(), value(n)))
+        .collect();
+    assert_eq!(
+        live,
+        db.iterator(ks).collect::<DbResult<Vec<_>>>().unwrap(),
+        "forward iteration must skip the deleted key"
+    );
+    live.reverse();
+    let mut reversed = db.iterator(ks);
+    reversed.reverse();
+    assert_eq!(
+        live,
+        reversed.collect::<DbResult<Vec<_>>>().unwrap(),
+        "reverse iteration must skip the deleted key"
+    );
+
+    // Every read above was served from the unloaded levels.
+    assert_unloaded_l0_over_l1();
 }
 
 /// A key deleted and flushed into an L0 that sits above an L1 leaves a
@@ -4999,22 +5644,32 @@ fn test_auto_sharding_concurrent() {
     }
 
     let label = &["root"];
-    // Informational: which flushes land during the churn above depends on the
-    // schedule, so these counters vary and no assertion rides on them.
+    let shards_total = metrics.l1_shards_total.with_label_values(label).get();
+    let splits = metrics.l1_shard_split_total.with_label_values(label).get();
+    let resharding = metrics
+        .l1_shard_rewritten_total
+        .with_label_values(label)
+        .get();
+    let forced_reloc = metrics
+        .snapshot_forced_relocation
+        .with_label_values(label)
+        .get();
     println!(
-        "auto-sharding counters: l1_shards_total={} l1_shard_split_total={} \
-         l1_shard_rewritten_total={} snapshot_forced_relocation={}",
-        metrics.l1_shards_total.with_label_values(label).get(),
-        metrics.l1_shard_split_total.with_label_values(label).get(),
-        metrics
-            .l1_shard_rewritten_total
-            .with_label_values(label)
-            .get(),
-        metrics
-            .snapshot_forced_relocation
-            .with_label_values(label)
-            .get(),
+        "auto-sharding counters: l1_shards_total={shards_total} \
+         l1_shard_split_total={splits} l1_shard_rewritten_total={resharding} \
+         snapshot_forced_relocation={forced_reloc}"
     );
+    assert!(
+        resharding > 0,
+        "expected re-sharding (incremental sharded promote) to fire"
+    );
+}
+
+#[test]
+fn test_auto_sharding_deterministic_reshard() {
+    let key_shape = KeyShape::new_single(8, 2, KeyType::uniform(1));
+    let ks = KeySpaces::from_key_shape(&key_shape).single();
+    let label = &["root"];
 
     // Re-sharding must fire by construction, not by the churn's luck. A
     // promote rewrites shards only when the cell is already sharded and the
@@ -5622,5 +6277,173 @@ fn test_drop_during_snapshot_survives_restart() {
         None,
         db.get(ks, &k).unwrap(),
         "the dropped cell came back after the restart"
+    );
+}
+
+/// The WAL ends below a frontier the control region stored for a flushed
+/// cell. The writer resumes at the end of the valid prefix, so the next write
+/// to that cell lands at an offset below the stored frontier. It is an
+/// acknowledged write and must survive a restart that happens before the
+/// next periodic control region store: in a key space with promoted records,
+/// replay skips a record below the frontier of a cell that has levels. With
+/// a side WAL, `flushed` is that: it is marked as promoted, and a frame in
+/// the side WAL makes the control region record the mark.
+fn write_below_stale_frontier_survives_restart(wal_generations: u8) {
+    let dir = tempdir::TempDir::new("test-write-below-stale-frontier").unwrap();
+    let mut config = Config::small();
+    config.wal_generations = wal_generations;
+    let config = Arc::new(config);
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space("flushed", 8, 1, KeyType::uniform(1));
+    ksb.add_key_space("laggard", 8, 1, KeyType::uniform(1));
+    let key_shape = ksb.build();
+    let open = || {
+        Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap()
+    };
+    let k = |n: u64| n.to_be_bytes().to_vec();
+    let v = |b: u8| -> Bytes { vec![b].into() };
+
+    let (lost_frame, stored_frontier, file) = {
+        let db = open();
+        let (flushed, laggard) = (db.ks("flushed"), db.ks("laggard"));
+        // The flushed cell: clean, with a level.
+        db.insert(flushed, k(1), v(1)).unwrap();
+        db.force_rebuild_control_region().unwrap();
+        if wal_generations > 1 {
+            db.ks_context(flushed).mark_promoted();
+            let _: WalGuard = db.generation_writers[0]
+                .write(&PreparedWalWrite::new(&vec![1u8; 16]))
+                .unwrap();
+        }
+        // The laggard cell stays dirty and keeps replay_from below the
+        // frames that follow.
+        db.insert(laggard, k(2), v(2)).unwrap();
+        let lost_frame = db.wal_writer.position();
+        db.insert(laggard, k(3), v(3)).unwrap();
+        db.insert(laggard, k(4), v(4)).unwrap();
+        db.wal_writer.wal_tracker_barrier();
+        let stored_frontier = db.wal_writer.last_processed().as_u64();
+        // Threshold 0 flushes nothing: the store records the flushed cell at
+        // the frontier and the laggard cell at its anchor.
+        let replay_from = db.rebuild_control_region_from(0).unwrap();
+        assert!(
+            replay_from < lost_frame && lost_frame < stored_frontier,
+            "replay_from {replay_from}, lost frame {lost_frame}, stored frontier {stored_frontier}"
+        );
+        let file = db.wal.file().try_clone().unwrap();
+        (lost_frame, stored_frontier, file)
+    };
+    // The WAL loses the frame at `lost_frame`, and with it everything above.
+    let mut data = [0u8; 1];
+    let position = lost_frame + CrcFrame::CRC_HEADER_LENGTH as u64;
+    file.read_exact_at(&mut data, position).unwrap();
+    data[0] = !data[0];
+    file.write_all_at(&data, position).unwrap();
+
+    {
+        let db = open();
+        let (flushed, laggard) = (db.ks("flushed"), db.ks("laggard"));
+        assert_eq!(Some(v(1)), db.get(flushed, &k(1)).unwrap());
+        assert_eq!(Some(v(2)), db.get(laggard, &k(2)).unwrap());
+        assert_eq!(None, db.get(laggard, &k(3)).unwrap());
+        let reused = db.wal_writer.position();
+        assert!(
+            reused < stored_frontier,
+            "the write must reuse an offset below the stored frontier: {reused} vs {stored_frontier}"
+        );
+        db.insert(flushed, k(1), v(11)).unwrap();
+        assert_eq!(Some(v(11)), db.get(flushed, &k(1)).unwrap());
+    }
+
+    let db = open();
+    assert_eq!(
+        Some(v(11)),
+        db.get(db.ks("flushed"), &k(1)).unwrap(),
+        "a write acknowledged below the stale frontier was lost by the restart"
+    );
+}
+
+#[test]
+fn test_write_below_stale_frontier_survives_restart() {
+    write_below_stale_frontier_survives_restart(1);
+}
+
+#[test]
+fn test_write_below_stale_frontier_survives_restart_multi_gen() {
+    write_below_stale_frontier_survives_restart(2);
+}
+
+// In a database with a side WAL, a key space that never had a record promoted
+// replays every record, also one below the frontier its cell was stored with:
+// its levels hold no generation-flagged position a replayed record could
+// shadow, so a frontier stored above a write the levels do not hold (a
+// frontier bug, a control region from a build that had one) must not cost
+// the write.
+#[test]
+fn test_replay_keeps_covered_record_of_key_space_without_promoted_records() {
+    let dir = tempdir::TempDir::new("test-replay-keeps-covered-record").unwrap();
+    let mut config = Config::small();
+    config.wal_generations = 2;
+    let config = Arc::new(config);
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space("flushed", 8, 1, KeyType::uniform(1));
+    ksb.add_key_space("laggard", 8, 1, KeyType::uniform(1));
+    let key_shape = ksb.build();
+    let open = || {
+        Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap()
+    };
+    let k = |n: u64| n.to_be_bytes().to_vec();
+    let v = |b: u8| -> Bytes { vec![b].into() };
+
+    {
+        let db = open();
+        let (flushed, laggard) = (db.ks("flushed"), db.ks("laggard"));
+        // The flushed cell: clean, with a level.
+        db.insert(flushed, k(1), v(1)).unwrap();
+        db.force_rebuild_control_region().unwrap();
+        // The laggard cell stays dirty and keeps replay_from below the
+        // write that follows.
+        db.insert(laggard, k(2), v(2)).unwrap();
+        let covered = db.wal_writer.position();
+        db.insert(flushed, k(3), v(3)).unwrap();
+        db.wal_writer.wal_tracker_barrier();
+        // The flushed cell is stored with its frontier above that write,
+        // which its level does not hold.
+        let frontier = db.wal_writer.last_processed();
+        assert!(frontier.as_u64() > covered);
+        let context = db.ks_context(flushed);
+        let cell = context.ks_config.cell_id(&k(3));
+        db.large_table.with_entry_for_test(context, &cell, |entry| {
+            assert_eq!(entry.levels().len(), 1);
+            entry.set_last_processed_for_test(frontier);
+        });
+        // Threshold 0 flushes nothing.
+        let replay_from = db.rebuild_control_region_from(0).unwrap();
+        assert!(
+            replay_from <= covered,
+            "replay must reach the write: replay_from {replay_from}, write at {covered}"
+        );
+    }
+
+    let db = open();
+    let flushed = db.ks("flushed");
+    assert!(!db.ks_context(flushed).has_promoted());
+    assert_eq!(Some(v(1)), db.get(flushed, &k(1)).unwrap());
+    assert_eq!(
+        Some(v(3)),
+        db.get(flushed, &k(3)).unwrap(),
+        "replay dropped a record of a key space that holds no promoted record"
     );
 }

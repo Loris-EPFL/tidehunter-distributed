@@ -37,12 +37,6 @@ is Apache-2.0; it is enabled only by model tests.
   is now a re-export, so the protocol and its orderings are unchanged.
 - `src/floor/tests.rs` and `src/floor/model_tests.rs`: the original protocol
   coverage (without the feature) and the shuttle models.
-- `src/committer.rs`: the group-commit coordination moved out of
-  `tidehunter/src/distributed/tcp/live_client/committer.rs`: the bounded
-  hand-off, the batch loop, the per-epoch last-synced map, the sticky failure
-  and the bounded shutdown. The flush is a caller closure, so the engine keeps
-  its ledger I/O and its completion descriptor and the model runs without a
-  file.
 
 ## Models
 
@@ -58,9 +52,6 @@ is Apache-2.0; it is enabled only by model tests.
   cover was published before the waiter returned, the watermark never
   decreases, and a failure notification reaches every parked waiter (including
   one that registers in the failure window).
-- `GroupCommit`: a record is never visible before its flush returned, a flush
-  failure is sticky and visible to every observer, and a full bounded queue
-  returns the record for a retry instead of losing it.
 - Injected bug: `Publication::KeyThenFlight` inverts the production
   publication order (key before flight).
   `fingerprint_publish_order_bug_is_detected` fails under `check_dfs` as
@@ -71,13 +62,11 @@ is Apache-2.0; it is enabled only by model tests.
   gate, the registration race the production protocol excludes;
   `floor_unguarded_waiter_count_is_detected` deadlocks under `check_dfs` as
   designed.
-- Injected bug: the committer's publish-before-flush order makes
-  `committer_early_ack_is_detected` fail under `check_dfs` as designed.
 
 `slot_core_long_random_sweep` is `#[ignore]`d; run it before changing a claim,
-release or publish ordering. The floor and committer models are exhaustive only
-over their small two-thread shapes; the multi-waiter failure and queue models
-use seeded random schedules.
+release or publish ordering. The floor models are exhaustive only over their
+small two-thread shapes; the multi-waiter failure and queue models use seeded
+random schedules.
 
 ### Ordering limit of the model
 
@@ -91,7 +80,7 @@ check the publication *order* and the protocol invariants, not the
 
 ## Next models
 
-No new model is planned here. The read registry (slots), the publication floor
-and the group committer are the lock-free coordination points of the write and
-read paths; the remaining engine state is behind an owning actor or a cold-path
-lock and is covered by the engine's seeded process-level model checks.
+No new model is planned here. The read registry (slots) and the publication
+floor are the lock-free coordination points of the write and read paths; the
+remaining engine state is behind an owning actor or a cold-path lock and is
+covered by the engine's seeded process-level model checks.

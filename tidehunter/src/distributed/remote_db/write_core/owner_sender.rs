@@ -76,11 +76,6 @@ impl OwnerSender {
         let _ = self.worker.set(worker);
     }
 
-    /// The owner worker's thread token, bound when `start` returned.
-    pub(crate) fn worker_thread(&self) -> Option<Thread> {
-        self.worker.get().cloned()
-    }
-
     /// The owner worker's eventfd, signaled when this sender closes so a
     /// worker parked in a readiness wait wakes without a timer.
     pub fn set_worker_wake(&self, wake: Arc<OwnedFd>) {

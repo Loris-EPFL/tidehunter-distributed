@@ -5,7 +5,7 @@
 //! authoritative ring wait on a frame completion that is already posted. The
 //! spin normally claims a posted CQE; the test skips it so the enter itself
 //! must. A flight wait must spend no poll slice: the ring covers frame CQEs,
-//! and the ring wake poll covers producer and committer writes. The
+//! and the ring wake poll covers producer writes. The
 //! delayed-completion workload is exercised by
 //! `leased_wait_ring_harvests_a_synced_completion_without_polls` in
 //! `leased_wait_tests`: one synchronous frame whose CQE cannot be ready
@@ -131,7 +131,7 @@ fn leased_wait_no_wake_reaction() {
         old.push(old_clamp_poll(wake.registration()));
         let started = Instant::now();
         client
-            .wait_leased_flights(true)
+            .wait_leased_flights()
             .expect("a posted completion ends the wait");
         new.push(started.elapsed());
         released.clear();
@@ -175,7 +175,7 @@ fn leased_wait_no_wake_reaction() {
         );
         let started = Instant::now();
         client
-            .wait_leased_flights(true)
+            .wait_leased_flights()
             .expect("a live frame's wait is not an error");
         natural.push(started.elapsed());
         released.clear();
@@ -191,7 +191,7 @@ fn leased_wait_no_wake_reaction() {
                 "frame {sequence} released no reply"
             );
             client
-                .wait_leased_flights(true)
+                .wait_leased_flights()
                 .expect("a live frame's wait is not an error");
             client
                 .progress_leased_flights(&mut released, None)

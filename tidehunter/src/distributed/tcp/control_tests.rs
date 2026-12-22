@@ -905,7 +905,6 @@ pub(super) mod live_fencing {
                     through: extent.start,
                     close: true,
                     lease_next: false,
-                    witness: None,
                 },
             );
         }
@@ -1239,7 +1238,6 @@ pub(super) mod live_fencing {
                 through: leased.extent.start + frame.len() as u64,
                 close: true,
                 lease_next: false,
-                witness: None,
             },
         );
         let receipt = log.receipt_page(0, 1).unwrap()[0];
@@ -1315,7 +1313,6 @@ pub(super) mod live_fencing {
                             through: current.extent.start,
                             close: true,
                             lease_next: true,
-                            witness: None,
                         },
                     ) else {
                         panic!("expected next lease")
@@ -1498,7 +1495,6 @@ pub(super) mod live_fencing {
                             through,
                             close: false,
                             lease_next: false,
-                            witness: None,
                         },
                     );
                     adopted.send(response).expect("test receiver dropped");
@@ -1847,7 +1843,6 @@ pub(super) mod live_fencing {
                 through: offset + frame.len() as u64,
                 close: false,
                 lease_next: false,
-                witness: None,
             },
         ) else {
             panic!("expected adoption")
@@ -1934,7 +1929,6 @@ pub(super) mod live_fencing {
                     through: leased.extent.start + frame.len() as u64,
                     close: true,
                     lease_next: sequence + 1 < extents,
-                    witness: None,
                 },
             ) else {
                 panic!("expected adopted history")
@@ -2218,7 +2212,6 @@ pub(super) mod live_fencing {
                     through: end,
                     close: true,
                     lease_next: extent_index == 0,
-                    witness: None,
                 },
             ) else {
                 panic!("expected adopted history")
@@ -2448,7 +2441,6 @@ pub(super) mod live_fencing {
                     through: leased.extent.start + 2 * 4096,
                     close: true,
                     lease_next: false,
-                    witness: None,
                 },
                 4096,
                 &completed,
@@ -2556,7 +2548,6 @@ pub(super) mod live_fencing {
                 through: leased.extent.start + frame.len() as u64,
                 close: false,
                 lease_next: false,
-                witness: None,
             };
             assert!(is_stream_request(&request));
             let encoded = wire_codec(HARD_FRAME_LIMIT).serialize(&request).unwrap();
@@ -2591,7 +2582,6 @@ pub(super) mod live_fencing {
                 through: frame.len() as u64,
                 close: true,
                 lease_next: true,
-                witness: None,
             };
             assert!(command(&node, 3, request, 4096, &completed).is_ok());
             let Response::LiveAdopted(closed) = receive(&completions, 3).response.unwrap() else {
@@ -2644,7 +2634,6 @@ pub(super) mod live_fencing {
                     through: (sequence + 1) * 4096,
                     close: false,
                     lease_next: false,
-                    witness: None,
                 },
             ) else {
                 panic!("expected native adoption")
@@ -2667,7 +2656,6 @@ pub(super) mod live_fencing {
                 through: 3 * 4096,
                 close: true,
                 lease_next: false,
-                witness: None,
             },
         ) else {
             panic!("expected native close")
@@ -2759,7 +2747,6 @@ pub(super) mod live_fencing {
                         through: frame.len() as u64,
                         close: false,
                         lease_next: false,
-                        witness: None,
                     },
                     4096,
                     &completed
@@ -2811,7 +2798,6 @@ pub(super) mod live_fencing {
                         through: frame.len() as u64,
                         close: false,
                         lease_next: false,
-                        witness: None,
                     },
                     4096,
                     &completed
@@ -2965,7 +2951,6 @@ pub(super) mod live_fencing {
                 through: leased.extent.start,
                 close: true,
                 lease_next: true,
-                witness: None,
             },
         ) else {
             panic!("expected next lease policy")
@@ -3041,7 +3026,6 @@ pub(super) mod live_fencing {
                 through: first.extent.start + 4096,
                 close: true,
                 lease_next: true,
-                witness: None,
             },
         ) else {
             panic!("expected current writer's next extent")
@@ -3073,7 +3057,6 @@ pub(super) mod live_fencing {
                 through: next.extent.start + 4096,
                 close: false,
                 lease_next: false,
-                witness: None,
             },
         ) else {
             panic!("current writer must remain valid")
@@ -3156,7 +3139,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 43);
+    assert_eq!(PROTOCOL, 44);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -6148,4 +6131,73 @@ fn archive_retirement_status_wait_refuses_past_bound() {
         "the refusal must name the waiter bound: {error}"
     );
     live_fencing::shutdown(&node, 2);
+}
+
+/// Two control sessions can request the same prelease after a break: the new
+/// session retries while the old session's request still runs at the owner.
+/// Both must receive the one reservation, never a refusal that stops writes.
+#[test]
+fn concurrent_prelease_sessions_share_one_reservation() {
+    use crate::distributed::durability::DurabilityConfig;
+    use crate::distributed::storage::LivePausePoint;
+    let temp = tempdir::TempDir::new("concurrent-prelease").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Synchronous);
+    let log = node.inventory.lock().active(1).expect("the active log");
+    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
+        .expect("the synchronous frontier activates fragment fills");
+    drop(log);
+    let first = node
+        .control_context
+        .lease_live_published(
+            1,
+            DurabilityTier::Synchronous,
+            None,
+            inventory::InlineExport::Lease,
+        )
+        .expect("the open extent is granted");
+    let log = node.inventory.lock().active(1).expect("the active log");
+    let (entered, resume) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
+    drop(log);
+    let (first_reply, second_reply) = std::thread::scope(|scope| {
+        let context = &node.control_context;
+        let token = first.extent.token;
+        let worker = scope.spawn(move || {
+            context.lease_live_published(
+                1,
+                DurabilityTier::Synchronous,
+                Some(token),
+                inventory::InlineExport::Prelease,
+            )
+        });
+        entered
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the first prelease waits in the cold persistence path");
+        let second = context
+            .lease_live_published(
+                1,
+                DurabilityTier::Synchronous,
+                Some(token),
+                inventory::InlineExport::Prelease,
+            )
+            .expect("the concurrent prelease answers the existing reservation");
+        resume.send(()).expect("release the first prelease");
+        let first_reply = worker
+            .join()
+            .expect("the first prelease thread finishes")
+            .expect("the first prelease answers the existing reservation");
+        (first_reply, second)
+    });
+    assert_eq!(
+        first_reply.extent.token, second_reply.extent.token,
+        "both sessions receive the one preleased extent"
+    );
+    assert_eq!(
+        first_reply.extent.start, second_reply.extent.start,
+        "both sessions receive the same successor start"
+    );
+    assert_eq!(
+        first_reply.extent.end, second_reply.extent.end,
+        "both sessions receive the same successor end"
+    );
+    live_fencing::shutdown(&node, 1);
 }

@@ -168,7 +168,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// error and a new request kind never takes its place.
 /// 43 exports the owner's `deferred_retirements` in the `PartitionStats`
 /// partition payload (response tag 12; payload change in place).
-const PROTOCOL: u32 = 43;
+/// 44 removes the `witness` field of AdoptLiveExtent (payload change in
+/// place; tag unchanged). This is the committed-witness removal.
+const PROTOCOL: u32 = 44;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -256,7 +258,10 @@ impl NodeConfig {
         if self.partition.inventory.epoch != 1 || self.partition.inventory.segment_generation != 1 {
             return Err(TcpError::new("invalid node epoch/configuration template"));
         }
-        KeyShape::from_yaml(&self.shape_yaml).map_err(TcpError::component)
+        let shape = KeyShape::from_yaml(&self.shape_yaml).map_err(TcpError::component)?;
+        crate::distributed::shape_compat::validate_shape(&shape)
+            .map_err(|error| TcpError::with_kind(error.kind(), format!("node shape: {error}")))?;
+        Ok(shape)
     }
 }
 
@@ -924,16 +929,13 @@ enum Request {
     ShutdownLiveTarget { epoch: u64 },
     /// Tag 17.
     LeaseLiveExtent { epoch: u64 },
-    /// Tag 18. `witness` is the coordinator's committed-prefix witness of the
-    /// extent: the owner adopts and publishes nothing beyond `committed_end`
-    /// and verifies the receipt count and digest when `through` reaches it.
+    /// Tag 18.
     AdoptLiveExtent {
         epoch: u64,
         token: [u8; 16],
         through: u64,
         close: bool,
         lease_next: bool,
-        witness: Option<super::nvmeof::live_storage::LiveCommitWitness>,
     },
     /// Tag 19.
     OpenLiveExports { authority_epoch: u64 },
@@ -1457,6 +1459,37 @@ impl StorageNode {
     ) -> Result<Arc<Self>, TcpError> {
         inventory::with_live_target_fixture(configfs, || Self::open(config, metrics))
     }
+    /// Extend the database's keyspace shape in place, without opening a new
+    /// owner incarnation. The lifecycle gate excludes fencing while streams
+    /// persist their registrations, and the inventory lock releases around the
+    /// manifest install.
+    pub(crate) fn adopt_shape(&self, shape: crate::key_shape::KeyShape) -> Result<(), TcpError> {
+        let _lifecycle = self.control_context.lifecycle.lock();
+        let mut guard = self.inventory.lock();
+        inventory::NodeInventory::adopt_shape(&mut guard, shape)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_shape_adopt_after_for_test(&self, streams: usize) {
+        self.inventory.lock().shape_adopt_fail_after = streams;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_shape_adopt_fail_for_test(&self) {
+        self.inventory.lock().shape_adopt_fail_after = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_shape_adopt_install_for_test(&self) {
+        self.inventory.lock().shape_adopt_install_fail = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_count_for_test(&self) -> usize {
+        let _lifecycle = self.control_context.lifecycle.lock();
+        self.inventory.lock().stream_count()
+    }
+
     pub fn status(&self) -> Result<NodeStatus, TcpError> {
         if self.control_context.poison_pending.load(Ordering::Acquire) {
             return Err(TcpError::new("reader authority is poison-pending"));
@@ -2535,7 +2568,10 @@ impl Client {
             );
         }
         let expected_shape = self.shape.to_yaml().map_err(TcpError::component)?;
-        if status.shape_yaml != expected_shape {
+        let owner_shape =
+            crate::distributed::shape_compat::parse_shape(&status.shape_yaml, "owner status shape")
+                .map_err(|error| TcpError::with_kind(error.kind(), error.to_string()))?;
+        if crate::distributed::shape_compat::same_compatible(&owner_shape, &self.shape).is_err() {
             return self.wrong_response(
                 request,
                 format_args!(

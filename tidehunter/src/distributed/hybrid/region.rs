@@ -165,7 +165,7 @@ impl HybridControlRegion {
         published_floor: BatchVersion,
     ) -> Self {
         Self {
-            region: ControlRegion::new(snapshot, cut, key_shape),
+            region: ControlRegion::new(snapshot, cut, key_shape, None),
             streams,
             cell_bytes,
             locations,

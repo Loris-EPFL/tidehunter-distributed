@@ -703,6 +703,7 @@ mod tests {
     use super::*;
     use crate::index::index_format::test::*;
     use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeyType};
+    use crate::wal::position::LastProcessed;
     use minibytes::Bytes;
 
     #[test]
@@ -796,6 +797,75 @@ mod tests {
             deserialized.get(&[255, 255, 255]),
         );
         assert_eq!(None, deserialized.get(&[0, 99]));
+    }
+
+    /// With `keep_tombstones`, a tombstone below the floor stays and keeps
+    /// shadowing the promoted (flagged) value it hides in flat, and a value
+    /// below the floor turns into a tombstone, so it too keeps the older
+    /// promoted value hidden. Without it, both go like any entry below the
+    /// floor and the promoted values show again.
+    #[test]
+    fn test_retain_above_position_keeps_tombstones() {
+        let shape = KeyShape::new_single_config_indexing(
+            KeyIndexing::variable_length(),
+            1,
+            KeyType::uniform(1),
+            Default::default(),
+        );
+        let ks = shape.ks(KeySpace::first());
+        let promoted = WalPosition::new(WalPosition::encode_offset(1, 100, 1), 10);
+        for keep_tombstones in [false, true] {
+            // Blobs deserialize flat-only: the promoted values sit in flat,
+            // as they do in a cell loaded from its levels.
+            let mut on_disk = IndexTable::default();
+            on_disk.insert(Bytes::from(vec![1u8]), promoted);
+            on_disk.insert(Bytes::from(vec![3u8]), promoted);
+            let mut index = LookupHeaderIndex
+                .deserialize_index(ks, LookupHeaderIndex.serialize_index(&on_disk, ks));
+            index.remove(Bytes::from(vec![1u8]), WalPosition::test_value(200));
+            index.insert(Bytes::from(vec![2u8]), WalPosition::test_value(150));
+            index.insert(Bytes::from(vec![3u8]), WalPosition::test_value(180));
+            assert!(index.retain_above_position(LastProcessed::new(250), keep_tombstones));
+            let (shadowed, below_floor) = if keep_tombstones {
+                (WalPosition::INVALID, Some(WalPosition::INVALID))
+            } else {
+                (promoted, None)
+            };
+            assert_eq!(index.get(&[1]), Some(shadowed), "{keep_tombstones}");
+            assert_eq!(index.get(&[2]), below_floor, "{keep_tombstones}");
+            assert_eq!(index.get(&[3]), Some(shadowed), "{keep_tombstones}");
+            assert!(
+                !index.retain_above_position(LastProcessed::new(250), keep_tombstones),
+                "a second pass finds nothing to change ({keep_tombstones})"
+            );
+        }
+    }
+
+    /// An entry at the tombstone sentinel offset (how blobs written by some
+    /// earlier builds store tombstones) is written back as a tombstone, and
+    /// shadows the key after a round-trip.
+    #[test]
+    fn test_varlen_sentinel_offset_entry_written_as_tombstone() {
+        let shape = KeyShape::new_single_config_indexing(
+            KeyIndexing::variable_length(),
+            1,
+            KeyType::uniform(1),
+            Default::default(),
+        );
+        let ks = shape.ks(KeySpace::first());
+        for len in [0, 0x3FFF_FFFF] {
+            let mut table = IndexTable::default();
+            table.insert(
+                Bytes::from(vec![1u8]),
+                WalPosition::new(WalPosition::INVALID.offset(), len),
+            );
+            table.insert(Bytes::from(vec![2u8]), WalPosition::test_value(100));
+            table.clean_self();
+            let deserialized = LookupHeaderIndex
+                .deserialize_index(ks, LookupHeaderIndex.serialize_index(&table, ks));
+            assert_eq!(deserialized.get(&[1]), Some(WalPosition::INVALID));
+            assert_eq!(deserialized.get(&[2]), Some(WalPosition::test_value(100)));
+        }
     }
 
     /// Regression test: tombstones in varlen serialized blobs must survive

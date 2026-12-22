@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const ALLOCATED: u64 = 1;
 const READY: u64 = 2;
-const ABORTED: u64 = 3;
 
 /// Owner-queue head state after a drain that rejected no batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -146,15 +145,6 @@ impl OwnerQueue {
         self.take_wake()
     }
 
-    pub(crate) fn abort(&self, owner_sequence: u64) -> bool {
-        // Abortion also wakes a worker stopped at an ALLOCATED head. It has no
-        // payload or remote effect and is skipped in physical owner order.
-        self.entry(owner_sequence)
-            .state
-            .store((owner_sequence << 2) | ABORTED, Ordering::SeqCst);
-        self.take_wake()
-    }
-
     fn take_wake(&self) -> bool {
         // SeqCst pairs with worker parked.store followed by head state reload:
         // at least one side observes the other, so a wake cannot be lost.
@@ -174,36 +164,29 @@ impl OwnerQueue {
         before_owner_seq: u64,
         mut fits: impl FnMut(&CompleteBatch) -> bool,
     ) -> Option<(u64, CompleteBatch, bool)> {
-        for _ in 0..self.entries.len() {
-            // Only this owner worker changes head. Acquire also supports park's
-            // independent diagnostic/readiness observation without stale data.
-            let head = self.head.load(Ordering::Acquire);
-            let entry = self.entry(head);
-            if head >= before_owner_seq {
-                return None;
-            }
-            let state = entry.state.load(Ordering::Acquire);
-            if state >> 2 != head || state & 3 == ALLOCATED {
-                return None;
-            }
-            if state & 3 == ABORTED {
-                self.head.store(head + 1, Ordering::Release);
-                continue;
-            }
-            let mut batch = entry.batch.lock();
-            if !batch.as_ref().is_some_and(|(_, batch, _)| fits(batch)) {
-                return None;
-            }
-            let batch = batch.take();
-            self.head.store(head + 1, Ordering::Release);
-            return batch;
+        // Only this owner worker changes head. Acquire also supports park's
+        // independent diagnostic/readiness observation without stale data.
+        let head = self.head.load(Ordering::Acquire);
+        let entry = self.entry(head);
+        if head >= before_owner_seq {
+            return None;
         }
-        None
+        let state = entry.state.load(Ordering::Acquire);
+        if state >> 2 != head || state & 3 != READY {
+            return None;
+        }
+        let mut batch = entry.batch.lock();
+        if !batch.as_ref().is_some_and(|(_, batch, _)| fits(batch)) {
+            return None;
+        }
+        let batch = batch.take();
+        self.head.store(head + 1, Ordering::Release);
+        batch
     }
 
     /// Diagnostic classification of the head after a drain stopped without a
     /// rejected batch. A concurrent READY store can race with this read; a
-    /// READY or ABORTED head here was not READY when the drain looked.
+    /// READY head here was not READY when the drain looked.
     pub(crate) fn head_stop(&self, before_owner_seq: u64) -> HeadStop {
         // Only this owner worker changes head; Acquire matches take_ready_before.
         let head = self.head.load(Ordering::Acquire);
@@ -241,7 +224,7 @@ impl OwnerQueue {
         self.parked.store(true, Ordering::SeqCst);
         let head = self.head.load(Ordering::Acquire);
         let state = self.entry(head).state.load(Ordering::SeqCst);
-        if state >> 2 == head && matches!(state & 3, READY | ABORTED) {
+        if state >> 2 == head && state & 3 == READY {
             self.unpark();
             false
         } else {
@@ -249,8 +232,7 @@ impl OwnerQueue {
         }
     }
 
-    /// Whether the head entry is drainable now (READY or ABORTED), without
-    /// taking a lock.
+    /// Whether the head entry is drainable now (READY), without taking a lock.
     ///
     /// `Acquire` pairs with the producer's READY store, so a worker that sees
     /// READY and then takes the batch observes the payload written before it.
@@ -259,9 +241,7 @@ impl OwnerQueue {
     pub(crate) fn ready_head(&self) -> bool {
         let head = self.head.load(Ordering::Acquire);
         let state = self.entry(head).state.load(Ordering::Acquire);
-        // ABORTED drains like READY: `park` already exits on it, so a spin that
-        // ignored it would park on an entry the worker must consume.
-        state >> 2 == head && matches!(state & 3, READY | ABORTED)
+        state >> 2 == head && state & 3 == READY
     }
 
     /// Spin up to `budget` for the head to become READY. Bounded by the clock

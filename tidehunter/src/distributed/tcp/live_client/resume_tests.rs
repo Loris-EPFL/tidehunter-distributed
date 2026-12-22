@@ -397,9 +397,7 @@ fn data_break_settles_owner_adopted_flights_without_their_cqes() {
     // disk: each pass submits and harvests, and the held ids are withheld.
     let retire_by = Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        client
-            .wait_leased_flights(false)
-            .expect("the queue progresses");
+        client.wait_leased_flights().expect("the queue progresses");
         client
             .progress_leased_flights(&mut released, None)
             .expect("the CQEs are reaped and withheld");
@@ -1405,9 +1403,7 @@ fn pending_flush_survives_a_session_break() {
             Instant::now() < retire_by,
             "the group flush was never submitted"
         );
-        client
-            .wait_leased_flights(false)
-            .expect("the queue progresses");
+        client.wait_leased_flights().expect("the queue progresses");
         client
             .progress_leased_flights(&mut released, None)
             .expect("the completions are harvested");
