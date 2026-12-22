@@ -471,6 +471,101 @@ fn a_cached_member_does_not_keep_its_batch_buffer() {
     );
 }
 
+/// A live hit answers from the value cache without reading the index; a cut
+/// read resolves the index. The index entry is removed while the cached value
+/// stays, a state no write path leaves, so the two answers show which one read
+/// the index.
+#[test]
+fn a_live_hit_answers_from_the_value_cache_without_reading_the_index() {
+    let fixture = Cached::new("hybrid-cache-live-order", 16, 1);
+    fixture.publish(RecordKind::Put, 1, 2, b"one");
+    fixture.table.advance_applied(version(3));
+    let ks = fixture.ks();
+    fixture
+        .table
+        .large_table()
+        .update_cell_index_with_cleanup(
+            fixture.table.contexts().ks_context(ks),
+            &fixture.cell(1),
+            fixture.table.loader(),
+            |index, _| {
+                *index = Default::default();
+                Ok(((), true))
+            },
+            |_, _| {},
+        )
+        .expect("clear the cell index");
+    match fixture.lookup(1, fixture.table.live_cut()) {
+        Some(ResolvedValue::Resident { value, .. }) => assert_eq!(value.as_ref(), b"one"),
+        other => panic!("a live hit reads only the value cache, got {other:?}"),
+    }
+    assert!(
+        fixture.lookup(1, version(3)).is_none(),
+        "a cut read resolves the index, which no longer names the key",
+    );
+}
+
+/// A live read answers from the value cache alone, so the cache must never hold
+/// a value older than a put that returned, also while a fetch of a superseded
+/// position refills it.
+#[test]
+fn a_live_read_never_returns_a_value_older_than_a_returned_put() {
+    const LAST: u64 = 2_002;
+    let fixture = Cached::new("hybrid-cache-live-refill-race", 16, 1);
+    fixture.publish(RecordKind::Put, 1, 2, &2u64.to_be_bytes());
+    fixture.table.advance_applied(version(3));
+    let ks = fixture.ks();
+    let visible = AtomicU64::new(2);
+    std::thread::scope(|scope| {
+        let (fixture, visible) = (&fixture, &visible);
+        scope.spawn(move || {
+            for sequence in 3..=LAST {
+                fixture.publish(RecordKind::Put, 1, sequence, &sequence.to_be_bytes());
+                // Release pairs with the readers' Acquire: a reader that sees
+                // `sequence` sees its publication.
+                visible.store(sequence, Ordering::Release);
+            }
+        });
+        scope.spawn(move || {
+            let key = Bytes::from_static(&[1; 4]);
+            loop {
+                let returned = visible.load(Ordering::Acquire);
+                // The fetch of a put this one superseded completes late.
+                let old = returned - 1;
+                fixture.table.refill_value(
+                    ks,
+                    key.clone(),
+                    position(old, 1_000),
+                    key.clone(),
+                    Bytes::copy_from_slice(&old.to_be_bytes()),
+                );
+                if returned == LAST {
+                    break;
+                }
+            }
+        });
+        scope.spawn(move || {
+            loop {
+                let returned = visible.load(Ordering::Acquire);
+                let seen = match fixture.lookup(1, fixture.table.live_cut()) {
+                    Some(ResolvedValue::Resident { value, .. }) => {
+                        u64::from_be_bytes(value.as_ref().try_into().expect("eight bytes"))
+                    }
+                    Some(ResolvedValue::Position(position)) => position.batch().sequence,
+                    None => panic!("the key is always present"),
+                };
+                assert!(
+                    seen >= returned,
+                    "a live read after put {returned} returned {seen}",
+                );
+                if returned == LAST {
+                    break;
+                }
+            }
+        });
+    });
+}
+
 /// The bound is native's: one `LruCache` of `value_cache_size` entries per cell,
 /// so the oldest keys are evicted and a miss is reported as a position.
 #[test]
