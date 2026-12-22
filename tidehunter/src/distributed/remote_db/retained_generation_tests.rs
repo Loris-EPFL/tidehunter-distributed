@@ -105,6 +105,9 @@ pub(super) fn fixture_eager() -> Fixture {
         32,
         |config| {
             config.index.snapshot_unload_threshold = 0;
+            // These fixtures expect budget-independent pass progress, as
+            // before the production default moved to native's 5%.
+            config.index.relocation_max_reclaim_pct = 100;
             config.durable_cut = DurableCutConfig {
                 lag_ms: QUIET_LAG_MS,
                 ..DurableCutConfig::default()
@@ -530,7 +533,8 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
             unused(&db, first),
             wal_files()
         );
-        assert!(!receipt.deferred, "pass {number}: {receipt:?}");
+        // A deferred pass is allowed: an owner file roll during the serving
+        // inventory page can defer it. The next pass retries.
         if frame_files().is_empty() && unused(&db, first) {
             retired_after = Some(number);
             break;
@@ -553,6 +557,49 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
     );
     db.wait_for_background_threads_to_finish().unwrap();
     (fixture, first, second)
+}
+
+#[test]
+fn an_unstable_serving_page_defers_no_pass_without_a_serving_start() {
+    let fixture = fixture_eager();
+    let db = open(&fixture);
+    let first = epoch(&db);
+    fill(&db);
+    db.wait_for_background_threads_to_finish().unwrap();
+
+    let db = open(&fixture);
+    write_range(&db, WRITES..WRITES + EXTRA);
+    store(&db, "generation 2 store", &[first]);
+    db.remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .retirement_unstable_inventory = true;
+    let directory = fixture
+        .owner_database_root(0)
+        .join(format!("epoch_{first:016x}"));
+    let first_file = directory.join("wal_0000000000000000");
+    assert!(
+        first_file.exists(),
+        "premise: generation {first} holds {first_file:?}"
+    );
+    // The first pass must not report the serving stream, which has no adopted
+    // start, as incomplete; the second pass must still copy and not stop at
+    // its retirement check.
+    for number in 1..=2 {
+        let receipt = pass(&db);
+        assert_eq!(
+            receipt.gate,
+            super::relocation::RelocationGate::DidWork,
+            "pass {number}: {receipt:?}"
+        );
+        assert!(!receipt.deferred, "pass {number}: {receipt:?}");
+    }
+    assert!(
+        !first_file.exists(),
+        "generation {first} file retired: {first_file:?}"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
 }
 
 #[test]

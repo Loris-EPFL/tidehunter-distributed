@@ -183,12 +183,17 @@ fn memory_stats_counts_the_data_overlay_and_publishes_gauges() {
         stats.state_bytes
     );
     assert_eq!(
-        metrics.data_map_entries.with_label_values(&["root"]).get(),
+        metrics
+            .memory_gauges()
+            .data_map_entries
+            .with_label_values(&["root"])
+            .get(),
         3,
         "the data-map entry gauge carries the snapshot"
     );
     assert_eq!(
         metrics
+            .memory_gauges()
             .index_resident_bytes
             .with_label_values(&["root"])
             .get(),
@@ -197,6 +202,7 @@ fn memory_stats_counts_the_data_overlay_and_publishes_gauges() {
     );
     assert_eq!(
         metrics
+            .memory_gauges()
             .entry_state_bytes
             .with_label_values(&["root", "dirty_loaded"])
             .get(),
@@ -256,7 +262,11 @@ fn memory_stats_counts_unloaded_sharded_blobs() {
         stats.state_bytes
     );
     assert_eq!(
-        metrics.index_blob_bytes.with_label_values(&["root"]).get(),
+        metrics
+            .memory_gauges()
+            .index_blob_bytes
+            .with_label_values(&["root"])
+            .get(),
         350,
         "the blob gauge includes L0 and all shard blobs"
     );
@@ -419,7 +429,11 @@ fn memory_stats_counts_flat_buffer_and_visits_aggregate() {
         stats.state_bytes
     );
     assert_eq!(
-        metrics.index_flat_bytes.with_label_values(&["root"]).get(),
+        metrics
+            .memory_gauges()
+            .index_flat_bytes
+            .with_label_values(&["root"])
+            .get(),
         i64::try_from(stats.flat_bytes).unwrap(),
         "the flat-bytes gauge carries the promoted buffer"
     );
@@ -605,7 +619,11 @@ fn memory_stats_walk_runs_once_per_interval_and_returns_cached_values() {
     );
     assert_ne!(fresh, first, "the fresh snapshot reflects the mutation");
     assert_eq!(
-        metrics.data_map_entries.with_label_values(&["root"]).get(),
+        metrics
+            .memory_gauges()
+            .data_map_entries
+            .with_label_values(&["root"])
+            .get(),
         3,
         "the gauge carries the fresh walk"
     );
@@ -637,6 +655,7 @@ fn zero_memory_gauge_interval_disables_the_walk_without_disabling_metrics() {
     );
     assert_eq!(
         metrics
+            .memory_gauges()
             .index_resident_bytes
             .with_label_values(&["root"])
             .get(),

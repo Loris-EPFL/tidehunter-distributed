@@ -80,6 +80,23 @@ impl SnapshotConfig {
     }
 }
 
+/// Whether one cadence check runs a snapshot pass.
+///
+/// Native `relocation/mod.rs:78-93` and `db.rs:801-824`: while a WAL-based
+/// relocation run is active, the byte trigger is off because the run's own
+/// copies advance the WAL position and would otherwise store a region every
+/// `snapshot_written_bytes`; only the timed hourly root runs meanwhile. The
+/// flag only selects the cadence.
+pub(crate) fn snapshot_pass_due(
+    timed: bool,
+    relocating: bool,
+    current: u64,
+    stored: u64,
+    snapshot_written_bytes: u64,
+) -> bool {
+    timed || (!relocating && snapshot_due(current, stored, snapshot_written_bytes))
+}
+
 /// Runs the pass until the database is dropped or a pass fails.
 ///
 /// A failed pass is fail-stop: the exact cause becomes the engine's first
@@ -114,12 +131,21 @@ pub(crate) fn spawn_snapshot_thread(
                 };
                 let current = db.owner_stream_tail_bytes();
                 let timed = last_root.elapsed() >= config.interval;
-                if !timed && !snapshot_due(current, stored, config.written_bytes) {
+                // Native keeps the timed root on under relocation and turns
+                // off the byte trigger while the pass's own copies advance the
+                // tails (`relocation/mod.rs:78-93`, `db.rs:801-824`).
+                if !snapshot_pass_due(
+                    timed,
+                    db.relocation_running(),
+                    current,
+                    stored,
+                    config.written_bytes,
+                ) {
                     continue;
                 }
                 // Native sets its position to the `replay_from` that
                 // `rebuild_control_region` returns after every pass
-                // (`db.rs:605-609`), which is where value-WAL replay resumes,
+                // (`db.rs:819-824`), which is where value-WAL replay resumes,
                 // not the pass start: a lagging cell holds that baseline back
                 // so the replay tail stays within `snapshot_written_bytes`. A
                 // pass that stores nothing returns the stored region's
@@ -172,33 +198,6 @@ pub(crate) struct StoredSnapshot {
     pub(crate) deferred_sync: Option<BatchVersion>,
 }
 
-/// The snapshot's frontier fell below the stored region cut during a forced
-/// store. Storing at the stored cut would name a region whose dirty cells are
-/// older than its cut, so the pass fails with this typed cause instead of a
-/// message built at the call site. A defensive fail-closed invariant: the
-/// forced pass flushes every dirty cell before the snapshot, so it is not
-/// expected to fire when the promotion cut is at or above `stored`. A cadence
-/// pass in the same state stores nothing and
-/// counts a deferral (`snapshot_latch_deferrals`).
-#[derive(Debug)]
-struct CutBelowStored {
-    cut: BatchVersion,
-    stored: BatchVersion,
-}
-
-impl std::fmt::Display for CutBelowStored {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "snapshot cut {:?} is below the stored region cut {:?}: a reader latch is \
-             pinned below the stored head",
-            self.cut, self.stored
-        )
-    }
-}
-
-impl std::error::Error for CutBelowStored {}
-
 /// One native snapshot pass over the hybrid index.
 ///
 /// `older` lists every retained older generation of every owner (see
@@ -232,12 +231,25 @@ pub(crate) fn rebuild_control_region(
         ));
     }
     // A frontier above the head would flush cells past the cut the region stores,
-    // so the stored region would name positions its own head excludes. Fail
-    // closed on the caller's precondition before doing any work.
-    if flush_frontier > head {
+    // so the stored region would name positions its own head excludes. Above the
+    // published floor it is a caller defect and is refused. At or below it, only a
+    // checkpoint latch visible during the head read can hold the head back:
+    // defer the forced store instead of failing the relocation pass. The
+    // previous region and files remain authoritative.
+    if flush_frontier > head && flush_frontier > table.current() {
         return Err(LocalDbError::new(
             "forced promotion cut above the stored target",
         ));
+    }
+    if flush_frontier > head {
+        return Ok(StoredSnapshot {
+            cut: stored,
+            stored: false,
+            forced: false,
+            promotion_cut: flush_frontier,
+            replay_from: stored_serving_replay_from(table),
+            deferred_sync: None,
+        });
     }
     // Pin the clamp across both passes. Without it the frontier advances while
     // the pass runs, and the region would name flushed cells above the head this
@@ -324,7 +336,12 @@ pub(crate) fn rebuild_control_region(
     // asynchronous, so persist those files before the region can become
     // durable; the processed frontier was captured before these syncs, so every
     // write below it has finished.
-    let index_complete_below = layout.locate_file(index_writer.last_processed().as_u64());
+    // The unlatched frontier is safe here without `wait_processed_through`:
+    // tracker.rs guarantees every position below it is already applied to the
+    // index, so no write below it is unfinished. `sync_files_through` records
+    // that completeness in `synced_below`, so later calls skip those files;
+    // this is a stronger completion bound than the latch, not a wider scan.
+    let index_complete_below = layout.locate_file(index_writer.unlatched_last_processed().as_u64());
     if let Some(max_live_file) = max_live_file {
         index_wal.sync_files_through(max_live_file, index_complete_below)?;
     }
@@ -348,41 +365,23 @@ pub(crate) fn rebuild_control_region(
     // the unlink: both passes above always run, so a stalled cut still
     // force-flushes, relocates and collects garbage exactly as native does.
     //
-    // `cut < stored` cannot come from `stored_target()` (monotone) or from the
-    // pin above, and a reader latch below `stored` no longer lowers a CLEAN
-    // cell: native `ks_snapshot` assigns the loader's `last_processed()` only
-    // when it is not below the cell's own frontier (`large_table.rs`,
-    // `loader_last_processed >= entry.last_processed`). What remains reachable
-    // in a cadence pass is a DIRTY cell whose own frontier is below `stored`
-    // (a re-pointed cell keeps its older frontier until its flush); the pass
-    // then stores nothing and the table counts the deferral.
-    //
-    // The two modes answer it differently on purpose. A cadence pass stores
-    // nothing: the previous region and its fronts stay valid and
-    // byte-identical, the same safe no-op as an unmoved cut, and an error
-    // would fail-stop the database over a frontier that lost no data. A forced
-    // store must store something and storing at `stored` would name a region
-    // whose dirty cells are older than its cut, so it keeps the check as a
-    // fail-closed invariant. What backs it (checked): (i) a forced pass flushes
-    // with threshold `value_bytes()` (pass 1 above) and a cell's `flushed_at`
-    // never exceeds the counter (seeded at open, `table.rs` `seed_cell_bytes`),
-    // so the cadence filter skips no dirty cell; (ii) a flush completion
-    // stores `max(old, request cut)` (`large_table.rs` `commit_flushed_cut`,
-    // `position.rs` `committed_cut`), so a flushed cell's frontier is at or
-    // above the flush frontier; (iii) `mark_dirty` (`large_table.rs`) anchors
-    // only an Empty cell, at `min(first batch, applied)`, so an insert into a
-    // non-Empty cell during pass 1 lowers no frontier; (iv) a failed flush is a
-    // fatal background-health error and the pass returns before the region
-    // store, never a silent skip. The remaining clause, flush frontier at or
-    // above `stored`, is not a theorem: the flush frontier is the loader's
-    // `last_processed()` at capture, below `stored` only while a latch below
-    // `stored` is held. The latch analysis closes it: the checkpoint and
-    // snapshot pins are never below `stored`, the NONE window defers through
-    // `q > promotion_cut`, and relocation latches are dropped before
-    // `snapshot_for_relocation`. The error is defensive and not expected to
-    // fire when the promotion cut is at or above `stored`.
-    if cut < stored && force_store {
-        return Err(LocalDbError::component(CutBelowStored { cut, stored }));
+    // A forced store whose snapshot cut falls below its promotion frontier
+    // cannot have flushed every dirty cell below that frontier: a concurrent
+    // checkpoint pin latched NONE after the head read and lowered the loader
+    // frontier during the pass. No region is stored, the previous one stays
+    // authoritative, and the next trigger retries.
+    if force_store && cut < flush_frontier {
+        return Ok(StoredSnapshot {
+            cut: stored,
+            stored: false,
+            forced: false,
+            promotion_cut: cut,
+            replay_from: matched_serving_replay_from(
+                region.stream_fronts(),
+                &table.stream_fronts(),
+            ),
+            deferred_sync: None,
+        });
     }
     if !force_store && cut <= stored {
         if cut < stored {

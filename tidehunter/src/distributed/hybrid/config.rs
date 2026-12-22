@@ -71,6 +71,11 @@ pub struct HybridIndexConfig {
     /// substituting `WalBased`. Sui leaves it at the default.
     pub relocation_strategy: RelocationStrategy,
     pub relocation_max_reclaim_pct: u8,
+    /// WAL range one stripe of a relocation run covers, rounded down to whole
+    /// owner WAL files and at least one file (native
+    /// [`Config::relocation_stripe_bytes`]). The distributed pass shares one
+    /// stripe among all owner streams.
+    pub relocation_stripe_bytes: u64,
     pub relocation_batch_max_bytes: Option<usize>,
     pub index_min_occupancy_pct: u8,
     pub metrics_enabled: bool,
@@ -94,6 +99,9 @@ pub struct HybridIndexConfig {
     /// Admission floor of the index blob cache, as native
     /// [`Config::index_blob_cache_min_bytes`].
     pub index_blob_cache_min_bytes: usize,
+    /// The distributed index uses only the main WAL. A configured value
+    /// other than 1 is refused by [`Self::validate`].
+    pub wal_generations: u8,
 }
 
 impl Default for HybridIndexConfig {
@@ -114,7 +122,8 @@ impl Default for HybridIndexConfig {
             sync_flush: false,
             wal_file_size: 10 * 1024 * 1024 * 1024,
             relocation_strategy: RelocationStrategy::WalBased,
-            relocation_max_reclaim_pct: 100,
+            relocation_max_reclaim_pct: 5,
+            relocation_stripe_bytes: 64 * 1024 * 1024 * 1024,
             relocation_batch_max_bytes: None,
             index_min_occupancy_pct: 15,
             metrics_enabled: true,
@@ -125,6 +134,7 @@ impl Default for HybridIndexConfig {
             compressed_batch_cache_bytes: None,
             index_blob_cache_bytes: None,
             index_blob_cache_min_bytes: 64 * 1024 * 1024,
+            wal_generations: 1,
         }
     }
 }
@@ -143,6 +153,13 @@ impl HybridIndexConfig {
     /// error so a bad Sui configuration fails with a named message instead of
     /// a panic inside a background thread.
     pub(crate) fn validate(&self) -> Result<(), LocalDbError> {
+        if self.wal_generations != 1 {
+            return Err(LocalDbError::new(format!(
+                "distributed index requires wal_generations = 1 (promotion and side WALs are off), \
+                 given {}",
+                self.wal_generations
+            )));
+        }
         let invalid = |message: String| -> Result<(), LocalDbError> {
             Err(LocalDbError::with_kind(
                 io::ErrorKind::InvalidInput,
@@ -248,10 +265,12 @@ impl HybridIndexConfig {
             wal_file_size: self.wal_file_size,
             relocation_strategy: self.relocation_strategy,
             relocation_max_reclaim_pct: self.relocation_max_reclaim_pct,
+            relocation_stripe_bytes: self.relocation_stripe_bytes,
             relocation_batch_max_bytes: self.relocation_batch_max_bytes,
             index_min_occupancy_pct: self.index_min_occupancy_pct,
             metrics_enabled: self.metrics_enabled,
             memory_gauge_interval_secs: self.memory_gauge_interval_secs,
+            replay_buffer_max_entries: None,
             commit_pool_size: self.commit_pool_size,
             num_pending_promotion_threads: self.num_pending_promotion_threads,
             open_lock_retry_timeout: self.open_lock_retry_timeout,
@@ -260,10 +279,8 @@ impl HybridIndexConfig {
             compressed_batch_cache_bytes: None,
             index_blob_cache_bytes: self.index_blob_cache_bytes,
             index_blob_cache_min_bytes: self.index_blob_cache_min_bytes,
-            // Native striped relocation is the single-node `Db` path; the
-            // hybrid runs its own relocation pass, so the native value is
-            // never read.
-            relocation_stripe_bytes: 64 * 1024 * 1024 * 1024,
+            side_wal_min_occupancy_pct: Config::default().side_wal_min_occupancy_pct,
+            wal_generations: self.wal_generations,
         }
     }
 
@@ -272,6 +289,12 @@ impl HybridIndexConfig {
     /// `tidehunter_util::thdb_config`'s result and hands it to
     /// `RemoteDatabaseConfig::index`, so no native value is re-derived.
     pub fn from_native(config: &Config) -> Self {
+        assert_eq!(
+            config.wal_generations, 1,
+            "distributed index requires wal_generations = 1 (promotion and side WALs are off), \
+             given {}",
+            config.wal_generations
+        );
         Self {
             frag_size: config.frag_size,
             max_maps: config.max_maps,
@@ -289,6 +312,7 @@ impl HybridIndexConfig {
             wal_file_size: config.wal_file_size,
             relocation_strategy: config.relocation_strategy,
             relocation_max_reclaim_pct: config.relocation_max_reclaim_pct,
+            relocation_stripe_bytes: config.relocation_stripe_bytes,
             relocation_batch_max_bytes: config.relocation_batch_max_bytes,
             index_min_occupancy_pct: config.index_min_occupancy_pct,
             metrics_enabled: config.metrics_enabled,
@@ -299,6 +323,7 @@ impl HybridIndexConfig {
             compressed_batch_cache_bytes: config.compressed_batch_cache_bytes,
             index_blob_cache_bytes: config.index_blob_cache_bytes,
             index_blob_cache_min_bytes: config.index_blob_cache_min_bytes,
+            wal_generations: config.wal_generations,
         }
     }
 

@@ -6,18 +6,14 @@
 //! write timeline's recorded instants, never from elapsed-time bounds.
 
 use super::*;
-use crate::distributed::remote_db::pipeline_tests::test_parallel_publication;
 use crate::distributed::write_timeline::{WriteTimelineExport, WriteTimelineStage};
 
 /// A fixture whose leased writer admits one frame at a time, so the next
 /// frame's slot comes only from harvesting the previous one. That is what makes
 /// "submitted before published" observable instead of free.
 fn single_flight_fixture() -> Fixture {
-    // The global-prefix contract: the later caller returns only after the
-    // earlier batch publishes. The native counterpart is in `visibility.rs`.
     Fixture::new_with_config(128, shape(), 2, |config| {
         config.live_nvme.leased_write_window = Some(1);
-        config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
         // A packed page write adds a second in-flight id per frame; these
         // block-layout overlap tests hold and count one frame id.
         config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
@@ -53,121 +49,6 @@ fn event_ns(
         .find(|record| record.batch == Some(version))
         .and_then(|record| record.events.iter().find(|event| event.stage == stage))
         .map(|event| event.elapsed_ns)
-}
-
-/// Frame N+1 leaves for the owner before frame N's receipts publish, so the
-/// owner write of N+1 runs while this thread publishes N. The publication floor
-/// is still contiguous: at the pause N is unpublished and the later caller has
-/// not returned, and N's recorded `Published` event follows N+1's `LiveIoStarted`
-/// only because this thread published after submitting.
-#[test]
-fn the_next_frame_is_submitted_before_the_harvested_receipts_publish() {
-    // Single-writer publication timeline observation: parallel publication records no run_publication timeline stages; default mode only.
-    if test_parallel_publication() {
-        return;
-    }
-    let fixture = single_flight_fixture();
-    let mut db = fixture.open();
-    let core = Arc::clone(&db.core);
-    core.write_timeline.arm(32, 1).unwrap();
-    let operation = |seed: u64| fixture.operation(0, seed);
-    // A warm-up write leases the extent and numbers the first flight, so the
-    // hold below names the frame this test forms.
-    let warmup = core.write(operation(90), vec![put(90, 0)], None).unwrap();
-    let base = warmup.sequence + 1;
-    {
-        let mut client = core.clients[0].client.lock();
-        client.leased_test_hold_next_completion();
-    }
-    let first_operation = operation(91);
-    let next_operation = operation(92);
-    let first_sample = core.write_timeline.begin(1);
-    if let Some(sample) = first_sample {
-        core.write_timeline.operation(sample, first_operation);
-    }
-    let first = spawn_traced(&core, first_operation, vec![put(1, 1)], first_sample);
-    wait_for("the first frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
-    });
-    // Groups formed so far: one per batch the worker drained into its local
-    // queue. A formed group is in that queue before the turn's submission block.
-    let formed = core.clients[0].accounting.formed_groups.lock().len();
-    // The window holds one frame, so sequence `base + 1` stays READY until the
-    // held completion is harvested.
-    let next_sample = core.write_timeline.begin(2);
-    if let Some(sample) = next_sample {
-        core.write_timeline.operation(sample, next_operation);
-    }
-    let next = spawn_traced(&core, next_operation, vec![put(2, 2)], next_sample);
-    wait_for("the second batch reached the worker's local queue", || {
-        core.clients[0].accounting.formed_groups.lock().len() == formed + 1
-    });
-    // Publication of sequence `base` pauses at the worker's hand-off, which is
-    // after the worker submitted the next frame.
-    let (hook, publishing, resume) = gate();
-    core.test_hooks.lock().before_publish = Some(hook);
-    core.clients[0].client.lock().leased_test_release_held();
-    publishing.recv_timeout(WAIT).unwrap();
-    assert_eq!(
-        core.published_next(),
-        base,
-        "the earlier batch is unpublished at the pause"
-    );
-    assert_eq!(
-        core.published_floor(),
-        base,
-        "the mirror never runs ahead of the publication cut"
-    );
-    assert!(
-        matches!(next.try_recv(), Err(mpsc::TryRecvError::Empty)),
-        "the later caller returned below the unpublished earlier batch"
-    );
-    assert_ne!(
-        core.sequencer.resolution(base + 1),
-        Some(Resolution::Published),
-        "the later batch published before the earlier one"
-    );
-    resume.send(()).unwrap();
-    assert_eq!(
-        first.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, base)
-    );
-    assert_eq!(
-        next.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, base + 1)
-    );
-    assert_eq!(core.published_next(), base + 2);
-    assert_eq!(core.published_floor(), core.published_next());
-    assert_eq!(value(&mut db, 1), Some(vec![1; 32]));
-    assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
-
-    let export = core.write_timeline.finish().unwrap();
-    let submitted_next = event_ns(
-        &export,
-        version(&core, base + 1),
-        WriteTimelineStage::LiveIoStarted,
-    )
-    .expect("the next frame was submitted");
-    let published_first = event_ns(&export, version(&core, base), WriteTimelineStage::Published)
-        .expect("the earlier batch published");
-    assert!(
-        submitted_next < published_first,
-        "frame {} was submitted at {submitted_next} ns but the earlier batch published at {published_first} ns",
-        base + 1
-    );
-    // Publication stays in sequence order whichever frame left first.
-    let published_next = event_ns(
-        &export,
-        version(&core, base + 1),
-        WriteTimelineStage::Published,
-    )
-    .expect("the later batch published");
-    assert!(
-        published_first <= published_next,
-        "publication order is {published_first} ns then {published_next} ns"
-    );
-    drop(core);
-    db.shutdown().unwrap();
 }
 
 /// A publication failure after the next frame was submitted fail-stops with
@@ -276,66 +157,4 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
     assert_eq!(value(&mut reopened, 1), Some(vec![11; 32]));
     assert_eq!(value(&mut reopened, 2), Some(vec![12; 32]));
     reopened.shutdown().unwrap();
-}
-
-/// The floor only ever rises and always agrees with the actor's frontier once a
-/// publication pass returns, so a covered caller can trust it.
-#[test]
-fn the_published_floor_mirror_never_regresses() {
-    // Single-writer synchronous floor guarantee: the parallel floor advances on tracker passes, so an ack does not imply floor coverage yet; default mode only.
-    if test_parallel_publication() {
-        return;
-    }
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let highest = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let regressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let watcher = {
-        let core = Arc::clone(&core);
-        let highest = Arc::clone(&highest);
-        let regressed = Arc::clone(&regressed);
-        let stop = Arc::clone(&stop);
-        thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                let floor = core.published_floor();
-                let previous = highest.swap(floor, Ordering::AcqRel);
-                if floor < previous {
-                    regressed.store(true, Ordering::Release);
-                }
-                thread::yield_now();
-            }
-        })
-    };
-    for index in 0..8u64 {
-        let written = core
-            .write(
-                fixture.operation((index % 5) as u32, 300 + index),
-                vec![put(index as u32, index as u8)],
-                None,
-            )
-            .unwrap();
-        assert!(
-            core.published_floor() > written.sequence,
-            "an acknowledged version is covered by the mirror: {} vs {}",
-            core.published_floor(),
-            written.sequence
-        );
-        assert_eq!(
-            core.published_floor(),
-            core.published_next(),
-            "the floor agrees with the actor frontier after publication"
-        );
-    }
-    stop.store(true, Ordering::Release);
-    watcher.join().unwrap();
-    assert!(
-        !regressed.load(Ordering::Acquire),
-        "the published floor mirror regressed"
-    );
-    assert_eq!(core.published_floor(), 8);
-    assert_eq!(core.published_next(), 8);
-    drop(core);
-    db.shutdown().unwrap();
 }

@@ -16,7 +16,8 @@ use crate::wal::position::IndexCut;
 /// A database with one acknowledged write and a stored control region that
 /// names the serving stream.
 fn stored() -> (Fixture, super::super::RemoteDatabase) {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.config.index.relocation_max_reclaim_pct = 100;
     let db = fixture.open();
     db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 1)])
         .expect("write");
@@ -109,7 +110,7 @@ fn rows_with_one_sealed_file(
 
 /// The proofs `victims` yields for `rows`: watermark end `end`, the persisted
 /// cut `persisted_cut_next`, and a processed end far above every file so the
-/// span budget (100 % in the default config) never binds.
+/// span budget (100 % in this fixture) never binds.
 fn victims_for(
     db: &super::super::RemoteDatabase,
     rows: &[WalFileObservation],

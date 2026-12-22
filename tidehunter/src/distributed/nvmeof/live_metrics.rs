@@ -275,19 +275,9 @@ counter_fields!(
     /// local CQE harvest (the `leased_write` span of this put's frame).
     leased_put_completion_ns,
     leased_put_completion_samples,
-    /// Caller acknowledgement: the sampled put's wait for the published prefix
-    /// to cover it, after its frame completed and published.
+    /// Caller acknowledgement of the sampled put: its return after publication.
     leased_put_ack_ns,
     leased_put_ack_samples,
-    /// Sampled readable ack: wait until this put's own batch published. Zero
-    /// means the batch was already published when the wait began.
-    leased_put_readable_own_ns,
-    leased_put_readable_own_samples,
-    /// Sampled readable ack: wait after the put's own batch published for an
-    /// earlier unresolved batch (the head-of-line component). Own plus prefix
-    /// is the whole readable wait.
-    leased_put_readable_prefix_ns,
-    leased_put_readable_prefix_samples,
     extent_switch_ns,
     extent_switch_samples,
     lease_reserve_ns,
@@ -423,37 +413,8 @@ counter_fields!(
     /// Pre-park spins that found nothing and fell back to the blocking control
     /// receive.
     actor_parks,
-    /// Frames the owner worker published inline instead of handing them to
-    /// the actor.
+    /// Frames the owner worker published on its own thread.
     inline_installs,
-    /// Receipt messages an inline pass drained from the inboxes in addition
-    /// to its own frame message (the combined inline pass).
-    inline_drained_messages,
-    /// Flat-combining retries that took the publication lock and ran the
-    /// combined drain, and retries that found the lock still held at their
-    /// budget and left the burst to the actor.
-    publication_combine_hits,
-    publication_combine_gives_up,
-    /// Inline attempts refused because a receipt was already queued.
-    inline_fallback_queue_nonempty,
-    /// Inline attempts refused because the actor held the publication lock for
-    /// its service turn.
-    inline_fallback_actor_draining,
-    /// Inline attempts refused because another inline pass held the
-    /// publication lock.
-    inline_fallback_lock_busy,
-    /// Inline attempts refused because the frame was not at the publication
-    /// frontier (a hole or an unreceived earlier frame).
-    inline_fallback_not_frontier,
-    /// Deepest per-owner receipt inbox backlog observed at a hand-off (gauge
-    /// peak; a delta is the largest depth in the window, not a sum).
-    max_publication_queue_depth,
-    /// Caller wait on the published floor (a covered call is not sampled).
-    floor_wait_ns,
-    floor_wait_samples,
-    /// Floor waits that parked on a shard instead of finding the watermark
-    /// already covering them.
-    floor_wait_parks,
     /// Caller ack spins that observed the slot outcome installed before
     /// parking, and spins whose budget expired so the caller parked. Both stay
     /// zero unless the ack spin budget opts in.
@@ -490,12 +451,6 @@ counter_fields!(
     /// asynchronous adoption, and that wait (closing-extent plus round).
     control_adoption_waits,
     control_adoption_wait_ns,
-    /// Acknowledged writes that waited for the published prefix to cover them.
-    wait_readable_ns,
-    wait_readable_samples,
-    /// Native visibility: acknowledged writes that skipped the published-floor
-    /// wait (the slot outcome is the acknowledgement).
-    native_ack_waits_avoided,
     /// Parallel publication: bounded claim CAS losses — a harvester found
     /// the generation already claimed or resolved and did nothing.
     parallel_claim_contentions,
@@ -577,10 +532,6 @@ pub enum LiveTimingStage {
     LeasedPutCompletion,
     /// Caller acknowledgement of the sampled put, after publication.
     LeasedPutAck,
-    /// Readable ack of one sampled put: until its own batch published.
-    LeasedPutReadableOwn,
-    /// Readable ack of one sampled put: earlier prefix after it published.
-    LeasedPutReadablePrefix,
     ExtentSwitch,
     AdoptionAsync,
     AdoptionSettle,
@@ -607,26 +558,6 @@ pub(crate) enum OwnerDrainStop {
     Limit,
     /// Transport byte credit or owner append occupancy is exhausted.
     Credit,
-}
-
-/// Why the owner worker's inline publication attempt fell back to the actor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InlineFallback {
-    /// A receipt was already queued. The combined inline pass drains the
-    /// inbox instead of falling back, so the current path no longer records
-    /// this reason; the variant and its exported counter remain for artifacts
-    /// recorded before the change.
-    #[allow(dead_code)]
-    QueueNonempty,
-    /// The actor held the publication lock for its service turn.
-    ActorDraining,
-    /// Another inline pass held the publication lock.
-    LockBusy,
-    /// The frame was not at the publication frontier. The combined inline
-    /// pass publishes beyond the frontier as the actor's pass does, so the
-    /// current path no longer records this reason; kept as above.
-    #[allow(dead_code)]
-    NotFrontier,
 }
 
 impl LiveNvmeCounters {
@@ -829,6 +760,7 @@ impl LiveNvmeCounters {
         self.leased_inbox_spin_skips.fetch_add(1, Ordering::Relaxed);
     }
     /// The poll slices one parked wait spent. Each slice is one `ppoll` call.
+    #[cfg(test)]
     pub(crate) fn record_leased_worker_wait_polls(&self, polls: u64) {
         // Relaxed: independent wait evidence, not queue-state publication.
         self.leased_worker_wait_polls
@@ -1057,14 +989,6 @@ impl LiveNvmeCounters {
             LiveTimingStage::LeasedPutAck => {
                 (&self.leased_put_ack_ns, &self.leased_put_ack_samples)
             }
-            LiveTimingStage::LeasedPutReadableOwn => (
-                &self.leased_put_readable_own_ns,
-                &self.leased_put_readable_own_samples,
-            ),
-            LiveTimingStage::LeasedPutReadablePrefix => (
-                &self.leased_put_readable_prefix_ns,
-                &self.leased_put_readable_prefix_samples,
-            ),
             LiveTimingStage::ExtentSwitch => (&self.extent_switch_ns, &self.extent_switch_samples),
             LiveTimingStage::AdoptionAsync => {
                 (&self.adoption_async_ns, &self.adoption_async_samples)
@@ -1107,21 +1031,6 @@ impl LiveNvmeCounters {
         self.write_stages.take()
     }
 
-    /// One publication pass: its wall time and one pass counted.
-    pub(crate) fn record_actor_busy(&self, busy_ns: u64) {
-        // Relaxed: evidence only, nothing orders against it.
-        self.actor_busy_ns.fetch_add(busy_ns, Ordering::Relaxed);
-        self.actor_busy_samples.fetch_add(1, Ordering::Relaxed);
-        self.actor_passes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One receipt message's hand-off to watermark interval.
-    pub(crate) fn record_publication_lag(&self, lag_ns: u64) {
-        // Relaxed: evidence only.
-        self.publication_lag_ns.fetch_add(lag_ns, Ordering::Relaxed);
-        self.publication_lag_samples.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// One parallel-publication bounded claim the CAS lost: another
     /// publisher already claimed or resolved the generation.
     pub(crate) fn record_claim_contention(&self) {
@@ -1158,21 +1067,6 @@ impl LiveNvmeCounters {
             .fetch_max(depth, Ordering::Relaxed);
     }
 
-    /// The per-owner receipt backlog at a hand-off: a gauge peak.
-    pub(crate) fn record_publication_queue_depth(&self, depth: u64) {
-        // Relaxed: a gauge peak, not an event sum.
-        self.max_publication_queue_depth
-            .fetch_max(depth, Ordering::Relaxed);
-    }
-
-    /// One caller wait on the published floor: its duration, and whether it
-    /// parked instead of finding the watermark already covering it.
-    pub(crate) fn record_floor_wait(&self, waited_ns: u64, parked: u64) {
-        // Relaxed: evidence only, not a publication barrier.
-        self.floor_wait_ns.fetch_add(waited_ns, Ordering::Relaxed);
-        self.floor_wait_samples.fetch_add(1, Ordering::Relaxed);
-        self.floor_wait_parks.fetch_add(parked, Ordering::Relaxed);
-    }
     /// The caller ack spin found the slot outcome installed: no park. The
     /// opt-in ack spin path lands with the cell that uses it; the exported
     /// counter stays zero otherwise.
@@ -1205,70 +1099,6 @@ impl LiveNvmeCounters {
     pub(crate) fn record_inline_install(&self) {
         // Relaxed: evidence only.
         self.inline_installs.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Receipt messages an inline pass drained from the inboxes in addition
-    /// to its own frame message.
-    pub(crate) fn record_inline_drained(&self, messages: u64) {
-        // Relaxed: evidence only, not a publication barrier.
-        self.inline_drained_messages
-            .fetch_add(messages, Ordering::Relaxed);
-    }
-
-    /// One flat-combining retry that took the publication lock and ran the
-    /// combined drain.
-    pub(crate) fn record_combine_hit(&self) {
-        // Relaxed: evidence only.
-        self.publication_combine_hits
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One flat-combining retry that found the publication lock held at its
-    /// budget and left the burst to the actor.
-    pub(crate) fn record_combine_give_up(&self) {
-        // Relaxed: evidence only.
-        self.publication_combine_gives_up
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One inline publication attempt refused, by the check that refused it.
-    pub(crate) fn record_inline_fallback(&self, reason: InlineFallback) {
-        let counter = match reason {
-            InlineFallback::QueueNonempty => &self.inline_fallback_queue_nonempty,
-            InlineFallback::ActorDraining => &self.inline_fallback_actor_draining,
-            InlineFallback::LockBusy => &self.inline_fallback_lock_busy,
-            InlineFallback::NotFrontier => &self.inline_fallback_not_frontier,
-        };
-        // Relaxed: evidence only.
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Test observation: frames the inline fast path published.
-    #[cfg(test)]
-    pub(crate) fn inline_install_count(&self) -> u64 {
-        // Relaxed: the counter is evidence, not a barrier.
-        self.inline_installs.load(Ordering::Relaxed)
-    }
-
-    /// Test observation: receipt messages the inline fast path drained.
-    #[cfg(test)]
-    pub(crate) fn inline_drained_count(&self) -> u64 {
-        // Relaxed: the counter is evidence, not a barrier.
-        self.inline_drained_messages.load(Ordering::Relaxed)
-    }
-
-    /// Test observation: flat-combining retries that published the burst.
-    #[cfg(test)]
-    pub(crate) fn combine_hit_count(&self) -> u64 {
-        // Relaxed: the counter is evidence, not a barrier.
-        self.publication_combine_hits.load(Ordering::Relaxed)
-    }
-
-    /// Test observation: flat-combining retries that gave up at their budget.
-    #[cfg(test)]
-    pub(crate) fn combine_give_up_count(&self) -> u64 {
-        // Relaxed: the counter is evidence, not a barrier.
-        self.publication_combine_gives_up.load(Ordering::Relaxed)
     }
 
     /// One sealed leased frame: its member count (the mutation values it
@@ -1338,33 +1168,11 @@ impl LiveNvmeCounters {
             .fetch_add(waited_ns, Ordering::Relaxed);
     }
 
-    /// Test observation: acknowledgements that skipped the floor wait.
-    #[cfg(test)]
-    pub(crate) fn native_ack_wait_avoided_count(&self) -> u64 {
-        self.native_ack_waits_avoided.load(Ordering::Relaxed)
-    }
-
     /// One batch entered the index-apply window with `count` batches in it.
     pub(crate) fn record_native_commits_in_flight(&self, count: u64) {
         // Relaxed: gauge peak, not an event sum or a visibility barrier.
         self.max_native_commits_in_flight
             .fetch_max(count, Ordering::Relaxed);
-    }
-
-    /// One acknowledged write whose acknowledgement needed no published-floor
-    /// wait because `native` visibility installs the outcome after its insert.
-    pub(crate) fn record_native_ack_wait_avoided(&self) {
-        // Relaxed: evidence only, not a visibility barrier.
-        self.native_ack_waits_avoided
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One acknowledged write that waited for the published prefix to cover it.
-    pub(crate) fn record_wait_readable(&self, waited_ns: u64) {
-        // Relaxed: evidence only, not a publication barrier.
-        self.wait_readable_ns
-            .fetch_add(waited_ns, Ordering::Relaxed);
-        self.wait_readable_samples.fetch_add(1, Ordering::Relaxed);
     }
 }
 

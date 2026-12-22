@@ -121,6 +121,133 @@ fn pack_mode_lays_frames_back_to_back_and_adopts_them() {
     }
 }
 
+/// Crash cuts across the packed hole path: a frame appended only in memory is
+/// invisible on disk, a completed fresh write above an unwritten shared page
+/// is unreachable from the root, and the repaired page makes both frames
+/// contiguous and valid. The synchronous tier has its own crash-cut coverage
+/// in `leased_window_crash_recovers_only_contiguous_prefix`.
+#[test]
+fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
+    fn raw_scan(client: &Client) -> (Vec<packed::PlacedFrame>, packed::ScanStop) {
+        let extent = &client
+            .live_leased
+            .current
+            .as_ref()
+            .expect("a leased extent")
+            .lease
+            .extent;
+        let start = client
+            .live_leased
+            .current
+            .as_ref()
+            .expect("a leased extent")
+            .lease
+            .extent
+            .start;
+        let appended = client.live_leased.packed.appended_end();
+        let end = packed::page_ceil(appended);
+        let mut bytes = vec![0u8; (end - start) as usize];
+        std::fs::File::open(&extent.segment.path)
+            .expect("open the owner WAL file")
+            .read_exact_at(&mut bytes, start % extent.segment.bytes)
+            .expect("read the written pages");
+        let scan = packed::scan(
+            |offset, out| {
+                let local = usize::try_from(offset - start).expect("local offset");
+                out.copy_from_slice(&bytes[local..local + out.len()]);
+                Ok(())
+            },
+            start,
+            end,
+            end,
+            1024 * 1024,
+            usize::MAX,
+            None,
+        )
+        .expect("scan the crashed extent");
+        (scan.frames, scan.stop)
+    }
+
+    // Cut 1: the second frame is appended in the client buffer, never written.
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    assert!(matches!(
+        submit_packed_batch(&mut client, fixture.big_batch(1), true),
+        LeasedSubmit::Submitted(_)
+    ));
+    let mut released = Vec::new();
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("frame 1 is written");
+    assert_eq!(released.len(), 1);
+    assert!(matches!(
+        submit_packed_batch(&mut client, fixture.batch(2), false),
+        LeasedSubmit::Submitted(_)
+    ));
+    assert!(client.live_leased.packed.inflight.is_empty());
+    assert!(
+        client.live_leased.packed.written_end < client.live_leased.packed.appended_end(),
+        "the second frame is only in the client buffer"
+    );
+    let (frames, stop) = raw_scan(&client);
+    assert_eq!(frames.len(), 1, "only the durable frame is recovered");
+    assert_eq!(stop, packed::ScanStop::Zero, "the buffer tail reads zero");
+    drop(client);
+
+    // Cut 2: frame 2's fresh page is written while the shared page is still
+    // in flight with frame 1's zero padding there.
+    released.clear();
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    let first_page = client.live_leased.next_flight_id + 2;
+    client.leased_test_hold_completions(&[first_page]);
+    assert!(matches!(
+        submit_packed_batch(&mut client, fixture.big_batch(1), true),
+        LeasedSubmit::Submitted(_)
+    ));
+    assert!(matches!(
+        submit_packed_batch(&mut client, fixture.big_batch(2), true),
+        LeasedSubmit::Submitted(_)
+    ));
+    assert_eq!(
+        client.live_leased.packed.inflight.len(),
+        2,
+        "the fresh page write and the held shared page write are both in flight"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while client.live_leased.packed.inflight.len() > 1 {
+        assert!(std::time::Instant::now() < deadline, "fresh page CQE");
+        let _ = client.wait_leased_flights();
+        client
+            .progress_leased_flights(&mut released, None)
+            .expect("the fresh page completion is harvested");
+    }
+    assert_eq!(
+        client.live_leased.packed.inflight.len(),
+        1,
+        "the held shared page write remains in flight"
+    );
+    let (frames, stop) = raw_scan(&client);
+    assert_eq!(
+        frames.len(),
+        1,
+        "the fresh frame above the hole is unreachable from the root"
+    );
+    assert_eq!(stop, packed::ScanStop::Zero, "the hole reads zero padding");
+    // Cut 3: the held page completes and the hole repair makes the stream
+    // contiguous.
+    client.leased_test_release_held();
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the hole repair completes");
+    assert_eq!(released.len(), 2, "both frames release once");
+    let (frames, _) = raw_scan(&client);
+    assert_eq!(frames.len(), 2, "both frames are contiguous and valid");
+    drop(client);
+}
+
 #[test]
 fn off_mode_keeps_every_frame_block_aligned() {
     let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
@@ -208,6 +335,24 @@ impl ScriptedPages {
             self.push(*sequence);
             *sequence += 1;
         }
+    }
+
+    /// Append one already-built batch as an exact packed frame.
+    fn push_batch(&mut self, batch: CompleteBatch) -> (u64, u64) {
+        let frame = crate::distributed::group::LiveFrame::new_exact(
+            &self.shape,
+            vec![batch],
+            self.fixture.config.partition.batch_limits,
+            self.fixture.config.partition.group_limits,
+        )
+        .expect("exact frame");
+        let start = self.appended;
+        let mut assembly = self.lanes.dispatch(&frame);
+        self.pages
+            .append(start, &frame, &mut self.lanes, &mut assembly)
+            .expect("append");
+        self.appended += frame.len() as u64;
+        (start, self.appended)
     }
 }
 
@@ -344,16 +489,12 @@ fn out_of_order_completion_advances_only_the_contiguous_frontier() {
         !scripted.pages.covers(cross_start, cross_end),
         "the crossing frame waits for the page below"
     );
-    // Rule 1 of the task: a new write starts strictly above the last page of
-    // every write still in flight, so no page is ever written twice at once.
-    let (next_start, next_end) = scripted
-        .pages
-        .flush_range(2, u64::MAX)
-        .expect("the page above the in-flight write is writable");
+    // The fresh page is already written; rewriting it again would duplicate
+    // every page it covers while page 0 is still in flight.
     assert_eq!(
-        (next_start, next_end),
-        (first_end, fresh_end),
-        "the new write starts above the in-flight page 0 and never reuses it"
+        scripted.pages.flush_range(2, u64::MAX),
+        None,
+        "no rewrite above the hole is issued"
     );
     assert_eq!(
         scripted.pages.complete(1).map(|entry| entry.id),
@@ -368,15 +509,16 @@ fn out_of_order_completion_advances_only_the_contiguous_frontier() {
         !scripted.pages.covers(cross_start, cross_end),
         "the crossing frame still needs the bytes appended into page 0"
     );
-    // With nothing in flight the rewrite of the covered page may run.
+    // Only the uncovered hole page is rewritten; the completed fresh page is
+    // not written a second time.
     let (rewrite_start, rewrite_end) = scripted
         .pages
         .flush_range(2, u64::MAX)
-        .expect("the covered page may be rewritten");
+        .expect("the uncovered hole page may be rewritten");
     assert_eq!(
         (rewrite_start, rewrite_end),
-        (0, page_end() * 2),
-        "the rewrite starts at page 0 and covers every appended page"
+        (0, page_end()),
+        "the rewrite covers the hole page only"
     );
     scripted.pages.inflight.push(scripted_write(
         3,
@@ -396,6 +538,38 @@ fn out_of_order_completion_advances_only_the_contiguous_frontier() {
     assert!(
         scripted.pages.covers(cross_start, cross_end),
         "the crossing frame is covered by both writes"
+    );
+}
+
+/// A completion that merges the first of three done intervals must not move
+/// the last interval in front: `flush_range` and `covers` walk `done` in order.
+#[test]
+fn completing_the_first_of_three_intervals_keeps_done_sorted() {
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let mut scripted = ScriptedPages::new(fixture);
+    scripted.pages.written_end = 0;
+    scripted.pages.done = vec![(4096, 5000), (8192, 9000), (12288, 13000)];
+    scripted
+        .pages
+        .inflight
+        .push(scripted_write(1, 0, 4096, 4096));
+    assert!(
+        scripted.pages.complete(1).is_some(),
+        "the in-flight write completes"
+    );
+    assert_eq!(
+        scripted.pages.done,
+        vec![(8192, 9000), (12288, 13000)],
+        "the remaining intervals keep ascending order"
+    );
+    assert_eq!(scripted.pages.written_end, 5000);
+    assert!(
+        scripted.pages.covers(8192, 9000),
+        "the interval moved from the tail is still covered"
+    );
+    assert!(
+        scripted.pages.covers(12288, 13000),
+        "the last interval is still covered"
     );
 }
 
@@ -448,6 +622,410 @@ fn target_inflight_one_reproduces_the_serial_page_sequence() {
         "one in-flight write admits no other, exactly as the single-flight rule"
     );
     assert!(scripted.pages.can_flush(2), "the default admits a second");
+}
+
+/// Main item 1: `unwritten_bytes()` reads 0 while a higher in-flight write
+/// already covers `appended_end`, so the hole below it must still flush as
+/// soon as its own page is free, while that higher write is in flight.
+#[test]
+fn hole_below_a_large_in_flight_write_flushes_while_it_is_in_flight() {
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let mut scripted = ScriptedPages::new(fixture);
+    let mut sequence = 1;
+    scripted.fill_to(page_end(), &mut sequence);
+    let first_fill = scripted.appended;
+    assert!(
+        first_fill < page_end(),
+        "the first frame group stops inside page 0"
+    );
+    let (first_start, first_end) = scripted.pages.flush_range(2, u64::MAX).expect("page 0");
+    assert_eq!((first_start, first_end), (0, page_end()));
+    scripted
+        .pages
+        .inflight
+        .push(scripted_write(1, first_start, first_end, first_fill));
+    // A frame large enough to reach past page 0 writes fresh pages above it.
+    let big = scripted.fixture.big_batch(900);
+    let (big_start, big_end) = scripted.push_batch(big);
+    assert!(big_start <= page_end() && big_end > page_end());
+    let (fresh_start, fresh_end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("fresh pages above page 0");
+    assert_eq!(fresh_start, page_end());
+    assert_eq!(
+        fresh_end,
+        packed::page_ceil(big_end),
+        "the fresh write covers every page above page 0 through the big frame"
+    );
+    scripted
+        .pages
+        .inflight
+        .push(scripted_write(2, fresh_start, fresh_end, scripted.appended));
+    assert_eq!(
+        scripted.pages.unwritten_bytes(),
+        0,
+        "the higher in-flight write covers appended_end"
+    );
+    // The older page completes while the higher fresh write stays in flight.
+    assert_eq!(scripted.pages.complete(1).map(|entry| entry.id), Some(1));
+    assert_eq!(scripted.pages.written_end, first_fill);
+    assert_eq!(
+        scripted.pages.unwritten_bytes(),
+        0,
+        "the higher write still covers appended_end"
+    );
+    let (hole_start, hole_end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("the hole page is free while the higher write is in flight");
+    assert_eq!((hole_start, hole_end), (0, page_end()));
+    scripted.pages.inflight.push(scripted_write(
+        3,
+        hole_start,
+        hole_end,
+        scripted.appended.min(hole_end),
+    ));
+    assert!(
+        scripted
+            .pages
+            .inflight
+            .iter()
+            .all(|write| write.id == 2 || write.id == 3),
+        "the fresh write and the hole repair are both in flight"
+    );
+    assert_eq!(scripted.pages.complete(2).map(|entry| entry.id), Some(2));
+    assert_eq!(scripted.pages.complete(3).map(|entry| entry.id), Some(3));
+    assert_eq!(scripted.pages.written_end, scripted.appended);
+    assert!(scripted.pages.covers(big_start, big_end));
+}
+
+/// Steady stream: the oldest frame becomes covered (and releasable) while a
+/// later fresh page write is still in flight, without a drain or a load pause.
+#[test]
+fn steady_stream_releases_the_oldest_frame_while_a_later_write_is_in_flight() {
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let mut scripted = ScriptedPages::new(fixture);
+    let first = scripted.push_batch(scripted.fixture.big_batch(1));
+    let (first_start, first_end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("the first page write starts");
+    assert_eq!(
+        (first_start, first_end),
+        (0, packed::page_ceil(first.1)),
+        "the first write covers every page through the first frame"
+    );
+    scripted
+        .pages
+        .inflight
+        .push(scripted_write(1, first_start, first_end, first.1));
+    let second = scripted.push_batch(scripted.fixture.big_batch(2));
+    let (fresh_start, fresh_end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("the second frame writes fresh pages in parallel");
+    assert_eq!(fresh_start, packed::page_ceil(first.1));
+    scripted
+        .pages
+        .inflight
+        .push(scripted_write(2, fresh_start, fresh_end, scripted.appended));
+    // Complete the older write and repair the shared hole while the later
+    // fresh write is still in flight.
+    assert_eq!(scripted.pages.complete(1).map(|entry| entry.id), Some(1));
+    let (hole_start, hole_end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("the shared hole page is written while the later write is in flight");
+    assert_eq!(
+        (hole_start, hole_end),
+        (packed::page_floor(first.1), packed::page_ceil(first.1)),
+        "only the frame's shared boundary page is rewritten"
+    );
+    scripted.pages.inflight.push(scripted_write(
+        3,
+        hole_start,
+        hole_end,
+        scripted.appended.min(hole_end),
+    ));
+    assert!(
+        scripted.pages.inflight.iter().any(|write| write.id == 2),
+        "a later fresh write is still in flight"
+    );
+    assert_eq!(scripted.pages.complete(3).map(|entry| entry.id), Some(3));
+    assert!(
+        scripted.pages.covers(first.0, first.1),
+        "the oldest frame is releasable with no drain and no load pause"
+    );
+    assert!(
+        !scripted.pages.covers(second.0, second.1),
+        "the later frame still waits for its fresh write"
+    );
+    assert_eq!(scripted.pages.complete(2).map(|entry| entry.id), Some(2));
+    assert!(scripted.pages.covers(second.0, second.1));
+    assert_eq!(scripted.pages.written_end, scripted.appended);
+}
+
+/// Seal predicate: no in-flight page write seals at once; a frame that ends
+/// inside the in-flight page is withheld; a frame that reaches past it can
+/// write fresh pages; a full page-write window withholds any frame.
+#[test]
+fn packed_seal_gate_withholds_only_when_no_fresh_page_can_be_written() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    let small = fixture.batch(50);
+    let small_len = crate::distributed::group::LiveFrame::exact_frame_len_for_batches(
+        std::slice::from_ref(&small),
+    )
+    .expect("small length");
+    assert!(
+        !client.leased_packed_seal_withheld(small_len),
+        "a lone write with no in-flight page seals at once"
+    );
+    let big = fixture.big_batch(1);
+    let big_len = crate::distributed::group::LiveFrame::exact_frame_len_for_batches(
+        std::slice::from_ref(&big),
+    )
+    .expect("big length");
+    assert!(
+        matches!(
+            submit_packed_batch(&mut client, big, true),
+            LeasedSubmit::Submitted(_)
+        ),
+        "the first big frame starts a page write"
+    );
+    let highest_end = client
+        .live_leased
+        .packed
+        .inflight
+        .iter()
+        .map(|write| write.end)
+        .max()
+        .expect("one page write in flight");
+    let cursor = client
+        .live_leased
+        .current
+        .as_ref()
+        .expect("an extent")
+        .cursor();
+    assert!(
+        cursor < highest_end && cursor + small_len as u64 <= highest_end,
+        "premise: the small frame ends inside the in-flight page"
+    );
+    assert!(
+        client.leased_packed_seal_withheld(small_len),
+        "a frame wholly inside the in-flight page is withheld"
+    );
+    assert!(
+        !client.leased_packed_seal_withheld(big_len),
+        "a large frame reaching past the in-flight page writes fresh pages"
+    );
+    client.set_packed_page_inflight(1);
+    assert!(
+        client.leased_packed_seal_withheld(big_len),
+        "a full page-write window withholds even a large frame"
+    );
+    let fixture_off = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut off = fixture_off.writer();
+    off.set_frame_packing(FramePacking::Off);
+    assert!(
+        !off.leased_packed_seal_withheld(small_len),
+        "the block layout never withholds"
+    );
+}
+
+/// Build one fixture batch with a chosen value length.
+fn batch_with_value_len(
+    fixture: &Fixture,
+    shape: &crate::key_shape::KeyShape,
+    sequence: u64,
+    value_len: usize,
+) -> CompleteBatch {
+    let base = fixture.batch(sequence);
+    let (keyspace, key) = base
+        .mutations()
+        .iter()
+        .find_map(|mutation| match mutation {
+            Mutation::Put { keyspace, key, .. } => Some((*keyspace, key.clone())),
+            _ => None,
+        })
+        .expect("the fixture batch carries a put");
+    CompleteBatch::new(
+        shape,
+        base.id(),
+        base.version(),
+        vec![Mutation::Put {
+            keyspace,
+            key,
+            value: vec![sequence as u8; value_len].into(),
+        }],
+        fixture.config.partition.batch_limits,
+    )
+    .expect("batch of the requested value size")
+}
+
+/// Property: over pseudo-random frame sizes and completion orders, no page has
+/// two writes in flight, every appended byte is written, and only a frame's
+/// first or last (shared boundary) page is ever rewritten.
+#[test]
+fn random_packed_flushes_keep_pages_disjoint_and_rewrite_only_boundary_pages() {
+    use std::collections::BTreeMap;
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+    let mut scripted = ScriptedPages::new(fixture);
+    let page = page_end();
+    let limit = 2usize;
+    let max_write = page * 2;
+    let values = [32usize, 800, 4000, 5000, 6000, 1500, 64, 3000];
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_sequence = 1u64;
+    let mut next_id = 1u64;
+    let mut frames: Vec<(u64, u64)> = Vec::new();
+    let mut writes: Vec<(u64, u64)> = Vec::new();
+    let mut inflight_ids: Vec<u64> = Vec::new();
+    let push_write = |scripted: &mut ScriptedPages,
+                      inflight_ids: &mut Vec<u64>,
+                      writes: &mut Vec<(u64, u64)>,
+                      next_id: &mut u64| {
+        let Some((base, end)) = scripted.pages.flush_range(limit, max_write) else {
+            return false;
+        };
+        assert!(
+            base.is_multiple_of(page) && end.is_multiple_of(page) && end > base,
+            "whole pages only: [{base}, {end})"
+        );
+        assert!(
+            end - base <= max_write,
+            "a write respects max_write: [{base}, {end})"
+        );
+        for existing in &scripted.pages.inflight {
+            assert!(
+                existing.start >= end || existing.end <= base,
+                "page ranges [{base}, {end}) and [{}, {}) overlap in flight",
+                existing.start,
+                existing.end
+            );
+        }
+        let through = scripted.appended.min(end);
+        scripted
+            .pages
+            .inflight
+            .push(scripted_write(*next_id, base, end, through));
+        inflight_ids.push(*next_id);
+        writes.push((base, end));
+        *next_id += 1;
+        true
+    };
+    for _ in 0..160 {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let choice = (rng >> 33) % 3;
+        let acted = match choice {
+            0 => {
+                let value_len = values[(rng as usize / 7) % values.len()];
+                let batch =
+                    batch_with_value_len(&scripted.fixture, &shape, next_sequence, value_len);
+                next_sequence += 1;
+                frames.push(scripted.push_batch(batch));
+                true
+            }
+            1 => push_write(&mut scripted, &mut inflight_ids, &mut writes, &mut next_id),
+            _ => {
+                if inflight_ids.is_empty() {
+                    false
+                } else {
+                    let index = (rng as usize / 11) % inflight_ids.len();
+                    let id = inflight_ids.remove(index);
+                    assert!(scripted.pages.complete(id).is_some());
+                    true
+                }
+            }
+        };
+        if !acted {
+            let value_len = values[(rng as usize / 13) % values.len()];
+            let batch = batch_with_value_len(&scripted.fixture, &shape, next_sequence, value_len);
+            next_sequence += 1;
+            frames.push(scripted.push_batch(batch));
+        }
+        for (index, left) in scripted.pages.inflight.iter().enumerate() {
+            for right in &scripted.pages.inflight[index + 1..] {
+                assert!(
+                    left.start >= right.end || right.start >= left.end,
+                    "two in-flight writes share a page: {} / {}",
+                    left.id,
+                    right.id
+                );
+            }
+        }
+    }
+    for _ in 0..10_000 {
+        if scripted.pages.written_end == scripted.appended && scripted.pages.inflight.is_empty() {
+            break;
+        }
+        if push_write(&mut scripted, &mut inflight_ids, &mut writes, &mut next_id) {
+            continue;
+        }
+        assert!(
+            !inflight_ids.is_empty(),
+            "no flush and no completion left to drain: written={} appended={}",
+            scripted.pages.written_end,
+            scripted.appended
+        );
+        // Drain in reverse issue order, the worst order for a hole's frontier.
+        let id = inflight_ids.remove(inflight_ids.len() - 1);
+        assert!(scripted.pages.complete(id).is_some());
+    }
+    assert_eq!(
+        scripted.pages.written_end, scripted.appended,
+        "every appended byte is written"
+    );
+    assert!(
+        scripted.pages.inflight.is_empty(),
+        "every page write completed"
+    );
+    for &(start, end) in &frames {
+        assert!(
+            scripted.pages.covers(start, end),
+            "frame [{start}, {end}) is covered"
+        );
+    }
+    let mut page_writes: BTreeMap<u64, u32> = BTreeMap::new();
+    for &(base, end) in &writes {
+        let mut page_start = base;
+        while page_start < end {
+            *page_writes.entry(page_start).or_insert(0) += 1;
+            page_start += page;
+        }
+    }
+    let mut page_start = 0u64;
+    while page_start < scripted.appended {
+        assert!(
+            page_writes.get(&page_start).copied().unwrap_or(0) >= 1,
+            "page {page_start} was never written"
+        );
+        page_start += page;
+    }
+    for &(start, end) in &frames {
+        let first = packed::page_floor(start);
+        let last = packed::page_floor(end - 1);
+        let mut page_start = first;
+        while page_start <= last {
+            let count = page_writes.get(&page_start).copied().unwrap_or(0);
+            assert!(
+                count >= 1,
+                "frame [{start}, {end}) page {page_start} unwritten"
+            );
+            if page_start != first && page_start != last {
+                assert_eq!(
+                    count, 1,
+                    "interior page {page_start} of frame [{start}, {end}) was rewritten {count} times"
+                );
+            }
+            page_start += page;
+        }
+    }
 }
 
 /// File and submitted write amplification are read from the production
@@ -865,7 +1443,7 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
     // rewrite inspected below.
     while released.len() < 3 {
         client
-            .wait_leased_flights(false)
+            .wait_leased_flights()
             .expect("the page write completes or its rewrite runs");
         assert!(
             std::time::Instant::now() < deadline,
@@ -1166,7 +1744,7 @@ fn pack_mode_flushes_overlap_wait_on_page_completion() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !client.leased_completion_ready() {
         client
-            .wait_leased_flights(false)
+            .wait_leased_flights()
             .expect("the first page write completes");
         assert!(
             std::time::Instant::now() < deadline,
@@ -1605,5 +2183,146 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
     assert!(
         offsets.windows(2).all(|pair| pair[0] < pair[1]),
         "receipt offsets ascend across the rollover: {offsets:?}"
+    );
+}
+
+/// Two acknowledged writes on one packed page leave two page snapshots in the
+/// retained queue. Replay must write the page once with the newer snapshot:
+/// replaying the older snapshot first and failing there would erase the newer
+/// acknowledged bytes from the owner WAL.
+#[test]
+fn pack_replay_writes_each_page_once_with_the_newest_snapshot() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    client.leased_test_resume(true);
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 60_000;
+    let mut released = Vec::new();
+    for sequence in 0..2 {
+        assert!(matches!(
+            submit_packed(&mut client, &fixture, sequence, true),
+            LeasedSubmit::Submitted(_)
+        ));
+        client
+            .drain_leased_flights(&mut released, None)
+            .expect("the page write acknowledges its frame");
+    }
+    assert_eq!(released.len(), 2, "A and B are acknowledged");
+    let batch_b = fixture.batch(1);
+    let receipt_b = released[1].1[0];
+    assert!(
+        client.leased_test_retained().0 >= 2,
+        "both page snapshots are still retained before adoption"
+    );
+    let validity = std::sync::Arc::new(
+        crate::distributed::remote_db::coordinator_lease::LeaseValidity::fresh_for_test(),
+    );
+    client.set_lease_validity(std::sync::Arc::clone(&validity));
+    client.leased_test_lapse_lease_after_rewrite(1, validity);
+    client.leased_test_fail_submit(libc::ENODEV);
+    let error = match client.submit_leased_group(
+        1,
+        vec![fixture.big_batch(2)],
+        &WriteTimeline::default(),
+        2,
+        true,
+        false,
+    ) {
+        Ok(_) => panic!("the lapse stops the replay after its first page"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("lease") || error.to_string().contains("budget"),
+        "the replay stops at the lapse: {error}"
+    );
+    drop(client);
+    let mut recovered = fixture.client();
+    recovered.fence_to(2).expect("fence the restarted owner");
+    let log = fixture
+        .node
+        .inventory
+        .lock()
+        .live_recovery_log(2, 1)
+        .expect("recover the owner log")
+        .expect("a recovered log");
+    let reference = batch_b
+        .record_reference(receipt_b.appended().address(), 0)
+        .expect("record reference");
+    assert_eq!(
+        log.read_record(&reference).expect("recovered record"),
+        batch_b.mutations()[0],
+        "B is lost after the replay wrote the older page snapshot"
+    );
+}
+
+/// The open page written by a resume is now the newest retained snapshot. If
+/// that resume fails before the owner adopts it, the second attempt replays
+/// the rewritten page instead of overwriting its newer bytes with the older
+/// retained page.
+#[test]
+fn pack_resume_retains_the_open_page_for_a_second_attempt() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    client.leased_test_resume(true);
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 60_000;
+    let mut released = Vec::new();
+    assert!(matches!(
+        submit_packed(&mut client, &fixture, 0, true),
+        LeasedSubmit::Submitted(_)
+    ));
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the first page write acknowledges its frame");
+    assert_eq!(
+        client.leased_test_retained().0,
+        1,
+        "A's page is the older retained snapshot"
+    );
+    assert!(matches!(
+        submit_packed(&mut client, &fixture, 1, false),
+        LeasedSubmit::Submitted(_)
+    ));
+    let packed = &client.live_leased.packed;
+    assert!(
+        packed.written_end < packed.appended_end(),
+        "B is still in the open page"
+    );
+    assert_eq!(
+        crate::distributed::group::packed::page_ceil(packed.written_end),
+        crate::distributed::group::packed::page_ceil(packed.appended_end()),
+        "A and B share one packed page"
+    );
+    client.leased_test_fail_declare_once();
+    client.leased_test_fail_submit(libc::ENODEV);
+    assert!(matches!(
+        submit_packed(&mut client, &fixture, 2, true),
+        LeasedSubmit::Submitted(_)
+    ));
+    let before = client.live_counters().expect("live counters").counts();
+    assert_eq!(
+        before.resume_attempts, 2,
+        "the injected post-data failure retried the resume once"
+    );
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the resumed page releases every buffered frame");
+    assert_eq!(released.len(), 3, "A, B and C release once each");
+    scan_released_frames(&client, &fixture, 3);
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the resumed page");
+    assert_eq!(
+        client.leased_test_retained(),
+        (0, 0),
+        "adoption prunes the rewritten snapshot as usual"
     );
 }

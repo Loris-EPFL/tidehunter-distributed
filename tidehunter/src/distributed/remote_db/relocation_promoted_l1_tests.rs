@@ -49,6 +49,7 @@ fn promoted_fixture() -> Fixture {
             // Zero stale window: every dirty cell is flushed by `flush_index`,
             // so the promotion happens on that store and is observable.
             config.index.snapshot_unload_threshold = 0;
+            config.index.relocation_max_reclaim_pct = 100;
             config.index.l0_max_entries = Some(2);
             config.durable_cut = DurableCutConfig {
                 lag_ms: QUIET_LAG_MS,

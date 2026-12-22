@@ -1973,7 +1973,7 @@ fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while released.is_empty() {
         assert!(Instant::now() < deadline);
-        client.wait_leased_flights(true).unwrap();
+        client.wait_leased_flights().unwrap();
         client.progress_leased_flights(&mut released, None).unwrap();
     }
     assert_eq!(released[0].0, 1);
@@ -1992,7 +1992,7 @@ fn progress_until(
             Instant::now() < deadline,
             "leased test progress deadline expired"
         );
-        client.wait_leased_flights(false).unwrap();
+        client.wait_leased_flights().unwrap();
         client
             .progress_leased_flights(released, Some(timeline))
             .unwrap();
@@ -2327,7 +2327,7 @@ fn synchronous_leased_ack_follows_its_fua_completion_and_never_a_failed_one() {
                 Instant::now() < deadline,
                 "held FUA write CQE was not reaped within 5 s"
             );
-            client.wait_leased_flights(false).unwrap();
+            client.wait_leased_flights().unwrap();
             client
                 .progress_leased_flights(&mut released, Some(&timeline))
                 .unwrap();
@@ -2354,7 +2354,7 @@ fn synchronous_leased_ack_follows_its_fua_completion_and_never_a_failed_one() {
                     Instant::now() < deadline,
                     "no acknowledgement within 5 s of the delivered FUA completion"
                 );
-                client.wait_leased_flights(false).unwrap();
+                client.wait_leased_flights().unwrap();
                 client
                     .progress_leased_flights(&mut released, Some(&timeline))
                     .unwrap();

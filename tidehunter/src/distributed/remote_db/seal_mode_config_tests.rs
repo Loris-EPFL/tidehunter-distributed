@@ -1,14 +1,11 @@
-//! The `leased_seal_mode` and publication keys of the coordinator config
-//! document.
+//! The `leased_seal_mode` key of the coordinator config document and the
+//! refusal of the removed publication mode keys.
 //!
 //! Absent `leased_seal_mode` means `work_conserving`, the default: every
-//! assembled frame seals on the turn that found it. `adaptive` selects the
-//! §5.5 seal policy. Absent `publication_defer_finalize` and
-//! `parallel_publication` mean `true`: deferred finalize and the off-path
-//! tracker publication are the default. `publication_combine_budget_us`
-//! (default 0) never adds a deadline. The three mode keys are always
-//! serialized, so an executed document names the mode it ran. Unknown values
-//! fail at parse.
+//! assembled frame seals on the turn that found it. Unknown values fail at
+//! parse. The removed `parallel_publication`, `publication_defer_finalize` and
+//! `publication_combine_budget_us` keys fail at parse with their named removal
+//! messages; new documents never write them.
 
 use super::pipeline_tests::coordinator_config;
 use super::*;
@@ -35,126 +32,55 @@ fn document() -> RemoteDatabaseConfig {
     config
 }
 
-/// The keys that name the publication mode. An executed document carries all
-/// of them: the run manifest admits a campaign arm from this document.
-const MODE_KEYS: [&str; 3] = [
-    "leased_seal_mode",
-    "publication_defer_finalize",
-    "parallel_publication",
-];
-
-/// An absent key means the parallel default: work-conserving seal, deferred
-/// finalize, off-path tracker publication.
+/// An absent seal key means the work-conserving default, and the document
+/// round-trips without any removed publication key.
 #[test]
-fn absent_seal_and_publication_keys_mean_the_parallel_default() {
+fn absent_seal_key_means_the_work_conserving_default() {
     let mut value = serde_yaml::to_value(document()).expect("a document value");
-    for key in MODE_KEYS {
-        value
-            .as_mapping_mut()
-            .expect("a mapping")
-            .remove(serde_yaml::Value::from(key));
-    }
-    let parsed: RemoteDatabaseConfig = serde_yaml::from_value(value).expect("absent keys parse");
+    value
+        .as_mapping_mut()
+        .expect("a mapping")
+        .remove(serde_yaml::Value::from("leased_seal_mode"));
+    let parsed: RemoteDatabaseConfig = serde_yaml::from_value(value).expect("absent seal parses");
     assert_eq!(
         parsed.leased_seal_mode,
         LeasedSealMode::WorkConserving,
         "an absent seal mode is the work-conserving default"
     );
     assert!(
-        parsed.publication_defer_finalize,
-        "an absent finalize key defers by default"
-    );
-    assert!(
-        parsed.parallel_publication,
-        "an absent publication key publishes in parallel by default"
-    );
-    assert_eq!(
-        parsed.publication_combine_budget_us, 0,
-        "the combine budget still defaults to zero"
-    );
-    assert!(
         LeasedSealMode::default().is_default(),
         "the default variant names itself"
     );
-}
-
-/// The mode keys are always serialized, and an explicit old arm survives a
-/// re-parse: the manifest admits either arm from the executed document.
-#[test]
-fn the_mode_keys_are_always_serialized() {
-    // The fixture document keeps the earlier single-writer arm explicitly.
-    let old_arm = serde_yaml::to_string(&document()).expect("serialize the old arm");
-    for key in [
-        "leased_seal_mode: adaptive",
-        "publication_defer_finalize: false",
-        "parallel_publication: false",
+    let yaml = serde_yaml::to_string(&parsed).expect("serialize the default seal document");
+    assert!(
+        yaml.contains("leased_seal_mode: work_conserving"),
+        "the default seal mode names itself:\n{yaml}"
+    );
+    for removed in [
+        "parallel_publication",
+        "publication_defer_finalize",
+        "publication_combine_budget_us",
     ] {
         assert!(
-            old_arm.contains(key),
-            "the old arm must name itself:\n{old_arm}"
-        );
-    }
-    let reparsed: RemoteDatabaseConfig =
-        serde_yaml::from_str(&old_arm).expect("the old arm re-parses");
-    assert_eq!(reparsed.leased_seal_mode, LeasedSealMode::Adaptive);
-    assert!(!reparsed.publication_defer_finalize);
-    assert!(!reparsed.parallel_publication);
-    // The parallel default names itself too.
-    let mut config = document();
-    config.leased_seal_mode = LeasedSealMode::WorkConserving;
-    config.publication_defer_finalize = true;
-    config.parallel_publication = true;
-    let default_arm = serde_yaml::to_string(&config).expect("serialize the default");
-    for key in [
-        "leased_seal_mode: work_conserving",
-        "publication_defer_finalize: true",
-        "parallel_publication: true",
-    ] {
-        assert!(
-            default_arm.contains(key),
-            "the default arm must name itself:\n{default_arm}"
+            !yaml.contains(removed),
+            "a new document never names {removed}:\n{yaml}"
         );
     }
 }
 
 #[test]
-fn the_work_conserving_mode_and_publication_knobs_round_trip_by_name() {
+fn the_seal_mode_round_trips_by_name() {
     let mut value = serde_yaml::to_value(document()).expect("a document value");
-    let mapping = value.as_mapping_mut().expect("a mapping");
-    mapping.insert(
+    value.as_mapping_mut().expect("a mapping").insert(
         "leased_seal_mode".into(),
         serde_yaml::Value::from("work_conserving"),
     );
-    mapping.insert(
-        "publication_combine_budget_us".into(),
-        serde_yaml::Value::from(20),
-    );
-    mapping.insert(
-        "publication_defer_finalize".into(),
-        serde_yaml::Value::from(true),
-    );
-    mapping.insert("parallel_publication".into(), serde_yaml::Value::from(true));
-    let parsed: RemoteDatabaseConfig = serde_yaml::from_value(value).expect("the values parse");
+    let parsed: RemoteDatabaseConfig = serde_yaml::from_value(value).expect("the value parses");
     assert_eq!(parsed.leased_seal_mode, LeasedSealMode::WorkConserving);
-    assert_eq!(parsed.publication_combine_budget_us, 20);
-    assert!(parsed.publication_defer_finalize);
-    assert!(parsed.parallel_publication);
-    let yaml = serde_yaml::to_string(&parsed).expect("serialize the selected knobs");
+    let yaml = serde_yaml::to_string(&parsed).expect("serialize the selected mode");
     assert!(
         yaml.contains("leased_seal_mode: work_conserving"),
         "a selected mode must name itself:\n{yaml}"
-    );
-    assert!(
-        yaml.contains("publication_combine_budget_us: 20"),
-        "a selected budget must name itself:\n{yaml}"
-    );
-    assert!(
-        yaml.contains("publication_defer_finalize: true"),
-        "a selected finalize mode must name itself:\n{yaml}"
-    );
-    assert!(
-        yaml.contains("parallel_publication: true"),
-        "a selected parallel mode must name itself:\n{yaml}"
     );
     assert!(
         serde_yaml::from_str::<RemoteDatabaseConfig>(&yaml.replace(
@@ -167,10 +93,90 @@ fn the_work_conserving_mode_and_publication_knobs_round_trip_by_name() {
 }
 
 #[test]
-fn parallel_publication_validates_with_the_tracker_landed() {
+fn removed_serial_publication_mode_is_refused_with_its_name() {
+    for value in [
+        serde_yaml::Value::from(false),
+        serde_yaml::Value::from(true),
+    ] {
+        let mut document = serde_yaml::to_value(document()).expect("a document value");
+        document
+            .as_mapping_mut()
+            .expect("a mapping")
+            .insert("parallel_publication".into(), value);
+        let error = serde_yaml::from_value::<RemoteDatabaseConfig>(document)
+            .expect_err("a removed publication mode key must fail at parse")
+            .to_string();
+        assert!(
+            error.contains("remote_db.parallel_publication") && error.contains("remove the key"),
+            "the refusal must name the removed setting and the action: {error}"
+        );
+        if error.contains("false") {
+            assert!(
+                error.contains("serial publication is gone"),
+                "the false value must say that serial publication is removed: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn removed_publication_knobs_are_refused_with_their_names() {
+    for (key, value) in [
+        ("publication_defer_finalize", serde_yaml::Value::from(false)),
+        ("publication_combine_budget_us", serde_yaml::Value::from(20)),
+    ] {
+        let mut document = serde_yaml::to_value(document()).expect("a document value");
+        document
+            .as_mapping_mut()
+            .expect("a mapping")
+            .insert(key.into(), value);
+        let error = serde_yaml::from_value::<RemoteDatabaseConfig>(document)
+            .expect_err("a removed publication knob must fail at parse")
+            .to_string();
+        assert!(
+            error.contains(&format!("remote_db.{key}"))
+                && error.contains("removed")
+                && error.contains("remove the key"),
+            "the refusal must name the removed setting: {error}"
+        );
+    }
+}
+
+#[test]
+fn json_owner_identities_round_trip_and_removed_key_is_named() {
     let mut config = document();
-    config.parallel_publication = true;
-    config
-        .validate()
-        .expect("the off-path tracker is implemented; the flag must validate");
+    config.live_nvme.owner_identities.insert(
+        0,
+        crate::distributed::tcp::LiveInitiatorIdentity {
+            host_nqn: "nqn.2026-01.test:identity".into(),
+            host_id: [7; 16],
+        },
+    );
+    let json = serde_json::to_string(&config).expect("serialize the config as JSON");
+    let parsed: RemoteDatabaseConfig =
+        serde_json::from_str(&json).expect("JSON integer map keys must parse");
+    assert_eq!(
+        parsed.live_nvme.owner_identities,
+        config.live_nvme.owner_identities
+    );
+    let yaml = serde_yaml::to_string(&config).expect("serialize the config as YAML");
+    let parsed: RemoteDatabaseConfig =
+        serde_yaml::from_str(&yaml).expect("YAML must parse the same config");
+    assert_eq!(
+        parsed.live_nvme.owner_identities,
+        config.live_nvme.owner_identities
+    );
+    for removed in [false, true] {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&json).expect("parse the JSON document");
+        value["parallel_publication"] = serde_json::Value::Bool(removed);
+        let document = serde_json::to_string(&value).expect("rewrite the JSON document");
+        let error = serde_json::from_str::<RemoteDatabaseConfig>(&document)
+            .expect_err("a removed publication key in JSON must fail")
+            .to_string();
+        assert!(
+            error.contains("remote_db.parallel_publication") && error.contains("remove the key"),
+            "the JSON refusal must name the removed key: {error}"
+        );
+    }
 }

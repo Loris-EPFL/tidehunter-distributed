@@ -280,6 +280,13 @@ impl WriteCore {
             .map_or(0, |cut| cut.park_samples(owner))
     }
 
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn durable_cut_park_entries(&self, owner: usize) -> u64 {
+        self.durable_cut
+            .get()
+            .map_or(0, |cut| cut.park_entries(owner))
+    }
+
     pub(in crate::distributed::remote_db) fn durable_cut_stats(
         &self,
     ) -> super::super::DurableCutStats {
@@ -462,40 +469,31 @@ impl WriteCore {
         let started = Instant::now();
         let deadline = Instant::now() + self.config.timeout;
         let mut result;
-        if self.config.parallel_publication {
-            // Parallel publication: retirement advances only on tracker
-            // passes (the cursor crossings finalize the slots), and those
-            // wakes are batched behind the cursor backlog. This drain is a
-            // cold consumer of the cursor: wake the tracker and re-check in
-            // short slices, so in-flight publications keep draining and a
-            // single wake can never strand the wait. `healthy` is
-            // pre-checked, so an Err from the wait is always the deadline.
-            // Every break below assigns `result` first, so it is initialized
-            // on every path that reaches the post-loop use. The guard keeps
-            // harvesters waking the tracker on every publish meanwhile.
-            let _cold = ColdWaiterGuard::new(&self.publisher.shared);
-            loop {
-                if let Err(error) = self.ensure_healthy() {
-                    result = Err(error);
-                    break;
-                }
-                self.publisher.wake();
-                let now = Instant::now();
-                result = self.admission.wait_until(
-                    deadline.min(now + std::time::Duration::from_millis(50)),
-                    || self.sequencer.reuse_next() == next,
-                    || Ok(()),
-                );
-                if result.is_ok() || Instant::now() >= deadline {
-                    break;
-                }
+        // Retirement advances only on tracker passes (the cursor crossings
+        // finalize the slots), and those wakes are batched behind the cursor
+        // backlog. This drain is a cold consumer of the cursor: wake the
+        // tracker and re-check in short slices, so in-flight publications keep
+        // draining and a single wake can never strand the wait. `healthy` is
+        // pre-checked, so an Err from the wait is always the deadline. Every
+        // break below assigns `result` first, so it is initialized on every
+        // path that reaches the post-loop use. The guard keeps harvesters
+        // waking the tracker on every publish meanwhile.
+        let _cold = ColdWaiterGuard::new(&self.publisher.shared);
+        loop {
+            if let Err(error) = self.ensure_healthy() {
+                result = Err(error);
+                break;
             }
-        } else {
+            self.publisher.wake();
+            let now = Instant::now();
             result = self.admission.wait_until(
-                deadline,
+                deadline.min(now + std::time::Duration::from_millis(50)),
                 || self.sequencer.reuse_next() == next,
-                || self.ensure_healthy(),
+                || Ok(()),
             );
+            if result.is_ok() || Instant::now() >= deadline {
+                break;
+            }
         }
         self.stats
             .shutdown_drain_ns

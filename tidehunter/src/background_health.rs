@@ -31,15 +31,38 @@ pub struct BackgroundFailure {
     pub reason: BackgroundFailureReason,
 }
 
-#[derive(Default)]
 pub(crate) struct BackgroundHealth {
+    enabled: bool,
     failed: AtomicBool,
     first: OnceLock<Arc<BackgroundFailure>>,
 }
 
+impl Default for BackgroundHealth {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
 impl BackgroundHealth {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            failed: AtomicBool::new(false),
+            first: OnceLock::new(),
+        }
+    }
+
+    /// A native database has no distributed worker health latch: every worker
+    /// runs upstream's plain closure without a catch-unwind wrapper.
+    pub(crate) fn inactive() -> Self {
+        Self::new(false)
+    }
+
     #[inline]
     pub(crate) fn check(&self) -> DbResult<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         // Acquire pairs with record's Release: the reason is fully installed
         // before any foreground write can observe the failed state.
         if !self.failed.load(Ordering::Acquire) {
@@ -63,6 +86,9 @@ impl BackgroundHealth {
     }
 
     pub(crate) fn run<T>(&self, role: BackgroundThread, job: impl FnOnce() -> T) -> T {
+        if !self.enabled {
+            return job();
+        }
         // The worker is never restarted or allowed to continue after unwind.
         // AssertUnwindSafe only lets us record the failure before resuming it.
         match catch_unwind(AssertUnwindSafe(job)) {

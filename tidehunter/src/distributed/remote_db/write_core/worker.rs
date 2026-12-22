@@ -2,7 +2,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::super::*;
 use super::allocation::ExtentQueue;
-use super::completion::PublicationPermit;
 use crate::distributed::hybrid::loader::AllocationView;
 
 /// Move every per-batch extent the leased writer allocated since the last call
@@ -146,11 +145,6 @@ impl ClientWorker {
                 let mut controls: VecDeque<OrderedCommand> =
                     VecDeque::with_capacity(queue_capacity);
                 let mut disconnected = false;
-                // One publication reservation per submitted frame, in
-                // submission order. The caller handles themselves live in the
-                // frame's leased slot until the release walk exports them.
-                let mut permits: VecDeque<(u64, PublicationPermit)> =
-                    VecDeque::with_capacity(leased_write_window + 1);
                 let mut deferred: Option<(u64, Vec<CompleteBatch>, LeasedMembers)> = None;
                 // First turn a ready stage found no free flight below
                 // `K_target`. Read only when `max_wait_us` is non-zero.
@@ -159,8 +153,7 @@ impl ClientWorker {
                 let prepare_leased_command =
                     |client: &mut Client,
                      command: &WorkerItem,
-                     released: &mut Vec<(u64, Vec<DurableBatch>)>,
-                     permits: &mut VecDeque<(u64, PublicationPermit)>| {
+                     released: &mut Vec<(u64, Vec<DurableBatch>)>| {
                         if !client.live_nvme_configured() {
                             return true;
                         }
@@ -196,7 +189,6 @@ impl ClientWorker {
                             release_leased_replies(
                                 released,
                                 client.take_released_members(),
-                                permits,
                                 &write_timeline,
                             )
                         });
@@ -269,8 +261,8 @@ impl ClientWorker {
                                 queued.push_back(group);
                             }
                             Ok(GroupDrain::Empty) => {
-                                // Skipping ABORTED entries may have reached the
-                                // fence without forming another append group.
+                                // An empty drain may have reached the fence
+                                // without forming another append group.
                                 if controls.front().is_some_and(|control| {
                                     worker_queue.head() >= control.before_owner_seq
                                 }) {
@@ -375,7 +367,6 @@ impl ClientWorker {
                                 if let Err(error) = settle_leased_for_control(
                                     &mut client,
                                     &mut released,
-                                    &mut permits,
                                     &write_timeline,
                                 ) {
                                     client.record_live_write_error();
@@ -512,7 +503,10 @@ impl ClientWorker {
                                     since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
                                 })
                             };
+                            let frame_len =
+                                payload.saturating_add(crate::distributed::group::FRAME_HEADER_LEN);
                             let seal_now = take != 0
+                                && !client.leased_packed_seal_withheld(frame_len)
                                 && client.leased_seal_now(
                                     k_target,
                                     policy.seal.max_wait_us,
@@ -522,102 +516,16 @@ impl ClientWorker {
                             if seal_now {
                                 seal_wait_since = None;
                             } else if take != 0 && policy.seal.max_wait_us != 0 {
-                                // The ready stage waits for a free flight;
-                                // only this knob bounds that wait.
+                                // The ready stage waits for a free flight, or
+                                // for an in-flight packed page to finish before
+                                // its seal gate admits it. The page write's own
+                                // deadline bounds the latter; this knob bounds
+                                // the flight wait.
                                 seal_wait_since.get_or_insert_with(Instant::now);
                             } else if take == 0 {
                                 seal_wait_since = None;
                             }
                             if seal_now {
-                                // Publication admission: one inbox slot per
-                                // message this frame will hand over, taken
-                                // before the seal. A frame that is submitted
-                                // therefore never waits for publication after
-                                // its receipts are durable; the bound applies
-                                // here, where nothing is yet on the wire.
-                                let owner = policy.storage.partition;
-                                let room = completion.publication_room(owner);
-                                // A frame never asks for more messages than the
-                                // inbox can hold at once: one that did could
-                                // never reserve them and would never seal.
-                                let permit = if room == 0 {
-                                    None
-                                } else {
-                                    completion.reserve(owner, take.min(room))
-                                };
-                                let Some(permit) = permit else {
-                                    // The reservations that make room zero
-                                    // belong to frames whose receipts this turn
-                                    // harvested. Publishing them first is what
-                                    // lets the publication drain free the
-                                    // room; skipping the release would hold the
-                                    // last reserved slot in `permits` with no
-                                    // message to consume it, and the seal gate
-                                    // would wait for room the release itself
-                                    // returns. The fast path keeps its order
-                                    // (submit the next frame, then publish);
-                                    // this path cannot submit, so it publishes
-                                    // first.
-                                    if let Err(error) = release_leased_replies(
-                                        &mut released,
-                                        client.take_released_members(),
-                                        &mut permits,
-                                        &write_timeline,
-                                    ) {
-                                        record_first_failure(
-                                            &first_failure,
-                                            Some(partition),
-                                            first_unresolved_leased(&client, None),
-                                            "leased_release_order",
-                                            &error,
-                                        );
-                                        client.record_live_write_error();
-                                        failure.store(true, std::sync::atomic::Ordering::Release);
-                                        break 'worker;
-                                    }
-                                    #[cfg(test)]
-                                    if permits.len() != client.leased_flights_in_flight() {
-                                        worker_accounting
-                                            .room_gate_stale_permits
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                    // The release may have published inline
-                                    // and returned room already.
-                                    if completion.publication_room(owner) != 0 {
-                                        continue;
-                                    }
-                                    if client.leased_flights_in_flight() == 0 {
-                                        // No completion can free room: wait for
-                                        // the publication side to consume a
-                                        // message and notify this worker.
-                                        drop(client);
-                                        completion.await_publication_room(owner);
-                                        continue;
-                                    }
-                                    // A device completion can free a flight
-                                    // (and its receipt slot); the publication
-                                    // drain also writes the worker wake eventfd
-                                    // the ring wait polls, so either side ends
-                                    // this wait without a timer.
-                                    if !completion.arm_publication_wait(owner) {
-                                        continue;
-                                    }
-                                    let waited = client.wait_leased_flights(true);
-                                    completion.disarm_publication_wait(owner);
-                                    if let Err(error) = waited {
-                                        note_leased_wait_failure(
-                                            &mut client,
-                                            &first_failure,
-                                            partition,
-                                            None,
-                                            failure.as_ref(),
-                                            &error,
-                                        );
-                                        break;
-                                    }
-                                    continue;
-                                };
-                                let take = take.min(room);
                                 let mut merged = Vec::new();
                                 let mut members: LeasedMembers = Vec::with_capacity(take);
                                 for _ in 0..take {
@@ -698,7 +606,6 @@ impl ClientWorker {
                                                 .store(true, std::sync::atomic::Ordering::Release);
                                             break;
                                         }
-                                        permits.push_back((id, permit));
                                         submitted_frame = true;
                                     }
                                     Ok(crate::distributed::tcp::LeasedSubmit::Deferred(
@@ -728,7 +635,6 @@ impl ClientWorker {
                         if let Err(error) = release_leased_replies(
                             &mut released,
                             client.take_released_members(),
-                            &mut permits,
                             &write_timeline,
                         ) {
                             record_first_failure(
@@ -919,42 +825,6 @@ impl ClientWorker {
                         continue;
                     }
                     if let Some((epoch, batches, members)) = deferred.take() {
-                        // The frame was capped at the inbox capacity when it
-                        // was sealed, so this reservation only waits for the
-                        // actor to consume older messages.
-                        let owner = policy.storage.partition;
-                        let Some(permit) = completion.reserve(owner, members.len()) else {
-                            // Keep the frame for the next turn: publication has
-                            // no room for its messages yet.
-                            deferred = Some((epoch, batches, members));
-                            // The drain may have freed room between the
-                            // failed reservation and the wait below.
-                            if completion.publication_room(owner) != 0 {
-                                continue;
-                            }
-                            if client.leased_flights_in_flight() == 0 {
-                                drop(client);
-                                completion.await_publication_room(owner);
-                                continue;
-                            }
-                            if !completion.arm_publication_wait(owner) {
-                                continue;
-                            }
-                            let waited = client.wait_leased_flights(true);
-                            completion.disarm_publication_wait(owner);
-                            if let Err(error) = waited {
-                                note_leased_wait_failure(
-                                    &mut client,
-                                    &first_failure,
-                                    partition,
-                                    deferred.as_ref().map(|(_, _, members)| members),
-                                    failure.as_ref(),
-                                    &error,
-                                );
-                                break;
-                            }
-                            continue;
-                        };
                         let sampled = members
                             .iter()
                             .any(|(_, _, completion)| completion.sampled());
@@ -998,7 +868,6 @@ impl ClientWorker {
                                     failure.store(true, std::sync::atomic::Ordering::Release);
                                     break;
                                 }
-                                permits.push_back((id, permit));
                                 continue;
                             }
                             Ok(crate::distributed::tcp::LeasedSubmit::Deferred(batches)) => {
@@ -1033,7 +902,7 @@ impl ClientWorker {
                         if !worker_queue.park() && !queue_credit_blocked {
                             continue;
                         }
-                        let waited = client.wait_leased_flights(true);
+                        let waited = client.wait_leased_flights();
                         worker_queue.unpark();
                         if let Err(error) = waited {
                             note_leased_wait_failure(
@@ -1100,12 +969,9 @@ impl ClientWorker {
                     if profile_enabled && profile_requests >= write_profile_limit {
                         // The capture is a control exchange: settle the sampled
                         // frames and their adoption first, as for FinishProfile.
-                        if let Err(error) = settle_leased_for_control(
-                            &mut client,
-                            &mut released,
-                            &mut permits,
-                            &write_timeline,
-                        ) {
+                        if let Err(error) =
+                            settle_leased_for_control(&mut client, &mut released, &write_timeline)
+                        {
                             client.record_live_write_error();
                             record_first_failure(
                                 &first_failure,
@@ -1134,12 +1000,7 @@ impl ClientWorker {
                         | Some(WorkerItem::Control(Command::DrainTo(..)))
                         | Some(WorkerItem::Control(Command::Control(_))) => {
                             if let Some(command) = queued.front()
-                                && !prepare_leased_command(
-                                    &mut client,
-                                    command,
-                                    &mut released,
-                                    &mut permits,
-                                )
+                                && !prepare_leased_command(&mut client, command, &mut released)
                             {
                                 break;
                             }
