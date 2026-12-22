@@ -905,7 +905,8 @@ fn shutdown_after_a_failed_owner_persist_returns_without_the_owner_deadline() {
 fn copy_file(from: &std::path::Path, to: &std::path::Path) {
     use std::os::unix::fs::{FileExt, MetadataExt};
     const CHUNK: usize = 64 * KIB as usize;
-    let source = std::fs::File::open(from).expect("open the copied file");
+    let source = std::fs::File::open(from)
+        .unwrap_or_else(|error| panic!("open the copied file {from:?}: {error}"));
     let metadata = source.metadata().expect("stat the copied file");
     let len = metadata.len();
     let dense = metadata.blocks().saturating_mul(512) >= len;
@@ -928,6 +929,12 @@ fn copy_file(from: &std::path::Path, to: &std::path::Path) {
         }
         offset += take as u64;
     }
+    let copied = target.metadata().expect("stat the file copy");
+    assert!(
+        !dense || copied.blocks().saturating_mul(512) >= len,
+        "the copy of the allocated file {from:?} is sparse: {} of {len} bytes allocated",
+        copied.blocks().saturating_mul(512)
+    );
 }
 
 /// Copies a directory tree: the owner's files frozen at one instant.
