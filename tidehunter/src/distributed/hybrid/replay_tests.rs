@@ -1360,12 +1360,9 @@ fn replay_orders_same_key_writes_of_two_owners_by_version() {
                 Crash::OlderLost => Some((version(1), 0)),
                 Crash::NewerLost => Some((version(2), older_stream)),
             };
-            let position = indexed(&table, KEY).expect("K is indexed");
-            assert_eq!(
-                (position.batch(), position.location_id()),
-                expected,
-                "{case}"
-            );
+            let found =
+                indexed(&table, KEY).map(|position| (position.batch(), position.location_id()));
+            assert_eq!(found, expected, "{case}");
         }
     }
 }

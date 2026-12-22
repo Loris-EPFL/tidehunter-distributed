@@ -1461,8 +1461,9 @@ fn paused_insert_does_not_block_a_same_key_write_or_the_worker_turn() {
         version(&core, 0)
     );
     assert_eq!(
-        second.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 1)
+        value(&mut db, 1),
+        Some(vec![2; 32]),
+        "the newer value stays"
     );
     assert_eq!(value(&mut db, 2), Some(vec![1; 32]));
     core.wait_settled().unwrap();
@@ -2320,22 +2321,38 @@ fn same_key_writes_across_owners_do_not_wait_for_a_held_owner_and_keep_the_newes
     });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    // Pin the tracker at its next service turn under the publication lock.
-    let (entered, entering) = mpsc::sync_channel(1);
-    let (resume, resumed) = mpsc::sync_channel(1);
-    core.test_hooks.lock().actor_pause = Some((entered, resumed));
-    core.publisher.wake();
-    entering.recv_timeout(WAIT).unwrap();
-    let (member_entered, member_resume) = core.table.pause_after_member(0);
-    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
-    member_entered.recv_timeout(WAIT).unwrap();
-    let submitted = core
-        .submit(fixture.operation(1, 2), vec![put(1, 2)])
-        .unwrap();
-    assert_eq!(submitted, version(&core, 1));
-    wait_for("submit dependent durable behind first", || {
-        core.sequencer.resolution(1) == Some(Resolution::Durable)
-            && core.dependents_of(0) == Some(vec![1u64])
+    let held_client = Arc::clone(&core.clients[0].client);
+    let held = held_client.lock();
+    // Per write: its keys with the value written, `None` for a delete.
+    let mut writes: Vec<Vec<(u32, Option<u8>)>> = Vec::new();
+    for key in 0..KEYS {
+        writes.push(vec![(key, Some(200 + key as u8))]);
+    }
+    for index in 0..CALLERS {
+        let mut members = vec![(index % KEYS, (index % 7 != 3).then_some(index as u8 + 1))];
+        if index % 4 == 0 {
+            members.push(((index + 1) % KEYS, Some(index as u8 + 101)));
+        }
+        writes.push(members);
+    }
+    let spawn_members = |seed: usize, owner: u32| {
+        let mutations = writes[seed]
+            .iter()
+            .map(|&(key, marker)| match marker {
+                Some(marker) => put(key, marker),
+                None => Mutation::Delete {
+                    keyspace: KeySpace(0),
+                    key: key.to_be_bytes().to_vec().into(),
+                },
+            })
+            .collect();
+        spawn_write(&core, fixture.operation(owner, 1 + seed as u64), mutations)
+    };
+    let stuck: Vec<_> = (0..KEYS as usize)
+        .map(|seed| spawn_members(seed, 0))
+        .collect();
+    wait_for("the held owner's writes are allocated", || {
+        core.next_sequence() == u64::from(KEYS)
     });
     let callers: Vec<_> = (KEYS as usize..writes.len())
         .map(|seed| spawn_members(seed, 1 + seed as u32 % 4))
@@ -2371,10 +2388,15 @@ fn same_key_writes_across_owners_do_not_wait_for_a_held_owner_and_keep_the_newes
     };
     let expected: Vec<_> = (0..KEYS).map(newest).collect();
     core.wait_settled().unwrap();
-    assert_eq!(value(&mut db, 1), Some(vec![2; 32]));
-    assert_eq!(value(&mut db, 2), Some(vec![1; 32]));
-    assert_eq!(returned(&core), 2);
-    assert_partition_charges_returned(&core);
+    for key in 0..KEYS {
+        assert_eq!(
+            value(&mut db, key),
+            expected[key as usize],
+            "live key {key}"
+        );
+    }
+    // A crash: the fail-stop stores nothing, so the reopen replays every log.
+    core.fail(LocalDbError::new("injected crash"));
     drop(core);
     drop(db);
     // A client clone keeps the live connection registry (and its lock) alive.

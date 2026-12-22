@@ -640,11 +640,12 @@ impl PublisherHandle {
     /// Test-only: publishes one sequence on the calling thread, as
     /// `publish_one` does; also a duplicate or racing dispatch.
     #[cfg(test)]
-    pub(super) fn redispatch(&self, core: &WriteCore, sequence: u64) -> Result<bool, LocalDbError> {
-        let mut work = SmallVec::new();
-        let applied = self.publish_sequence(core, sequence, &mut work, false, true)?;
-        self.drain_work(core, &mut work)?;
-        Ok(applied)
+    pub(in crate::distributed::remote_db) fn redispatch(
+        &self,
+        core: &WriteCore,
+        sequence: u64,
+    ) -> Result<bool, LocalDbError> {
+        self.publish_sequence(core, sequence, false)
     }
 
     /// The retry window's probe index.

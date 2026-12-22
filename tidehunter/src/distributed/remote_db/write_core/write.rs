@@ -1,6 +1,6 @@
 use super::super::{
-    CompleteBatch, DependencyKey, LocalDbError, Mutation, WriteTimelineSample, WriteTimelineStage,
-    WriteWait, elapsed,
+    CompleteBatch, LocalDbError, Mutation, WriteTimelineSample, WriteTimelineStage, WriteWait,
+    elapsed,
 };
 use super::core::WriteCore;
 use super::inflight::InFlightEntry;
@@ -810,114 +810,112 @@ impl WriteCore {
                 .in_flight
                 .with_operations(&owned_operations, |in_flight| {
                     OwnerQueue::with_owners(&owners, |owners| {
-                            if let Err(error) = self.ensure_writable() {
-                                return Ok(AllocationResult::Closed(error));
+                        if let Err(error) = self.ensure_writable() {
+                            return Ok(AllocationResult::Closed(error));
+                        }
+                        if range_allocation
+                            .as_ref()
+                            .is_some_and(|allocation| allocation.busy())
+                        {
+                            return Ok(AllocationResult::RangeBusy);
+                        }
+                        // Freeze every observed owner before allocating any
+                        // member: a generation that appeared since the
+                        // lookup must be waited on, not duplicated.
+                        for plan in plans.iter() {
+                            if plan.retry.is_some() {
+                                continue;
                             }
-                            if range_allocation
-                                .as_ref()
-                                .is_some_and(|allocation| allocation.busy())
+                            if in_flight.get(plan.operation) != plan.in_flight {
+                                return Ok(AllocationResult::Replan);
+                            }
+                        }
+                        // A window probe made before the grant can be stale:
+                        // a same-id generation may have published — and
+                        // retired its in-flight entry — while this caller
+                        // waited for admission. This section holds the
+                        // in-flight shards of these operations, which is what
+                        // excludes a concurrent allocation for the same id;
+                        // a receipt visible here is therefore authoritative and
+                        // the grant is replanned instead of allocating a second
+                        // version that would overwrite a newer value.
+                        for plan in plans.iter() {
+                            if plan.retry.is_none()
+                                && plan.in_flight.is_none()
+                                && self.receipts.get(&plan.operation).is_some()
                             {
-                                return Ok(AllocationResult::RangeBusy);
+                                return Ok(AllocationResult::Replan);
                             }
-                            // Freeze every observed owner before allocating any
-                            // member: a generation that appeared since the
-                            // lookup must be waited on, not duplicated.
-                            for plan in plans.iter() {
-                                if plan.retry.is_some() {
-                                    continue;
-                                }
-                                if in_flight.get(plan.operation) != plan.in_flight {
-                                    return Ok(AllocationResult::Replan);
-                                }
+                        }
+                        for plan in plans.iter_mut() {
+                            if plan.is_owned() {
+                                continue;
                             }
-                            // A window probe made before the grant can be stale:
-                            // a same-id generation may have published — and
-                            // retired its in-flight entry — while this caller
-                            // waited for admission. This section holds the
-                            // in-flight shards of these operations, which is what
-                            // excludes a concurrent allocation for the same id;
-                            // a receipt visible here is therefore authoritative and
-                            // the grant is replanned instead of allocating a second
-                            // version that would overwrite a newer value.
-                            for plan in plans.iter() {
-                                if plan.retry.is_none()
-                                    && plan.in_flight.is_none()
-                                    && self.receipts.get(&plan.operation).is_some()
-                                {
-                                    return Ok(AllocationResult::Replan);
-                                }
+                            let id = BatchId {
+                                database: self.config.storage.database,
+                                operation: plan.operation,
+                            };
+                            let mut charge = WriteGrant {
+                                requests: plan.inputs,
+                                bytes: plan.input_bytes()?,
+                                slots: 1,
+                                owner: Some(plan.owner_charge(share)?),
+                            };
+                            queued._credit.hand_to_slot(&charge);
+                            // The ring slot returns at the prefix crossing.
+                            charge.slots = 0;
+                            let (owner_sequence, sequence) = owners
+                                .reserve(plan.owner, || self.sequencer.allocate(id))
+                                .ok_or_else(|| {
+                                    LocalDbError::new("allocation lost its locked owner")
+                                })?;
+                            #[cfg(test)]
+                            assert!(
+                                !std::mem::take(&mut self.test_hooks.lock().panic_in_allocation),
+                                "injected allocation panic"
+                            );
+                            let version = BatchVersion {
+                                epoch: self.epoch,
+                                sequence,
+                            };
+                            if first_allocated.get().is_none() {
+                                first_allocated.set(Some(version));
                             }
-                            for plan in plans.iter_mut() {
-                                if plan.is_owned() {
-                                    continue;
-                                }
-                                let id = BatchId {
-                                    database: self.config.storage.database,
-                                    operation: plan.operation,
-                                };
-                                let mut charge = WriteGrant {
-                                    requests: plan.inputs,
-                                    bytes: plan.input_bytes()?,
-                                    slots: 1,
-                                    owner: Some(plan.owner_charge(share)?),
-                                };
-                                queued._credit.hand_to_slot(&charge);
-                                // The ring slot returns at the prefix crossing.
-                                charge.slots = 0;
-                                let (owner_sequence, sequence) = owners
-                                    .reserve(plan.owner, || self.sequencer.allocate(id))
-                                    .ok_or_else(|| {
-                                        LocalDbError::new("allocation lost its locked owner")
-                                    })?;
-                                #[cfg(test)]
-                                assert!(
-                                    !std::mem::take(
-                                        &mut self.test_hooks.lock().panic_in_allocation
-                                    ),
-                                    "injected allocation panic"
-                                );
-                                let version = BatchVersion {
-                                    epoch: self.epoch,
-                                    sequence,
-                                };
-                                if first_allocated.get().is_none() {
-                                    first_allocated.set(Some(version));
-                                }
-                                queued.owned.push(sequence);
-                                let slot = self.sequencer.slot(sequence);
-                                let mut data = slot.data.lock();
-                                in_flight.insert(
-                                    plan.operation,
-                                    InFlightEntry {
-                                        version,
-                                        seq: sequence,
-                                    },
-                                );
-                                plan.in_flight = Some(InFlightEntry {
+                            queued.owned.push(sequence);
+                            let slot = self.sequencer.slot(sequence);
+                            let mut data = slot.data.lock();
+                            in_flight.insert(
+                                plan.operation,
+                                InFlightEntry {
                                     version,
                                     seq: sequence,
-                                });
-                                data.charge = charge;
-                                plan.allocation = Some(Allocation {
-                                    sequence,
-                                    owner_sequence,
-                                });
-                                if let Some(allocation) = range_allocation.as_mut() {
-                                    // The busy check above ran under the same
-                                    // gate, so this always installs. The call is
-                                    // unconditional: `debug_assert!` around a
-                                    // side effect would skip it entirely in a
-                                    // release build, leaving the range
-                                    // unbarriered and letting a higher sequence
-                                    // publish ahead of the drop.
-                                    let installed = allocation.install(sequence);
-                                    debug_assert!(
-                                        installed,
-                                        "a fresh range lost the barrier it reserved"
-                                    );
-                                }
+                                },
+                            );
+                            plan.in_flight = Some(InFlightEntry {
+                                version,
+                                seq: sequence,
+                            });
+                            data.charge = charge;
+                            plan.allocation = Some(Allocation {
+                                sequence,
+                                owner_sequence,
+                            });
+                            if let Some(allocation) = range_allocation.as_mut() {
+                                // The busy check above ran under the same
+                                // gate, so this always installs. The call is
+                                // unconditional: `debug_assert!` around a
+                                // side effect would skip it entirely in a
+                                // release build, leaving the range
+                                // unbarriered and letting a higher sequence
+                                // publish ahead of the drop.
+                                let installed = allocation.install(sequence);
+                                debug_assert!(
+                                    installed,
+                                    "a fresh range lost the barrier it reserved"
+                                );
                             }
-                            Ok(AllocationResult::Allocated)
+                        }
+                        Ok(AllocationResult::Allocated)
                     })
                 });
             drop(range_allocation);

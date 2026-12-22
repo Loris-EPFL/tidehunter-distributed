@@ -179,14 +179,8 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
     // Release even when the bounded observation failed, so assertion unwinding
     // cannot strand the real append workers behind a test-owned stream guard.
     drop(held);
-    let first = received
-        .recv_timeout(HANG_GUARD)
-        .unwrap()
-        .unwrap();
-    let second = received
-        .recv_timeout(HANG_GUARD)
-        .unwrap()
-        .unwrap();
+    let first = received.recv_timeout(HANG_GUARD).unwrap().unwrap();
+    let second = received.recv_timeout(HANG_GUARD).unwrap().unwrap();
     for writer in writers {
         writer.join().unwrap();
     }
@@ -1680,10 +1674,7 @@ fn fifo_admission_serves_blocked_callers_in_order() {
     }
     drop(credit);
     for (index, release) in releases.into_iter().enumerate() {
-        assert_eq!(
-            received.recv_timeout(HANG_GUARD).unwrap(),
-            index
-        );
+        assert_eq!(received.recv_timeout(HANG_GUARD).unwrap(), index);
         release.send(()).unwrap();
     }
     for thread in threads {
