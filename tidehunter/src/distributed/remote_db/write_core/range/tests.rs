@@ -52,6 +52,21 @@ fn a_barrier_defers_only_above_itself_and_releases_in_order() {
     assert_eq!(gate.sequence(), None);
 }
 
+/// The flag is what keeps publications off the gate mutex: an allocation that
+/// installs nothing lowers it again, and only the release of the range lowers
+/// an installed one.
+#[test]
+fn the_flag_follows_the_installed_range() {
+    let gate = RangeGate::new(4);
+    drop(gate.allocate());
+    assert!(!gate.pending.raised(), "no range was installed");
+    gate.allocate().install(3);
+    drop(gate.allocate());
+    assert!(gate.pending.raised(), "range 3 is still unresolved");
+    assert_eq!(gate.release(), Some(Vec::new()));
+    assert!(!gate.pending.raised(), "range 3 was released");
+}
+
 /// The defer set is bounded by the sequencer window; an overflow is an
 /// invariant violation the actor fail-stops on, never an unbounded push.
 #[test]
