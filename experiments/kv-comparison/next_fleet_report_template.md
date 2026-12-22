@@ -9,10 +9,17 @@
 ## How to read the tables
 
 - Distributed: one coordinator and five owners (W1-a, W1-b, W2). Single node: one host (W3-a, W3-b, W2N). Machine type z4m-highmem-16, one local SSD each.
-- Every run is shown, then the median and the range. A claim needs at least two rounds for both arms and ranges that do not overlap. Otherwise the verdict says why there is none.
+- Every run is shown, then the median and the range.
+- Noise of a row: the 80th percentile of the difference between two runs of the same cell type on different machines, from the runs of 17 to 21 December (`next_fleet_noise.json`); the larger of the two arms. For the distributed arm the engine changed between most of those runs, so its noise is an upper bound. Restore rests on one distributed and three single-node pairs, mixed single-node loads on two.
+- "clear": the arms differ by more than twice the noise and, with two runs, the ranges do not overlap. "close": not so. "suspicious": the engine counters or the same cell contradict the value, it is far from the 21 December value, or it points the other way than the rest of its kind. A clear row from one run is one observation on one set of machines.
+- Only close or suspicious rows that carry a claim are repeated (see Repeat list).
 - A workload that one arm did not run is no comparison (see Skipped workloads).
 - Each paper workload is one client process: reopen, a 30 s gap, a measurement, close. Throughput and latency cover the measurement only.
 - Mixed workloads have one latency distribution; reads and writes are not split.
+
+## Repeat list
+
+{{repeats}}
 
 ## Throughput and latency
 

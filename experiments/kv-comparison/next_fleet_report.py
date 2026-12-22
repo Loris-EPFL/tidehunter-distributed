@@ -5,10 +5,15 @@
         --round r1=OUT1 [--round r2=OUT2] [--round r3=OUT3] --out report/
     next_fleet_report.py --empty --out report/
 
-A round is one full set of the six windows; its directories hold the case
-evidence, either the controller's case directories or its
-`case-checkpoints/*.tar.gz`. `--rehearsal` reads a desktop rehearsal instead of
-a cloud campaign. `--empty` writes the report with every table in place and no
+The first round is one full set of the six windows. A row of it is "clear" when
+the difference between the arms is larger than twice the run-to-run noise of its
+cell type (`next_fleet_noise.json`), "close" when not, and "suspicious" when it
+is implausible. The close or suspicious rows that carry a claim of the paper are
+the repeat list, printed with its hours and cost; a later round holds exactly the
+cells of that list, each with the listed or all of its workloads. A round's
+directories hold the case evidence, either the controller's case directories or
+its `case-checkpoints/*.tar.gz`. `--rehearsal` reads a desktop rehearsal instead
+of a cloud campaign. `--empty` writes the report with every table in place and no
 value.
 
 The report refuses to write any number when a cell is missing or unexpected, a
@@ -19,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 import statistics
@@ -36,6 +42,7 @@ import matched_settings
 import next_fleet_campaign as campaign
 
 SKELETON = HERE / "next_fleet_report_template.md"
+NOISE = HERE / "next_fleet_noise.json"
 MAX_ROUNDS = 3
 NOT_MEASURED = "not measured"
 # (distributed selection, native selection, value size) of each comparison.
@@ -77,6 +84,32 @@ RESTORE_TABLES = (
     ("netdev_gb", "Cross-check: coordinator RDMA interface bytes, restore", "GB"),
 )
 FIGURES = ("throughput", "p99", "cpu_total", "restore_s")
+# The rows the paper claims something from, and the metrics each claim states:
+# latency at one caller, throughput under concurrency, both medians and the tail
+# of reads at sixteen callers.
+_LATENCY = ("p50", "p99")
+_RATE = ("throughput",)
+CLAIMS = {
+    "read-c1": _LATENCY, "write-c1": _LATENCY, "read-batch-k16-c1": _LATENCY,
+    "read-c4": ("throughput", "p50"), "read-c8": ("throughput", "p50"),
+    "read-c16": ("throughput", "p50", "p99"), "write-c8": _RATE, "write-c16": _RATE,
+    "mix50-c8": _RATE, "mix50-c16": _RATE, "write-batch-k16-c16": _RATE,
+    "read-batch-k16-c16": _RATE, "restore": ("restore_s",),
+}
+NOISE_METRICS = ("throughput", "p50", "p99", "p999", "restore_s", "ingest_s", "verify_s")
+# Minutes measured on 21 December, for the hours and cost of the repeat list.
+HOSTS = {"distributed": 6, "single node": 1}
+USD_PER_HOST_HOUR = 4.03
+RESTORE_MINUTES = {"distributed": 91.5, "single node": 70.6}
+WINDOW_MINUTES = {"distributed": 15.4, "single node": 8.0}
+FILL_MINUTES = {"distributed": {1024: 50.1, 4096: 16.7, 16384: 6.2},
+                "single node": {1024: 7.7, 4096: 5.5, 16384: 4.9}}
+PHASE_MINUTES = {
+    "distributed": {"read": 2.8, "write": 3.0, "mix50": 3.4, "write-batch": 4.3,
+                    "read-batch": 2.9},
+    "single node": {"read": 3.0, "write": 3.5, "mix50": 4.0, "write-batch": 4.5,
+                    "read-batch": 4.5},
+}
 
 
 class ReportError(Exception):
@@ -121,7 +154,7 @@ def _case_directories(root, scratch):
             yield receipt.parent
 
 
-def load_round(directories, expected, scratch):
+def load_round(directories, expected, scratch, plan=None):
     """The cases of one round, exactly the expected cells."""
     cells = {}
     for root in directories:
@@ -137,15 +170,18 @@ def load_round(directories, expected, scratch):
             case = {"dir": directory, "receipt": receipt, "job": job, "key": key}
             if selection not in RESTORE:
                 case["result"] = _json(directory / "paper_result.json")
-                _check_workloads(case, expected[key])
+                _check_workloads(case, expected[key], plan and plan[key]["phases"])
             cells[key] = case
     return cells
 
 
-def _check_workloads(case, job):
+def _check_workloads(case, job, planned):
+    """The cell ran or recorded skipping all its workloads, or all planned ones."""
     wanted = [row["name"] for row in job["paper"]["workloads"]]
     ran = [phase["workload"]["name"] for phase in case["result"]["phases"]]
     skipped = [row["name"] for row in case["result"].get("skipped_workloads", ())]
+    if planned and sorted(ran + skipped) == sorted(planned):
+        return
     _require(sorted(ran + skipped) == sorted(wanted),
              f"cell {case['key']}: workloads differ; missing "
              f"{sorted(set(wanted) - set(ran) - set(skipped))}, unexpected "
@@ -375,7 +411,7 @@ def restore_values(case):
 def collect(rounds, expected):
     """`table -> (cell, workload) -> arm -> [value per round]`, and the skips."""
     data = {key: {} for key, _, _ in PAPER_TABLES + RESTORE_TABLES}
-    skipped, netdev_checks, sampling = {}, [], {}
+    skipped, netdev_checks, sampling, ran = {}, [], {}, set()
     names = list(rounds)
     for dist_selection, native_selection, size in PAIRS:
         restore = size is None
@@ -405,6 +441,7 @@ def collect(rounds, expected):
                     data["reopen_s"].setdefault((cell, "longest"), {}).setdefault(
                         arm, [None] * len(names))[index] = case["result"].get("reopen_seconds_max")
                 for workload, metrics in rows.items():
+                    ran.add((name, cell, workload, arm))
                     check = metrics.pop("_netdev_check", None)
                     if check is not None:
                         netdev_checks.append(check)
@@ -431,7 +468,7 @@ def collect(rounds, expected):
             for row in data[metric].values():
                 if "distributed" in row:
                     row["distributed"] = [None] * len(names)
-    return data, skipped, netdev_valid
+    return data, skipped, netdev_valid, ran
 
 
 def number(value):
@@ -452,27 +489,214 @@ def summary(values):
     return statistics.median(measured), min(measured), max(measured)
 
 
-def verdict(distributed, native, rounds, skipped_arms):
-    """What the two arms' runs support."""
-    if rounds == 0:
-        return ""
-    if skipped_arms:
-        return "no comparison (not run: " + " and ".join(sorted(skipped_arms)) + ")"
-    if any(not arm or all(v is None for v in arm) for arm in (distributed, native)):
-        return "no claim (not measured)"
-    if None in distributed or None in native:
-        return "no claim (round missing)"
-    if rounds < 2:
-        return "no claim (1 run)"
-    a, b = summary(distributed), summary(native)
-    if a[1] <= b[2] and b[1] <= a[2]:
-        return "no claim (ranges overlap)"
-    if b[0] == 0:
-        return "distributed higher" if a[0] > 0 else "distributed lower"
-    return f"distributed/single = {a[0] / b[0]:.3g}"
+def claimed(metric, workload):
+    """Whether the paper states this metric of the row."""
+    return metric in CLAIMS.get(workload.removesuffix("-again"), ())
 
 
-def rows_of(table, data, skipped, rounds):
+def kind_of(workload):
+    """The cell type a row's noise belongs to."""
+    sweep = "sweep-" if workload.startswith("sweep-") else ""
+    name = workload[len(sweep):]
+    for kind in ("write-batch", "read-batch", "mix50", "read", "write"):
+        if name.startswith(kind):
+            return sweep + kind
+    return "restore"
+
+
+def noise_of(history, metric, workload):
+    """The larger run-to-run noise of the two arms, as |ln(a/b)|, or None."""
+    if metric not in NOISE_METRICS:
+        return None
+    kind = kind_of(workload)
+    for candidate in (kind, kind.removeprefix("sweep-")):
+        found = [history["noise"][key]["p80"]
+                 for key in (f"dist|{candidate}|{metric}", f"single|{candidate}|{metric}")
+                 if key in history["noise"]]
+        if found:
+            return max(found)
+    return None
+
+
+def _log_ratio(a, b):
+    return math.log(a / b) if a and b and a > 0 and b > 0 else None
+
+
+def _runs(values):
+    return [value for value in values or [] if value is not None]
+
+
+def _defect(data, cell, workload, size, batch):
+    """What the engine counters or the cell's own repeat contradict, or None."""
+    kind = kind_of(workload).removeprefix("sweep-")
+    key = (cell, workload)
+    if kind in ("read", "read-batch"):
+        moved = _runs(data["fabric_read"].get(key, {}).get("distributed"))
+        if moved and min(moved) < 0.9 * size * batch:
+            return f"{number(min(moved))} B read over the fabric per operation, value {size} B"
+    if kind in ("write", "write-batch"):
+        for arm, values in data["engine_bytes"].get(key, {}).items():
+            if _runs(values) and min(_runs(values)) < 1:
+                return f"{arm} wrote less than the user bytes"
+    return None
+
+
+def judge(data, skipped, rounds, expected, history, rehearsal):
+    """`{(metric, cell, workload): (status, text)}` of every compared row."""
+    cells = {}
+    for dist_selection, _, size in PAIRS:
+        rows = expected[(dist_selection, size)].get("paper", {}).get("workloads", ())
+        cells[CELL_NAMES[(dist_selection, size)]] = (
+            size, {row["name"]: row.get("read_batch_size") or 1 for row in rows})
+    verdicts, ratios, confirmed = {}, {}, set()
+    for metric, table in data.items():
+        for (cell, workload), arms in table.items():
+            key = (metric, cell, workload)
+            size, batches = cells[cell]
+            skips = skipped.get((cell, workload), {})
+            if not rounds:
+                verdicts[key] = ("", "")
+                continue
+            if skips:
+                verdicts[key] = ("none", "no comparison (not run: "
+                                 + " and ".join(sorted(skips)) + ")")
+                continue
+            a, b = _runs(arms.get("distributed")), _runs(arms.get("single node"))
+            if not a or not b:
+                verdicts[key] = ("none", "not measured")
+                continue
+            log = _log_ratio(statistics.median(a), statistics.median(b))
+            if log is None:
+                verdicts[key] = ("none", "distributed higher" if max(a) > max(b)
+                                 else "distributed not higher")
+                continue
+            text = f"distributed/single = {math.exp(log):.3g}"
+            noise = noise_of(history, metric, workload)
+            if noise is None:
+                verdicts[key] = ("none", text + " (no noise history)")
+                continue
+            runs = min(len(a), len(b))
+            repeated = runs > 1
+            if repeated and all(math.log(max(v) / min(v)) <= noise for v in (a, b)):
+                confirmed.add(key)
+            if abs(log) <= 2 * noise:
+                status, why = "close", f"within twice the noise of {math.expm1(noise):.0%}"
+            elif repeated and min(a) <= max(b) and min(b) <= max(a):
+                status, why = "close", "ranges overlap"
+            else:
+                status, why = "clear", f"{runs} run{'s' if repeated else ''}"
+                ratios[key] = log
+            verdicts[key] = (status, f"{status}: {text} ({why})")
+            unexpected = []
+            if claimed(metric, workload):
+                defect = _defect(data, cell, workload, size, batches.get(workload, 1))
+                again = f"{workload}-again" if not workload.endswith("-again") \
+                    else workload.removesuffix("-again")
+                for arm, values in (("distributed", a), ("single node", b)):
+                    other = _runs(data[metric].get((cell, again), {}).get(arm))
+                    if other and abs(_log_ratio(statistics.median(values),
+                                                statistics.median(other)) or 0) > 2 * noise:
+                        defect = defect or f"{arm} differs from {again} in the same cell"
+                if defect:
+                    verdicts[key] = ("suspicious", f"suspicious: {text} ({defect})")
+                    continue
+                if not rehearsal:
+                    for arm, short, values in (("distributed", "dist", a),
+                                               ("single node", "single", b)):
+                        old = history["history"].get(
+                            f"{short}|{size or 'restore'}|{workload}|{metric}")
+                        change = _log_ratio(statistics.median(values), old)
+                        if change is not None and abs(change) > max(math.log(2), 3 * noise):
+                            unexpected.append(f"{arm} is {math.exp(change):.3g} times the "
+                                              "21 December value")
+            if unexpected:
+                if key in confirmed:
+                    verdicts[key] = (status, f"{verdicts[key][1]}; repeated: {unexpected[0]}")
+                else:
+                    verdicts[key] = ("suspicious", f"suspicious: {text} ({unexpected[0]})")
+    # A clear row that points the other way than the rest of its kind.
+    for key, log in ratios.items():
+        metric, cell, workload = key
+        others = [other > 0 for (m, c, w), other in ratios.items()
+                  if m == metric and kind_of(w) == kind_of(workload) and (c, w) != (cell, workload)]
+        against = sum(side != (log > 0) for side in others)
+        if (claimed(metric, workload) and verdicts[key][0] == "clear" and against >= 3
+                and against >= 0.75 * len(others) and key not in confirmed):
+            verdicts[key] = ("suspicious", f"suspicious: distributed/single = {math.exp(log):.3g} "
+                             f"({against} of {len(others)} rows of its kind point the other way)")
+    return verdicts
+
+
+def repeat_plan(data, verdicts, expected):
+    """`{(selection, value_size): {"phases": [...], "rows": [...]}}` to run again.
+
+    A repeated row keeps every write before it in its cell, so both arms measure
+    it from the same state as in the first round.
+    """
+    wanted = {}
+    for (metric, cell, workload), (status, _) in verdicts.items():
+        if not claimed(metric, workload) or status not in ("close", "suspicious"):
+            continue
+        arms = data[metric][(cell, workload)]
+        if min(len(_runs(arms.get(arm))) for arm in HOSTS) > 1:
+            continue
+        wanted.setdefault(cell, set()).add(workload)
+    plan = {}
+    for dist_selection, native_selection, size in PAIRS:
+        rows = wanted.get(CELL_NAMES[(dist_selection, size)])
+        if not rows:
+            continue
+        for selection in (dist_selection, native_selection):
+            if size is None:
+                plan[(selection, size)] = {"phases": ["restore"], "rows": sorted(rows)}
+                continue
+            workloads = expected[(selection, size)]["paper"]["workloads"]
+            last = max((i for i, row in enumerate(workloads) if row["name"] in rows), default=-1)
+            phases = [row["name"] for i, row in enumerate(workloads)
+                      if row["name"] in rows or (i < last and row["kind"] != "read")]
+            plan[(selection, size)] = {"phases": phases, "rows": sorted(rows)}
+    return plan
+
+
+def repeat_cost(plan):
+    """`[(pair, hours, usd)]` of the windows the plan needs, run as round 1 ran."""
+    windows = {}
+    for (selection, size), cell in plan.items():
+        arm = "single node" if selection in NATIVE else "distributed"
+        pair = next(p for p in PAIRS if selection in p[:2] and size == p[2])
+        name = {campaign.W1A: "W1-a / W3-a", campaign.W1B: "W1-b / W3-b",
+                campaign.W2: "W2 / W2N"}[pair[0]]
+        minutes = windows.setdefault(name, {})
+        if size is None:
+            minutes[arm] = RESTORE_MINUTES[arm]
+            continue
+        spent = FILL_MINUTES[arm][size] + sum(
+            PHASE_MINUTES[arm][kind_of(phase).removeprefix("sweep-")] for phase in cell["phases"])
+        minutes[arm] = minutes.get(arm, WINDOW_MINUTES[arm]) + spent
+    return [(name, max(minutes.values()) / 60,
+             sum(HOSTS[arm] * value / 60 * USD_PER_HOST_HOUR for arm, value in minutes.items()))
+            for name, minutes in windows.items()]
+
+
+def repeat_text(plan):
+    """The repeat list with its hours and cost."""
+    if not plan:
+        return "No row that carries a claim is close or suspicious: nothing to repeat."
+    cells = [[CELL_NAMES[next((p[0], p[2]) for p in PAIRS if selection in p[:2] and size == p[2])],
+              "single node" if selection in NATIVE else "distributed",
+              ", ".join(cell["rows"]), ", ".join(cell["phases"])]
+             for (selection, size), cell in plan.items()]
+    windows = repeat_cost(plan)
+    costs = [[name, f"{hours:.1f}", f"{usd:.0f}"] for name, hours, usd in windows]
+    costs.append(["total", f"{sum(row[1] for row in windows):.1f}",
+                  f"{sum(row[2] for row in windows):.0f}"])
+    return (markdown_table(["value", "arm", "close or suspicious rows", "phases to run"], cells)
+            + "\n\nWindows of one pair run at the same time. Estimates from the 21 December "
+              "timings, not invoices.\n\n"
+            + markdown_table(["window pair", "hours", "USD"], costs))
+
+
+def rows_of(table, data, skipped, rounds, verdicts, ran):
     """Header and body rows of one table."""
     runs = rounds or [f"r{index + 1}" for index in range(MAX_ROUNDS)]
     header = ["value", "workload"]
@@ -487,14 +711,22 @@ def rows_of(table, data, skipped, rounds):
             skips = skipped.get((cell, workload), {}).get(arm, {})
             if values is None:
                 values = [None] * len(runs)
-            cells = ["skipped" if name in skips else ("" if not rounds else number(value))
-                     for name, value in zip(runs, values)]
+            cells = []
+            for index, (name, value) in enumerate(zip(runs, values)):
+                if name in skips:
+                    cells.append("skipped")
+                elif not rounds:
+                    cells.append("")
+                elif index and value is None and table != "reopen_s" \
+                        and (name, cell, workload, arm) not in ran:
+                    cells.append("not repeated")
+                else:
+                    cells.append(number(value))
             found = summary(values)
             row += cells + ["" if not rounds else (
                 NOT_MEASURED if found is None else
                 f"{number(found[0])} [{number(found[1])} to {number(found[2])}]")]
-        row.append(verdict(arms.get("distributed"), arms.get("single node"), len(rounds),
-                           set(skipped.get((cell, workload), {}))))
+        row.append(verdicts.get((table, cell, workload), ("", ""))[1])
         body.append(row)
     return header, body
 
@@ -548,14 +780,14 @@ def plot(path, title, unit, table):
     plot_library.close(figure)
 
 
-def write_report(out, skeleton, data, skipped, rounds, facts):
+def write_report(out, skeleton, data, skipped, rounds, verdicts, ran, facts):
     out = Path(out)
     (out / "tables").mkdir(parents=True, exist_ok=True)
     (out / "figures").mkdir(exist_ok=True)
     tables = PAPER_TABLES + (("reopen_s", "Reopen time", "s"),) + RESTORE_TABLES
     filled = dict(facts)
     for key, title, unit in tables:
-        header, body = rows_of(key, data, skipped, rounds)
+        header, body = rows_of(key, data, skipped, rounds, verdicts, ran)
         filled["table_" + key] = f"**{title} ({unit})**\n\n{markdown_table(header, body)}"
         (out / "tables" / f"{key}.tex").write_text(latex_table(title, unit, header, body))
     for key in FIGURES:
@@ -582,17 +814,23 @@ def write_report(out, skeleton, data, skipped, rounds, facts):
 
 def build(rounds_spec, out, *, manifest=None, rehearsal=False, tool_receipts=(),
           accept_missing=(), skeleton=SKELETON):
-    """Collect, check and write the report; an empty spec writes blank tables."""
+    """Collect, check and write the report; returns the repeat plan."""
     expected = definitions(rehearsal)
+    history = _json(NOISE)
     _require(len(rounds_spec) <= MAX_ROUNDS, f"at most {MAX_ROUNDS} rounds")
     with tempfile.TemporaryDirectory() as temp:
-        rounds = {}
+        rounds, plan = {}, None
         for name, directories in rounds_spec.items():
             scratch = Path(temp) / name
             scratch.mkdir()
-            rounds[name] = load_round(directories, expected, scratch)
+            if rounds and plan is None:
+                first, first_skipped, _, _ = collect(rounds, expected)
+                plan = repeat_plan(first, judge(first, first_skipped, list(rounds), expected,
+                                                history, rehearsal), expected)
+            wanted = expected if plan is None else {key: expected[key] for key in plan}
+            rounds[name] = load_round(directories, wanted, scratch, plan)
             absent = sorted(
-                f"{selection}:{size}" for selection, size in set(expected) - set(rounds[name])
+                f"{selection}:{size}" for selection, size in set(wanted) - set(rounds[name])
                 if f"{name}:{selection}:{size}" not in accept_missing)
             _require(not absent, f"round {name} lacks cells: {absent}")
         facts = {"rounds": ", ".join(rounds) or "none", "engine_commit": "",
@@ -604,13 +842,17 @@ def build(rounds_spec, out, *, manifest=None, rehearsal=False, tool_receipts=(),
             compared = check_settings(rounds, rehearsal)
             facts["settings"] = (f"{len(compared)} phase pairs compared over {len(rounds)} "
                                  "round(s); every one matched the reviewed profile")
-        data, skipped, netdev_valid = collect(rounds, expected)
+        data, skipped, netdev_valid, ran = collect(rounds, expected)
         if rounds:
             facts["netdev"] = ("counts the RDMA payload (checked against the write phases)"
                                if netdev_valid else
                                "does not count the RDMA payload or was not sampled: "
                                + NOT_MEASURED)
-        write_report(out, skeleton, data, skipped, list(rounds), facts)
+        verdicts = judge(data, skipped, list(rounds), expected, history, rehearsal)
+        remaining = repeat_plan(data, verdicts, expected) if rounds else {}
+        facts["repeats"] = repeat_text(remaining) if rounds else "*Filled after round 1.*"
+        write_report(out, skeleton, data, skipped, list(rounds), verdicts, ran, facts)
+    return remaining
 
 
 def main(argv=None):
@@ -639,7 +881,7 @@ def main(argv=None):
             parser.error(f"bad or repeated --round {item!r}")
         spec[name] = directories.split(",")
     try:
-        build(spec, args.out,
+        plan = build(spec, args.out,
               manifest=_json(args.package_manifest) if args.round else None,
               rehearsal=args.rehearsal,
               tool_receipts=[_json(path) for path in args.tool_receipt],
@@ -648,6 +890,8 @@ def main(argv=None):
         print(f"REFUSED: {error}", file=sys.stderr)
         return 1
     print(f"wrote {args.out / 'report.md'}")
+    if spec:
+        print(f"\nRepeat list:\n{repeat_text(plan)}")
     return 0
 
 

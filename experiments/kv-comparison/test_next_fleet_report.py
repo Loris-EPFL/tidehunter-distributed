@@ -64,11 +64,11 @@ class ReportTest(unittest.TestCase):
         return next(row for row in section.splitlines()
                     if row.startswith(f"| {value} | {workload} |"))
 
-    def test_one_round_reports_every_value_and_claims_nothing(self):
+    def test_one_round_reports_every_value_and_judges_it_against_noise(self):
         text, values = self.build({"r1": self.round("r1")})
         row = values[("throughput", "4 KiB", "read-c1")]
         self.assertEqual(round(row["distributed"][0]), 46485)
-        self.assertIn("| no claim (1 run) |",
+        self.assertIn("| clear: distributed/single = 0.116 (1 run) |",
                       self.line(text, "Throughput", "4 KiB", "read-c1"))
         self.assertIn("20 phase pairs compared", text)
         self.assertIn("95321acc1a62bc087ed6767b25b798729d06c904", text)
@@ -79,26 +79,82 @@ class ReportTest(unittest.TestCase):
         self.assertIn(r"\begin{longtable}",
                       (self.root / "report/tables/p99.tex").read_text())
 
-    def test_rounds_claim_only_when_the_ranges_do_not_overlap(self):
-        rounds = {"r1": self.round("r1"), "r2": self.round("r2")}
+    def throughput(self, round_path, workload, factor):
+        """Scale one 4 KiB throughput of the single node against the distributed one."""
+        cell = self.cell(round_path, READ_CELL.replace("NXW1", "NXW3").replace("w1", "w3"))
+        phases = json.loads((self.cell(round_path, READ_CELL) / "paper_result.json")
+                            .read_text())["phases"]
+        value = next(p for p in phases if p["workload"]["name"] == workload)["ops_per_second"]
 
-        def throughput(factor):
-            def change(result):
-                phase = next(p for p in result["phases"] if p["workload"]["name"] == "read-c1")
-                phase["ops_per_second"] = 46485.135 * factor
-            return change
+        def change(result):
+            phase = next(p for p in result["phases"] if p["workload"]["name"] == workload)
+            phase["ops_per_second"] = value * factor
 
-        path = self.cell(rounds["r2"], READ_CELL) / "paper_result.json"
-        self.edit(path, throughput(1.02))
-        text, _ = self.build(rounds)
-        # Two close distributed runs, far from both single-node runs: a claim.
-        line = self.line(text, "Throughput", "4 KiB", "read-c1")
-        self.assertIn("| 46,485 | 47,415 | 46,950 [46,485 to 47,415] |", line)
-        self.assertIn("distributed/single = 0.117", line)
-        self.edit(path, throughput(10))
-        text, _ = self.build(rounds)
-        self.assertIn("no claim (ranges overlap)",
-                      self.line(text, "Throughput", "4 KiB", "read-c1"))
+        self.edit(cell / "paper_result.json", change)
+
+    def test_close_claim_rows_are_the_repeat_list_with_the_writes_before_them(self):
+        first = self.round("r1")
+        self.throughput(first, "mix50-c8", 1.01)
+        self.throughput(first, "read-c16-post", 1.01)
+        out = self.root / "report"
+        plan = report.build({"r1": [first]}, out, manifest=self.manifest, rehearsal=True,
+                            tool_receipts=self.receipts)
+        text = (out / "report.md").read_text()
+        self.assertIn("| close: distributed/single = 0.99 (within twice the noise of ",
+                      self.line(text, "Throughput", "4 KiB", "mix50-c8"))
+        cell = plan[(report.campaign.W1A, 4096)]
+        self.assertIn("mix50-c8", cell["rows"])
+        # A check row is never repeated, and no write after the row is needed.
+        self.assertNotIn("read-c16-post", cell["rows"])
+        workloads = report.definitions(True)[(report.campaign.W1A, 4096)]["paper"]["workloads"]
+        last = max(i for i, row in enumerate(workloads) if row["name"] in cell["rows"])
+        self.assertEqual(cell["phases"], [
+            row["name"] for i, row in enumerate(workloads)
+            if row["name"] in cell["rows"] or (i < last and row["kind"] != "read")])
+        self.assertIn((report.campaign.W3A, 4096), plan)
+        self.assertIn("| total |", text)
+
+    def test_a_later_round_holds_exactly_the_repeat_list(self):
+        first = self.round("r1")
+        self.throughput(first, "mix50-c8", 1.01)
+        with self.assertRaisesRegex(report.ReportError, "unexpected cell"):
+            self.build({"r1": first, "r2": self.round("r2")})
+        plan = report.build({"r1": [first]}, self.root / "report", manifest=self.manifest,
+                            rehearsal=True, tool_receipts=self.receipts)
+        second = self.round("r3")
+        for path in list(second.iterdir()):
+            receipt = json.loads((path / "receipt.json").read_text())
+            job = receipt["job"]
+            key = (job["selection"], None if job["selection"] in report.RESTORE
+                   else job["value_size"])
+            if key not in plan:
+                shutil.rmtree(path)
+                continue
+            if job["selection"] not in report.RESTORE:
+                self.edit(path / "paper_result.json", lambda result, phases=plan[key]["phases"]:
+                          result.update(phases=[p for p in result["phases"]
+                                                if p["workload"]["name"] in phases]))
+        text, _ = self.build({"r1": first, "r2": second})
+        line = self.line(text, "Throughput", "4 KiB", "mix50-c8")
+        self.assertIn("close:", line)
+        self.assertIn("not repeated", self.line(text, "Throughput", "4 KiB", "write-batch-k4-c16"))
+        missing = next(second.iterdir())
+        shutil.rmtree(missing)
+        with self.assertRaisesRegex(report.ReportError, "lacks cells"):
+            self.build({"r1": first, "r2": second})
+
+    def test_implausible_rows_are_suspicious(self):
+        rounds = self.round("r1")
+
+        def counters(result):
+            for phase in result["phases"]:
+                phase["engine_io"] = {"fabric_read_bytes": 100, "fabric_recovery_read_bytes": 0}
+
+        for prefix in (READ_CELL, READ_CELL.replace("NXW1", "NXW3").replace("w1", "w3")):
+            self.edit(self.cell(rounds, prefix) / "paper_result.json", counters)
+        text, _ = self.build({"r1": rounds})
+        self.assertIn("suspicious:", self.line(text, "Latency p50", "4 KiB", "read-c1"))
+        self.assertIn("B read over the fabric per operation", text)
 
     def test_cells_must_be_exactly_the_campaigns(self):
         missing = self.round("r1")
@@ -109,12 +165,6 @@ class ReportTest(unittest.TestCase):
         shutil.copytree(self.cell(twice, READ_CELL), twice / "again")
         with self.assertRaisesRegex(report.ReportError, "two copies"):
             self.build({"r2": twice})
-
-    def test_an_accepted_missing_cell_claims_nothing(self):
-        rounds = {"r1": self.round("r1"), "r2": self.round("r2")}
-        shutil.rmtree(self.cell(rounds["r2"], "REH-SUIRN"))
-        text, _ = self.build(rounds, accept_missing={"r2:fair_sui_restore_native:None"})
-        self.assertIn("round missing", self.line(text, "Restore time", "restore", "restore"))
 
     def test_an_unrecorded_workload_is_refused_and_a_skip_is_no_comparison(self):
         rounds = self.round("r1")
