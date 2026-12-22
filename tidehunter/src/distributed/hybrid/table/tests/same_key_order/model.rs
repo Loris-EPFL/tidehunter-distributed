@@ -279,6 +279,7 @@ fn random_order_matches_the_oracle_on_few_hot_keys() {
             value_cache: 0,
             reduced: false,
             unloaded_iterator: false,
+            disable_unload: false,
         },
         small_config,
     );
@@ -294,6 +295,7 @@ fn random_order_matches_the_oracle_with_a_value_cache_and_commit_pool() {
             value_cache: 2,
             reduced: false,
             unloaded_iterator: false,
+            disable_unload: false,
         },
         || HybridIndexConfig {
             commit_pool_size: 4,
@@ -314,6 +316,7 @@ fn random_order_matches_the_oracle_on_sharded_cells() {
             value_cache: 4,
             reduced: false,
             unloaded_iterator: false,
+            disable_unload: false,
         },
         || HybridIndexConfig {
             l0_max_entries: Some(0),
@@ -333,6 +336,7 @@ fn random_order_matches_the_oracle_with_reduced_keys() {
             value_cache: 2,
             reduced: true,
             unloaded_iterator: false,
+            disable_unload: false,
         },
         small_config,
     );

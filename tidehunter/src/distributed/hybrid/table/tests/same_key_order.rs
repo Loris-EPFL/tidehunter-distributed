@@ -142,11 +142,16 @@ struct Layout {
     reduced: bool,
     /// Walk unloaded cells from their blobs instead of loading them.
     unloaded_iterator: bool,
+    /// Flushes keep the cell's entries in memory and clean them there.
+    disable_unload: bool,
 }
 
 impl Order {
     fn new(name: &str, layout: Layout, config: HybridIndexConfig) -> Self {
         let mut ks_config = KeySpaceConfig::new().with_unloaded_iterator(layout.unloaded_iterator);
+        if layout.disable_unload {
+            ks_config = ks_config.disable_unload();
+        }
         if layout.value_cache > 0 {
             ks_config = ks_config.with_value_cache_size(layout.value_cache);
         }
@@ -398,6 +403,7 @@ fn batches_committed_in_reverse_order_keep_the_newer_version() {
                             value_cache: 4,
                             reduced: false,
                             unloaded_iterator: false,
+                            disable_unload: false,
                         },
                         HybridIndexConfig {
                             commit_pool_size,
@@ -467,6 +473,7 @@ fn a_late_older_put_never_revives_a_deleted_key() {
                     value_cache: 0,
                     reduced: false,
                     unloaded_iterator: false,
+                    disable_unload: false,
                 },
                 HybridIndexConfig {
                     // Every flush promotes into the level below L0.
@@ -524,6 +531,7 @@ fn a_late_older_write_never_enters_the_value_cache() {
                     value_cache: 1,
                     reduced,
                     unloaded_iterator: false,
+                    disable_unload: false,
                 },
                 small_config(),
             );
@@ -599,6 +607,7 @@ fn a_checkpoint_excludes_a_held_write_and_the_newer_one_above_it() {
             value_cache: 4,
             reduced: false,
             unloaded_iterator: false,
+            disable_unload: false,
         },
         small_config(),
     );
@@ -647,6 +656,7 @@ fn writes_arriving_while_a_flush_runs_survive_it() {
             value_cache: 0,
             reduced: false,
             unloaded_iterator: false,
+            disable_unload: false,
         },
         small_config(),
     );
@@ -710,6 +720,7 @@ fn a_flat_promotion_racing_a_late_write_keeps_it() {
                 value_cache: 0,
                 reduced: false,
                 unloaded_iterator: false,
+                disable_unload: false,
             },
             small_config(),
         );
@@ -783,6 +794,7 @@ fn level_promotion_keeps_the_newer_version_of_late_writes() {
                 value_cache: 0,
                 reduced: false,
                 unloaded_iterator: false,
+                disable_unload: false,
             },
             HybridIndexConfig {
                 l0_max_entries: Some(8),
@@ -855,6 +867,7 @@ fn a_flush_applies_a_committed_older_batch_that_is_still_pending() {
                 value_cache: 0,
                 reduced: false,
                 unloaded_iterator: false,
+                disable_unload: false,
             },
             small_config(),
         );
@@ -905,6 +918,7 @@ fn iterators_never_yield_a_late_older_write_over_a_newer_one() {
                 value_cache: 2,
                 reduced: false,
                 unloaded_iterator,
+                disable_unload: false,
             },
             small_config(),
         );
@@ -939,6 +953,142 @@ fn iterators_never_yield_a_late_older_write_over_a_newer_one() {
     }
 }
 
+/// Without unloading, a flush keeps the cell loaded and strips the tombstones
+/// from memory once every entry is below its cut, and never before: the cut is
+/// at most the applied prefix, so while an older put is held the newer delete is
+/// above it and stays.
+#[test]
+fn a_cell_kept_loaded_keeps_a_newer_delete_until_the_older_put_arrived() {
+    for l0_max_entries in [None, Some(0)] {
+        for on_disk_before in [false, true] {
+            let case = format!("l0 max {l0_max_entries:?}, on disk {on_disk_before}");
+            let mut fixture = Order::new(
+                "hybrid-same-key-loaded",
+                Layout {
+                    keys: 4,
+                    mutexes: 1,
+                    value_cache: 0,
+                    reduced: false,
+                    unloaded_iterator: false,
+                    disable_unload: true,
+                },
+                HybridIndexConfig {
+                    l0_max_entries,
+                    ..small_config()
+                },
+            );
+            fixture.durable(100);
+            if on_disk_before {
+                fixture.publish(1, &[(1, false), (0, false)]);
+            } else {
+                fixture.put(1, 1);
+            }
+            fixture.applied(2);
+            fixture.flush();
+            // A walk loads the cell before the writes.
+            fixture.scan(None);
+            // Version 2 is held; version 4 deletes the key.
+            fixture.delete(4, 0);
+            for flush in 0..2 {
+                fixture.flush();
+                let state = fixture.state(0);
+                assert!(state.contains("Loaded"), "{case}: {state}");
+                assert_eq!(fixture.live(0), None, "{case}: flush {flush}");
+            }
+            fixture.put(2, 0);
+            assert_eq!(fixture.live(0), None, "{case}: the older put applied late");
+            assert!(
+                !fixture.scan(None).contains_key(&fixture.reduced(0)),
+                "{case}: the walk revived the key"
+            );
+            fixture.applied(5);
+            fixture.flush();
+            assert_eq!(fixture.live(0), None, "{case}: cleaned");
+            fixture.flush();
+            assert_eq!(fixture.live(0), None, "{case}: flushed again");
+            assert_eq!(fixture.live(1), Some((1, 0)), "{case}");
+            fixture.reopen();
+            assert_eq!(fixture.live(0), None, "{case}: reopened");
+        }
+    }
+}
+
+/// A flush parks before its completion, flat promotion moves what it is writing
+/// out of the overlay, and then the late older write lands: the completion
+/// removes only what it wrote, from both halves.
+#[test]
+fn a_late_write_survives_a_flush_completion_over_a_promoted_overlay() {
+    for older_is_delete in [false, true] {
+        let case = format!("older is delete {older_is_delete}");
+        let mut fixture = Order::new(
+            "hybrid-same-key-flush-promote",
+            Layout {
+                keys: 4,
+                mutexes: 1,
+                value_cache: 0,
+                reduced: false,
+                unloaded_iterator: false,
+                disable_unload: false,
+            },
+            small_config(),
+        );
+        fixture.durable(100);
+        fixture.publish(1, &[(0, false), (1, false)]);
+        // Version 2 is held; the flush below captures the cut 2.
+        fixture.put(3, 0);
+        fixture.applied(2);
+        let (latch, release) = Latch::new();
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        fixture
+            .table
+            .large_table()
+            .fp
+            .0
+            .write()
+            .fp_flush_before_completion = FailPoint::latch_counting(latch, Arc::clone(&arrivals));
+        std::thread::scope(|scope| {
+            // Owned here so a failed assertion releases the flush.
+            let release = release;
+            let flush = scope.spawn(|| fixture.flush());
+            wait_for_arrivals(&arrivals, 1);
+            fixture
+                .table
+                .large_table()
+                .promote_flat_job(&*fixture.table)
+                .expect("promotion job");
+            fixture.publish(2, &[(0, older_is_delete), (1, older_is_delete)]);
+            drop(release);
+            flush.join().expect("flush");
+        });
+        let unmerged = fixture
+            .table
+            .metrics()
+            .flush_update
+            .with_label_values(&["unmerge"])
+            .get();
+        let older = (!older_is_delete).then_some((2, 1));
+        assert_eq!(fixture.live(0), Some((3, 0)), "{case}");
+        assert_eq!(fixture.live(1), older, "{case}");
+        assert_eq!(
+            unmerged, 1,
+            "{case}: the flush did not complete over a change"
+        );
+        fixture.applied(3);
+        let (cut, latch) = fixture.table.pin_checkpoint();
+        assert_eq!(
+            seen(&fixture.keys[0], fixture.get(0, cut)),
+            (!older_is_delete).then_some((2, 0)),
+            "{case}: between the two"
+        );
+        drop(latch);
+        fixture.applied(4);
+        fixture.flush();
+        fixture.reopen();
+        assert_eq!(fixture.live(0), Some((3, 0)), "{case}: reopened");
+        assert_eq!(fixture.live(1), older, "{case}: reopened");
+    }
+}
+
 /// Two full keys with one reduction are one index key: their writes share one
 /// version order, and a resident value always carries the key that wrote it.
 #[test]
@@ -955,6 +1105,7 @@ fn full_keys_sharing_a_reduction_share_one_version_order() {
                     value_cache: 1,
                     reduced: true,
                     unloaded_iterator: false,
+                    disable_unload: false,
                 },
                 small_config(),
             );
@@ -1024,6 +1175,7 @@ impl Relocated {
                 value_cache: 0,
                 reduced: false,
                 unloaded_iterator: false,
+                disable_unload: false,
             },
             small_config(),
         );
@@ -1044,6 +1196,12 @@ impl Relocated {
     }
 
     fn apply(&self, drop_entries: bool) {
+        self.apply_after(drop_entries, |_| {});
+    }
+
+    /// [`Self::apply`] with `between` run after the relocation read the cell and
+    /// before it re-points or drops.
+    fn apply_after(&self, drop_entries: bool, between: impl FnOnce(&Order)) {
         let fixture = &self.fixture;
         let cell = fixture.cell(0);
         let scan_cut = fixture.table.last_processed();
@@ -1052,6 +1210,7 @@ impl Relocated {
             .table
             .relocation_view(fixture.ks, &cell, scan_cut)
             .expect("relocation view");
+        between(fixture);
         let updates = [(Bytes::from(fixture.reduced(0)), self.original, self.moved())];
         let mode = if drop_entries {
             RelocationApply::Drop
@@ -1102,6 +1261,34 @@ fn a_relocation_move_never_replaces_a_held_or_newer_write() {
         case.fixture.applied(3);
         case.fixture.flush();
         assert_eq!(case.live_address(), member_address(batch_offset(2, 0)));
+    }
+}
+
+#[test]
+fn writes_between_the_relocation_read_and_the_re_point_are_not_replaced() {
+    for flushed in [false, true] {
+        for drop_entries in [false, true] {
+            for newer_too in [false, true] {
+                let case = format!("flushed {flushed}, drop {drop_entries}, newer too {newer_too}");
+                let mut relocated = Relocated::new(flushed);
+                relocated.apply_after(drop_entries, |fixture| {
+                    if newer_too {
+                        fixture.put(3, 0);
+                    }
+                    fixture.put(2, 0);
+                });
+                let latest = if newer_too { 3 } else { 2 };
+                assert_eq!(relocated.fixture.live(0), Some((latest, 0)), "{case}");
+                relocated.fixture.applied(latest + 1);
+                relocated.fixture.flush();
+                relocated.fixture.reopen();
+                assert_eq!(
+                    relocated.fixture.live(0),
+                    Some((latest, 0)),
+                    "{case}: reopened"
+                );
+            }
+        }
     }
 }
 
