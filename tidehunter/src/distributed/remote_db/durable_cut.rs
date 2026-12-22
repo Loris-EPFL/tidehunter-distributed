@@ -384,12 +384,53 @@ pub(super) fn persist_open_record(path: &Path, record: &CutRecord) -> Result<(),
     record.persist(path)
 }
 
-/// The committed-prefix witness ledger of one owner stream. It lives next to
-/// the cut record in the authority directory because both are the coordinator's
-/// durable claim about what its owners hold: the cut bounds what is visible by
-/// sequence, the ledger bounds each owner stream by byte end.
-pub(super) fn live_commit_ledger_path(authority: &Path, partition: u32) -> PathBuf {
-    authority.join(format!("commit-{partition}.log"))
+/// Refuse an authority directory written under the removed `committed_witness`
+/// contract. Its commit ledger (`commit-<partition>.log`) sits next to the cut
+/// record; native recovery does not use it, and the database must first be
+/// flushed and exported on feat/nvmeof-extras.
+pub(super) fn reject_commit_ledgers(authority: &Path) -> Result<(), LocalDbError> {
+    let entries = match std::fs::read_dir(authority) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(LocalDbError::new(format!(
+                "commit ledger scan {}: {error}",
+                authority.display()
+            )));
+        }
+    };
+    let mut ledgers = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            LocalDbError::new(format!(
+                "commit ledger scan {}: {error}",
+                authority.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name
+            .strip_prefix("commit-")
+            .and_then(|rest| rest.strip_suffix(".log"))
+            .is_some_and(|stream| !stream.is_empty())
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            ledgers.push(name.to_owned());
+        }
+    }
+    ledgers.sort_unstable();
+    let Some(name) = ledgers.first() else {
+        return Ok(());
+    };
+    let stream = name
+        .strip_prefix("commit-")
+        .and_then(|rest| rest.strip_suffix(".log"))
+        .unwrap_or(name);
+    Err(LocalDbError::new(format!(
+        "commit ledger found for stream {stream}; recovery=committed_witness was removed from the main line. Open this database on feat/nvmeof-extras and flush/export it, or create a new database. Native recovery does not use this ledger."
+    )))
 }
 
 /// Test hook: edit the persisted owner marks (for example, to model an owner restart).

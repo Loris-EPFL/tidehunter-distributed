@@ -5,18 +5,13 @@
 //! * K frames complete into one namespace flush, and no receipt is released
 //!   before that flush covers it (the slot-ring release gate);
 //! * a flush captures only the completed prefix at submission time, so a frame
-//!   completing later is never covered by the earlier flush;
-//! * a crash before and after the flush recovers exactly the tier's bound:
-//!   the contiguous written prefix under `native`, and `committed_end` under
-//!   `committed_witness`.
+//!   completing later is never covered by the earlier flush.
 //!
 //! The fail-stop side of a failed flush is
 //! `remote_db::leased_tests::sync_tier`.
 
 use super::leased_tests::Fixture;
 use crate::distributed::durability::DurabilityTier;
-use crate::distributed::remote_db::RecoveryContract;
-use crate::distributed::storage::ReplayPage;
 use crate::distributed::tcp::{Client, LeasedSubmit};
 use crate::distributed::write_timeline::WriteTimeline;
 use std::time::{Duration, Instant};
@@ -79,19 +74,6 @@ fn wait_all_reaped(client: &mut Client, writes: u64) {
             "a held window released a receipt while its completions were held"
         );
     }
-}
-
-fn sequences(page: &ReplayPage) -> Vec<u64> {
-    page.groups
-        .iter()
-        .flat_map(|decoded| {
-            decoded
-                .group
-                .batches()
-                .iter()
-                .map(|batch| batch.version().sequence)
-        })
-        .collect()
 }
 
 /// Drive the bound queue until `ready` observes the state the test needs. The
@@ -282,127 +264,4 @@ fn synchronous_flush_capture_excludes_a_frame_that_completes_later() {
         K + 1,
         "every frame is acknowledged once its own flush covered it"
     );
-}
-
-#[test]
-fn synchronous_crash_recovers_the_written_prefix_or_committed_end() {
-    const K: u64 = 4;
-    for k in [2u64, K] {
-        for after_flush in [false, true] {
-            let ledger_dir = tempdir::TempDir::new("synchronous-witness").expect("a ledger dir");
-            let ledger = ledger_dir.path().join("commit-2.log");
-            let fixture = Fixture::new(DurabilityTier::Synchronous, 32768);
-            let mut client = fixture.writer();
-            client.set_recovery_contract(RecoveryContract::CommittedWitness);
-            client.leased_test_group_flush();
-            client.leased_test_flush_threshold(0);
-            client.leased_test_set_window(k as usize);
-            client
-                .set_live_commit_ledger(&ledger)
-                .expect("open the witness ledger");
-            let leased = client.lease_live_extent(1).expect("lease an extent");
-            let epoch = leased.extent.segment.epoch;
-            let start = leased.extent.start;
-            client
-                .install_leased_extent(leased)
-                .expect("install the extent");
-            let timeline = WriteTimeline::default();
-            client.leased_test_hold_completions(&(1..=k).collect::<Vec<_>>());
-            for sequence in 0..k {
-                submit(&mut client, &fixture, sequence, sequence + 1);
-            }
-            wait_all_reaped(&mut client, k);
-            client.leased_test_release_held();
-            let mut released = Vec::new();
-            client
-                .progress_leased_flights(&mut released, Some(&timeline))
-                .expect("the window harvests");
-            let flush_id = client
-                .leased_test_flush_state()
-                .1
-                .expect("the window submits a covering flush");
-            let committed_before = client
-                .leased_test_commit(epoch)
-                .map(|(end, _, _)| end)
-                .expect("the install record is durable");
-            assert_eq!(
-                committed_before, start,
-                "k={k} after_flush={after_flush}: the install record bounds the epoch at its start"
-            );
-            if after_flush {
-                client.leased_test_release_held();
-                client
-                    .drain_leased_flights(&mut released, Some(&timeline))
-                    .expect("the covering flush releases the window");
-                assert_eq!(
-                    released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
-                    (1..=k).collect::<Vec<_>>(),
-                    "k={k}: the flush releases the whole window"
-                );
-            } else {
-                // Hold the flush CQE, so the crash lands after the data CQEs
-                // and before the flush covers them.
-                client.leased_test_hold_completions(&[flush_id]);
-                client
-                    .progress_leased_flights(&mut released, Some(&timeline))
-                    .expect("the held flush harvests nothing");
-                assert!(
-                    released.is_empty(),
-                    "k={k}: a receipt was released before the crash point"
-                );
-                assert_eq!(
-                    client.leased_test_flush_state().0,
-                    0,
-                    "k={k}: the flush never covered a frame"
-                );
-            }
-            let committed = client
-                .leased_test_commit(epoch)
-                .map(|(end, _, _)| end)
-                .expect("a witness record exists");
-            drop(client);
-            // Crash: the owner seals the epoch and recovers its WAL image.
-            let mut recovery = fixture.client();
-            recovery.fence_to(2).expect("the next authority fences");
-            let log = fixture
-                .node
-                .inventory
-                .lock()
-                .live_recovery_log(2, epoch)
-                .expect("the sealed epoch opens")
-                .expect("the epoch is retained");
-            let native = log
-                .replay_page(0, 8, usize::MAX, 0)
-                .expect("the native recovery page");
-            assert_eq!(
-                sequences(&native),
-                (0..k).collect::<Vec<_>>(),
-                "k={k} after_flush={after_flush}: native recovery keeps the contiguous written prefix"
-            );
-            let bounded = log
-                .replay_page_through(0, 8, usize::MAX, 0, Some(committed))
-                .expect("a witness at a frame boundary is admissible");
-            let expected: Vec<u64> = if after_flush {
-                (0..k).collect()
-            } else {
-                Vec::new()
-            };
-            assert_eq!(
-                sequences(&bounded),
-                expected,
-                "k={k} after_flush={after_flush}: recovery stops at committed_end {committed}"
-            );
-            // The recovery reader derives the same cut from the ledger alone.
-            let mut reader = fixture.client();
-            reader.set_recovery_contract(RecoveryContract::CommittedWitness);
-            reader
-                .set_live_commit_ledger(&ledger)
-                .expect("reopen the witness ledger");
-            assert_eq!(
-                reader.live_committed_end(epoch),
-                Some(committed),
-                "k={k} after_flush={after_flush}: the durable ledger names the recovery cut"
-            );
-        }
-    }
 }

@@ -2547,7 +2547,6 @@ impl ControlContext {
                 through,
                 close,
                 lease_next,
-                witness,
             } => {
                 if lease_next && !close {
                     return Err(TcpError::new("next live extent requires close"));
@@ -2572,13 +2571,7 @@ impl ControlContext {
                     }
                 }
                 let (adoption, profile) = log
-                    .adopt_live_extent_witnessed(
-                        RequestAuthority { epoch },
-                        token,
-                        through,
-                        close,
-                        witness.as_ref(),
-                    )
+                    .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
                     .map_err(|error| {
                         // A close is executing for this extent and its reply is
                         // not readable yet. It changed nothing, so the caller

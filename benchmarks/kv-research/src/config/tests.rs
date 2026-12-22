@@ -585,39 +585,26 @@ fn tidehunter_durability_tier_defaults_to_native_and_rejects_other_values() {
 }
 
 #[test]
-fn tidehunter_contract_modes_default_to_native_and_follow_the_prepared_document() {
+fn tidehunter_visibility_follows_the_options_and_the_prepared_document() {
     let mut c = config();
     assert_eq!(c.visibility().unwrap(), None);
-    assert_eq!(c.recovery().unwrap(), None);
     c.backend.kind = "tidehunter".to_owned();
     c.backend.options = serde_json::json!({});
     assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::Native));
-    assert_eq!(c.recovery().unwrap(), Some(RecoveryContract::Native));
-    c.backend.options = serde_json::json!({
-        "visibility": "global_prefix", "recovery": "committed_witness"
-    });
+    c.backend.options = serde_json::json!({"visibility": "global_prefix"});
     assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::GlobalPrefix));
-    assert_eq!(
-        c.recovery().unwrap(),
-        Some(RecoveryContract::CommittedWitness)
-    );
-    assert!(c.validate().is_ok(), "explicit opt-in modes are valid");
+    assert!(c.validate().is_ok(), "an explicit visibility arm is valid");
     // A prepared document decides when the run does not override it.
     c.backend.options = serde_json::json!({
-        "external_remote_config": {"visibility": "global_prefix", "recovery": "committed_witness"}
+        "external_remote_config": {"visibility": "global_prefix"}
     });
     assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::GlobalPrefix));
-    assert_eq!(
-        c.recovery().unwrap(),
-        Some(RecoveryContract::CommittedWitness)
-    );
     // An explicit run key is the A/B arm and wins over the document.
     c.backend.options = serde_json::json!({
-        "visibility": "native", "recovery": "native",
-        "external_remote_config": {"visibility": "global_prefix", "recovery": "committed_witness"}
+        "visibility": "native",
+        "external_remote_config": {"visibility": "global_prefix"}
     });
     assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::Native));
-    assert_eq!(c.recovery().unwrap(), Some(RecoveryContract::Native));
     for bad in [
         serde_json::json!({"visibility": "owner_prefix"}),
         serde_json::json!({"visibility": 1}),
@@ -629,15 +616,27 @@ fn tidehunter_contract_modes_default_to_native_and_follow_the_prepared_document(
             c.backend.options
         );
     }
-    for bad in [
-        serde_json::json!({"recovery": "witness"}),
-        serde_json::json!({"recovery": true}),
+}
+
+#[test]
+fn a_recovery_key_in_the_backend_options_is_refused() {
+    let mut c = config();
+    c.backend.kind = "tidehunter".to_owned();
+    for options in [
+        serde_json::json!({"recovery": "native"}),
+        serde_json::json!({"recovery": "committed_witness"}),
+        serde_json::json!({"external_remote_config": {"recovery": "native"}}),
+        serde_json::json!({"external_remote_config": {"recovery": "committed_witness"}}),
     ] {
-        c.backend.options = bad;
+        c.backend.options = options;
+        let error = c
+            .validate()
+            .expect_err("the removed recovery key must be refused");
         assert!(
-            c.validate().is_err(),
-            "an unknown recovery contract must be refused: {:?}",
-            c.backend.options
+            error
+                .to_string()
+                .contains("backend.options.recovery was removed from the main line"),
+            "unexpected error: {error}"
         );
     }
 }

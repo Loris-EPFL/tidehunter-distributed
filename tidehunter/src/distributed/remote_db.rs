@@ -166,64 +166,6 @@ pub(crate) fn expected_controller_nqns(
     (expected, scope_prefixes)
 }
 
-/// Recovery contract of a crashed owner stream: what a reopen keeps of a
-/// stream whose previous coordinator epoch ended without a checkpoint.
-///
-/// Only recovery differs. Both contracts acknowledge a write under the same
-/// tier rule (page cache for `native`, fsync for `synchronous`), so a caller
-/// sees no difference until an owner restart or a power loss.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryContract {
-    /// Native Tidehunter's recovery rule (paper §3.1), and the default here:
-    /// recovery replays every CRC-valid WAL entry from the replay-from
-    /// position up to the first missing or invalid entry. A write that
-    /// reached the owner WAL is recovered even if its writer crashed or got an
-    /// error before the acknowledgement, so an uncertain write with a lost
-    /// reply is recovered instead of dropped. The write path pays no witness
-    /// cost: no ledger append per release group and no committer fsync.
-    ///
-    /// A released frame always lies in that contiguous prefix: release is
-    /// prefix-ordered over the same frames the owner appends in order, so no
-    /// released frame can sit above a hole. The scan therefore never drops an
-    /// acknowledged frame that survived on the device; it drops only frames
-    /// whose predecessors are missing, which an acknowledged frame cannot be.
-    #[default]
-    Native,
-    /// The stricter committed-prefix witness (design I8/I9, opt-in): an owner
-    /// frame is acknowledged only after a commit record covering it is on the
-    /// device, and recovery stops at that record instead of at the owner's
-    /// CRC-valid scan end. A frame whose bytes are valid on the owner but that
-    /// no record covers is then never replayed, so a write whose reply was
-    /// lost is dropped on reopen. This adds one ledger append for each release
-    /// group and, at the synchronous tier, one group-committed `fdatasync`
-    /// before any acknowledgement.
-    CommittedWitness,
-}
-
-impl RecoveryContract {
-    /// The config label, also used by documentation and reports.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::CommittedWitness => "committed_witness",
-        }
-    }
-
-    /// Whether this contract bounds recovery by the committed-prefix witness.
-    #[must_use]
-    pub const fn is_committed_witness(self) -> bool {
-        matches!(self, Self::CommittedWitness)
-    }
-
-    /// [`Self::Native`], the value a config document without the key means.
-    #[must_use]
-    pub const fn is_default(&self) -> bool {
-        matches!(self, Self::Native)
-    }
-}
-
 /// Distinct packed page writes in flight per extent when `target_inflight` is
 /// absent: the design's §19.2 default. Two lets a rewrite of an open page
 /// overlap a write of the fresh page above it; one reproduces the
@@ -641,13 +583,15 @@ pub struct RemoteDatabaseConfig {
     /// The durable cut of Native-tier recovery. Absent means the default lags.
     #[serde(default, skip_serializing_if = "DurableCutConfig::is_default")]
     pub durable_cut: DurableCutConfig,
-    /// Recovery contract of a crashed owner stream. Absent means `native`,
-    /// native Tidehunter's rule (paper §3.1): a CRC-valid frame that reached
-    /// the owner WAL is recovered, including a write whose reply was lost.
-    /// `committed_witness` selects the stricter committed-prefix bound and
-    /// adds its ledger cost to the write path.
-    #[serde(default, skip_serializing_if = "RecoveryContract::is_default")]
-    pub recovery: RecoveryContract,
+    /// Removed key: `committed_witness` is no longer on the main line. Any
+    /// present value fails parse with the removal message; the field is
+    /// never set by this crate.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "reject_removed_recovery"
+    )]
+    pub recovery: Option<()>,
     /// Read visibility of live point and batch reads. Absent means `native`,
     /// the contract of single-host Tidehunter: a write is readable once its own
     /// batch is in the index, a batch is atomic for readers, and the
@@ -1353,6 +1297,17 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
     serde_yaml::Value::deserialize(deserializer).map(Some)
 }
 
+/// Refuse any old `recovery` value, including `native`, so a stale document
+/// cannot silently change its contract.
+fn reject_removed_recovery<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<()>, D::Error> {
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "remote_db.recovery was removed from the main line; the only recovery contract is native. Remove the key. The stronger contract is on feat/nvmeof-extras.",
+    ))
+}
+
 const MANIFEST_HISTORY: &str = "wal_replay";
 /// Authority manifest format of the removed per-cell checkpoint mode.
 const PER_CELL_MANIFEST_FORMAT: u32 = 5;
@@ -1983,6 +1938,7 @@ impl RemoteDatabase {
         } = authority_lifecycle::open_authority(path, &mut config, &shape_yaml, |config| {
             new_authority_manifest(config, &shape_yaml)
         })?;
+        durable_cut::reject_commit_ledgers(&path)?;
         if manifest.storage != config.storage
             || manifest.endpoints != config.endpoints
             || manifest.shape_yaml != shape_yaml
@@ -2083,48 +2039,6 @@ impl RemoteDatabase {
             fencing_generations::check_owner_status(status.partition.partition, status, &manifest)?;
             recovery_stats.add_connection(client.connect_profile());
         }
-        // Recovery contract, set before anything is replayed. `native` (the
-        // default) is native Tidehunter's rule: the owner's contiguous
-        // CRC-valid prefix is the bound, so an uncertain frame that reached the
-        // WAL is recovered. `committed_witness` additionally opens the
-        // committed-prefix ledgers: the replay of a crashed generation is then
-        // bounded by the coordinator's last durable commit, not by the owner's
-        // scan end, and the worker that later owns each client keeps appending
-        // the same file.
-        //
-        // Only retained fencing generations are ever replayed, so a witness
-        // ledger keeps one record per retained epoch plus the epoch being
-        // opened; an epoch the control region trimmed has no reader.
-        let retain_from = manifest
-            .generations
-            .iter()
-            .map(|generation| generation.generation)
-            .min()
-            .unwrap_or(manifest.next_generation);
-        for (client, endpoint) in clients.iter_mut().zip(&config.endpoints) {
-            client.set_recovery_contract(config.recovery);
-            if config.recovery.is_committed_witness() {
-                client
-                    .set_live_commit_ledger(&durable_cut::live_commit_ledger_path(
-                        &path,
-                        endpoint.partition,
-                    ))
-                    .map_err(|error| {
-                        LocalDbError::with_kind(
-                            error.kind(),
-                            format!("live commit ledger: {error}"),
-                        )
-                    })?;
-                client
-                    .retain_live_commit_ledger(retain_from)
-                    .map_err(|error| {
-                        LocalDbError::with_kind(
-                            error.kind(),
-                            format!("live commit ledger retain: {error}"),
-                        )
-                    })?;
-            }
-        }
         // The one place the stream bound is enforced before anything is
         // persisted: a reservation that would take `owners x (retained + 1)
         // past the control-region bound is refused here, with the manifest
@@ -2183,18 +2097,7 @@ impl RemoteDatabase {
                 .map(|entry| OwnerTail {
                     partition,
                     generation: entry.generation,
-                    // I9 (opt-in): the witness bounds every reader, including
-                    // relocation and trim. Under `native` the owner's own
-                    // contiguous-prefix scan end is the bound instead. A
-                    // generation with no commit record keeps the owner's own
-                    // end in either contract (a stream this change never wrote).
-                    durable_end: if config.recovery.is_committed_witness() {
-                        client
-                            .live_committed_end(entry.generation)
-                            .map_or(entry.durable_end, |end| entry.durable_end.min(end))
-                    } else {
-                        entry.durable_end
-                    },
+                    durable_end: entry.durable_end,
                     // Every older generation was fenced before this sweep, so its
                     // reported tail is final: Sealed and Abandoned are complete.
                     complete: matches!(

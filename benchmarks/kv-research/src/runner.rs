@@ -60,18 +60,6 @@ pub async fn run<B: KvBackend>(
             "backend receipt does not confirm the requested visibility",
         ));
     }
-    if let Some(recovery) = config.recovery()?
-        && info
-            .configuration
-            .get("recovery")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("native")
-            != recovery.as_str()
-    {
-        return Err(invalid(
-            "backend receipt does not confirm the requested recovery contract",
-        ));
-    }
     if config.workload.mix.put_batch > 0 && info.batch_atomicity == BatchAtomicity::Unsupported {
         return Err(invalid(
             "put_batch requested but backend does not provide supported batch semantics",
@@ -872,15 +860,6 @@ pub async fn run<B: KvBackend>(
             "rule": "native: a write is visible when its own batch is inserted, no cross-owner prefix; global_prefix is opt-in",
         })
     });
-    let recovery_receipt = config.recovery()?.map(|contract| {
-        serde_json::json!({
-            "system": "tidehunter",
-            "contract": contract.as_str(),
-            "native_default": contract.is_default(),
-            "confirmed_by_backend_receipt": summary.backend.configuration.get("recovery"),
-            "rule": "native: recovery replays every CRC-valid owner WAL frame; committed_witness is opt-in",
-        })
-    });
     let mut manifest_extra = serde_json::json!({
         "config_hash_blake2b512": config_hash,
         "binary": binary_identity(),
@@ -894,7 +873,6 @@ pub async fn run<B: KvBackend>(
         "latency_qualification": {"rule": "a latency point qualifies only when its API p50 stays within 1.2x the same-arm c=1 pilot p50, throughput scales about linearly with concurrency, and scheduling time is about zero; a failing point is reported as waiting (saturated) and kept out of latency comparisons", "fields": "distributions.<phase>.<operation>.api.<outcome>.mean_ns and .p50_upper_bound_ns; distributions.<phase>.<operation>.scheduling.<outcome>.mean_ns", "pilot": "the c=1 cell of the same arm and durability tier"},
         "durability": summary.durability,
         "visibility": visibility_receipt,
-        "recovery": recovery_receipt,
         "read_oracle": {"mode": read_oracle_mode},
         // Dispatch topology the measured window used. The requested flag is a
         // config value; the pool counts come from the thread CPU evidence.

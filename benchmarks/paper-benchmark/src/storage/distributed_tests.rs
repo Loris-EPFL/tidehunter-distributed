@@ -216,46 +216,52 @@ fn an_operation_failure_latches_and_returns_neutral_values() {
 }
 
 #[test]
-fn contract_modes_default_native_and_honour_explicit_arms() {
+fn contract_modes_default_native_and_honour_explicit_visibility() {
     assert_eq!(
         contract_modes(&serde_json::json!({})).unwrap(),
-        ("native", "native"),
+        "native",
         "an absent key must keep the single-host contract"
     );
     assert_eq!(
-        contract_modes(&serde_json::json!({
-            "visibility": "global_prefix", "recovery": "committed_witness"
-        }))
-        .unwrap(),
-        ("global_prefix", "committed_witness"),
-        "explicit opt-in arms must be recorded, not refused"
+        contract_modes(&serde_json::json!({"visibility": "global_prefix"})).unwrap(),
+        "global_prefix",
+        "an explicit visibility arm must be recorded, not refused"
     );
     assert_eq!(
         contract_modes(&serde_json::json!({
             "external_remote_config": {"visibility": "global_prefix"}
         }))
         .unwrap(),
-        ("global_prefix", "native"),
+        "global_prefix",
         "the prepared document decides when the run does not override it"
     );
     assert_eq!(
         contract_modes(&serde_json::json!({
-            "visibility": "native", "recovery": "native",
-            "external_remote_config": {"visibility": "global_prefix", "recovery": "committed_witness"}
+            "visibility": "native",
+            "external_remote_config": {"visibility": "global_prefix"}
         }))
         .unwrap(),
-        ("native", "native"),
+        "native",
         "an explicit run key must win over the prepared document"
     );
     for bad in [
         serde_json::json!({"visibility": "owner_prefix"}),
         serde_json::json!({"visibility": 1}),
-        serde_json::json!({"recovery": "witness"}),
-        serde_json::json!({"recovery": true}),
     ] {
         assert!(
             contract_modes(&bad).is_err(),
             "an unknown or mistyped mode must be refused: {bad}"
+        );
+    }
+    for removed in [
+        serde_json::json!({"recovery": "native"}),
+        serde_json::json!({"recovery": "committed_witness"}),
+        serde_json::json!({"external_remote_config": {"recovery": "native"}}),
+    ] {
+        let error = contract_modes(&removed).expect_err("the removed recovery key must be refused");
+        assert!(
+            error.contains("prepared case recovery was removed from the main line"),
+            "unexpected error: {error}"
         );
     }
 }
