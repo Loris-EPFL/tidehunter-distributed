@@ -60,7 +60,8 @@ HYBRID_INDEX_FIELDS = (
     "snapshot_written_bytes", "snapshot_unload_threshold", "unload_jitter_pct",
     "direct_io", "num_flusher_threads", "sync_flush", "wal_file_size",
     "relocation_strategy", "relocation_max_reclaim_pct",
-    "relocation_batch_max_bytes", "index_min_occupancy_pct", "metrics_enabled",
+    "relocation_stripe_bytes", "relocation_batch_max_bytes",
+    "index_min_occupancy_pct", "metrics_enabled",
     "memory_gauge_interval_secs", "commit_pool_size",
     "num_pending_promotion_threads", "open_lock_retry_timeout",
     "index_auto_shard_threshold", "batch_codec", "compressed_batch_cache_bytes",
@@ -98,6 +99,7 @@ SHARED_INDEX_DESCRIPTIONS = {
     "wal_file_size": "WAL file size",
     "relocation_strategy": "relocation strategy",
     "relocation_max_reclaim_pct": "relocation share",
+    "relocation_stripe_bytes": "relocation stripe range",
     "relocation_batch_max_bytes": "relocation batch bound",
     "index_min_occupancy_pct": "index relocation occupancy floor",
     "metrics_enabled": "engine metrics",
@@ -120,8 +122,7 @@ SHARED_INDEX_DESCRIPTIONS = {
 # smaller file, not a 4096-byte smaller file. These two rows catch the B-07 W2
 # mismatch (16 MiB/256 MiB versus 1 GiB/10 GiB).
 NATIVE_ONLY_CONFIG_FIELDS = (
-    "relocation_stripe_bytes", "side_wal_min_occupancy_pct",
-    "replay_buffer_max_entries",
+    "side_wal_min_occupancy_pct", "replay_buffer_max_entries",
 )
 SHARED_RULES = (
     tuple(
@@ -153,13 +154,6 @@ SHARED_RULES = (
 )
 
 NATIVE_ONLY_RULES = (
-    SettingRule(
-        name="relocation_stripe_bytes",
-        native="relocation_stripe_bytes",
-        distributed=None,
-        scope="native_only",
-        description="native striped relocation range; distributed owns its stream",
-    ),
     SettingRule(
         name="side_wal_min_occupancy_pct",
         native="side_wal_min_occupancy_pct",
