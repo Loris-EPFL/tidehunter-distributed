@@ -98,9 +98,7 @@ impl Session {
             return IdleWait::Until(Instant::now() + IDLE_SHUTDOWN_CHECK_INTERVAL);
         }
         let handshake = (!initialized).then(|| idle_since + limits.io_timeout);
-        let partial = self
-            .input_started
-            .map(|began| began + limits.io_timeout);
+        let partial = self.input_started.map(|began| began + limits.io_timeout);
         match (handshake, partial) {
             (Some(left), Some(right)) => IdleWait::Until(left.min(right)),
             (Some(deadline), None) | (None, Some(deadline)) => IdleWait::Until(deadline),
