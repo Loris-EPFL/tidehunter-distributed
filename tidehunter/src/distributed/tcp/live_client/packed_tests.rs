@@ -2160,3 +2160,75 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
         "receipt offsets ascend across the rollover: {offsets:?}"
     );
 }
+
+/// Two acknowledged writes on one packed page leave two page snapshots in the
+/// retained queue. Replay must write the page once with the newer snapshot:
+/// replaying the older snapshot first and failing there would erase the newer
+/// acknowledged bytes from the owner WAL.
+#[test]
+fn pack_replay_writes_each_page_once_with_the_newest_snapshot() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    client.leased_test_resume(true);
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 60_000;
+    let mut released = Vec::new();
+    for sequence in 0..2 {
+        assert!(matches!(
+            submit_packed(&mut client, &fixture, sequence, true),
+            LeasedSubmit::Submitted(_)
+        ));
+        client
+            .drain_leased_flights(&mut released, None)
+            .expect("the page write acknowledges its frame");
+    }
+    assert_eq!(released.len(), 2, "A and B are acknowledged");
+    let batch_b = fixture.batch(1);
+    let receipt_b = released[1].1[0];
+    assert!(
+        client.leased_test_retained().0 >= 2,
+        "both page snapshots are still retained before adoption"
+    );
+    let validity = std::sync::Arc::new(
+        crate::distributed::remote_db::coordinator_lease::LeaseValidity::fresh_for_test(),
+    );
+    client.set_lease_validity(std::sync::Arc::clone(&validity));
+    client.leased_test_lapse_lease_after_rewrite(1, validity);
+    client.leased_test_fail_submit(libc::ENODEV);
+    let error = client
+        .submit_leased_group(
+            1,
+            vec![fixture.big_batch(2)],
+            &WriteTimeline::default(),
+            2,
+            true,
+            false,
+        )
+        .expect_err("the lapse stops the replay after its first page");
+    assert!(
+        error.to_string().contains("lease") || error.to_string().contains("budget"),
+        "the replay stops at the lapse: {error}"
+    );
+    drop(client);
+    let mut recovered = fixture.client();
+    recovered.fence_to(2).expect("fence the restarted owner");
+    let log = fixture
+        .node
+        .inventory
+        .lock()
+        .live_recovery_log(2, 1)
+        .expect("recover the owner log")
+        .expect("a recovered log");
+    let reference = batch_b
+        .record_reference(receipt_b.appended().address(), 0)
+        .expect("record reference");
+    assert_eq!(
+        log.read_record(&reference).expect("recovered record"),
+        batch_b.mutations()[0],
+        "B is lost after the replay wrote the older page snapshot"
+    );
+}
