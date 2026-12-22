@@ -83,9 +83,11 @@ owner …"). `set_native_durable` is native-only.
 
 ## 4. Read path
 
-The coordinator resolves a key through the native index to a position. A
-position is 48 bytes: batch version, operation index, member CRC-32 and the
-physical address of the member frame (`hybrid/position.rs`). Order and equality
+The coordinator resolves a key through the native index to a position.
+`VersionPosition` encodes to 28 bytes, occupies 32 bytes in memory, and is
+40 bytes when tagged with the entry kind: batch version, operation index,
+member CRC-32 and the physical address of the member frame
+(`hybrid/position.rs`). Order and equality
 of positions use the logical part only; every compare-and-swap uses the
 physical part. When the keyspace sets `value_cache_size`, the index answers
 from the native per-cell value LRU instead of a position, and a resident answer
@@ -461,19 +463,19 @@ or `tail_bytes`. Only batches at or above the cut reach the index.
 
 ### Index cell size and the index WAL fragment
 
-- A hybrid index row is the key plus 48 bytes (the version-carrying position,
-  `hybrid/position.rs`). A native index row is the key plus 12 bytes (the
-  native WAL position).
-- For 32-byte keys, one entry is 80 bytes against 44. For 8-byte keys, one
-  entry is 56 bytes against 20.
+- A hybrid index row is the key plus 28 encoded bytes (the version-carrying
+  position, `hybrid/position.rs`; 32 bytes in memory and 40 bytes tagged). A
+  native index row is the key plus 12 bytes (the native WAL position).
+- For 32-byte keys, one entry is 60 bytes against 44. For 8-byte keys, one
+  entry is 36 bytes against 20.
 - One L1 cell blob is one index WAL frame, so its size must stay below one
   index fragment. The fragment is the native `frag_size`. Sui sets it through
   its `thdb_config` (`crates/typed-store/src/tidehunter_util.rs`); the native
   `Config::default` uses 128 MiB (`tidehunter/src/config.rs`), and
   `HybridIndexConfig::default` uses 1 GiB.
-- One fragment holds about 13.4 million entries at 32-byte keys, or 19.2
+- One fragment holds about 17.9 million entries at 32-byte keys, or 29.8
   million at 8-byte keys. The native index holds about 24.4 million or 53.7
-  million. The hybrid cell thus holds about 55 % or 36 % of the native count.
+  million. The hybrid cell thus holds about 73 % or 56 % of the native count.
 - Sui takes the cell count of a keyspace from `default_mutex_count()`
   (`crates/typed-store/src/tidehunter_util.rs`; 1,024 release, 16 debug). A
   keyspace has `cells_per_mutex * num_mutexes` cells
@@ -496,7 +498,7 @@ or `tail_bytes`. Only batches at or above the cut reach the index.
 - The L0 blob is written whole (the native flusher non-promote branch, the
   same code in the hybrid). Its size is bounded by `l0_max_entries` (default
   `max_dirty_keys * 8`, so 8,192 rows) times the row size. With the 1 GiB
-  production fragment this is far below a fragment: 8,192 rows of key plus 48
+  production fragment this is far below a fragment: 8,192 rows of key plus 28
   bytes are under 1 MiB at 32-byte keys. A test with small fragments must set
   `l0_max_entries` as well as the shard threshold.
 - The numbers for the exposed Sui keyspaces are not enumerated.
