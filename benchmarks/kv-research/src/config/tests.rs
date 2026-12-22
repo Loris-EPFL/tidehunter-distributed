@@ -585,57 +585,32 @@ fn tidehunter_durability_tier_defaults_to_native_and_rejects_other_values() {
 }
 
 #[test]
-fn tidehunter_visibility_follows_the_options_and_the_prepared_document() {
-    let mut c = config();
-    assert_eq!(c.visibility().unwrap(), None);
-    c.backend.kind = "tidehunter".to_owned();
-    c.backend.options = serde_json::json!({});
-    assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::Native));
-    c.backend.options = serde_json::json!({"visibility": "global_prefix"});
-    assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::GlobalPrefix));
-    assert!(c.validate().is_ok(), "an explicit visibility arm is valid");
-    // A prepared document decides when the run does not override it.
-    c.backend.options = serde_json::json!({
-        "external_remote_config": {"visibility": "global_prefix"}
-    });
-    assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::GlobalPrefix));
-    // An explicit run key is the A/B arm and wins over the document.
-    c.backend.options = serde_json::json!({
-        "visibility": "native",
-        "external_remote_config": {"visibility": "global_prefix"}
-    });
-    assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::Native));
-    for bad in [
-        serde_json::json!({"visibility": "owner_prefix"}),
-        serde_json::json!({"visibility": 1}),
-    ] {
-        c.backend.options = bad;
-        assert!(
-            c.validate().is_err(),
-            "an unknown visibility mode must be refused: {:?}",
-            c.backend.options
-        );
-    }
-}
-
-#[test]
-fn a_recovery_key_in_the_backend_options_is_refused() {
+fn removed_visibility_and_recovery_keys_are_refused() {
     let mut c = config();
     c.backend.kind = "tidehunter".to_owned();
-    for options in [
-        serde_json::json!({"recovery": "native"}),
-        serde_json::json!({"recovery": "committed_witness"}),
-        serde_json::json!({"external_remote_config": {"recovery": "native"}}),
-        serde_json::json!({"external_remote_config": {"recovery": "committed_witness"}}),
+    for (key, options) in [
+        (
+            "visibility",
+            serde_json::json!({"visibility": "global_prefix"}),
+        ),
+        (
+            "visibility",
+            serde_json::json!({"external_remote_config": {"visibility": "native"}}),
+        ),
+        ("recovery", serde_json::json!({"recovery": "native"})),
+        (
+            "recovery",
+            serde_json::json!({"external_remote_config": {"recovery": "committed_witness"}}),
+        ),
     ] {
         c.backend.options = options;
         let error = c
             .validate()
-            .expect_err("the removed recovery key must be refused");
+            .expect_err("the removed mode key must be refused");
         assert!(
-            error
-                .to_string()
-                .contains("backend.options.recovery was removed from the main line"),
+            error.to_string().contains(&format!(
+                "backend.options.{key} was removed from the main line"
+            )),
             "unexpected error: {error}"
         );
     }

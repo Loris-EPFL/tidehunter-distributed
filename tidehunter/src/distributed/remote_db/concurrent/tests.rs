@@ -1159,11 +1159,11 @@ fn submit_many_window_keeps_admission_order() {
 }
 
 #[test]
-fn failed_later_segment_reports_uncertain_prefix_and_whole_window_retries() {
+fn failed_later_segment_fail_stops_with_uncertain_prefix() {
     let mut fixture = Fixture::new_with_capacity(4);
     fixture.config.max_admitted_batches = 64;
     fixture.config.max_pending_batches = 64;
-    let mut db = fixture.open();
+    let db = fixture.open();
     // Every identity maps to one partition with a four-batch fresh directory,
     // so the window splits into segments 0..4 and 4..8.
     let writes: Vec<_> = (0..8u32)
@@ -1183,37 +1183,18 @@ fn failed_later_segment_reports_uncertain_prefix_and_whole_window_retries() {
             .to_string()
             .contains("injected caller encoding failure")
     );
-    // The first segment was admitted: the error is an uncertain prefix.
+    // The first segment allocated an uncertain prefix; the second segment's
+    // post-allocation encoding failure fail-stops instead of aborting a hole.
     assert_eq!(
         error.uncertain_version.map(|version| version.sequence),
         Some(next)
     );
-    db.core.ensure_healthy().unwrap();
-    db.drain().unwrap();
-    // Retrying the whole window returns the admitted prefix's versions and
-    // allocates fresh versions after the aborted second segment's gap.
-    let versions = db.submit_many(&writes).unwrap();
-    for (index, version) in versions.iter().enumerate() {
-        let gap = if index < 4 { 0 } else { 4 };
-        assert_eq!(version.sequence, next + index as u64 + gap);
-    }
-    db.drain().unwrap();
-    for key in 0..8u32 {
-        assert_eq!(
-            db.get(KeySpace(0), &key.to_be_bytes())
-                .unwrap()
-                .unwrap()
-                .as_ref(),
-            &[key as u8 + 1; 32]
-        );
-    }
-    db.core.wait_settled().unwrap();
-    assert_eq!(db.core.admission.charges().partition_batches, 0);
-    db.shutdown().unwrap();
+    assert!(db.core.ensure_healthy().is_err());
+    assert!(db.shutdown().is_err());
 }
 
 #[test]
-fn caller_middle_failure_allocates_nothing_or_leaves_only_an_aborted_slot() {
+fn caller_middle_failure_allocates_nothing_or_fail_stops_after_allocation() {
     for injected in [false, true] {
         let fixture = scalar_window_fixture();
         let original = fixture.open();
@@ -1234,23 +1215,24 @@ fn caller_middle_failure_allocates_nothing_or_leaves_only_an_aborted_slot() {
                 value: vec![2; 64 * 1024].into(),
             }
         };
-        assert!(db.write_batch(failed, vec![bad]).is_err());
+        let error = db.write_batch(failed, vec![bad]).unwrap_err();
+        if injected {
+            assert!(
+                error.message().contains("injected caller encoding failure"),
+                "{error}"
+            );
+            assert!(db.ensure_healthy().is_err());
+            assert!(db.shutdown().is_err());
+            continue;
+        }
         let last = db
             .write_batch(fixture.operation(0, 3), vec![large_put(3)])
             .unwrap();
-        // Validation rejects before allocation: no version hole. An encoding
-        // failure after allocation aborts exactly its own generation (D6),
-        // which the published floor passes; sealed recovery tolerates the gap.
+        // Validation rejects before allocation: no version hole.
         assert_eq!(last.epoch, first.epoch);
-        assert_eq!(last.sequence, first.sequence + 1 + u64::from(injected));
+        assert_eq!(last.sequence, first.sequence + 1);
         assert_eq!(get(&db, 1), Some(vec![1; 64 * 1024]));
         assert_eq!(get(&db, 3), Some(vec![3; 64 * 1024]));
-        if injected {
-            // The injected failure is one-shot: the same identity retries cleanly.
-            let retried = db.write_batch(failed, vec![large_put(2)]).unwrap();
-            assert_eq!(retried.sequence, last.sequence + 1);
-            assert_eq!(get(&db, 2), Some(vec![2; 64 * 1024]));
-        }
         db.ensure_healthy().unwrap();
         db.shutdown().unwrap();
     }

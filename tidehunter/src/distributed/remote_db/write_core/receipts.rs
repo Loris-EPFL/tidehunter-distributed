@@ -35,7 +35,7 @@ use std::hash::BuildHasher;
 pub(in crate::distributed::remote_db) struct ReceiptWindow {
     /// Hard bound on `order.len()`. Production is the native-derived replay
     /// window; a test may construct a shorter one to observe the documented
-    /// re-apply behaviour instead of an abort.
+    /// re-apply behaviour.
     cap: usize,
     order: VecDeque<RecentReceipt>,
     index: std::sync::Arc<ReceiptIndex>,

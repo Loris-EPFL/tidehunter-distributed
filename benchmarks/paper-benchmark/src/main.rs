@@ -402,11 +402,6 @@ pub fn main() {
             if let Some(effective) = storage.effective_configuration() {
                 report!(report, "Distributed effective configuration: {effective}");
             }
-            let visibility = storage.contract_modes();
-            report!(
-                report,
-                "Distributed contract modes: visibility={visibility} (native is the single-host default; global_prefix is opt-in)"
-            );
             report!(
                 report,
                 "Distributed acknowledgement contract: native (owner page cache)"
