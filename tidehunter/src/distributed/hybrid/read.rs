@@ -25,6 +25,7 @@ use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc};
+use crate::lock_metrics::ShardedCounter;
 use minibytes::Bytes;
 use std::io;
 use std::sync::Arc;
@@ -168,8 +169,8 @@ pub(crate) struct ValueReader {
     /// Created on the first such page, so a point-read workload starts no
     /// threads.
     decode_pool: LazyLock<DecodePool>,
-    hits: AtomicU64,
-    misses: AtomicU64,
+    hits: ShardedCounter,
+    misses: ShardedCounter,
     decode_failures: AtomicU64,
     /// Test-only failure of every batched fetch: 0 none, 1 `NotFound`, 2 any
     /// other kind. Relaxed: a knob set by the test thread between operations.
@@ -207,8 +208,8 @@ impl ValueReader {
             locations,
             read_timeout,
             decode_pool: LazyLock::new(DecodePool::new),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            hits: ShardedCounter::new(),
+            misses: ShardedCounter::new(),
             decode_failures: AtomicU64::new(0),
             #[cfg(test)]
             read_many_fault: AtomicU8::new(0),

@@ -19,8 +19,67 @@
 //! cannot be lost. The pool bound is the caller's choice; this core does not
 //! create or own rings.
 
+use crate::CacheLine;
 use crate::sync::{AtomicBool, AtomicUsize, Condvar, Mutex, MutexGuard, Ordering, PoisonError};
 use std::time::Instant;
+
+/// Calls in progress, counted in shards so that callers do not write one shared
+/// word, for a stop that must wait for every call, also one that holds no pool
+/// slot yet.
+///
+/// Protocol: a caller counts itself with [`Self::enter`] and then reads the stop
+/// flag with `SeqCst`; the stopper stores the flag with `SeqCst` and then polls
+/// [`Self::idle`]. In the single `SeqCst` order a caller that did not see the
+/// flag counted itself before the store, so every later `idle` reads its shard
+/// as nonzero until the caller leaves. A caller leaves the shard it entered.
+pub struct ActiveCalls {
+    shards: Box<[CacheLine<AtomicUsize>]>,
+}
+
+/// One counted call. Dropping it removes the count.
+pub struct ActiveCall<'a> {
+    shard: &'a AtomicUsize,
+}
+
+impl ActiveCalls {
+    /// A set of `shards` empty shards; zero is clamped to one.
+    #[must_use]
+    pub fn new(shards: usize) -> Self {
+        Self {
+            shards: (0..shards.max(1))
+                .map(|_| CacheLine(AtomicUsize::new(0)))
+                .collect(),
+        }
+    }
+
+    /// Count one call in shard `shard` modulo the number of shards.
+    #[must_use]
+    pub fn enter(&self, shard: usize) -> ActiveCall<'_> {
+        let shard = &self.shards[shard % self.shards.len()].0;
+        // SeqCst: caller half of the handshake with the stopper; see the type
+        // comment.
+        shard.fetch_add(1, Ordering::SeqCst);
+        ActiveCall { shard }
+    }
+
+    /// True when no call is counted. Meaningful to a stopper only after it has
+    /// stored its stop flag with `SeqCst`.
+    #[must_use]
+    pub fn idle(&self) -> bool {
+        // SeqCst: ordered after the stopper's flag store.
+        self.shards
+            .iter()
+            .all(|shard| shard.load(Ordering::SeqCst) == 0)
+    }
+}
+
+impl Drop for ActiveCall<'_> {
+    fn drop(&mut self) {
+        // SeqCst: the stopper's idle check must see every write of the call
+        // that left.
+        self.shard.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Result of one attempt to enter a retiring file slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,7 +223,8 @@ pub enum Checkout {
 /// The pool gate is used only when no slot is free, never on the unsaturated
 /// checkout path.
 pub struct RingPool {
-    slots: Box<[AtomicUsize]>,
+    /// One line per slot: each checkout and release writes only its own.
+    slots: Box<[CacheLine<AtomicUsize>]>,
     waiters: AtomicUsize,
     gate: Mutex<()>,
     changed: Condvar,
@@ -177,7 +237,7 @@ impl RingPool {
     pub fn new(slots: usize) -> Self {
         let slots = slots.max(1);
         Self {
-            slots: (0..slots).map(|_| AtomicUsize::new(0)).collect(),
+            slots: (0..slots).map(|_| CacheLine(AtomicUsize::new(0))).collect(),
             waiters: AtomicUsize::new(0),
             gate: Mutex::new(()),
             changed: Condvar::new(),

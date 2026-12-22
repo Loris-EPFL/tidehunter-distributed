@@ -252,8 +252,9 @@ fn packed_worker_seals_withheld_groups_across_a_rollover() {
     assert!(!failure.load(Ordering::Acquire));
 }
 
-/// Withheld groups seal before a `DrainTo` control is acknowledged and before
-/// close joins the worker; neither lifecycle event returns with a group lost.
+/// Neither a `DrainTo` control nor a close loses a withheld group: both batches
+/// are released. The drain needs only the recorded reservations, so it may
+/// answer before the withheld batch lands.
 #[test]
 fn packed_worker_seals_withheld_groups_on_drain_and_close() {
     for close in [false, true] {
@@ -286,16 +287,8 @@ fn packed_worker_seals_withheld_groups_on_drain_and_close() {
             ack.recv_timeout(PROGRESS_CAP)
                 .expect("the drain control answers")
                 .expect("the drain control succeeds");
-            // The drain answers only after it released the batch it names, so
-            // that reply is there without a wait.
-            let receipts = withheld
-                .try_recv()
-                .expect("the drain answered before the withheld batch")
-                .expect("the write succeeds");
-            assert_eq!(receipts.len(), 1);
-        } else {
-            assert_eq!(receive(withheld).len(), 1);
         }
+        assert_eq!(receive(withheld).len(), 1);
         drop(worker);
         assert!(!failure.load(Ordering::Acquire));
         let counts = fixture.metrics.snapshot().counts;
