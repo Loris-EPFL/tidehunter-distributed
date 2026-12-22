@@ -360,8 +360,13 @@ impl ConcurrentRemoteDatabase {
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            if error.defers_relocation() {
+                self.value_reader().note_relocation_deferral();
+                eprintln!("relocation pass deferred by a filter read: {error}");
+                return;
+            }
             // Relaxed: the flag only selects the outcome; no data is handed off.
-            if !error.defers_relocation() && !cancel.load(Ordering::Relaxed) {
+            if !cancel.load(Ordering::Relaxed) {
                 self.poison(&error);
             }
         }
@@ -1255,7 +1260,13 @@ impl ConcurrentRemoteDatabase {
         let position = VersionPosition::from_owner(position, self.write_core().table.locations())?;
         self.value_reader()
             .read_indexed(descriptor, reduced_key, position)?
-            .ok_or_else(|| LocalDbError::new("relocation member is not a put"))
+            .ok_or_else(|| {
+                // Our own index named it: a defect, never a deferral.
+                LocalDbError::with_kind(
+                    io::ErrorKind::InvalidData,
+                    "relocation member is not a put",
+                )
+            })
     }
 }
 
