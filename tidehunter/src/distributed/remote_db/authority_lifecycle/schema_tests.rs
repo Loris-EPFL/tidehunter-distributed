@@ -842,6 +842,8 @@ fn destroy_waits_for_a_pre_tombstone_write() {
     let (resume_tx, resume_rx) = mpsc::sync_channel(1);
     core.test_hooks.lock().before_publish = Some((entered_tx, resume_rx));
     let operation = fixture.operation(0, 3);
+    let retry_core = Arc::clone(&core);
+    let (retry_tx, retry_rx) = mpsc::sync_channel(1);
     let (write_tx, write_rx) = mpsc::sync_channel(1);
     let writer = std::thread::spawn(move || {
         let result = core.write(operation, vec![put(0, 3, 13), put(1, 3, 23)], None);
@@ -860,7 +862,18 @@ fn destroy_waits_for_a_pre_tombstone_write() {
             );
             std::thread::yield_now();
         }
+        scope.spawn(move || {
+            let mutations = vec![put(0, 3, 13), put(1, 3, 23)];
+            let _ = retry_tx.send(retry_core.write(operation, mutations, None));
+        });
+        // A refused retry returns at once; an accepted one cannot return while
+        // its original is parked.
+        let early = retry_rx.recv_timeout(Duration::from_secs(2));
         resume_tx.send(()).expect("resume the parked write");
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "a retry of an admitted batch waits for its original: {early:?}"
+        );
         let write_result = write_rx
             .recv_timeout(Duration::from_secs(120))
             .expect("the parked write resolves");
@@ -871,6 +884,14 @@ fn destroy_waits_for_a_pre_tombstone_write() {
     assert!(
         write_result.is_ok(),
         "the pre-tombstone write publishes: {write_result:?}"
+    );
+    let retry_result = retry_rx
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the retry resolves");
+    assert_eq!(
+        retry_result.as_ref().ok(),
+        write_result.as_ref().ok(),
+        "the retry resolves with its original: {retry_result:?}"
     );
     assert!(
         destroy_result.is_ok(),

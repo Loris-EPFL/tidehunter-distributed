@@ -691,11 +691,11 @@ impl WriteCore {
         error
     }
 
-    /// The old authority filled the post-publish read cache and installed the
-    /// outcome before any drain could return. Workers do that after dropping
-    /// writer → publisher, so after the published prefix covers `next` this
-    /// also waits, per slot, until each generation below `next` has its
-    /// outcome (installed after its read-cache fill) or has been reused.
+    /// Returns once no generation below `next` can still publish: after the
+    /// published prefix covers `next` it also waits, per slot, until each of
+    /// those generations has its outcome or has been reused. The publisher
+    /// fills the read cache after it installs the outcome, so that fill can
+    /// still be pending on return.
     fn wait_published_inner(&self, next: u64) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         let deadline = std::time::Instant::now() + self.config.timeout;

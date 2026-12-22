@@ -817,7 +817,9 @@ impl WriteCore {
                             if let Err(error) = self.ensure_writable() {
                                 return Ok(AllocationResult::Closed(error));
                             }
-                            for plan in plans.iter().filter(|plan| plan.retry.is_none()) {
+                            // A retry of an admitted batch waits for its
+                            // original; only a new batch meets the close.
+                            for plan in plans.iter().filter(|plan| !plan.is_owned()) {
                                 for &keyspace in &plan.shape_keys {
                                     if *closing == Some(keyspace)
                                         || self.shape.ks(keyspace).destroyed_acquire()
