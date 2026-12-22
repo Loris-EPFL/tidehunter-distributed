@@ -5574,9 +5574,19 @@ impl super::Client {
     pub(crate) fn leased_test_single_batch_groups(&mut self) {
         self.expected.group_limits.max_batches = 1;
     }
+    /// Holds the completion of the write that carries the next frame.
     pub(crate) fn leased_test_hold_next_completion(&mut self) {
-        let id = self.live_leased.next_flight_id.checked_add(1).unwrap();
-        self.leased_test_hold_completions(&[id]);
+        let frame = self.live_leased.next_flight_id.checked_add(1).unwrap();
+        // A packed frame takes an id of its own and no I/O; the page write that
+        // carries it takes the next one.
+        let write = frame + u64::from(self.frame_packing.is_pack());
+        self.leased_test_hold_completions(&[write]);
+    }
+    /// Completions the queue reaped and holds back.
+    pub(crate) fn leased_test_held_completions(&self) -> usize {
+        self.live_writer
+            .as_ref()
+            .map_or(0, |writer| writer.io.held_completion_count())
     }
     pub(crate) fn leased_test_hold_completions(&mut self, ids: &[u64]) {
         if self.live_leased.current.is_none() {
