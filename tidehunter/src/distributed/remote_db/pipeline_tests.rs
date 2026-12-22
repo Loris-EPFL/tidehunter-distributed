@@ -15,14 +15,14 @@ use crate::distributed::durability::DurabilityTier;
 use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::tcp::{
-    LiveClientConfig, LiveTargetPool, NodeConfig, OwnerHost, OwnerHostConfig, StorageNode,
-    TcpError, TcpLimits,
+    LiveClientConfig, LiveTargetPool, NodeConfig, OwnerHost, OwnerHostConfig, ServeShutdown,
+    StorageNode, TcpError, TcpLimits,
 };
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::index::index_format::IndexIterCaches;
 use crate::key_shape::KeyType;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 #[path = "native_parity_gates_tests.rs"]
 mod native_parity_gates;
@@ -199,7 +199,7 @@ pub(super) struct Fixture {
     /// The provisioned database on each owner host, in partition order.
     pub(super) nodes: Vec<Arc<StorageNode>>,
     pub(super) hosts: Vec<Arc<OwnerHost>>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<ServeShutdown>,
     servers: Vec<JoinHandle<Result<(), TcpError>>>,
     /// Per owner: the database's owner config as derived by its host (its
     /// `root` is `<host root>/db-<hex>`), the host TLS identity and listener.
@@ -363,7 +363,7 @@ impl Fixture {
         if test_parallel_publication() {
             config.parallel_publication = true;
         }
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(ServeShutdown::new().unwrap());
         let mut hosts = Vec::new();
         let mut host_configs = Vec::new();
         let mut servers = Vec::new();
@@ -472,7 +472,7 @@ impl Fixture {
 
     /// Stop serving and release every owner host: the next restart sees only the durable image.
     pub(super) fn stop_owners(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.stop();
         for server in self.servers.drain(..) {
             server.join().unwrap().unwrap();
         }
@@ -482,7 +482,7 @@ impl Fixture {
 
     /// Reopen every stopped owner with its commissioned fixture target.
     pub(super) fn restart_owners(&mut self) -> Result<(), TcpError> {
-        self.shutdown.store(false, Ordering::Release);
+        self.shutdown = Arc::new(ServeShutdown::new()?);
         let database = self.config.storage.database;
         let limits = self.limits;
         for (host_config, (_, tls, listener)) in self.host_configs.iter().zip(&self.startups) {
@@ -573,7 +573,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.stop();
         for server in self.servers.drain(..) {
             let result = server.join();
             if !thread::panicking() {

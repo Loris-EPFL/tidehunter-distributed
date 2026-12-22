@@ -355,6 +355,46 @@ impl TcpLimits {
     }
 }
 
+/// Owner shutdown flag with a level-triggered wake descriptor. `stop` sets the
+/// flag before it signals the wake, so a waiter that arms the descriptor and
+/// then checks the flag cannot miss a stop: a later stop signals the armed fd.
+pub struct ServeShutdown {
+    stopped: AtomicBool,
+    wake: WakeFd,
+}
+
+impl ServeShutdown {
+    /// Create a shutdown flag and its wake descriptor.
+    pub fn new() -> Result<Self, TcpError> {
+        Ok(Self {
+            stopped: AtomicBool::new(false),
+            wake: WakeFd::for_progress("shutdown wake")?,
+        })
+    }
+
+    /// Request shutdown: publish the flag, then make the wake readable.
+    /// Returns whether this call made the first request.
+    pub fn stop(&self) -> bool {
+        // AcqRel publishes the flag to `is_stopped` and orders the first
+        // requester's signal after it.
+        let first = !self.stopped.swap(true, Ordering::AcqRel);
+        // The eventfd stays open while `self` is borrowed and a full counter
+        // already means readable, so this signal cannot fail in normal use.
+        let _ = self.wake.signal();
+        first
+    }
+
+    /// Whether shutdown was requested.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    pub(super) fn wake(&self) -> &WakeFd {
+        &self.wake
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub partition: PartitionConfig,
@@ -1799,7 +1839,7 @@ impl StorageNode {
         listener: TcpListener,
         tls: TlsFiles,
         limits: TcpLimits,
-        shutdown: Arc<AtomicBool>,
+        shutdown: Arc<ServeShutdown>,
     ) -> Result<(), TcpError> {
         limits.validate()?;
         self.validate_limits(limits)?;
@@ -1809,9 +1849,9 @@ impl StorageNode {
             tls,
             limits,
             shutdown,
-            Arc::new(move |session_id, session, verifier, shutdown, wake| {
+            Arc::new(move |session_id, session, verifier, shutdown| {
                 reactor::serve_session(
-                    &node, session_id, session, limits, shutdown, wake, verifier, None,
+                    &node, session_id, session, limits, shutdown, verifier, None,
                 )
             }),
         )

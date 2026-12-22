@@ -40,7 +40,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -49,7 +48,8 @@ use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::sui;
 use tidehunter::distributed::tcp::{
-    LiveTargetPool, OwnerHost, OwnerHostConfig, TcpError, TcpLimits, TlsFiles, Transport,
+    LiveTargetPool, OwnerHost, OwnerHostConfig, ServeShutdown, TcpError, TcpLimits, TlsFiles,
+    Transport,
 };
 use tidehunter::metrics::Metrics;
 
@@ -179,7 +179,7 @@ const fn default_max_bytes() -> u64 {
 /// One in-process owner host per partition of one node database. Every owner
 /// is joined by `stop` or `Drop`, so no owner outlives the roots it serves.
 struct Owners {
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     servers: Vec<JoinHandle<Result<(), TcpError>>>,
 }
 
@@ -190,8 +190,7 @@ impl Owners {
     }
 
     fn halt(&mut self) -> Vec<String> {
-        // Release wakes every owner reactor, as the other fixture owners.
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         self.servers
             .drain(..)
             .enumerate()
@@ -382,7 +381,7 @@ fn start_owners(
     partitions: usize,
 ) -> BackendResult<(Owners, Vec<String>, Vec<Arc<OwnerHost>>)> {
     let mut owners = Owners {
-        stop: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(ServeShutdown::new()?),
         servers: Vec::with_capacity(partitions),
     };
     let mut addresses = Vec::with_capacity(partitions);

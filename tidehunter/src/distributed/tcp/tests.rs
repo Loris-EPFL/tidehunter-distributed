@@ -514,7 +514,7 @@ fn authenticated_roundtrip(transport: Transport) {
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(ServeShutdown::new().unwrap());
     let stop = shutdown.clone();
     let server = node.clone();
     let server_tls = tls.clone();
@@ -625,7 +625,7 @@ fn authenticated_roundtrip(transport: Transport) {
     client.seal(2).unwrap();
     assert!(client.fence_to(2).is_err());
     drop(client);
-    shutdown.store(true, Ordering::Release);
+    shutdown.stop();
     worker.join().unwrap();
 }
 

@@ -5,7 +5,9 @@ use crate::distributed::codec::BatchLimits;
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounts, LiveNvmeMetrics};
-use crate::distributed::tcp::{LeasedSync, LiveClientConfig, OwnerHost, StorageNode, Transport};
+use crate::distributed::tcp::{
+    LeasedSync, LiveClientConfig, OwnerHost, ServeShutdown, StorageNode, Transport,
+};
 use crate::distributed::types::PhysicalValueAddress;
 use crate::key_shape::KeyType;
 use serde_json::{Value, json};
@@ -14,7 +16,7 @@ use std::fs::File;
 use std::io::Write;
 use std::net::TcpListener;
 use std::process::Command as Process;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Barrier, OnceLock};
 
 const OUTPUT: &str = "/home/hybr1d/Desktop/PDM/TideHunter/checkpoint-work/p11-local-bench";
@@ -68,7 +70,7 @@ struct Fixture {
     config: RemoteDatabaseConfig,
     shape: KeyShape,
     live: Arc<LiveNvmeMetrics>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     server: Option<JoinHandle<()>>,
     target_root: Option<tempdir::TempDir>,
     // Drop the owner and its WAL mapper before removing the fixture directory.
@@ -139,7 +141,7 @@ impl Fixture {
             address: listener.local_addr().unwrap().to_string(),
             server_name: config.tls.server_name.clone(),
         });
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(ServeShutdown::new().unwrap());
         let serving = Arc::clone(&host);
         let stopping = stop.clone();
         let server_tls = config.tls.clone();
@@ -204,8 +206,7 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // Release pairs with the real owner service's shutdown check.
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         if let Some(server) = self.server.take() {
             let result = server.join();
             // Never panic from Drop: while a test unwinds, a second panic

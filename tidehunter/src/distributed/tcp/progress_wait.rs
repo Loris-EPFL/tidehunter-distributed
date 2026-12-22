@@ -139,13 +139,19 @@ pub(super) struct WaitSet {
     fds: [libc::pollfd; WAIT_FDS],
     roles: [Role; WAIT_FDS],
     len: usize,
-    deadline: Instant,
+    deadline: Option<Instant>,
     #[cfg(test)]
     hook: Option<(Arc<WaitHook>, u64)>,
 }
 
 impl WaitSet {
     pub(super) fn new(deadline: Instant) -> Self {
+        Self::new_until(Some(deadline))
+    }
+
+    /// A wait with an optional deadline. `None` waits until a descriptor is
+    /// ready; it has no periodic timeout.
+    pub(super) fn new_until(deadline: Option<Instant>) -> Self {
         Self {
             fds: [libc::pollfd {
                 fd: -1,
@@ -166,7 +172,7 @@ impl WaitSet {
         self.hook = hook.map(|hook| (hook.clone(), id));
     }
 
-    fn add(&mut self, fd: RawFd, role: Role) -> io::Result<()> {
+    fn add(&mut self, fd: RawFd, events: i16, role: Role) -> io::Result<()> {
         let (Some(slot), Some(slot_role)) =
             (self.fds.get_mut(self.len), self.roles.get_mut(self.len))
         else {
@@ -174,8 +180,7 @@ impl WaitSet {
         };
         *slot = libc::pollfd {
             fd,
-            // Read interest only: progress waits only after all output retired.
-            events: libc::POLLIN,
+            events,
             revents: 0,
         };
         *slot_role = role;
@@ -184,13 +189,23 @@ impl WaitSet {
     }
 
     pub(super) fn socket(&mut self, socket: &TcpStream) -> io::Result<()> {
-        self.add(socket.as_raw_fd(), Role::Socket)
+        self.add(socket.as_raw_fd(), libc::POLLIN, Role::Socket)
+    }
+
+    /// Wait for an incoming connection on the listening socket.
+    pub(super) fn listener(&mut self, listener: &TcpListener) -> io::Result<()> {
+        self.add(listener.as_raw_fd(), libc::POLLIN, Role::Socket)
+    }
+
+    /// Wait until the socket accepts output (for a cold host response).
+    pub(super) fn socket_write(&mut self, socket: &TcpStream) -> io::Result<()> {
+        self.add(socket.as_raw_fd(), libc::POLLOUT, Role::Socket)
     }
 
     /// A provider CQ wait fd, valid only after `fi_trywait` armed it.
     #[cfg(any(test, feature = "experimental-fabric"))]
     fn cq(&mut self, fd: RawFd) -> io::Result<()> {
-        self.add(fd, Role::Cq)
+        self.add(fd, libc::POLLIN, Role::Cq)
     }
 
     /// Adds an OFI session's readiness from the result of arming its CQ wait fd
@@ -215,17 +230,17 @@ impl WaitSet {
     }
 
     pub(super) fn completion(&mut self, wake: &WakeFd) -> io::Result<()> {
-        self.add(wake.raw(), Role::Completion)
+        self.add(wake.raw(), libc::POLLIN, Role::Completion)
     }
 
     pub(super) fn stop(&mut self, wake: &WakeFd) -> io::Result<()> {
-        self.add(wake.raw(), Role::Stop)
+        self.add(wake.raw(), libc::POLLIN, Role::Stop)
     }
 
     /// Adds a caller-owned level-triggered wake descriptor (for example an
     /// eventfd) whose readiness ends the wait as a local wake.
     pub(super) fn wake_fd(&mut self, fd: RawFd) -> io::Result<()> {
-        self.add(fd, Role::Completion)
+        self.add(fd, libc::POLLIN, Role::Completion)
     }
 
     /// One readiness wait. The timeout rounds up to whole milliseconds, so a
@@ -249,12 +264,18 @@ impl WaitSet {
     }
 
     fn poll_once(&mut self) -> io::Result<Woke> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(Woke::Deadline);
-        }
-        let timeout = libc::c_int::try_from(remaining.as_nanos().div_ceil(1_000_000))
-            .unwrap_or(libc::c_int::MAX);
+        let timeout = match self.deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(Woke::Deadline);
+                }
+                libc::c_int::try_from(remaining.as_nanos().div_ceil(1_000_000))
+                    .unwrap_or(libc::c_int::MAX)
+            }
+            // No deadline: block until a descriptor is ready.
+            None => -1,
+        };
         let fds = self
             .fds
             .get_mut(..self.len)
@@ -274,7 +295,10 @@ impl WaitSet {
             };
         }
         if ready == 0 {
-            return Ok(if Instant::now() >= self.deadline {
+            return Ok(if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
                 Woke::Deadline
             } else {
                 Woke::Spurious

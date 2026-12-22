@@ -24,7 +24,6 @@
 use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Shutdown, TcpStream};
-use std::os::fd::AsRawFd;
 use std::sync::mpsc;
 
 mod host_session;
@@ -51,7 +50,7 @@ use reply::{
     flush_responses, pop_retired, queue_response, request_kind_code, request_kind_name,
     retire_responses,
 };
-use wait::idle_wait_timeout;
+use wait::IdleWait;
 
 pub(super) const TLS_BUFFER_BYTES: usize = 256 * 1024;
 pub(super) const SESSION_REQUESTS: usize = 32;
@@ -73,40 +72,9 @@ const ADOPTION_LANE_DEPTH: usize = 4;
 /// frames remain bounded by their operation and I/O deadlines.
 const CONTROL_PEER_CHECK_INTERVAL: Duration = Duration::from_millis(1);
 
-/// Socket readiness ends the wait; OS scheduling can still add delay. This is
-/// the maximum requested wait before checking the atomic shutdown flag again,
-/// not an arrival latency floor or a scheduler-latency guarantee.
+/// Bounded wait permission for a software fabric provider CQ wait. Socket
+/// readiness and shutdown use the session wake descriptors, not this timer.
 const IDLE_SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_millis(10);
-
-/// One allocation-free readiness wait. EINTR returns to the owner so shutdown
-/// and deadlines are rechecked; EOF/errors are handled by ordinary TLS progress.
-fn wait_for_readable(socket: &TcpStream, deadline: Instant) -> io::Result<bool> {
-    let mut descriptor = libc::pollfd {
-        fd: socket.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let timeout = idle_wait_timeout(deadline, Instant::now());
-    // SAFETY: one initialized stack pollfd is writable for this call, and the
-    // borrowed socket keeps its fd live. poll retains neither pointer nor fd.
-    // std has no equivalent readiness wait; libc is already a dependency.
-    let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
-    if ready < 0 {
-        let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::Interrupted {
-            Ok(false)
-        } else {
-            Err(error)
-        };
-    }
-    if descriptor.revents & libc::POLLNVAL != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "idle session socket is invalid",
-        ));
-    }
-    Ok(ready != 0)
-}
 
 struct ControlPeerHealth {
     next_check: Instant,
@@ -577,44 +545,6 @@ impl Session {
             .is_some_and(tidehunter_fabric::Endpoint::supports_idle_wait);
         #[cfg(not(feature = "experimental-fabric"))]
         false
-    }
-    /// Pending work includes accepted requests, deferred admission, workers and
-    /// io_uring reads. None can rely on socket readability for its next event.
-    /// Once Status initializes the authenticated session, idle TCP waits remain
-    /// bounded for shutdown/peer-death checks instead of expiring the session.
-    /// TLS/output queues must also be drained before a read-only wait is safe.
-    fn idle_wait_deadline(
-        &self,
-        limits: TcpLimits,
-        progressed: bool,
-        work_pending: bool,
-        initialized: bool,
-        idle_since: Instant,
-    ) -> Option<Instant> {
-        if limits.polling != PollingPolicy::Adaptive
-            || self.is_fabric()
-                && (!initialized
-                    || self.input_started.is_some()
-                    || !self.supports_fabric_idle_wait())
-            || progressed
-            || work_pending
-            || !self.output.is_empty()
-            || self.wants_tls_write()
-            || self.plaintext_pending != 0
-            || self.peer_closed
-        {
-            return None;
-        }
-        let idle_deadline = if initialized {
-            // The software provider caps its own CQ wait at one millisecond.
-            // Keep enough permission for that full, deadline-rounded wait.
-            Instant::now() + IDLE_SHUTDOWN_CHECK_INTERVAL
-        } else {
-            idle_since + limits.io_timeout
-        };
-        Some(self.input_started.map_or(idle_deadline, |began| {
-            idle_deadline.min(began + limits.io_timeout)
-        }))
     }
     fn check_control_peer(&mut self, force: bool) -> Result<(), TcpError> {
         if self.is_fabric()
@@ -1792,8 +1722,7 @@ pub(super) fn serve_session(
     session_id: u64,
     mut stream: Session,
     limits: TcpLimits,
-    shutdown: &AtomicBool,
-    shutdown_wake: &super::WakeFd,
+    shutdown: &super::ServeShutdown,
     client_verifier: Option<&dyn rustls::server::danger::ClientCertVerifier>,
     first_request: Option<(Envelope<Request>, usize, Instant)>,
 ) -> Result<(), TcpError> {
@@ -1820,11 +1749,11 @@ pub(super) fn serve_session(
     let mut polling = ActivePoll::default();
     let mut previous_sweep = None::<Instant>;
     let mut fabric_idle_deadline = None;
-    let mut progress = wait::OwnerProgress::new(node, shutdown_wake);
+    let mut progress = wait::OwnerProgress::new(node, shutdown);
     #[cfg(feature = "experimental-fabric")]
     stream.attach_owner_transport(&node.control_context.transport);
     let result = (|| {
-        while !shutdown.load(Ordering::Acquire) && !node.is_closed() {
+        while !shutdown.is_stopped() && !node.is_closed() {
             progress.begin_sweep()?;
             let now = Instant::now();
             let sweep_gap = if let Some(profile) = diagnostics.as_mut() {
@@ -2343,29 +2272,42 @@ pub(super) fn serve_session(
                 diagnostics.as_mut(),
             )? {
                 // The durable-progress lane waited on readiness.
-            } else if let Some(deadline) = stream.idle_wait_deadline(
-                limits,
-                progressed,
-                !pending.is_empty() || held_request.is_some(),
-                initialized,
-                idle_since,
-            ) {
-                if stream.is_fabric() {
-                    fabric_idle_deadline = Some(deadline);
-                } else {
-                    let began = diagnostics.as_ref().map(|_| Instant::now());
-                    wait_for_readable(&stream.sock.socket, deadline)?;
-                    if let Some(profile) = diagnostics.as_mut() {
-                        profile.polling.idle_wait_calls += 1;
-                        profile.polling.idle_wait_ns += began.map_or(0, elapsed_ns);
-                    }
-                }
             } else {
-                let (yielded, spun) = polling.pause(limits.polling, stream.is_fabric(), progressed);
-                if let Some(profile) = diagnostics.as_mut() {
-                    profile.polling.scheduler_yields += u64::from(yielded);
-                    profile.polling.busy_spin_hints +=
-                        u64::from(spun && limits.polling == PollingPolicy::Busy);
+                match stream.idle_wait(
+                    limits,
+                    progressed,
+                    !pending.is_empty() || held_request.is_some(),
+                    initialized,
+                    idle_since,
+                ) {
+                    IdleWait::Until(deadline) if stream.is_fabric() => {
+                        fabric_idle_deadline = Some(deadline);
+                    }
+                    IdleWait::Until(deadline) => {
+                        stream.wait_idle(
+                            Some(deadline),
+                            shutdown,
+                            &node.close_wake,
+                            diagnostics.as_mut(),
+                        )?;
+                    }
+                    IdleWait::Forever => {
+                        stream.wait_idle(
+                            None,
+                            shutdown,
+                            &node.close_wake,
+                            diagnostics.as_mut(),
+                        )?;
+                    }
+                    IdleWait::Skip => {
+                        let (yielded, spun) =
+                            polling.pause(limits.polling, stream.is_fabric(), progressed);
+                        if let Some(profile) = diagnostics.as_mut() {
+                            profile.polling.scheduler_yields += u64::from(yielded);
+                            profile.polling.busy_spin_hints +=
+                                u64::from(spun && limits.polling == PollingPolicy::Busy);
+                        }
+                    }
                 }
             }
         }

@@ -9,7 +9,7 @@ pub(in crate::distributed::tcp) struct Running {
     tls: TlsFiles,
     pub(in crate::distributed::tcp) node: Arc<StorageNode>,
     endpoint: String,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<ServeShutdown>,
     worker: Option<thread::JoinHandle<()>>,
     // Fields drop in declaration order. The directory must outlive `node`:
     // the WAL mapper thread of the node can still create the next WAL file.
@@ -63,7 +63,7 @@ impl Running {
         let node = StorageNode::open(config.clone(), metrics()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(ServeShutdown::new().unwrap());
         let server = node.clone();
         let stop = shutdown.clone();
         let server_tls = tls.clone();
@@ -95,7 +95,7 @@ impl Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.stop();
         if let Some(worker) = self.worker.take() {
             let result = worker.join();
             assert!(

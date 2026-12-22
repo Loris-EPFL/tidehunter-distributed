@@ -27,7 +27,6 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tidehunter::distributed::codec::BatchLimits;
@@ -38,7 +37,8 @@ use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::sui;
 use tidehunter::distributed::tcp::host::identity::database_hex;
 use tidehunter::distributed::tcp::{
-    LiveTargetPool, OwnerHost, OwnerHostConfig, TcpError, TcpLimits, TlsFiles, Transport,
+    LiveTargetPool, OwnerHost, OwnerHostConfig, ServeShutdown, TcpError, TcpLimits, TlsFiles,
+    Transport,
 };
 use tidehunter::key_shape::KeyShape;
 use tidehunter::metrics::Metrics;
@@ -378,7 +378,7 @@ pub(crate) fn open_coordinator_with_metrics(
 
 /// In-process owner hosts, one per partition, over trusted loopback TCP.
 pub(crate) struct LeasedOwner {
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     servers: Vec<JoinHandle<Result<(), TcpError>>>,
     config: RemoteDatabaseConfig,
     pub tier: DurabilityTier,
@@ -387,7 +387,7 @@ pub(crate) struct LeasedOwner {
 impl LeasedOwner {
     pub(crate) fn start(spec: &FixtureSpec) -> BackendResult<Self> {
         let config = spec.remote_config()?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(ServeShutdown::new()?);
         let mut owner = Self {
             stop,
             servers: Vec::with_capacity(spec.owners.len()),
@@ -419,8 +419,7 @@ impl LeasedOwner {
     }
 
     fn halt(&mut self) -> BackendResult<()> {
-        // Release pairs with the owner service's shutdown check.
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         let mut result = Ok(());
         for server in self.servers.drain(..) {
             let joined = match server.join() {
@@ -650,16 +649,15 @@ pub(crate) fn maybe_run_owner_child() -> BackendResult<bool> {
         std::process::id(),
         launch.partition
     );
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(ServeShutdown::new()?);
     let monitor_shutdown = Arc::clone(&shutdown);
     let stop_file = launch.stop_file;
     let monitor = std::thread::Builder::new()
         .name("leased-fixture-stop".into())
         .spawn(move || {
-            // Release pairs with the owner service's shutdown check.
-            while !monitor_shutdown.load(Ordering::Acquire) {
+            while !monitor_shutdown.is_stopped() {
                 if stop_file.exists() {
-                    monitor_shutdown.store(true, Ordering::Release);
+                    monitor_shutdown.stop();
                     break;
                 }
                 std::thread::sleep(POLL);
@@ -671,7 +669,7 @@ pub(crate) fn maybe_run_owner_child() -> BackendResult<bool> {
         TcpLimits::default(),
         Arc::clone(&shutdown),
     );
-    shutdown.store(true, Ordering::Release);
+    shutdown.stop();
     monitor.join().map_err(|_| "owner stop monitor panicked")?;
     // After every serving session joined, as the production owner launcher.
     let cleanup = host.finish_live_target_shutdown();

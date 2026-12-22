@@ -8,12 +8,49 @@
 //! A `SessionProbe` is never host-scoped: the write resume always binds one
 //! database. The binding never changes afterwards.
 
-use super::super::host::actor::{ActorHandle, DropRequest, ProvisionRequest};
+use super::super::host::actor::{ActorHandle, DropRequest, ProvisionRequest, Reply};
 use super::super::host::{DatabaseProvisionSpec, HostCore, HostStatus};
+use super::super::progress_wait::{WaitSet, Woke};
 use super::*;
 
-/// Poll interval of the cold host loops while nothing progressed.
-const HOST_POLL: Duration = Duration::from_millis(1);
+/// One bounded provider wait for a cold fabric host loop without a CQ wait fd.
+const HOST_FABRIC_WAIT: Duration = Duration::from_millis(1);
+
+/// Wait for host-session I/O readiness or shutdown. TCP arms the socket and the
+/// stop wake. A fabric session uses the provider's bounded CQ wait; without a
+/// provider wait capability it keeps the short host sleep.
+fn wait_host_io(
+    stream: &mut Session,
+    deadline: Option<Instant>,
+    shutdown: Option<&ServeShutdown>,
+    write: bool,
+) -> Result<(), TcpError> {
+    if stream.is_fabric() {
+        let wait_deadline = deadline.unwrap_or_else(|| Instant::now() + HOST_FABRIC_WAIT);
+        let _ = stream.progress(Some(wait_deadline))?;
+        if !stream.supports_fabric_idle_wait()
+            && !shutdown.is_some_and(ServeShutdown::is_stopped)
+        {
+            thread::sleep(HOST_FABRIC_WAIT);
+        }
+        return Ok(());
+    }
+    let mut set = WaitSet::new_until(deadline);
+    if write {
+        set.socket_write(&stream.sock.socket)?;
+    } else {
+        set.socket(&stream.sock.socket)?;
+    }
+    if let Some(shutdown) = shutdown {
+        set.stop(shutdown.wake())?;
+        // Arm first, then check the stop flag, then wait.
+        if shutdown.is_stopped() {
+            return Ok(());
+        }
+    }
+    let _ = set.wait().map_err(TcpError::wait_unavailable)?;
+    Ok(())
+}
 
 fn kind_error(kind: io::ErrorKind, message: String) -> TcpError {
     TcpError::with_kind(kind, message)
@@ -25,11 +62,11 @@ fn kind_error(kind: io::ErrorKind, message: String) -> TcpError {
 fn receive_request(
     stream: &mut Session,
     limits: TcpLimits,
-    shutdown: &AtomicBool,
+    shutdown: &ServeShutdown,
     idle_deadline: Option<Instant>,
 ) -> Result<Option<(Envelope<Request>, usize)>, TcpError> {
     loop {
-        if shutdown.load(Ordering::Acquire) {
+        if shutdown.is_stopped() {
             return Ok(None);
         }
         let now = Instant::now();
@@ -57,7 +94,18 @@ fn receive_request(
             Err(error) => return Err(error),
         }
         if !progressed {
-            thread::sleep(HOST_POLL);
+            let partial = stream
+                .input_started
+                .map(|began| began + limits.io_timeout);
+            let deadline = match (idle_deadline, partial) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+                (None, None) => None,
+            };
+            wait_host_io(stream, deadline, Some(shutdown), false)?;
+            if shutdown.is_stopped() {
+                return Ok(None);
+            }
         }
     }
 }
@@ -68,6 +116,7 @@ fn send_response(
     id: u64,
     response: Response,
     limits: TcpLimits,
+    shutdown: &ServeShutdown,
 ) -> Result<(), TcpError> {
     stream.queue_response(id, response, limits.max_frame_bytes)?;
     let deadline = Instant::now() + limits.io_timeout;
@@ -79,7 +128,10 @@ fn send_response(
         }
         let (progressed, _) = stream.progress(None)?;
         if !progressed {
-            thread::sleep(HOST_POLL);
+            wait_host_io(stream, Some(deadline), Some(shutdown), true)?;
+            if shutdown.is_stopped() {
+                return Ok(());
+            }
         }
     }
     Ok(())
@@ -114,8 +166,7 @@ pub(in super::super) fn serve_host_session(
     session_id: u64,
     mut stream: Session,
     limits: TcpLimits,
-    shutdown: &AtomicBool,
-    shutdown_wake: &WakeFd,
+    shutdown: &ServeShutdown,
     client_verifier: Option<&dyn rustls::server::danger::ClientCertVerifier>,
 ) -> Result<(), TcpError> {
     let Some((first, frame_len)) = receive_request(
@@ -134,7 +185,7 @@ pub(in super::super) fn serve_host_session(
     }
     let bound = first_request_binding(&first.body)?;
     if let Some(database) = bound {
-        let Some(node) = core.route(&database) else {
+        let Some((node, lease)) = core.route_for_session(&database) else {
             // Typed absence for the coordinator, then close the session.
             let error = kind_error(
                 io::ErrorKind::NotFound,
@@ -143,21 +194,31 @@ pub(in super::super) fn serve_host_session(
                     super::super::host_identity::database_hex(&database)
                 ),
             );
-            send_response(&mut stream, first.id, Response::Error(error.into()), limits)?;
+            send_response(
+                &mut stream,
+                first.id,
+                Response::Error(error.into()),
+                limits,
+                shutdown,
+            )?;
             stream.abort();
             return Ok(());
         };
         let deadline = Instant::now() + first.body.timeout(limits.io_timeout);
-        return serve_session(
+        let result = serve_session(
             &node,
             session_id,
             stream,
             limits,
             shutdown,
-            shutdown_wake,
             client_verifier,
             Some((first, frame_len, deadline)),
         );
+        // Drop the node before the lease: the close waiter wakes only after
+        // the session has released its Arc.
+        drop(node);
+        drop(lease);
+        return result;
     }
     // The first request already passed the handshake checks above.
     let mut last_id = 0;
@@ -199,7 +260,7 @@ pub(in super::super) fn serve_host_session(
                 shape_yaml,
                 live_target,
             } => core.serving().and_then(|(limits, principal)| {
-                let receiver = actor.submit_provision(
+                let reply = actor.submit_provision(
                     ProvisionRequest {
                         database,
                         spec: DatabaseProvisionSpec {
@@ -211,7 +272,7 @@ pub(in super::super) fn serve_host_session(
                     limits,
                     principal,
                 )?;
-                wait_reply(&receiver, deadline, shutdown).map(|ack| Response::ProvisionDatabase {
+                wait_reply(&reply, deadline, shutdown).map(|ack| Response::ProvisionDatabase {
                     database: ack.database,
                     partition: ack.partition,
                     durability_tier: ack.durability_tier,
@@ -222,7 +283,7 @@ pub(in super::super) fn serve_host_session(
                 authority,
                 generation,
             } => core.serving().and_then(|(_, principal)| {
-                let receiver = actor.submit_drop(
+                let reply = actor.submit_drop(
                     DropRequest {
                         database,
                         authority,
@@ -230,7 +291,7 @@ pub(in super::super) fn serve_host_session(
                     },
                     principal,
                 )?;
-                wait_reply(&receiver, deadline, shutdown).map(|ack| Response::DropDatabase {
+                wait_reply(&reply, deadline, shutdown).map(|ack| Response::DropDatabase {
                     database: ack.database,
                     generation: ack.generation,
                 })
@@ -245,13 +306,14 @@ pub(in super::super) fn serve_host_session(
                     envelope.id,
                     Response::Error(error.into()),
                     limits,
+                    shutdown,
                 )?;
                 stream.abort();
                 return Ok(());
             }
         };
         let response = response.unwrap_or_else(|error| Response::Error(error.into()));
-        send_response(&mut stream, envelope.id, response, limits)?;
+        send_response(&mut stream, envelope.id, response, limits, shutdown)?;
     }
 }
 
@@ -259,26 +321,43 @@ pub(in super::super) fn serve_host_session(
 /// unknown outcome: the job may still complete; the coordinator retries the
 /// exact same request.
 fn wait_reply<T>(
-    receiver: &mpsc::Receiver<Result<T, TcpError>>,
+    reply: &Reply<T>,
     deadline: Instant,
-    shutdown: &AtomicBool,
+    shutdown: &ServeShutdown,
 ) -> Result<T, TcpError> {
+    let timed_out = || {
+        kind_error(
+            io::ErrorKind::TimedOut,
+            "owner lifecycle request did not finish in time; outcome unknown".into(),
+        )
+    };
+    let disconnected = || TcpError::new("owner lifecycle actor stopped; outcome unknown");
     loop {
-        let now = Instant::now();
-        if now >= deadline || shutdown.load(Ordering::Acquire) {
-            return Err(kind_error(
-                io::ErrorKind::TimedOut,
-                "owner lifecycle request did not finish in time; outcome unknown".into(),
-            ));
+        if Instant::now() >= deadline || shutdown.is_stopped() {
+            return Err(timed_out());
         }
-        match receiver.recv_timeout((deadline - now).min(Duration::from_millis(50))) {
+        match reply.try_recv() {
             Ok(result) => return result,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(TcpError::new(
-                    "owner lifecycle actor stopped; outcome unknown",
-                ));
-            }
+            Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let mut set = WaitSet::new_until(Some(deadline));
+        set.stop(shutdown.wake())?;
+        set.wake_fd(reply.wake().raw())?;
+        // Arm first, then check the reply and the stop flag, then wait. A
+        // reply or dropped job signals the armed fd.
+        match reply.try_recv() {
+            Ok(result) => return result,
+            Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if shutdown.is_stopped() {
+            return Err(timed_out());
+        }
+        match set.wait().map_err(TcpError::wait_unavailable)? {
+            Woke::Stop => return Err(timed_out()),
+            Woke::Deadline => return Err(timed_out()),
+            Woke::Transport | Woke::Completion | Woke::Spurious => {}
         }
     }
 }
@@ -437,7 +516,8 @@ impl HostClient {
             let (progressed, _) = self.stream.progress(None)?;
             let Some((frame, frame_len)) = self.stream.receive(self.frame_limit)? else {
                 if !progressed {
-                    thread::sleep(HOST_POLL);
+                    let writable = !self.stream.output.is_empty();
+                    wait_host_io(&mut self.stream, Some(deadline), None, writable)?;
                 }
                 continue;
             };

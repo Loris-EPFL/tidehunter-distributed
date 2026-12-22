@@ -1,15 +1,14 @@
 use super::*;
 use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
 use crate::distributed::nvmeof::{live_metrics::LiveNvmeMetrics, live_target::LiveTargetManager};
-use crate::distributed::tcp::{self, Client, NodeConfig, StorageNode, TlsFiles, Transport};
+use crate::distributed::tcp::{
+    self, Client, NodeConfig, ServeShutdown, StorageNode, TlsFiles, Transport,
+};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,7 +19,7 @@ pub(crate) struct Fixture {
     pub(crate) endpoint: String,
     pub(crate) tls: TlsFiles,
     client_timeout: Duration,
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     server: Option<thread::JoinHandle<()>>,
     _temp: tempdir::TempDir,
 }
@@ -101,7 +100,7 @@ impl Fixture {
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(ServeShutdown::new().unwrap());
         let server_node = node.clone();
         let server_stop = stop.clone();
         let server_tls = tls.clone();
@@ -282,8 +281,7 @@ pub(crate) fn owner_read(
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // Release wakes the server's shutdown checks; no stream state travels.
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         if let Some(server) = self.server.take() {
             let result = server.join();
             // A Drop must not panic, and a panic that starts here while the
