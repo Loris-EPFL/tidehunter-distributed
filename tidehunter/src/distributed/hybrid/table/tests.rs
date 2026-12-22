@@ -18,6 +18,7 @@ use crate::index::index_format::{HEADER_SIZE, IndexFormat};
 use crate::index::index_table::IndexTable;
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
 use crate::large_table::Loader;
+use crate::lookup::RandomRead;
 use crate::metrics::Metrics;
 use crate::wal::PreparedWalWrite;
 use crate::wal::position::IndexPosition;
@@ -1494,6 +1495,13 @@ fn an_untagged_or_v4_blob_is_refused_by_load_and_both_readers() {
 
 #[test]
 fn a_file_path_blob_validates_its_own_tag_after_the_row_lock() {
+    // Without the blob cache the reader is the file range; with it, a fill.
+    for cache_bytes in [None, Some(64 * 1024)] {
+        assert_untagged_file_blob_is_refused(cache_bytes);
+    }
+}
+
+fn assert_untagged_file_blob_is_refused(index_blob_cache_bytes: Option<usize>) {
     let dir = tempdir::TempDir::new("hybrid-blob-file-tag").expect("scratch directory");
     let cuts = CutSources::new(1, DurabilityTier::Native);
     let config = HybridIndexConfig {
@@ -1501,6 +1509,8 @@ fn a_file_path_blob_validates_its_own_tag_after_the_row_lock() {
         wal_file_size: 16 * 1024,
         max_maps: 3,
         max_index_maps: Some(3),
+        index_blob_cache_bytes,
+        index_blob_cache_min_bytes: 1,
         ..HybridIndexConfig::default()
     };
     let table = HybridTable::open(dir.path(), shape(), &config, cuts, Metrics::new(), &[0])
@@ -1534,9 +1544,16 @@ fn a_file_path_blob_validates_its_own_tag_after_the_row_lock() {
         "the file-backed blob reads its body"
     );
 
-    let _bad_reader = loader
+    let bad_reader = loader
         .index_reader(bad_at)
         .expect("a file-backed blob opens without reading its tag under the row lock");
+    let skipped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        bad_reader.skip(0).read(0..1)
+    }));
+    assert!(
+        skipped.is_err(),
+        "a skipped reader must not return bytes of an untagged blob (cache {index_blob_cache_bytes:?})"
+    );
     let _bad_scan = loader
         .index_scan_reader(bad_at)
         .expect("a file-backed scan opens without reading its tag under the row lock");

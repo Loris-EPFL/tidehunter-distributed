@@ -186,7 +186,11 @@ impl TaggedReader {
                 inner: TaggedInner::File(file.skip(offset)),
                 validated: self.validated,
             }),
-            TaggedInner::CachedFill(fill) => WalRandomRead::Mapped(fill.read(offset..fill.len())),
+            // A skipped fill is plain bytes, so the tag is checked here.
+            inner @ TaggedInner::CachedFill(_) => {
+                let reader = Self { inner, ..self };
+                WalRandomRead::Mapped(reader.read(offset..reader.len()))
+            }
         }
     }
 }
