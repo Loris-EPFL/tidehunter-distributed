@@ -1230,8 +1230,7 @@ impl Wal {
         // latch: after one failed sync no later snapshot can trust the files.
         let floor = position::WalFileId(self.synced_below.load(Ordering::Acquire));
         if floor.0 == u64::MAX {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 "WAL sync failed for an earlier control-region store",
             ));
         }

@@ -456,6 +456,7 @@ fn reopen_from(
     snapshot: &LargeTableSnapshot<TestCut>,
 ) -> Fixture<LogicalPosition> {
     let (sender, commands) = mpsc::channel();
+    let shared = SharedLastProcessed::default();
     Fixture {
         shape: fixture.shape.clone(),
         table: LargeTable::<LogicalPosition>::from_unloaded(
@@ -464,9 +465,10 @@ fn reopen_from(
             Arc::new(Config::small()),
             IndexFlusher::new(vec![sender], Metrics::new()),
             Metrics::new(),
-            SharedLastProcessed::default(),
+            shared.clone(),
             &fixture.loader,
         ),
+        shared,
         loader: MovingFrontierLoader {
             disk: parking_lot::Mutex::new(fixture.loader.disk.lock().clone()),
             ..MovingFrontierLoader::logical()

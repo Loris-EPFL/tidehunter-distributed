@@ -9,7 +9,7 @@ use crate::key_shape::KeySpace;
 use crate::metrics::Metrics;
 use crate::relocation::watermark::RelocationWatermarks;
 use crate::wal::WalError;
-#[cfg(any(test, feature = "test_methods"))]
+#[cfg(feature = "test_methods")]
 use crate::wal::position::IndexCut;
 use crate::wal::position::{LastProcessed, WalFileId};
 pub use cell_reference::CellReference;
@@ -736,7 +736,7 @@ impl RelocationDriver {
                 .saturating_add(stripe_range)
                 .min(target_position);
             if stripe_end == target_position {
-                side_wal_live = SideWalLiveBytes::begin(&db);
+                side_wal_live = SideWalLiveBytes::begin(db);
             }
             self.relocate_stripe(
                 db,
@@ -765,7 +765,7 @@ impl RelocationDriver {
             stripe_start = stripe_end;
         }
         if let Some(side_wal_live) = side_wal_live {
-            self.reclaim_side_wal_files(&db, side_wal_live)?;
+            self.reclaim_side_wal_files(db, side_wal_live)?;
         }
         Ok(Some(target_position))
     }
