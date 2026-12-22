@@ -25,9 +25,9 @@ Each key space has a name and some parameters are configured per key space.
 The sharded-WAL path keeps its WAL, index, read-grant protocol, durability
 receipts, and existing locks independent of transport. A common engine
 `Transport` selects the default TCP path or explicit OFI endpoint; OFI then
-selects EFA, EFA-direct, generic verbs, or software TCP. IB, RoCE, and Falcon
-share the verbs API when supported by the local provider, but are not
-interchangeable network technologies; EFA uses a separate SRD provider.
+selects generic verbs or software TCP. IB, RoCE, and Falcon share the verbs API
+when supported by the local provider, but are not interchangeable network
+technologies.
 
 Configuration is structured, for example:
 

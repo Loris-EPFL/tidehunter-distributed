@@ -74,7 +74,7 @@ Positions are byte offsets in the owner WAL. A completed range is `[start, end)`
 
 > The stored control region of the coordinator index must name only positions inside each owner's **synced** frontier.
 
-Reason. A stored region lets recovery skip WAL replay below it. Assume that a region names an appended-but-unsynced batch. Assume also that the owner then loses that batch in a kernel crash. The index then points at bytes that do not exist. This is the `AcknowledgeBeforeBarrier` fault of `group_model.rs`, moved from the confirmation to the stored region. The rule holds for every native owner. A confirmation can be ahead of the synced frontier, but a stored region cannot.
+Reason. A stored region lets recovery skip WAL replay below it. Assume that a region names an appended-but-unsynced batch. Assume also that the owner then loses that batch in a kernel crash. The index then points at bytes that do not exist. This is the `AcknowledgeBeforeBarrier` fault of `group_model_tests.rs`, moved from the confirmation to the stored region. The rule holds for every native owner. A confirmation can be ahead of the synced frontier, but a stored region cannot.
 
 **Capture rule.** The snapshot pass (`hybrid/snapshot.rs`) computes `stored_head` (the highest of the head, the `DropCells` floor and the region's earlier value) and syncs every owner through `stored_head` before the region can store. When the durable cut is below `stored_head`, the pass defers without storing or unlinking; the caller waits outside all snapshot locks and retries. The region stores only after `ensure_durable_target(stored_head)` passes. A forced relocation follows the same rule. The pass also lowers each stream's replay start to the owner's proven durable end.
 
@@ -194,7 +194,6 @@ Locking. One `parking_lot::Mutex` for each frontier (one for each owner WAL, so 
 
 ## Benchmark pairing
 
-Compare only within the native cohort (`native_pagecache`; the
-`native_async_write` pure-write cohort uses the same `page_cache` boundary).
+Compare only within the native cohort (`native_pagecache`).
 Distributed `native` still adds the owner hop, so it is not a no-network
 equivalent. State the contract next to every number.
