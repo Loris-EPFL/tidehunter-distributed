@@ -4,6 +4,7 @@ fn entry(sequence: u64) -> InFlightEntry {
     InFlightEntry {
         version: BatchVersion { epoch: 1, sequence },
         seq: sequence,
+        owner: 0,
     }
 }
 

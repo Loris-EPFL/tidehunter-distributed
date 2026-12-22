@@ -347,6 +347,11 @@ pub struct RemoteDatabaseConfig {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) fixed_window: bool,
+    /// Writes keep the owner their operation id hashes to, so a test chooses
+    /// the owner by choosing the id.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) pin_hash_owner: bool,
     pub max_pending_bytes: usize,
     /// Queued and active append commands per owner; one transport slot is reserved for control.
     #[serde(default = "default_owner_append_occupancy")]
@@ -563,6 +568,9 @@ struct RemoteDatabaseConfigDef {
     #[cfg(test)]
     #[serde(skip)]
     fixed_window: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    pin_hash_owner: bool,
     max_pending_bytes: usize,
     #[serde(default = "default_owner_append_occupancy")]
     owner_append_occupancy: usize,

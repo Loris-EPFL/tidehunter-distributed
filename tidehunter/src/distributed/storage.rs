@@ -114,6 +114,8 @@ impl StaticInventory {
         Ok(())
     }
 
+    /// The owner an operation id hashes to. A write may instead go to a second
+    /// owner the writer picks, so this is not where an existing batch lives.
     pub fn partition_for(&self, id: BatchId) -> Result<u32, StorageError> {
         self.validate()?;
         self.partition_for_validated(id)
@@ -5155,8 +5157,8 @@ fn validate_batch(config: &PartitionConfig, batch: &CompleteBatch) -> Result<(),
     if batch.version().epoch != config.inventory.epoch {
         return Err(StorageError::Fenced);
     }
-    if config.inventory.partition_for(batch.id())? != config.partition {
-        return Err(StorageError::WrongPartition);
+    if batch.id().database != config.inventory.database {
+        return Err(StorageError::WrongDatabase);
     }
     Ok(())
 }
@@ -5507,7 +5509,6 @@ pub enum StorageError {
     Group(GroupError),
     Invalid(&'static str),
     WrongDatabase,
-    WrongPartition,
     Fenced,
     Sealed,
     IdentityConflict,

@@ -125,6 +125,20 @@ enum AllocationResult {
     Closed(LocalDbError),
 }
 
+/// An owner other than `first`, from a second mix of the operation id; `first`
+/// when there is only one owner.
+pub(super) fn second_owner(operation: &[u8; 16], first: usize, owners: usize) -> usize {
+    if owners < 2 {
+        return first;
+    }
+    let (low, high) = operation.split_at(8);
+    let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap_or_default());
+    // Multiplicative mix (2^64 / golden ratio): every input bit reaches the
+    // high half, which picks the step past `first`.
+    let mixed = (word(low) ^ word(high).rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    (first + 1 + mixed as usize % (owners - 1)) % owners
+}
+
 /// What one admitted window carries. A `DropCells` member needs the publication
 /// barrier and a relocated-copy batch needs the format-5 header; both are
 /// admitted alone by their dedicated entry points.
@@ -489,6 +503,13 @@ impl WriteCore {
                 .partition_indexes
                 .get(&owner)
                 .ok_or_else(|| LocalDbError::new("write names an unregistered owner"))?;
+            // A window of several inputs keeps its hash owners: spreading it
+            // would split it into a segment per input.
+            let owner = if inputs.len() == 1 {
+                self.less_loaded_owner(operation, owner)
+            } else {
+                owner
+            };
             let routing = UnboundNativePublicationRouting::prepare(&self.shape, &validated)
                 .map_err(LocalDbError::component)?;
             let dependency_bytes = routing
@@ -623,6 +644,23 @@ impl WriteCore {
         Ok(queued)
     }
 
+    /// Two choices: `hash_owner` or a second owner the operation id picks,
+    /// whichever has fewer unfinished batches, so a slow owner gets less new
+    /// work. A tie keeps the hash owner.
+    fn less_loaded_owner(&self, operation: &[u8; 16], hash_owner: usize) -> usize {
+        #[cfg(test)]
+        if self.config.pin_hash_owner {
+            return hash_owner;
+        }
+        let other = second_owner(operation, hash_owner, self.clients.len());
+        let load = |owner: usize| self.admission.unfinished_of(owner);
+        if load(other) < load(hash_owner) {
+            other
+        } else {
+            hash_owner
+        }
+    }
+
     /// Splits the planned window, in input order, into consecutive segments of
     /// one owner that each fit its share, its byte share and one fresh
     /// reference directory. Retry plans are counted conservatively.
@@ -729,6 +767,7 @@ impl WriteCore {
                 bytes,
                 ..WriteGrant::default()
             };
+            let single = plans.len() == 1;
             for plan in plans.iter_mut() {
                 // The in-flight table must be probed before the retry window,
                 // and the window wins when both answer. Publication pushes the
@@ -742,6 +781,11 @@ impl WriteCore {
                 } else {
                     in_flight
                 };
+                // A retry waits on the owner its original was routed to. A
+                // segment names one owner, so only a segment of one moves.
+                if let (true, Some(entry)) = (single, plan.in_flight) {
+                    plan.owner = entry.owner;
+                }
                 if !plan.is_owned() {
                     grant.slots += 1;
                 }
@@ -934,11 +978,13 @@ impl WriteCore {
                                     InFlightEntry {
                                         version,
                                         seq: sequence,
+                                        owner: plan.owner,
                                     },
                                 );
                                 plan.in_flight = Some(InFlightEntry {
                                     version,
                                     seq: sequence,
+                                    owner: plan.owner,
                                 });
                                 data.charge = charge;
                                 plan.allocation = Some(Allocation {

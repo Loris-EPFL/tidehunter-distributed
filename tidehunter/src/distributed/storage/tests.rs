@@ -1836,9 +1836,15 @@ fn foreign_schema_identity_and_address_do_not_cross_partition_boundaries() {
         .unwrap();
     assert!(b.read_batch(receipt).is_err());
     assert!(b.persist_through(receipt).is_err());
+    // Routing may place a batch away from its hash owner, never in another
+    // database.
+    b.append_complete_batch(authority(&c1), &batch(&c0, 0))
+        .unwrap();
+    let mut foreign = c1.clone();
+    foreign.inventory.database = [2; 16];
     assert!(matches!(
-        b.append_complete_batch(authority(&c1), &batch(&c0, 0)),
-        Err(StorageError::WrongPartition)
+        b.append_complete_batch(authority(&c1), &batch(&foreign, 1)),
+        Err(StorageError::WrongDatabase)
     ));
     let wrong_shape = KeyShape::new_single(2, 1, KeyType::uniform(1));
     let wrong_batch = CompleteBatch::new(

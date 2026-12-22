@@ -12,7 +12,7 @@ use super::super::native_publication::member_positions;
 // Private implementation shares its parent's internal types.
 use super::*;
 use crate::lock_metrics::ProbedMutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 mod reads;
 
@@ -73,6 +73,24 @@ struct CheckpointBudget {
     partition_batches: Vec<usize>,
     partition_records: Vec<usize>,
     partition_bytes: Vec<usize>,
+    /// `partition_batches` mirrored for routing, which reads it unlocked.
+    loads: Arc<[OwnerLoad]>,
+}
+
+/// One owner's unfinished batches, on its own cache line.
+#[derive(Default)]
+#[repr(align(64))]
+struct OwnerLoad(AtomicUsize);
+
+impl CheckpointBudget {
+    /// Mirrors one owner's batch count. Relaxed: a routing hint, and the grant
+    /// checks the share under the budget mutex.
+    fn publish_load(&self, owner: usize) {
+        if let Some(load) = self.loads.get(owner) {
+            load.0
+                .store(self.partition_batches[owner], Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -192,6 +210,7 @@ pub(super) struct Admission {
     /// Partition count of the ledger, fixed at open. Read once per reservation
     /// so the fast path takes the budget mutex exactly once.
     partitions: usize,
+    loads: Arc<[OwnerLoad]>,
     /// How long a write may park waiting for admission credit. The configured
     /// admission budget; absent config means the outcome timeout.
     timeout: Duration,
@@ -288,6 +307,11 @@ fn wake_granted(granted: SmallVec<[Arc<AdmissionWaiter>; 4]>) {
 
 impl Admission {
     pub(super) fn for_open(database: &super::write_core::core::OpenState) -> Arc<Self> {
+        let loads: Arc<[OwnerLoad]> = database
+            .clients
+            .iter()
+            .map(|_| OwnerLoad::default())
+            .collect();
         Arc::new(Self {
             budget: ProbedMutex::new(
                 WriteBudget {
@@ -295,6 +319,7 @@ impl Admission {
                         partition_batches: vec![0; database.clients.len()],
                         partition_records: vec![0; database.clients.len()],
                         partition_bytes: vec![0; database.clients.len()],
+                        loads: Arc::clone(&loads),
                     },
                     owner_waiters: vec![VecDeque::new(); database.clients.len()],
                     ..WriteBudget::default()
@@ -307,6 +332,7 @@ impl Admission {
             partition_batches: database.config.storage.max_batches_per_partition.min(1024),
             reference_bytes: database.config.storage.max_reference_metadata_bytes,
             partitions: database.clients.len(),
+            loads,
             timeout: database.config.effective_admission_timeout(),
             first_failure: Arc::clone(&database.first_failure),
         })
@@ -399,6 +425,11 @@ impl Admission {
         self.bounds
     }
 
+    /// One owner's unfinished batches, read without the lock to route a write.
+    pub(super) fn unfinished_of(&self, owner: usize) -> usize {
+        self.loads[owner].0.load(Ordering::Relaxed)
+    }
+
     fn fits(&self, budget: &WriteBudget, grant: &WriteGrant) -> bool {
         self.blocking_owner(budget, grant).is_none() && self.fits_all_owners(budget, grant)
     }
@@ -441,6 +472,7 @@ impl Admission {
         budget.slots += grant.slots;
         if let Some(charge) = grant.owner {
             budget.checkpoint.partition_batches[charge.owner] += charge.batches;
+            budget.checkpoint.publish_load(charge.owner);
             budget.checkpoint.partition_records[charge.owner] += charge.records;
             budget.checkpoint.partition_bytes[charge.owner] += charge.bytes;
         }
@@ -470,6 +502,7 @@ impl Admission {
         budget.slots -= part.slots;
         if let Some(charge) = part.owner {
             budget.checkpoint.partition_batches[charge.owner] -= charge.batches;
+            budget.checkpoint.publish_load(charge.owner);
             budget.checkpoint.partition_records[charge.owner] -= charge.records;
             budget.checkpoint.partition_bytes[charge.owner] -= charge.bytes;
         }

@@ -13,6 +13,7 @@ mod visibility;
 use super::core::WriteCore;
 use super::sequencer::Resolution;
 use super::write::Retried;
+use super::write::second_owner;
 use crate::cell::CellId;
 use crate::distributed::codec::Mutation;
 use crate::distributed::remote_db::RemoteDatabase;
@@ -2460,6 +2461,73 @@ fn a_panic_inside_allocation_does_not_hang_close() {
     assert!(started.elapsed() < WAIT, "{:?}", started.elapsed());
     drop(core);
     drop(db);
+}
+
+/// A write whose hash owner holds more unfinished batches goes to the second
+/// owner its operation id picks; a tie keeps the hash owner, and a retry stays
+/// with its original.
+#[test]
+fn a_busy_hash_owner_sends_the_write_to_its_second_owner() {
+    let mut fixture = hold_owner_fixture();
+    fixture.config.pin_hash_owner = false;
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let partition_of = |endpoint: usize| fixture.config.endpoints[endpoint].partition;
+    let owner_of = |sequence: u64| {
+        core.durable_receipt(sequence)
+            .unwrap()
+            .appended()
+            .address()
+            .partition
+    };
+    core.write(fixture.operation(0, 5), vec![put(1, 1)], None)
+        .unwrap();
+    assert_eq!(
+        owner_of(0),
+        partition_of(0),
+        "an idle tie keeps the hash owner"
+    );
+    wait_for("the first write returns its charge", || {
+        core.admission.charges().partition_batches == 0
+    });
+    let held = hold_a_write(&core, &fixture);
+    let operation = fixture.operation(0, 3);
+    let second = second_owner(&operation, 0, fixture.config.endpoints.len());
+    assert_ne!(second, 0);
+    let written = core.write(operation, vec![put(3, 3)], None).unwrap();
+    assert_eq!(owner_of(written.sequence), partition_of(second));
+    assert_eq!(value(&mut db, 3), Some(vec![3; 32]));
+    // The retry of the routed write is answered, not written again.
+    assert_eq!(
+        core.write(operation, vec![put(3, 3)], None).unwrap(),
+        written
+    );
+    release_held(&core);
+    held.recv_timeout(WAIT).unwrap().unwrap();
+    core.wait_settled().unwrap();
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+    drop(db);
+    // Recovery pages the routed batch from an owner its id does not hash to.
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 3), Some(vec![3; 32]));
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn the_second_owner_differs_from_the_first_and_spreads() {
+    let mut picked = [0usize; 5];
+    for number in 0..1000u64 {
+        let mut operation = [0u8; 16];
+        operation[..8].copy_from_slice(&number.to_le_bytes());
+        picked[second_owner(&operation, 2, 5)] += 1;
+    }
+    assert_eq!(picked[2], 0, "{picked:?}");
+    assert!(
+        [0, 1, 3, 4].iter().all(|&owner| picked[owner] > 150),
+        "{picked:?}"
+    );
 }
 
 #[test]
