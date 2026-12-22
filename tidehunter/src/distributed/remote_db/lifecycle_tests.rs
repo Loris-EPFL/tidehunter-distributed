@@ -314,7 +314,9 @@ fn missing_batch_drops_later_disjoint_acknowledged_batches() {
     }
     // Accepted weakening: the reopened retry window is empty, so the retry of a
     // dropped published batch is re-applied under the new epoch.
-    let retried = reopened.submit(acknowledged, vec![put_key(2, 2)]).unwrap();
+    let retried = reopened
+        .write_batch(acknowledged, vec![put_key(2, 2)])
+        .unwrap();
     assert!(retried.epoch > acknowledged_version.epoch);
     assert_eq!(
         reopened
