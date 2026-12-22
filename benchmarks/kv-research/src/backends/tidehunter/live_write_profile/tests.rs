@@ -237,8 +237,7 @@ fn missing_reset_and_error_evidence_fails_closed() {
         "leased_pages",
         "leased_copy_lane_jobs",
         "leased_copy_inline",
-        "read_lane_pin_failures",
-        "lane_poll_unsupported_grants",
+
         "leased_bytes",
         "leased_skip_markers",
         "extents_leased",

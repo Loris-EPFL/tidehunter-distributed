@@ -3889,8 +3889,7 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "leased_packed_page_overlap_wait_ns",
         "leased_copy_lane_jobs",
         "leased_copy_inline",
-        "read_lane_pin_failures",
-        "lane_poll_unsupported_grants",
+
         "read_controller_resumes",
         "leased_bytes",
         "leased_skip_markers",
@@ -4249,13 +4248,13 @@ fn retired_owner_executor_group_is_declared_in_the_artifact() {
 }
 
 #[test]
-fn live_inline_boundaries_require_complete_monotone_route_counts() {
+fn direct_read_boundaries_require_complete_monotone_counters() {
     let start = read_boundary();
     let mut end = start.clone();
-    end["coordinator"]["read_profile_live_inline"] = serde_json::json!(7);
+    end["coordinator"]["read_profile_batch_pages"] = serde_json::json!(7);
     let measured = measurement_read_evidence(&start, &end, true, true);
     assert_eq!(
-        measured["deltas"]["coordinator"]["counters"]["read_profile_live_inline"],
+        measured["deltas"]["coordinator"]["counters"]["read_profile_batch_pages"],
         7
     );
     let reset = measurement_read_evidence(&end, &start, true, true);
@@ -4263,7 +4262,7 @@ fn live_inline_boundaries_require_complete_monotone_route_counts() {
     end["coordinator"]
         .as_object_mut()
         .unwrap()
-        .remove("read_profile_live_inline_fallback_grant");
+        .remove("read_profile_read_retries");
     let missing = measurement_read_evidence(&start, &end, true, true);
     assert_eq!(missing["deltas"]["coordinator"]["available"], false);
 }
@@ -4566,8 +4565,8 @@ fn every_coordinator_counter_is_a_measurement_delta() {
     let start = backend.read_observation().unwrap();
     let mut end = start.clone();
     let grown = [
-        "read_profile_completion_batches",
-        "read_profile_nvme_flight_count",
+        "read_profile_batch_pages",
+        "read_profile_read_timeouts",
         "read_profile_selected",
     ];
     for name in grown {
