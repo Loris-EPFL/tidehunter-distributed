@@ -725,9 +725,30 @@ fn settle(db: &RemoteDatabase) {
     db.core.wait_settled().unwrap();
 }
 
+/// Waits until the publication tail of `batches` batches is complete, counted
+/// from the open of `core`. The publisher wakes the caller and releases the
+/// batch's charge before it removes the dependency keys, records the retry
+/// receipt, retires the operation id and warms the read cache, so `drain`,
+/// `wait_settled` and `wait_unpublished` do not cover those steps. The warm is
+/// the last step and counts itself.
+pub(super) fn wait_publication_tails(core: &write_core::core::WriteCore, batches: u64) {
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        let finished = core.test_hooks.lock().warmed_batches;
+        if finished >= batches {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "publication tail finished for {finished} of {batches} batches"
+        );
+        thread::yield_now();
+    }
+}
+
 /// Wait until exactly `batches` admitted generations still hold their
-/// partition charge. Finalization (outcome, key cleanup) precedes that
-/// release, so every other generation has finished its publication pass.
+/// partition charge. The other generations have their outcome, but their
+/// publication tail can still run (see `wait_publication_tails`).
 fn wait_unpublished(db: &RemoteDatabase, batches: usize) {
     assert!(
         db.core
@@ -992,6 +1013,7 @@ fn nonempty_dependency_tables_shrink_while_a_prefix_holds_window_credit() {
     );
     // Key cleanup follows publication; the sentinel keeps one partition charge.
     wait_unpublished(&db, 1);
+    wait_publication_tails(&db.core, 32);
     assert!(!db.core.is_published(sentinel));
     assert_eq!(db.core.published_next(), 0);
     assert_eq!(db.core.retained_slots(), 33);
@@ -1007,6 +1029,7 @@ fn nonempty_dependency_tables_shrink_while_a_prefix_holds_window_credit() {
     drop(first_guard);
     db.drain().unwrap();
     settle(&db);
+    wait_publication_tails(&db.core, 33);
     assert_eq!(db.core.pending_dependencies(), 0);
     db.submit(fixture.operation(2, 200), vec![mutation(0, 100)])
         .unwrap();
@@ -1080,6 +1103,7 @@ fn sparse_publication_retains_bounded_window_until_earlier_prefix_publishes() {
     assert_eq!((charges.bytes, charges.slots), (0, 0));
     assert_eq!(db.core.retained_slots(), 0);
     assert_eq!(db.core.unresolved_slots(), 0);
+    wait_publication_tails(&db.core, 4);
     assert_eq!(db.core.pending_dependencies(), 0);
     assert_eq!(value(&mut db, 2), Some(vec![3; 32]));
     db.submit(fixture.operation(2, 4), vec![put(4, 5)]).unwrap();
@@ -1302,6 +1326,8 @@ fn observed_stale_epoch_read_stops_authority_before_any_later_cache_hit() {
     // reading key 0 below caches owner 0's grant.
     db.submit(fixture.operation(1, 1), vec![put(1, 2)]).unwrap();
     db.drain().unwrap();
+    // A late warm from publication would cache key 1 again after the clear.
+    wait_publication_tails(&db.core, 2);
     db.clear_read_cache();
     assert_eq!(value(&mut db, 0), Some(vec![1; 32]));
     assert_eq!(value(&mut db, 0), Some(vec![1; 32]));
