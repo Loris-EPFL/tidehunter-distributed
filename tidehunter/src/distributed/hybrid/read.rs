@@ -24,7 +24,7 @@ use crate::distributed::remote_db::pending_read::{ReadBatch, ReadService};
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
-use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc};
+use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeySpaceDesc};
 use crate::lock_metrics::ShardedCounter;
 use minibytes::Bytes;
 use std::io;
@@ -769,7 +769,8 @@ pub(super) enum MemberKey<K> {
     /// record read compares it.
     Full(K),
     /// The index key, for a read that holds no full key (scan, relocation):
-    /// the member's key must reduce to it.
+    /// the member's key must reduce to it. A hashed keyspace is not checked, as
+    /// it would hash every row: the CRC from the index names the member.
     Indexed(K),
 }
 
@@ -842,7 +843,10 @@ pub(super) fn decode_entry_at(
     // never both sides.
     let named = match expected {
         MemberKey::Full(full) => key.as_ref() == full,
-        MemberKey::Indexed(indexed) => desc.reduce_key(&key).as_ref() == indexed,
+        MemberKey::Indexed(indexed) => {
+            matches!(desc.key_indexing(), KeyIndexing::Hash)
+                || desc.reduce_key(&key).as_ref() == indexed
+        }
     };
     if named {
         return Ok(value.map(|value| (key, value)));

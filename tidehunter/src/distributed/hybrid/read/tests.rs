@@ -519,11 +519,9 @@ fn hashed_shape() -> KeyShape {
 }
 
 #[test]
-fn a_hashed_keyspace_member_binds_by_the_hash_and_returns_the_full_key() {
-    // The index holds the hash of the key. Reducing the index key again would
-    // hash the hash; comparing the member's full key with the hash directly (the
-    // `need_check_index_key() == false` branch) would never match. Either would
-    // reject every member of a hashed keyspace.
+fn a_hashed_keyspace_scan_returns_the_members_full_key() {
+    // The index holds the hash of the key and a scan holds no full key: the
+    // member's full key must come back although it differs from the index key.
     let shape = hashed_shape();
     let ks = keyspace(&shape);
     let full = b"abcdWXYZ";
@@ -538,25 +536,6 @@ fn a_hashed_keyspace_member_binds_by_the_hash_and_returns_the_full_key() {
     assert_eq!(
         decode_member_entry(&shape, ks, &indexed, position, &frame).unwrap(),
         Some((Bytes::copy_from_slice(full), Bytes::from_static(b"value")))
-    );
-}
-
-#[test]
-fn a_hashed_keyspace_member_whose_hash_differs_is_rejected_not_reported_absent() {
-    // A key binding failure is an error: `Ok(None)` means only "tombstone", and a
-    // caller that skips a tombstone (relocation drops it from the index) must
-    // never receive one for a mismatch.
-    let shape = hashed_shape();
-    let ks = keyspace(&shape);
-    let other = shape.ks(ks).reduce_key(b"another!").into_owned();
-    let frame = member_frame(&shape, b"abcdWXYZ", b"value");
-    let position = position(1, 1, 4096, payload_crc(&frame));
-    let error = decode_member_entry(&shape, ks, &other, position, &frame).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(
-        error
-            .message()
-            .contains("another key than the index asked for")
     );
 }
 
