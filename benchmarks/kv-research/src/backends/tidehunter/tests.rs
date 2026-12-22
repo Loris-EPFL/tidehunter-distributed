@@ -87,10 +87,13 @@ fn external_live_options_default_inline_and_reject_unknown_fields() {
         serde_json::to_value(parsed.queue_geometry).unwrap(),
         serde_json::json!({"io_queues": 4, "queue_size": 128, "poll_queues": 0})
     );
+    let mut native = input.clone();
+    native["leased_durability"] = serde_json::json!("native");
+    assert!(serde_json::from_value::<ExternalLiveNvmeof>(native).is_ok());
     for (key, value) in [
         ("leased_flush_min_frame_bytes", serde_json::json!(0)),
         ("leased_sync", serde_json::json!("group_flush")),
-        ("leased_durability", serde_json::json!("native")),
+        ("leased_durability", serde_json::json!("synchronous")),
     ] {
         let mut stale = input.clone();
         stale[key] = value;
