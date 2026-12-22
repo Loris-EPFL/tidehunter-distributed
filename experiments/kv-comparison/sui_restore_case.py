@@ -44,6 +44,9 @@ CASE_KIND = "sui_restore"
 SELECTION = "fair_sui_restore"
 NATIVE_SELECTION = "fair_sui_restore_native"
 SELECTIONS = (SELECTION, NATIVE_SELECTION)
+# Stores the formal-snapshot restore opens. Every other store of a job is
+# declared unused: its owners must get no request and change no file.
+RESTORE_OPENS = ("live/store/perpetual", "live/checkpoints")
 SCHEMA_ROOT = Path(__file__).resolve().parent / "sui_restore_schema"
 SAMPLE_INTERVAL_SECONDS = 60
 STRICT_VERIFY_GUARD_SECONDS = 10 * 60
@@ -87,17 +90,41 @@ def _write_json(path, value):
     path.write_bytes(_json_bytes(value))
 
 
+def _unused_store_errors(namespace, receipt, owner_hosts):
+    """Why the owners of a declared unused store do not prove it was unused."""
+    rows = [row for host in (receipt.get("teardown") or {}).get("owners", [])
+            for row in host.get("unused", []) if row["namespace"] == namespace]
+    errors = []
+    if len(rows) != owner_hosts:
+        errors.append(f"{namespace}: {len(rows)} of {owner_hosts} owners report their use")
+    for row in rows:
+        if row.get("error"):
+            errors.append(f"{namespace} {row['role']}: {row['error']}")
+        elif row["control_requests"] or row["dropped_events"] or row["changed_files"]:
+            errors.append(
+                f"{namespace} {row['role']}: declared unused, got "
+                f"{row['control_requests']} requests ({row['dropped_events']} events dropped) "
+                f"and changed files {row['changed_files']}")
+    return errors
+
+
 def _collect_effective_settings(job, restore_root, directory, receipt,
                                 instance_type=None, memory_limit_mib=None,
-                                binary=None):
-    """Copy each database's engine-written settings file into the case."""
+                                binary=None, owner_hosts=0):
+    """Settings evidence of each opened store, proof of no use of the others.
+
+    `owner_hosts` is the number of owners each store has; a native restore has none.
+    """
     output = directory / "effective-settings"
     output.mkdir(exist_ok=True)
     environment = receipt.get("effective_environment") or {}
     workload = matched_settings.sui_workload(job)
     binary_sha256 = job.get("sui_tool_sha256")
     written, missing, errors = [], [], []
-    for namespace in job.get("databases", []):
+    databases = job.get("databases", [])
+    opened = [name for name in databases if name in RESTORE_OPENS]
+    unused = [name for name in databases if name not in RESTORE_OPENS]
+    for namespace in databases:
         relative = namespace[len("live/"):] if namespace.startswith("live/") else namespace
         candidates = (
             restore_root / namespace,
@@ -105,6 +132,11 @@ def _collect_effective_settings(job, restore_root, directory, receipt,
             restore_root / relative,
         )
         database_dir = next((path for path in candidates if path.is_dir()), None)
+        if namespace in unused:
+            if database_dir is not None:
+                errors.append(f"{namespace}: declared unused, but the restore created it")
+            errors.extend(_unused_store_errors(namespace, receipt, owner_hosts))
+            continue
         try:
             if database_dir is None:
                 raise matched_settings.MatchedSettingsError(
@@ -132,6 +164,8 @@ def _collect_effective_settings(job, restore_root, directory, receipt,
                 missing.append(namespace)
     receipt["effective_settings"] = {
         "directory": "effective-settings",
+        "opened": opened,
+        "unused": unused,
         "databases": written,
         "missing": missing,
         "errors": errors,
@@ -697,6 +731,32 @@ def _unit_status(cc, name):
     return cc.unit_status(name)
 
 
+def _root_state(root):
+    """Size and write time of every file under an owner store root."""
+    root = Path(root)
+    return {str(path.relative_to(root)): [info.st_size, info.st_mtime_ns]
+            for path in root.rglob("*") if path.is_file()
+            for info in (path.stat(),)}
+
+
+def _unused_owner_use(entry):
+    """What one owner of a declared unused store did between ready and stop."""
+    row = {"namespace": entry["namespace"], "role": entry["role"]}
+    launch = Path(entry["launch"])
+    try:
+        record = json.loads((launch.parent / (launch.stem + ".owner-events.json")).read_text())
+        before, after = entry["ready_state"], _root_state(entry["root"])
+        row.update(
+            control_requests=sum(event["kind"] == "control_received"
+                                 for event in record["events"]),
+            dropped_events=record["dropped"],
+            changed_files=sorted(name for name in before.keys() | after.keys()
+                                 if before.get(name) != after.get(name)))
+    except (OSError, ValueError, KeyError) as error:
+        row["error"] = "use evidence unavailable: " + type(error).__name__ + ": " + str(error)[:256]
+    return row
+
+
 def _start_owner_entries(config, request, workspace):
     cc = __import__("cloud_controller")
     case_id = request["case_id"]
@@ -721,27 +781,31 @@ def _start_owner_entries(config, request, workspace):
         binary = Path(config["binary"])
         if not binary.is_file():
             raise FileNotFoundError(binary)
+        unused = namespace not in RESTORE_OPENS
+        # The owner writes its received requests at shutdown.
+        events = {"TIDEHUNTER_OWNER_EVENTS": "1"} if unused else {}
         if local:
             stream = log.open("ab")
             proc = subprocess.Popen([str(binary), "--experimental-storage-node", str(launch)],
                                     stdout=stream, stderr=subprocess.STDOUT,
-                                    env=_owner_env(config), start_new_session=True)
+                                    env=_owner_env(config) | events, start_new_session=True)
             stream.close()
             state_entries.append({"namespace": namespace, "role": role, "launch": str(launch),
                                   "ready": str(ready), "stop": str(stop), "log": str(log),
                                   "root": node["root"], "pid": proc.pid, "unit": None,
-                                  "local": True})
+                                  "local": True, "unused": unused})
         else:
             unit = cc.unit_name(config, case_id, role)
             cpus = config["fleet"]["server_cpus"]
             memory = max(256, config["fleet"]["server_memory_mib"] // max(1, len(nodes)))
             argv = cc.systemd_argv(config, case_id, role, cpus, memory, seconds,
-                                   [str(binary), "--experimental-storage-node", str(launch)])
+                                   [str(binary), "--experimental-storage-node", str(launch)],
+                                   setenv=events)
             subprocess.run(argv, check=True, capture_output=True, text=True, timeout=30)
             state_entries.append({"namespace": namespace, "role": role, "launch": str(launch),
                                   "ready": str(ready), "stop": str(stop), "log": str(log),
                                   "root": node["root"], "pid": None, "unit": unit,
-                                  "local": False})
+                                  "local": False, "unused": unused})
     _write_json(_owner_state_file(workspace, host_index), {"case_id": case_id,
                 "host_index": host_index, "entries": state_entries})
     deadline = time.monotonic() + OWNER_READY_SECONDS
@@ -763,6 +827,9 @@ def _start_owner_entries(config, request, workspace):
         time.sleep(0.2)
     else:
         raise RuntimeError("owners not ready: " + ",".join(missing))
+    for entry in state_entries:
+        if entry["unused"]:
+            entry["ready_state"] = _root_state(entry["root"])
     result = []
     for entry in state_entries:
         pid = entry["pid"]
@@ -847,8 +914,9 @@ def _stop_owner_entries(config, request, workspace):
                     raise RuntimeError(f"owner unit did not stop: {unit} {after}")
             stopped.append({"namespace": entry["namespace"], "unit": unit,
                             "method": "systemd"})
+    unused = [_unused_owner_use(entry) for entry in entries if entry.get("unused")]
     state_path.unlink(missing_ok=True)
-    return {"host_index": host_index, "stopped": stopped}
+    return {"host_index": host_index, "stopped": stopped, "unused": unused}
 
 
 def _sample_owners(config, request, workspace):
@@ -1998,6 +2066,23 @@ def run_case(controller, job, api_module):
                     receipt["error"] = str(failure)
         except Exception as exc:
             receipt["kernel_logs"] = {"error": type(exc).__name__ + ": " + str(exc)[:256]}
+        try:
+            fleet = config.get("fleet") or {}
+            tool = (Path(config["repository_root"]).parent / "runtime/bin"
+                    / ("sui-tool-native" if native_restore else "sui-tool"))
+            _collect_effective_settings(
+                job, restore_root, directory, receipt,
+                fleet.get("instance_type"),
+                fleet.get("client_memory_mib", fleet.get("server_memory_mib")),
+                tool if tool.is_file() else None,
+                owner_hosts=0 if native_restore else len(config["fleet"]["nodes"]))
+        except Exception as exc:
+            receipt["effective_settings_error"] = type(exc).__name__ + ": " + str(exc)[:256]
+        settings = receipt.get("effective_settings") or {}
+        problem = receipt.get("effective_settings_error") or "; ".join(settings.get("errors", []))
+        if failure is None and problem:
+            failure = RuntimeError("settings evidence incomplete: " + problem)
+            receipt["error"] = str(failure)[:MAX_SUMMARY]
         if failure is None:
             receipt["status"] = "completed"
         phase_path = directory / "phase_timing.json"
@@ -2027,17 +2112,6 @@ def run_case(controller, job, api_module):
         })
         if (workspace / "logs/sui-tool.log").is_file():
             shutil.copy2(workspace / "logs/sui-tool.log", directory / "sui-tool.log")
-        try:
-            fleet = config.get("fleet") or {}
-            tool = (Path(config["repository_root"]).parent / "runtime/bin"
-                    / ("sui-tool-native" if native_restore else "sui-tool"))
-            _collect_effective_settings(
-                job, restore_root, directory, receipt,
-                fleet.get("instance_type"),
-                fleet.get("client_memory_mib", fleet.get("server_memory_mib")),
-                tool if tool.is_file() else None)
-        except Exception as exc:
-            receipt["effective_settings_error"] = type(exc).__name__ + ": " + str(exc)[:256]
         try:
             export_case_progress(
                 list(restore_monitor.samples) if restore_monitor is not None else [],

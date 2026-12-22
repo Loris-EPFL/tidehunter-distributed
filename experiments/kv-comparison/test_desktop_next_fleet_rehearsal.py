@@ -139,17 +139,20 @@ class PostcheckTest(unittest.TestCase):
         receipt = {
             "status": "completed", "kernel_logs": {"new_bad": {}},
             "teardown": {"complete": True},
-            "effective_settings": {"databases": ["a.json", "b.json"],
+            "effective_settings": {"opened": ["a", "b"], "databases": ["a.json", "b.json"],
                                    "errors": [], "missing": []},
         }
         receipt.update(changes)
         return job, receipt
 
-    def test_restore_needs_settings_of_every_database_and_a_clean_teardown(self):
+    def test_restore_needs_settings_of_every_opened_database_and_a_clean_teardown(self):
         self.assertEqual(rehearsal._postcheck_restore(*self.receipt()),
                          ["effective-settings/a.json", "effective-settings/b.json"])
         for change in (
-                {"effective_settings": {"databases": ["a.json"], "errors": [], "missing": []}},
+                {"effective_settings": {"opened": ["a", "b"], "databases": ["a.json"],
+                                        "errors": [], "missing": []}},
+                {"effective_settings": {"opened": [], "databases": [],
+                                        "errors": [], "missing": []}},
                 {"teardown": {"complete": False}}, {"teardown": None},
                 {"kernel_logs": {"error": "unreadable"}},
                 {"kernel_logs": {"new_bad": {"BUG:": 1}}}):
