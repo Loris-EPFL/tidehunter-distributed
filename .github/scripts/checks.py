@@ -394,7 +394,9 @@ def check(profile, env, shard=None):
         selected_ignored(fabric, stream, "software_provider_", SOFTWARE_STREAM_TESTS)
     elif profile == "harness":
         for directory in ("experiments/kv-comparison", "experiments/kv-comparison/observability",
-                          "experiments/gcp-rdma"):
+                          "experiments/gcp-rdma", "experiments/gcp-rdma/seal", "experiments/nvmeof",
+                          "experiments/sui-checkpoint", "experiments/sui-tps",
+                          "experiments/valkey-infiniband"):
             run([sys.executable, "-B", "-m", "unittest", "discover", "-s", directory,
                  "-p", "test_*.py", "-v"], env)
 
