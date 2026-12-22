@@ -139,25 +139,10 @@ impl Ring {
     pub(crate) fn new(entries: u32, polled: bool) -> io::Result<Self> {
         let mut builder = IoUring::builder();
         builder.dontfork();
-        let ring = if polled {
-            builder.setup_iopoll().build(entries)?
-        } else {
-            // Linux 5.19: a completion runs at the thread's next kernel entry
-            // instead of by an inter-processor interrupt, and TASKRUN_FLAG
-            // tells a queue peek that one is waiting. An older kernel refuses
-            // the flags with EINVAL and keeps the default.
-            let mut cooperative = IoUring::builder();
-            cooperative
-                .dontfork()
-                .setup_coop_taskrun()
-                .setup_taskrun_flag();
-            match cooperative.build(entries) {
-                Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
-                    builder.build(entries)?
-                }
-                built => built?,
-            }
-        };
+        if polled {
+            builder.setup_iopoll();
+        }
+        let ring = builder.build(entries)?;
         let features = RingFeatures {
             iopoll: ring.params().is_setup_iopoll(),
             ext_arg: timed_wait_supported(),
@@ -227,31 +212,7 @@ impl Ring {
     }
 
     pub(crate) fn completion_ready(&mut self) -> bool {
-        if !self.ring.completion().is_empty() {
-            return true;
-        }
-        self.run_task_work();
         !self.ring.completion().is_empty()
-    }
-
-    /// Enter the kernel once when it reports pending task work, so that a peek
-    /// sees its completions. The flag stays clear on a ring built without
-    /// `IORING_SETUP_TASKRUN_FLAG`.
-    fn run_task_work(&mut self) {
-        if !self.ring.submission().taskrun() {
-            return;
-        }
-        // SAFETY: `to_submit` is zero and there is no argument, so the call
-        // names no memory of this process; GETEVENTS with `min_complete` zero
-        // does not wait. An error leaves the work pending for the next enter.
-        let _ = unsafe {
-            self.ring.submitter().enter::<libc::sigset_t>(
-                0,
-                0,
-                io_uring::EnterFlags::GETEVENTS.bits(),
-                None,
-            )
-        };
     }
 
     /// Queue every entry, or none (`false`: the submission queue is full).
@@ -348,9 +309,6 @@ impl Ring {
 
     /// The next completion as `(user_data, result)`.
     pub(crate) fn next_completion(&mut self) -> Option<(u64, i32)> {
-        if self.ring.completion().is_empty() {
-            self.run_task_work();
-        }
         self.ring
             .completion()
             .next()
