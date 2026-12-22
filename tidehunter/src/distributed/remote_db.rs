@@ -2526,6 +2526,12 @@ impl RemoteDatabase {
                 &live_streams,
             )?
         };
+        // Count the replayed suffix in the index's value-byte counter before
+        // any snapshot thread or close checkpoint can run. The stored cells'
+        // `flushed_at` and this counter share the publication value-byte unit
+        // (`address.len`), so replayed cells look as old as they are instead of
+        // appearing fresh until a new run writes `snapshot_unload_threshold`.
+        table.cuts().add_bytes(report.tail_value_bytes);
         recovery_stats.tail_batches = report.tail_batches;
         recovery_stats.tail_bytes = report.tail_bytes;
         recovery_stats.retired_leftover_controllers = live_pool

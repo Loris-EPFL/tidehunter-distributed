@@ -442,6 +442,16 @@ pub(crate) fn rebuild_control_region(
     let serving = table.stream_fronts();
     let replay_from = serving_replay_from(&serving);
     let streams = region_rows(table, &region, cut, serving, older);
+    // Record the live byte counter with the exclusive published floor. Read
+    // the floor first, then the counter: every batch below the floor was
+    // published before the floor read and is therefore in the counter, so
+    // replaying only batches at or above the floor can never undercount. If
+    // the thread is descheduled between the loads, batches published in that
+    // window are in the counter and at or above the floor, so replay counts
+    // them again; that only makes one index save come earlier. It never
+    // undercounts or loses a byte, and the counter is pacing only.
+    let published_floor = table.current();
+    let byte_counter = table.value_bytes();
     let next_region = HybridControlRegion::new(
         snapshot.data,
         cut,
@@ -449,6 +459,8 @@ pub(crate) fn rebuild_control_region(
         streams,
         table.cell_bytes(),
         table.locations().stored(),
+        byte_counter,
+        published_floor,
     );
     // Fail closed: a region over the stream or cell bound is never written
     // (and never truncated), so the previous region stays authoritative.

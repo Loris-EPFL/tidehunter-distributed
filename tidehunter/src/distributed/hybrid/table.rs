@@ -53,8 +53,7 @@ use super::loader::{
 use super::location::LocationTable;
 use super::position::VersionPosition;
 use super::region::{
-    HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront, max_flushed_at,
-    max_region_cells,
+    HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront, max_region_cells,
 };
 use super::snapshot::{self, StoredSnapshot};
 use crate::background_health::{BackgroundHealth, BackgroundThread};
@@ -185,6 +184,9 @@ pub(crate) struct TableInner {
     /// The cut of the region loaded at open ([`IndexCut::NONE`] without one).
     /// Fixed at open: recovery replays from it, never from a later store.
     opened_cut: BatchVersion,
+    /// The exclusive published floor stored with the region. Replay adds value
+    /// bytes only for batches at or above it; `NONE` without a region.
+    opened_published_floor: BatchVersion,
     /// Whether the open found a stored control region (native: a snapshot to
     /// load), and how long reading and validating it took. Recovery
     /// diagnostics only (`RecoveryStats::checkpoint_loaded/_load_ns`).
@@ -441,10 +443,16 @@ impl HybridTable {
             .map_or(<BatchVersion as IndexCut>::NONE, |region| {
                 region.last_position()
             });
+        let opened_published_floor = region
+            .as_ref()
+            .map_or(<BatchVersion as IndexCut>::NONE, |region| {
+                region.published_floor
+            });
         let stored_cell_bytes = region
             .as_ref()
             .map(|region| region.cell_bytes.clone())
             .unwrap_or_default();
+        let stored_byte_counter = region.as_ref().map_or(0, |region| region.byte_counter);
         let allocation = Arc::new(AllocationView::new(partitions.len()));
         for (stream, partition) in partitions.iter().enumerate() {
             let stream = u32::try_from(stream)
@@ -462,6 +470,7 @@ impl HybridTable {
             locations,
             opened_fronts,
             opened_cut,
+            opened_published_floor,
             region_loaded: region.is_some(),
             region_load_ns,
             pass: Mutex::new(()),
@@ -493,7 +502,7 @@ impl HybridTable {
             #[cfg(test)]
             fail_insert_member: AtomicU64::new(u64::MAX),
         });
-        inner.seed_cell_bytes(&stored_cell_bytes);
+        inner.seed_cell_bytes(&stored_cell_bytes, stored_byte_counter);
         // The threads hold only a `Weak`; dropping the handles detaches them and
         // they exit when the last table handle drops, as in native `Db`.
         drop(IndexFlusher::start_threads(
@@ -616,14 +625,14 @@ impl TableInner {
     /// A reopened cell starts with `flushed_at = 0`, which the cadence reads as
     /// "as old as the counter": with the counter also starting at 0 every dirty
     /// cell would be force-flushed on the first pass (a storm, not one stale
-    /// flush). The stored per-cell positions are what the previous run last
-    /// wrote; the counter restarts at their maximum so no cell looks older than
-    /// the counter it is compared with. A missing entry leaves the cell at 0,
-    /// which the cadence treats as stale: the documented one-time flush.
-    fn seed_cell_bytes(&self, stored: &BTreeMap<(u8, CellId), u64>) {
-        let seed = max_flushed_at(stored);
-        if seed != 0 {
-            self.cuts.add_bytes(seed);
+    /// flush). The saved byte counter restores the counter position and the
+    /// saved per-cell positions restore each cell; a missing entry leaves the
+    /// cell at 0, which the cadence treats as stale (the documented one-time
+    /// flush). Replay then adds the value bytes of batches at or above the
+    /// saved published floor.
+    fn seed_cell_bytes(&self, stored: &BTreeMap<(u8, CellId), u64>, byte_counter: u64) {
+        if byte_counter != 0 {
+            self.cuts.add_bytes(byte_counter);
         }
         for ((ks, cell), bytes) in stored {
             let context = self.contexts.ks_context(KeySpace(*ks));
@@ -988,6 +997,11 @@ impl TableInner {
     /// stored blobs, so recovery replay applies none (`replay::replay_into`).
     pub(crate) fn opened_cut(&self) -> BatchVersion {
         self.opened_cut
+    }
+
+    /// The exclusive published floor stored with the opened region.
+    pub(crate) fn opened_published_floor(&self) -> BatchVersion {
+        self.opened_published_floor
     }
 
     /// A stored control region was loaded at open.
