@@ -29,7 +29,9 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
     client.fence_to(1).unwrap();
     let inventory = server.node.inventory.lock();
 
-    let error = client.stats().err().unwrap().to_string();
+    let error = client.stats().err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    let error = error.to_string();
     assert!(
         error.starts_with("owner closed the session: owner request deadline expired: request "),
         "{error}"
