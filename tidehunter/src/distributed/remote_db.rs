@@ -3105,8 +3105,9 @@ impl RemoteDatabase {
     }
 
     /// Any number of keys at one cut, fetched in pages of the value reader's
-    /// bound. An invalid key fails only its own slot; a failed owner page fails
-    /// the call. A resident value is answered without any owner contact, and a
+    /// bound. A key error fails only its own slot; when an owner page fails, the
+    /// page falls back to scalar per-key reads so each slot reports its own
+    /// result. A resident value is answered without any owner contact, and a
     /// fetched one refills the native per-cell LRU only when `refill` says this
     /// is a live read (see [`Self::read_value`]); a caller that is not a live
     /// read passes `false`.
@@ -3119,10 +3120,8 @@ impl RemoteDatabase {
     /// `flight_metadata_bytes`; `pending_read.rs` `member_charge`). A wave above
     /// the credit is split, so one call can issue several owner reads per owner
     /// (see [`Self::get_many_with`]). A failed owner page
-    /// there re-reads every slot through the scalar reduced read even though
-    /// this is not the live read: the failure cannot be attributed to one slot,
-    /// and the scalar read is what verified the full key before the page
-    /// batched. A corrupt member still fails the call for every slot.
+    /// re-reads every slot through the scalar path so one bad member fails only
+    /// its own slot; the reduced scalar read also verifies the full key.
     ///
     /// Every key is resolved at the one sampled `cut`: a publication landing
     /// mid-call must not let different slots observe different publication
@@ -3135,7 +3134,7 @@ impl RemoteDatabase {
         trace: Option<&pending_read::ReadTraceCallGuard>,
         refill: bool,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, cut, trace, refill, false)
+        self.get_many_with(ks, keys, cut, trace, refill)
     }
 
     /// The batch read of the Sui adapter at the live cut: the keys are resolved
@@ -3152,16 +3151,12 @@ impl RemoteDatabase {
         keys: &[K],
         trace: Option<&pending_read::ReadTraceCallGuard>,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, self.core.table.live_cut(), trace, true, true)
+        self.get_many_with(ks, keys, self.core.table.live_cut(), trace, true)
     }
 
-    /// Both batch reads. `repair_retired` selects the retired-member contract of
-    /// a failed owner page: when set, every slot of the page is re-read through
-    /// the scalar path, which re-resolves its key exactly once, because the
-    /// batched fetch cannot attribute the failure to one slot. When clear, the
-    /// failed page fails the call for a keyspace whose index key is the full key.
-    /// A reduced-index page always takes the scalar path on a retired member:
-    /// that read's full-key check is the behaviour the page replaced.
+    /// Both batch reads. A failed owner page is re-read through the scalar path
+    /// per slot, which re-resolves each key exactly once and reports the error
+    /// only on the slot whose member failed, matching native `multi_get`.
     fn get_many_with<K: AsRef<[u8]>>(
         &self,
         ks: KeySpace,
@@ -3169,7 +3164,6 @@ impl RemoteDatabase {
         cut: BatchVersion,
         trace: Option<&pending_read::ReadTraceCallGuard>,
         refill: bool,
-        repair_retired: bool,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
         /// Rows one `ValueReader::read_many` call may hold.
         const PAGE_KEYS: usize = 256;
@@ -3279,20 +3273,13 @@ impl RemoteDatabase {
                     }
                 })
             };
-            // A retired owner file is the one failure the index can repair. The
-            // batched fetch cannot say which slot held the retired member, so
-            // the page falls back to the scalar read for this page: that read
-            // re-resolves its key exactly once and answers per slot, like native
-            // `Db::get`. A reduced page always takes this path, because the
-            // scalar read is what verified the full key before this path
-            // batched, and its results must not change. The strict batch of a
-            // keyspace whose index key is the full key keeps its contract (a
-            // failed page fails the call).
-            let fetched = match fetched {
-                Err(error)
-                    if (repair_retired || descriptor.need_check_index_key())
-                        && pending_read::member_read_is_retired(&error) =>
-                {
+            // A failed batched page cannot attribute the failure to one slot,
+            // so the page falls back to the scalar read per slot: one bad
+            // member fails only its own key, like native `multi_get`. The
+            // scalar read also re-resolves a retired member exactly once and
+            // verifies the full key for a reduced index.
+            let fetched: Result<(), LocalDbError> = match fetched {
+                Err(_) => {
                     for (slot, (_, position)) in slots.iter().copied().zip(&rows) {
                         results[slot] = self.read_value(
                             ks,
@@ -3304,7 +3291,7 @@ impl RemoteDatabase {
                     }
                     Ok(())
                 }
-                other => other,
+                Ok(()) => Ok(()),
             };
             if let Some(started) = fetch_started {
                 self.core

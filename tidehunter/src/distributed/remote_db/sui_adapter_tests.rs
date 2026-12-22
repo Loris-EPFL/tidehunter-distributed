@@ -999,6 +999,74 @@ fn iterator_prefetch_yields_prefix_rows_before_a_per_member_error() {
     let _ = db.wait_for_background_threads_to_finish();
 }
 
+
+#[test]
+fn multi_get_reports_one_corrupt_key_without_stopping_the_database() {
+    use crate::distributed::sui::Db;
+    use std::io;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    let corrupt = [0xABu8; 32];
+    for first in (0..8u32).step_by(4) {
+        let mut batch = db.write_batch();
+        for key in first..first + 4 {
+            let value = if key == 3 {
+                corrupt.to_vec()
+            } else {
+                vec![key as u8; 32]
+            };
+            batch.write(ks, key_bytes(key), value);
+        }
+        batch.commit().expect("commit");
+    }
+    let remote = db.remote_for_test();
+    remote.write_core().wait_settled().expect("settled");
+    remote.flush_durable().expect("durable");
+    let flipped: usize = (0..fixture.nodes.len())
+        .map(|owner| damage_wal_value(fixture.owner_database_root(owner), &corrupt))
+        .sum();
+    assert!(flipped > 0, "the corrupt member was found in an owner WAL");
+    let keys: Vec<Vec<u8>> = (0..8u32).map(key_bytes).collect();
+    let results = db.multi_get(ks, &keys);
+    assert_eq!(results.len(), keys.len(), "every key has a result");
+    for (key, result) in results.iter().enumerate() {
+        if key == 3 {
+            let crate::db::DbError::Io(error) =
+                result.as_ref().expect_err("the corrupt key fails")
+            else {
+                panic!("the corrupt key fails as an I/O error");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        } else {
+            let value = result
+                .as_ref()
+                .expect("a healthy key succeeds")
+                .as_ref()
+                .expect("a healthy key is present");
+            assert_eq!(
+                value.as_ref(),
+                vec![key as u8; 32].as_slice(),
+                "healthy key {key} returns its value"
+            );
+        }
+    }
+    assert!(
+        db.remote_for_test().validate_cached_read().is_ok(),
+        "one corrupt key does not poison the authority: {:?}",
+        db.remote_for_test().validate_cached_read()
+    );
+    let value = db
+        .get(ks, &key_bytes(0))
+        .expect("a later read succeeds")
+        .expect("the key is present");
+    assert_eq!(value.as_ref(), vec![0u8; 32].as_slice(), "the later read returns the value");
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
 #[test]
 fn iterator_prefetch_mixes_resident_and_fetched_rows() {
     use crate::distributed::hybrid::table::ResolvedValue;
