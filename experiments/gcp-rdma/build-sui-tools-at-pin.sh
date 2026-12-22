@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build sharded/native Sui tools (host + Rocky) at the prepared engine pin.
-# Usage: build_sui_tools_at_pin.sh <40-hex-sui-commit> <40-hex-tidehunter-revision>
+# Usage: ~/th/run-slot.sh build-sui-tools-at-pin.sh <40-hex-sui-commit> <40-hex-tidehunter-revision>
 set -euo pipefail
 if [ "$#" -ne 2 ]; then echo "usage: $0 <full-sui-sha> <full-tidehunter-sha>" >&2; exit 2; fi
 sui=$1
@@ -8,6 +8,8 @@ rev=$2
 for sha in "$sui" "$rev"; do
   if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then echo "full lowercase commit SHA required" >&2; exit 2; fi
 done
+# One build slot holds all four builds; a nested run-slot would wait on itself.
+if [ "${TH_SLOT_HELD:-}" != 1 ]; then echo "start this script through ~/th/run-slot.sh" >&2; exit 2; fi
 WT=/home/hybr1d/th/work/sui-restore/sui-bump-afb
 ART=/home/hybr1d/th/work/sui-restore/artifacts
 LOGS=/home/hybr1d/th/logs
@@ -43,7 +45,7 @@ PY
 
 build_host() {
   local kind=$1 feat=$2
-  /home/hybr1d/th/run-slot.sh bash -c "
+  bash -c "
     set -o pipefail
     cd '$WT'
     unset CARGO_NET_OFFLINE SUI_SHARDED_WAL_CONFIG SUI_SHARDED_WAL_ROOT
@@ -58,8 +60,10 @@ build_host() {
 
 build_rocky() {
   local kind=$1 feat=$2
-  /home/hybr1d/th/run-slot.sh docker run --rm --name tidehunter-sui-tool-next-$SHORT-rocky-$kind \
-    --memory=16g --memory-swap=16g --cpuset-cpus=0-4,6-12,16-20,22-28 --cpu-shares=2 --device-read-bps /dev/nvme0n1:100mb --device-write-bps /dev/nvme0n1:100mb \
+  docker run --rm --name tidehunter-sui-tool-next-$SHORT-rocky-$kind \
+    --memory=16g --memory-swap=16g --cpuset-cpus=0-4,6-12,16-20,22-28 --cpu-shares=2 \
+    --device-read-bps /dev/nvme0n1:20mb --device-write-bps /dev/nvme0n1:20mb \
+    --device-read-iops /dev/nvme0n1:300 --device-write-iops /dev/nvme0n1:300 \
     --user "$(id -u):$(id -g)" -e HOME=/home/hybr1d \
     -e PATH=/home/hybr1d/.rustup/toolchains/1.96.1-x86_64-unknown-linux-gnu/bin:/usr/local/bin:/usr/bin:/bin \
     -e USE_TIDEHUNTER=1 -e GIT_REVISION=$SUI_COMMIT -e GIT_FULL_SHA_REVISION=$SUI_COMMIT \
