@@ -110,13 +110,7 @@ fn prefix_stress_from(start: u64) {
                 for iteration in 0..ROUNDS {
                     round.wait();
                     let sequence = start + iteration * 2 + worker;
-                    if sequence.is_multiple_of(7) {
-                        sequencer
-                            .transition(sequence, Resolution::Allocated, Resolution::Aborted)
-                            .unwrap();
-                    } else {
-                        publish(sequencer, sequence);
-                    }
+                    publish(sequencer, sequence);
                     outcome(sequencer, sequence);
                     credits.release(sequencer.complete_resolve(sequence));
                     round.wait();
