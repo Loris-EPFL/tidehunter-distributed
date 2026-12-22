@@ -518,7 +518,7 @@ impl WriteCore {
             return self.shutdown_result();
         };
         let started = Instant::now();
-        let deadline = Instant::now() + self.config.timeout;
+        let deadline = Instant::now() + self.stop_timeout();
         let mut result;
         // Retirement advances only on tracker passes (the cursor crossings
         // finalize the slots), and those wakes are batched behind the cursor
