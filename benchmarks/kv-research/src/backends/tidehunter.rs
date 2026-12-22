@@ -280,10 +280,9 @@ const READ_RING_RETAIN_BYTES: usize = 64 * 1024;
 const READ_PENDING_BYTES: usize = 64 * 1024 * 1024;
 const MIN_COORDINATOR_READ_ALLOWANCE_BYTES: usize = 512 * 1024 * 1024;
 
-/// Worst-case coordinator read memory of the prepared live configuration: every
-/// lane of every owner holds its full grant cache, plus the cache and the
-/// pending window. The coordinator resolves its automatic lanes at open, so the
-/// automatic case budget the maximum. An explicit smaller input value fails the
+/// Worst-case coordinator read memory of the prepared live configuration: one
+/// ring per pending read, the full grant and pin tables of every owner, the
+/// cache and the pending window. An explicit smaller input value fails the
 /// admission below instead of being raised silently.
 fn coordinator_read_allowance(input: &ExternalPreparationInput) -> usize {
     let owners = input.addresses.len();

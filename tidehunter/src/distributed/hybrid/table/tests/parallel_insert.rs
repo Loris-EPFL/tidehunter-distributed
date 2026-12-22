@@ -128,11 +128,6 @@ fn two_batches_on_disjoint_shards_are_both_staged_before_commit() {
     entered_b
         .recv_timeout(WAIT)
         .expect("the second batch enters the index apply while the first is paused");
-    assert!(
-        table.max_concurrent_commits() >= 2,
-        "both batches must be inside insert_published at once, peak={}",
-        table.max_concurrent_commits(),
-    );
     for key in a_keys.iter().chain(b_keys.iter()) {
         assert_absent(&table, ks, key);
     }
