@@ -864,6 +864,10 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 config.live_nvme.leased_write_window = Some(1);
                 config.live_nvme.max_inflight_requests = 4;
                 config.live_nvme.max_inflight_bytes = 128 * 1024;
+                // With resume on, an expired write is a probe, and on a slow
+                // disk the second expiry rewrites the marker and the close
+                // succeeds. This test needs the failed close.
+                config.resume_transient_writes = false;
             },
             |_| {},
         );
