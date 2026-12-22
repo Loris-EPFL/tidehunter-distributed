@@ -170,6 +170,7 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
 }
 
 /// Owns the kernel delete fixture resources and tears them down on unwind.
+#[cfg(target_os = "linux")]
 struct KernelDeleteFixture {
     root: PathBuf,
     manager: Option<LiveTargetManager>,
@@ -177,6 +178,7 @@ struct KernelDeleteFixture {
     controller: Option<LiveController>,
 }
 
+#[cfg(target_os = "linux")]
 impl KernelDeleteFixture {
     fn controller(&mut self) -> &mut LiveController {
         self.controller.as_mut().expect("controller")
@@ -197,6 +199,7 @@ impl KernelDeleteFixture {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for KernelDeleteFixture {
     fn drop(&mut self) {
         if let Some(mut controller) = self.controller.take() {
