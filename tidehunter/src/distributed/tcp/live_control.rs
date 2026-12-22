@@ -801,8 +801,6 @@ impl Client {
                 for entry in page.entries {
                     if entry.receipt.version.epoch != source_epoch
                         || entry.receipt.id.database != self.expected.inventory.database
-                        || self.expected.inventory.partition_for(entry.receipt.id).ok()
-                            != Some(self.expected.partition)
                         || entry.receipt.address.partition != self.expected.partition
                         || entry.receipt.address.segment_generation != source_epoch
                         || !self.valid_live_segment(
