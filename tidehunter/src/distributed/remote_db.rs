@@ -166,64 +166,6 @@ pub(crate) fn expected_controller_nqns(
     (expected, scope_prefixes)
 }
 
-/// Recovery contract of a crashed owner stream: what a reopen keeps of a
-/// stream whose previous coordinator epoch ended without a checkpoint.
-///
-/// Only recovery differs. Both contracts acknowledge a write under the same
-/// tier rule (page cache for `native`, fsync for `synchronous`), so a caller
-/// sees no difference until an owner restart or a power loss.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryContract {
-    /// Native Tidehunter's recovery rule (paper §3.1), and the default here:
-    /// recovery replays every CRC-valid WAL entry from the replay-from
-    /// position up to the first missing or invalid entry. A write that
-    /// reached the owner WAL is recovered even if its writer crashed or got an
-    /// error before the acknowledgement, so an uncertain write with a lost
-    /// reply is recovered instead of dropped. The write path pays no witness
-    /// cost: no ledger append per release group and no committer fsync.
-    ///
-    /// A released frame always lies in that contiguous prefix: release is
-    /// prefix-ordered over the same frames the owner appends in order, so no
-    /// released frame can sit above a hole. The scan therefore never drops an
-    /// acknowledged frame that survived on the device; it drops only frames
-    /// whose predecessors are missing, which an acknowledged frame cannot be.
-    #[default]
-    Native,
-    /// The stricter committed-prefix witness (design I8/I9, opt-in): an owner
-    /// frame is acknowledged only after a commit record covering it is on the
-    /// device, and recovery stops at that record instead of at the owner's
-    /// CRC-valid scan end. A frame whose bytes are valid on the owner but that
-    /// no record covers is then never replayed, so a write whose reply was
-    /// lost is dropped on reopen. This adds one ledger append for each release
-    /// group and, at the synchronous tier, one group-committed `fdatasync`
-    /// before any acknowledgement.
-    CommittedWitness,
-}
-
-impl RecoveryContract {
-    /// The config label, also used by documentation and reports.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::CommittedWitness => "committed_witness",
-        }
-    }
-
-    /// Whether this contract bounds recovery by the committed-prefix witness.
-    #[must_use]
-    pub const fn is_committed_witness(self) -> bool {
-        matches!(self, Self::CommittedWitness)
-    }
-
-    /// [`Self::Native`], the value a config document without the key means.
-    #[must_use]
-    pub const fn is_default(&self) -> bool {
-        matches!(self, Self::Native)
-    }
-}
-
 /// Distinct packed page writes in flight per extent when `target_inflight` is
 /// absent: the design's §19.2 default. Two lets a rewrite of an open page
 /// overlap a write of the fresh page above it; one reproduces the
@@ -466,14 +408,18 @@ pub struct RemoteDatabaseConfig {
     /// in flight, whatever `ceil(unresolved / leased_min_batches_per_frame)`
     /// would allow. Absent means the transport flight window, the §5.5 clamp;
     /// packed pages set 2. A configured value must satisfy
-    /// `target_inflight * write_frame_bytes <= resume_retain_bytes` (two write
-    /// windows, 64 MiB cap), else open fails: a resume window could not retain
-    /// the frames this cap admits.
+    /// `page_writes * max_write_bytes <= resume_retain_bytes` (two write
+    /// windows, 64 MiB cap), where `max_write_bytes` is the largest frame or,
+    /// for packed pages, the largest page write; else open fails: a resume
+    /// window could not retain the writes this cap admits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_inflight: Option<usize>,
     /// Experiment knob: microseconds a ready group may wait at the in-flight
     /// bound for a free flight before it seals anyway. Absent or zero never
     /// adds a deadline, so the seal path keeps today's latency (default 0).
+    /// A packed frame whose end lies inside an in-flight page is withheld
+    /// until that page write completes; its own I/O deadline bounds that wait,
+    /// and this knob does not shorten it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub max_wait_us: u64,
     /// `p_min` of the seal policy: `K_target = ceil(unresolved / p_min)` keeps
@@ -491,7 +437,10 @@ pub struct RemoteDatabaseConfig {
     /// write seals at once and the frame carries the writes already queued.
     /// It ignores `target_inflight` and `leased_min_batches_per_frame`; the
     /// flight window stays the only bound, and the resume-retain budget
-    /// already covers every frame it admits (two write windows). `adaptive`
+    /// already covers every frame it admits (two write windows). On the
+    /// packed native tier a ready frame ending inside an in-flight page write
+    /// is withheld until that page's completion or I/O deadline, so it joins
+    /// the next larger frame instead of waiting on the page overlap. `adaptive`
     /// selects the §5.5 policy: seal when the frame is full, nothing is in
     /// flight, in-flight is below the adaptive `K_target`, or the wait
     /// deadline expires. The key is always serialized, so an executed
@@ -641,13 +590,15 @@ pub struct RemoteDatabaseConfig {
     /// The durable cut of Native-tier recovery. Absent means the default lags.
     #[serde(default, skip_serializing_if = "DurableCutConfig::is_default")]
     pub durable_cut: DurableCutConfig,
-    /// Recovery contract of a crashed owner stream. Absent means `native`,
-    /// native Tidehunter's rule (paper §3.1): a CRC-valid frame that reached
-    /// the owner WAL is recovered, including a write whose reply was lost.
-    /// `committed_witness` selects the stricter committed-prefix bound and
-    /// adds its ledger cost to the write path.
-    #[serde(default, skip_serializing_if = "RecoveryContract::is_default")]
-    pub recovery: RecoveryContract,
+    /// Removed key: `committed_witness` is no longer on the main line. Any
+    /// present value fails parse with the removal message; the field is
+    /// never set by this crate.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "reject_removed_recovery"
+    )]
+    pub recovery: Option<()>,
     /// Read visibility of live point and batch reads. Absent means `native`,
     /// the contract of single-host Tidehunter: a write is readable once its own
     /// batch is in the index, a batch is atomic for readers, and the
@@ -656,10 +607,10 @@ pub struct RemoteDatabaseConfig {
     /// acknowledgement waits for it. Snapshots, held checkpoints, iterators at
     /// a held cut, the durable cut and recovery always use the global floor.
     ///
-    /// `native` needs one publication thread: the batch fence serializes one
-    /// `insert_published` member loop at a time. This engine has exactly one
-    /// publication actor and no insert fan-out setting, so both modes satisfy
-    /// it.
+    /// `native` uses pending entries and one `Transaction::commit` per batch,
+    /// so live reads see each batch whole or not at all with parallel
+    /// publication enabled or disabled. `global_prefix` restores the earlier
+    /// prefix contract.
     #[serde(default, skip_serializing_if = "VisibilityMode::is_default")]
     pub visibility: VisibilityMode,
     /// Physical frame layout of the leased owner-WAL stream. An explicit value
@@ -1160,20 +1111,29 @@ impl RemoteDatabaseConfig {
                     ));
                 }
                 // Retention inequality: a resume window must retain every
-                // frame the adaptive cap admits at its largest size. A target
-                // above it would defer every submission once the retained
-                // prefix fills, so open fails instead.
-                if let Some(target) = self.target_inflight {
-                    let retained =
-                        crate::distributed::tcp::LiveClientConfig::resume_retain_bytes_for(
-                            live.max_inflight_bytes,
-                        );
-                    let admitted = write_frame.checked_mul(target);
-                    if admitted.is_none_or(|bytes| bytes > retained) {
-                        return Err(LocalDbError::new(format!(
-                            "target_inflight {target} x {write_frame} write-frame bytes exceed the {retained}-byte resume retention budget"
-                        )));
-                    }
+                // write the cap admits at its largest size. Packed pages admit
+                // page writes, not just frames, and their default cap is two.
+                let packed = self.effective_frame_packing().is_pack();
+                let page_writes = self.target_inflight.unwrap_or(if packed {
+                    PACKED_PAGE_INFLIGHT_DEFAULT
+                } else {
+                    1
+                });
+                let max_write = if packed {
+                    write_frame
+                        .checked_add(2 * 4096)
+                        .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?
+                } else {
+                    write_frame
+                };
+                let retained = crate::distributed::tcp::LiveClientConfig::resume_retain_bytes_for(
+                    live.max_inflight_bytes,
+                );
+                let admitted = max_write.checked_mul(page_writes);
+                if admitted.is_none_or(|bytes| bytes > retained) {
+                    return Err(LocalDbError::new(format!(
+                        "{page_writes} x {max_write} packed write bytes exceed the {retained}-byte resume retention budget"
+                    )));
                 }
             }
         }
@@ -1351,6 +1311,17 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<serde_yaml::Value>, D::Error> {
     serde_yaml::Value::deserialize(deserializer).map(Some)
+}
+
+/// Refuse any old `recovery` value, including `native`, so a stale document
+/// cannot silently change its contract.
+fn reject_removed_recovery<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<()>, D::Error> {
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "remote_db.recovery was removed from the main line; the only recovery contract is native. Remove the key. The stronger contract is on feat/nvmeof-extras.",
+    ))
 }
 
 const MANIFEST_HISTORY: &str = "wal_replay";
@@ -1735,9 +1706,10 @@ impl RemoteDatabase {
         self.core.metadata_history_bytes()
     }
 
-    /// The monotone value-byte counter that paces the snapshot cadence.
-    pub(crate) fn index_value_bytes(&self) -> u64 {
-        self.core.table.index_value_bytes()
+    /// Summed byte tail of the serving owner streams, the snapshot cadence
+    /// current position.
+    pub(crate) fn owner_stream_tail_bytes(&self) -> u64 {
+        self.core.table.owner_stream_tail_bytes()
     }
     /// One native snapshot pass (the cadence thread's call).
     pub(crate) fn snapshot_index(&self) -> Result<StoredSnapshot, LocalDbError> {
@@ -1964,15 +1936,21 @@ impl RemoteDatabase {
             return Err(LocalDbError::new(error));
         }
         config.validate()?;
+        // Refuse a removed committed-witness ledger before any open side
+        // effect (directory creation, drop completion or owner provisioning).
+        durable_cut::reject_commit_ledgers(path)?;
         // The request belongs to the process: a close and reopen of this
         // database keeps it. An enabled request that cannot start fails the open.
         if config.cpu_dma_latency {
             super::pm_qos::hold_process_request()?;
         }
-        // Reported once per open and never an error: native batch compression has
-        // no meaning on the leased route, which carries whole owner frames.
+        // The leased value route carries whole owner frames, not native
+        // compressed batches. A request must not silently write raw data.
         if let Some(report) = config.index.unsupported_report(&path.display().to_string()) {
-            eprintln!("{report}");
+            return Err(LocalDbError::with_kind(
+                std::io::ErrorKind::InvalidInput,
+                report,
+            ));
         }
         // Namespace locks, native lock, pending-drop recovery and, for a new
         // path, identity provisioning on every owner. The resolved config
@@ -2093,48 +2071,6 @@ impl RemoteDatabase {
             fencing_generations::check_owner_status(status.partition.partition, status, &manifest)?;
             recovery_stats.add_connection(client.connect_profile());
         }
-        // Recovery contract, set before anything is replayed. `native` (the
-        // default) is native Tidehunter's rule: the owner's contiguous
-        // CRC-valid prefix is the bound, so an uncertain frame that reached the
-        // WAL is recovered. `committed_witness` additionally opens the
-        // committed-prefix ledgers: the replay of a crashed generation is then
-        // bounded by the coordinator's last durable commit, not by the owner's
-        // scan end, and the worker that later owns each client keeps appending
-        // the same file.
-        //
-        // Only retained fencing generations are ever replayed, so a witness
-        // ledger keeps one record per retained epoch plus the epoch being
-        // opened; an epoch the control region trimmed has no reader.
-        let retain_from = manifest
-            .generations
-            .iter()
-            .map(|generation| generation.generation)
-            .min()
-            .unwrap_or(manifest.next_generation);
-        for (client, endpoint) in clients.iter_mut().zip(&config.endpoints) {
-            client.set_recovery_contract(config.recovery);
-            if config.recovery.is_committed_witness() {
-                client
-                    .set_live_commit_ledger(&durable_cut::live_commit_ledger_path(
-                        &path,
-                        endpoint.partition,
-                    ))
-                    .map_err(|error| {
-                        LocalDbError::with_kind(
-                            error.kind(),
-                            format!("live commit ledger: {error}"),
-                        )
-                    })?;
-                client
-                    .retain_live_commit_ledger(retain_from)
-                    .map_err(|error| {
-                        LocalDbError::with_kind(
-                            error.kind(),
-                            format!("live commit ledger retain: {error}"),
-                        )
-                    })?;
-            }
-        }
         // The one place the stream bound is enforced before anything is
         // persisted: a reservation that would take `owners x (retained + 1)
         // past the control-region bound is refused here, with the manifest
@@ -2193,18 +2129,7 @@ impl RemoteDatabase {
                 .map(|entry| OwnerTail {
                     partition,
                     generation: entry.generation,
-                    // I9 (opt-in): the witness bounds every reader, including
-                    // relocation and trim. Under `native` the owner's own
-                    // contiguous-prefix scan end is the bound instead. A
-                    // generation with no commit record keeps the owner's own
-                    // end in either contract (a stream this change never wrote).
-                    durable_end: if config.recovery.is_committed_witness() {
-                        client
-                            .live_committed_end(entry.generation)
-                            .map_or(entry.durable_end, |end| entry.durable_end.min(end))
-                    } else {
-                        entry.durable_end
-                    },
+                    durable_end: entry.durable_end,
                     // Every older generation was fenced before this sweep, so its
                     // reported tail is final: Sealed and Abandoned are complete.
                     complete: matches!(
@@ -2536,6 +2461,12 @@ impl RemoteDatabase {
                 &live_streams,
             )?
         };
+        // Count the replayed suffix in the index's value-byte counter before
+        // any snapshot thread or close checkpoint can run. The stored cells'
+        // `flushed_at` and this counter share the publication value-byte unit
+        // (`address.len`), so replayed cells look as old as they are instead of
+        // appearing fresh until a new run writes `snapshot_unload_threshold`.
+        table.cuts().add_bytes(report.tail_value_bytes);
         recovery_stats.tail_batches = report.tail_batches;
         recovery_stats.tail_bytes = report.tail_bytes;
         recovery_stats.retired_leftover_controllers = live_pool
@@ -2716,11 +2647,10 @@ impl RemoteDatabase {
                     durable_cut::PollTarget {
                         partition: endpoint.partition,
                         // The owner requires a Status handshake on every new
-                        // session, and Status flushes the owner's logs. The
-                        // first session therefore opens in `start`, before
-                        // this epoch can append; a reconnect after a failed
-                        // poll costs one extra owner sync. The lane waits on
-                        // readiness and the poller's stop wake.
+                        // session. Status reports the in-memory inventory and
+                        // does not flush the owner's logs. The first session
+                        // opens in `start`, before this epoch can append; the
+                        // lane waits on readiness and the poller's stop wake.
                         connect: Box::new(move |stop| {
                             Client::connect_progress_shared(
                                 &address,
@@ -3533,6 +3463,7 @@ impl RemoteDatabase {
             total.live_frontier_deferred += stats.live_frontier_deferred;
             total.read_persist_requests += stats.read_persist_requests;
             total.cold_grant_syncs += stats.cold_grant_syncs;
+            total.deferred_retirements += stats.deferred_retirements;
             total.registered_records += stats.registered_records;
             total.reference_metadata_bytes += stats.reference_metadata_bytes;
         }

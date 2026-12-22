@@ -18,11 +18,11 @@ use crate::distributed::codec::BatchLimits;
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::group::GroupLimits;
 use crate::distributed::sui::Db;
-use crate::distributed::tcp::{LeasedSync, LiveClientConfig, TcpLimits, Transport};
+use crate::distributed::tcp::{LeasedSync, LiveClientConfig, ServeShutdown, TcpLimits, Transport};
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::{Decision, RelocationObservation, RelocationTestError};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const KIB: u64 = 1024;
 const FILE: u64 = 1024 * KIB;
@@ -119,14 +119,13 @@ fn decode(value: &[u8]) -> (u64, u8) {
 
 /// The serving thread holds the owner host until shutdown.
 struct Owner {
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     server: Option<JoinHandle<()>>,
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        // Release pairs with the owner service's shutdown check.
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         if let Some(server) = self.server.take() {
             let _ = server.join();
         }
@@ -234,7 +233,7 @@ impl Fixture {
                 archive_read_io_cap: None,
             },
             durable_cut: Default::default(),
-            recovery: Default::default(),
+            recovery: None,
             visibility: Default::default(),
             frame_packing: Default::default(),
             index: Default::default(),
@@ -246,7 +245,7 @@ impl Fixture {
                 trusted_owner_host_config(root.path().join(format!("owner-{partition}")));
             node_roots.push(host_config.root.clone());
             let host = open_live_fixture_host(host_config).unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(ServeShutdown::new().unwrap());
             let serving = host;
             let stopping = Arc::clone(&stop);
             let tls = config.tls.clone();

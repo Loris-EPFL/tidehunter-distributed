@@ -36,6 +36,7 @@
 #![cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
 
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use rayon::iter::ParallelIterator;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use std::cell::Cell;
@@ -604,3 +605,75 @@ impl<'de> Deserialize<'de> for LockSnapshot {
 
 #[cfg(test)]
 mod tests;
+
+/// Sharded row lock for the distributed hybrid's cell rows. It carries the
+/// same evidence as the native `ShardedMutex` used to before the types were
+/// split: every acquisition records one relaxed counter bump and a sampled
+/// hold clock. The native `WalPosition` rows use the upstream plain
+/// `ShardedMutex` with no instrumentation.
+#[doc(hidden)]
+pub struct EvidenceShardedMutex<V>(Box<[Mutex<V>]>);
+
+#[doc(hidden)]
+pub struct EvidenceShardGuard<'a, V> {
+    guard: MutexGuard<'a, V>,
+    _hold: LockHold,
+}
+
+impl<V> Deref for EvidenceShardGuard<'_, V> {
+    type Target = V;
+    fn deref(&self) -> &V {
+        &self.guard
+    }
+}
+
+impl<V> DerefMut for EvidenceShardGuard<'_, V> {
+    fn deref_mut(&mut self) -> &mut V {
+        &mut self.guard
+    }
+}
+
+impl<V> EvidenceShardedMutex<V> {
+    pub fn from_parallel_iterator(v: impl rayon::iter::ParallelIterator<Item = V>) -> Self
+    where
+        V: Send,
+    {
+        let arr = v.map(Mutex::new).collect::<Vec<_>>().into_boxed_slice();
+        Self(arr)
+    }
+
+    pub fn lock(
+        &self,
+        n: usize,
+        metric: &crate::metrics::MetricHistogram,
+    ) -> EvidenceShardGuard<'_, V> {
+        let mutex = &self.0[n % self.0.len()];
+        let acquisitions = acquisition(LockClass::HybridRows);
+        if let Some(guard) = mutex.try_lock() {
+            return EvidenceShardGuard {
+                guard,
+                _hold: sampled_hold(LockClass::HybridRows, acquisitions),
+            };
+        }
+        contended(LockClass::HybridRows);
+        let now = Instant::now();
+        let guard = crate::runtime::block_in_place(|| mutex.lock());
+        let waited_for = now.elapsed();
+        metric.observe(waited_for.as_micros() as f64);
+        waited(LockClass::HybridRows, waited_for);
+        EvidenceShardGuard {
+            guard,
+            _hold: held_hold(LockClass::HybridRows),
+        }
+    }
+
+    pub fn mutexes(&self) -> &[Mutex<V>] {
+        &self.0
+    }
+}
+
+impl<V> AsRef<[Mutex<V>]> for EvidenceShardedMutex<V> {
+    fn as_ref(&self) -> &[Mutex<V>] {
+        &self.0
+    }
+}

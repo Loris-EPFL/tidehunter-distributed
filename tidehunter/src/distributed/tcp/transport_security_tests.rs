@@ -74,7 +74,7 @@ fn trusted_tcp_requires_empty_credentials_and_mtls_never_degrades() {
 struct Server {
     config: NodeConfig,
     endpoint: String,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<ServeShutdown>,
     worker: Option<thread::JoinHandle<()>>,
     _temp: tempdir::TempDir,
 }
@@ -85,7 +85,7 @@ impl Server {
         let node = StorageNode::open(config.clone(), metrics()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(ServeShutdown::new().unwrap());
         let (server, stop) = (node, shutdown.clone());
         let limits = TcpLimits {
             io_timeout: Duration::from_secs(3),
@@ -114,7 +114,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.stop();
         if let Some(worker) = self.worker.take() {
             let result = worker.join();
             assert!(

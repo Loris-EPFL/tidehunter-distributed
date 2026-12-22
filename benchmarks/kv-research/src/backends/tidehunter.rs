@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tidehunter::distributed::durability::{DurabilityConfig, DurabilityTier};
 use tidehunter::distributed::nvmeof::NvmeofTransport;
-use tidehunter::distributed::remote_db::{RecoveryContract, RemoteDatabaseConfig, VisibilityMode};
+use tidehunter::distributed::remote_db::{RemoteDatabaseConfig, VisibilityMode};
 use tidehunter::distributed::storage::{
     LocalInventoryConfig, NATIVE_FRAGMENT_BYTES, NATIVE_WAL_FILE_BYTES,
 };
@@ -189,10 +189,6 @@ struct ExternalPreparationInput {
     /// `native`, the single-host contract.
     #[serde(default)]
     visibility: VisibilityMode,
-    /// Coordinator recovery contract written into `remote.yaml`; absent means
-    /// `native`.
-    #[serde(default)]
-    recovery: RecoveryContract,
     /// Coordinator frame layout written into `remote.yaml`; absent means
     /// `off`, the block layout, so a prepare input from before the key still
     /// parses. The prepared document names the layout explicitly because the
@@ -551,7 +547,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     remote.read_memory_allowance_bytes = coordinator_allowance;
     remote.cpu_dma_latency = input.cpu_dma_latency;
     remote.visibility = input.visibility;
-    remote.recovery = input.recovery;
     // The engine's absent key resolves to `pack` at the native tier, so write
     // the layout the prepare input selected explicitly. A prepare input that
     // predates the key keeps the block layout.
@@ -596,7 +591,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             "remote_config_yaml": output.join("remote.yaml"),
             "remote_config_json": output.join("remote.json"),
             "visibility": remote.visibility.as_str(),
-            "recovery": remote.recovery.as_str(),
             "coordinator_read_memory_allowance_bytes": remote.read_memory_allowance_bytes,
             "owner_launch_files": (0..addresses.len()).map(|partition| output.join(format!("node-{partition}/launch.yaml"))).collect::<Vec<_>>()
         }))?
@@ -980,9 +974,6 @@ async fn open_with_shape_and_index(
     if let Some(visibility) = options.visibility {
         remote_config.visibility = visibility;
     }
-    if let Some(recovery) = options.recovery {
-        remote_config.recovery = recovery;
-    }
     if !remote_config.tls.transport.same_protocol(&transport) {
         return Err(format!(
             "{} requires transport {}",
@@ -1183,9 +1174,9 @@ async fn open_with_shape_and_index(
     };
     let open_start_ns = tidehunter::distributed::remote_db::diagnostics_clock_ns();
     let metrics_enabled = remote_config.index.metrics_enabled;
-    // The open consumes the document; keep the modes it opened with for the receipt.
+    // The open consumes the document; keep the mode it opened with for the
+    // receipt.
     let opened_visibility = remote_config.visibility;
-    let opened_recovery = remote_config.recovery;
     let (db, isolated_registry) = if local {
         #[cfg(all(feature = "test-utils", target_os = "linux"))]
         {
@@ -1275,17 +1266,11 @@ async fn open_with_shape_and_index(
     // else the prepared document, else the engine's native default. Both modes
     // are recorded even when they are the default, so a report never guesses.
     effective_configuration["visibility"] = serde_json::json!(opened_visibility.as_str());
-    effective_configuration["recovery"] = serde_json::json!(opened_recovery.as_str());
     effective_configuration["contract_modes"] = serde_json::json!({
         "visibility": {
             "mode": opened_visibility.as_str(),
             "native_default": opened_visibility.is_native(),
             "rule": "native: a write is visible when its own batch is inserted, no cross-owner prefix; global_prefix is opt-in",
-        },
-        "recovery": {
-            "contract": opened_recovery.as_str(),
-            "native_default": opened_recovery.is_default(),
-            "rule": "native: recovery replays every CRC-valid owner WAL frame; committed_witness is opt-in",
         },
     });
     effective_configuration["durable_cut"] = serde_json::to_value(options.durable_cut)?;
@@ -1570,6 +1555,7 @@ impl KvBackend for TidehunterBackend {
                 "live_frontier_deferred": stats.live_frontier_deferred,
                 "read_persist_requests": stats.read_persist_requests,
                 "cold_grant_syncs": stats.cold_grant_syncs,
+                "deferred_retirements": stats.deferred_retirements,
                 "live_frontier_file_syncs": stats.live_frontier_file_syncs,
                 "live_frontier_namespace_syncs": stats.live_frontier_namespace_syncs,
                 "scope": "summed over owners; latest epoch handle; cumulative",

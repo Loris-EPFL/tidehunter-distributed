@@ -12,9 +12,9 @@ use crate::distributed::codec::BatchLimits;
 use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::storage::{PartitionConfig, StaticInventory};
-use crate::distributed::tcp::{HostClient, Transport};
+use crate::distributed::tcp::{HostClient, ServeShutdown, Transport};
 use crate::key_shape::{KeyShape, KeyType};
-use std::sync::atomic::Ordering;
+use std::sync::mpsc::sync_channel;
 use std::thread::JoinHandle;
 
 const COORDINATOR: [u8; 32] = [7; 32];
@@ -38,7 +38,6 @@ fn host_config(root: &Path, max_databases: usize) -> OwnerHostConfig {
         trusted_coordinator_id: Some(COORDINATOR),
         wal_member_read_policy: Default::default(),
         wal_prewrite: false,
-        max_device_reads_per_status: 128,
         durability: HostDurabilityDefaults::default(),
     }
 }
@@ -113,7 +112,7 @@ fn try_open_fixture(
 struct Served {
     host: Arc<OwnerHost>,
     address: String,
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     server: Option<JoinHandle<Result<(), TcpError>>>,
 }
 
@@ -125,7 +124,7 @@ impl Served {
     fn serve(host: Arc<OwnerHost>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(ServeShutdown::new().unwrap());
         let serving = host.clone();
         let stop_server = stop.clone();
         let server = std::thread::spawn(move || {
@@ -149,7 +148,7 @@ impl Served {
     }
 
     fn stop_serving(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         if let Some(server) = self.server.take() {
             server.join().unwrap().unwrap();
         }
@@ -351,6 +350,38 @@ fn provision_is_idempotent_bounded_and_a_drop_frees_the_slot() {
     // The freed slot admits a new identity.
     client.provision(database(3), &spec(database(3))).unwrap();
     assert_eq!(served.host.databases(), vec![database(2), database(3)]);
+    served.crash();
+}
+
+/// The close waiter wakes when the last database session drops; it does not
+/// poll a timer while the close holds the lifecycle actor.
+#[test]
+fn close_waiter_wakes_when_the_last_bound_session_drops() {
+    let temp = tempdir::TempDir::new("host-close-wake").unwrap();
+    let served = Served::open(temp.path(), 1);
+    let mut client = served.client();
+    let id = database(1);
+    client.provision(id, &spec(id)).unwrap();
+    let (node, lease) = served
+        .host
+        .core
+        .route_for_session(&id)
+        .expect("the provisioned database is routed");
+    let (done, waited) = sync_channel(1);
+    let core = Arc::clone(&served.host.core);
+    let waiter = std::thread::spawn(move || {
+        let released = core.wait_sessions(&id, std::time::Instant::now() + Duration::from_secs(5));
+        let _ = done.send(released);
+    });
+    drop(node);
+    drop(lease);
+    assert!(
+        waited
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the close waiter woke"),
+        "the last session released the database"
+    );
+    waiter.join().unwrap();
     served.crash();
 }
 

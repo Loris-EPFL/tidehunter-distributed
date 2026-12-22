@@ -16,6 +16,7 @@ use crate::distributed::remote_db::RecentReceipt;
 use crate::distributed::remote_db::concurrent::{WriteCredit, WriteGrant};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest, PhysicalValueAddress};
 use crate::distributed::write_timeline::WriteBlockStage;
+use crate::wal::position::IndexCut;
 use smallvec::SmallVec;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -112,6 +113,10 @@ impl WriteCore {
         mutations: Vec<Mutation>,
         sample: Option<WriteTimelineSample>,
     ) -> Result<BatchVersion, LocalDbError> {
+        if mutations.is_empty() {
+            self.ensure_writable()?;
+            return Ok(BatchVersion::NONE);
+        }
         let inputs = [(operation, mutations)];
         let started = Instant::now();
         // Sampled leased put stages: the caller's admission (entry to the
@@ -294,6 +299,10 @@ impl WriteCore {
         operation: [u8; 16],
         mutations: Vec<Mutation>,
     ) -> Result<BatchVersion, LocalDbError> {
+        if mutations.is_empty() {
+            self.ensure_writable()?;
+            return Ok(BatchVersion::NONE);
+        }
         let inputs = [(operation, mutations)];
         let queued = self.enqueue_window(&inputs, false, None, WindowKind::Point, false)?;
         queued

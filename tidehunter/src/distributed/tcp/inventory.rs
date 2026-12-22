@@ -1749,30 +1749,6 @@ impl NodeInventory {
             .map_err(TcpError::component)
     }
 
-    pub(super) fn checkpoint_log(
-        &self,
-        authority_epoch: u64,
-        epoch: u64,
-    ) -> Result<Option<Arc<super::super::storage::PartitionLog>>, TcpError> {
-        self.active(authority_epoch)?;
-        let record = self
-            .manifest
-            .epochs
-            .iter()
-            .find(|entry| entry.epoch == epoch)
-            .ok_or_else(|| TcpError::new("checkpoint epoch absent"))?;
-        match record.state {
-            EpochState::Active | EpochState::Sealed => self
-                .logs
-                .get(&epoch)
-                .cloned()
-                .map(Some)
-                .ok_or_else(|| TcpError::new("checkpoint stream absent")),
-            EpochState::Abandoned => Ok(None),
-            EpochState::Preparing => Err(TcpError::new("checkpoint epoch incomplete")),
-        }
-    }
-
     /// Owner incarnation created when this owner opened.
     pub(super) fn incarnation(&self) -> [u8; 16] {
         self.incarnation

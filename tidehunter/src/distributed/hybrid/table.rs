@@ -37,22 +37,23 @@
 //! `region` is taken alone and only by the snapshot pass, after both flush
 //! passes completed; a cell row lock is taken inside `LargeTable` and never
 //! with the region held. `insert_published` (publication only) touches
-//! `LargeTable` row locks and the lock-free cut cells; in `native` visibility
-//! it also holds the insert gate across one batch's member loop, and a live
-//! read that races it takes the shared side for its index resolution. Lock
-//! order is gate then row lock; a row lock is never held while taking the
-//! gate.
+//! `LargeTable` row locks one `(keyspace, mutex)` group at a time and the
+//! lock-free cut cells; there is no table-wide insert gate or fence. A
+//! multi-mutation batch stages pending entries under the row locks and commits
+//! one `Transaction`; a single-mutation batch calls `LargeTable::insert` /
+//! `remove` directly. Lock order is row locks only (plus the promotion queue
+//! lock, which is never nested with a row lock); flush, promotion, relocation
+//! and replay take row locks without any insert gate.
 
 use super::config::HybridIndexConfig;
 use super::loader::{
-    AllocationView, BLOB_TAG_LEN, CutLatch, CutSources, HybridLoader, next_stored_target,
+    AllocationView, BLOB_TAG_LEN, CutFront, CutLatch, CutSources, HybridLoader, next_stored_target,
     validate_blob_tag,
 };
 use super::location::LocationTable;
 use super::position::VersionPosition;
 use super::region::{
-    HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront, max_flushed_at,
-    max_region_cells,
+    HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront, max_region_cells,
 };
 use super::snapshot::{self, StoredSnapshot};
 use crate::background_health::{BackgroundHealth, BackgroundThread};
@@ -70,61 +71,56 @@ use crate::flusher::{FlusherHost, IndexFlusher};
 use crate::index::index_format::IndexIterCaches;
 use crate::index::index_table::IndexTable;
 use crate::index::levels::IndexLevels;
+use crate::index::pending_table::Transaction;
 use crate::index_blob_cache::IndexBlobCache;
 use crate::iterators::IteratorResult;
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc};
-use crate::large_table::{CellUpdateError, GetResult, LargeTable, Loader, SnapshotEntryData};
+use crate::large_table::{
+    CellUpdateError, GetResult, LargeTable, Loader, PendingBatchOp, SnapshotEntryData,
+};
 use crate::metrics::{Metrics, TimerExt};
 use crate::wal::layout::WalKind;
 use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition, WalPosition};
 use crate::wal::tracker::SharedLastProcessed;
 use crate::wal::{Wal, WalRandomRead};
 use minibytes::Bytes;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
 #[cfg(test)]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
+use tidehunter_sync_core::pending::{DirtyFlag, DirtyQueue};
 
 /// The live-read cut of `native` visibility: above every real version, in
 /// every epoch. A position's epoch is its fencing generation, and the sequencer
 /// refuses a sequence at or above `u64::MAX >> 5`, so no batch can name this
 /// cut. It admits every inserted entry, which is what a live read resolves
-/// against; the batch fence, not the cut, keeps a partly inserted batch
-/// invisible.
+/// against; an uncommitted pending batch stays invisible until its single
+/// `Transaction::commit`.
 const LIVE_CUT: BatchVersion = BatchVersion {
     epoch: u64::MAX,
     sequence: u64::MAX,
 };
 
-/// Fence retries a live read makes before it parks on the insert gate. An
-/// insert is one bounded member loop, so parking is a bounded wait.
-const LIVE_FENCE_ATTEMPTS: usize = 8;
-
-/// Bounded spin on the batch fence before a live read parks on the insert
-/// gate. A hold is one member loop, so its tail is often shorter than a futex
-/// round trip; 20 µs bounds what a reader can waste when it is not.
-const LIVE_FENCE_SPIN_BUDGET_NS: u64 = 20_000;
-
-/// Spin iterations between two clock reads in [`TableInner::get_value_live`].
-/// `Instant::now` dominates a tight `spin_loop`, and the odd-to-even
-/// transition is visible in the loaded value.
-const LIVE_FENCE_SPIN_CLOCK_EVERY: u32 = 1024;
-
-/// A duration as nanoseconds, saturating instead of panicking on a clock that
-/// outlived the `u64` range.
-fn nanos_since(started: std::time::Instant) -> u64 {
-    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
-}
-
-/// One-shot test pause inside a published batch's member loop: the member
-/// index, the entered signal and the resume channel.
+/// One-shot test pause after staging a published batch's shard group: the
+/// group ordinal, the entered signal and the resume channel.
 #[cfg(test)]
 type InsertMemberPause = (usize, mpsc::SyncSender<()>, mpsc::Receiver<()>);
+
+/// One staged member of a multi-mutation batch, after key reduction and shard
+/// routing. Owned so it can be sorted by `(keyspace, mutex)` before staging.
+struct StagedMutation {
+    keyspace: KeySpace,
+    mutex: usize,
+    cell: CellId,
+    op: PendingBatchOp,
+    position: VersionPosition,
+}
 
 /// One published member: what the write path inserts, and where its value is.
 #[derive(Clone, Copy, Debug)]
@@ -188,6 +184,9 @@ pub(crate) struct TableInner {
     /// The cut of the region loaded at open ([`IndexCut::NONE`] without one).
     /// Fixed at open: recovery replays from it, never from a later store.
     opened_cut: BatchVersion,
+    /// The exclusive published floor stored with the region. Replay adds value
+    /// bytes only for batches at or above it; `NONE` without a region.
+    opened_published_floor: BatchVersion,
     /// Whether the open found a stored control region (native: a snapshot to
     /// load), and how long reading and validating it took. Recovery
     /// diagnostics only (`RecoveryStats::checkpoint_loaded/_load_ns`).
@@ -202,20 +201,6 @@ pub(crate) struct TableInner {
     /// end, so a concurrent caller waits and then runs its own pass on the
     /// fresh stored cut. Lock order: `pass` -> cut latch -> `region`. Cold path.
     pass: Mutex<()>,
-    /// Test-only: the bounded fence spin budget of [`Self::get_value_live`].
-    /// A test that must observe the spin settle raises it above its own
-    /// handshake so the reader cannot fall through to the gate first.
-    #[cfg(test)]
-    spin_budget_ns: AtomicU64,
-    /// Test-only: live reads that entered the bounded fence spin, and those
-    /// whose spin observed the fence settle to even.
-    #[cfg(test)]
-    fence_spin_entries: AtomicU64,
-    #[cfg(test)]
-    fence_spin_settles: AtomicU64,
-    /// Test-only: live reads whose fence-bracketed resolve skipped the gate.
-    #[cfg(test)]
-    fence_gate_skips: AtomicU64,
     /// Test hook: park a pass after it chose its head, to prove single-flight.
     #[cfg(test)]
     pass_pause: Mutex<
@@ -229,25 +214,13 @@ pub(crate) struct TableInner {
     /// Live-read visibility of the database that owns this table
     /// (`RemoteDatabaseConfig::visibility`).
     visibility: VisibilityMode,
-    /// The native-mode batch fence. Bit 0 set means one `insert_published`
-    /// member loop is in progress; the remaining bits are a monotone insert
-    /// generation, so a reader that sampled an even value knows whether an
-    /// insert completed while it resolved. The actor stores it with
-    /// `Acquire`/`Release`, and the Release store that clears bit 0 publishes
-    /// every member inserted by that batch.
-    insert_fence: AtomicU64,
-    /// The native-mode insert gate. `insert_published` takes `write()` across
-    /// one batch's member loop (`global_prefix` takes neither side: its cut
-    /// already excludes an in-progress batch), and a live resolution that
-    /// races the fence takes `read()` to guarantee that no insert is in
-    /// progress. Lock order: this gate first, then a `LargeTable` row lock.
-    /// Flush, promotion, relocation and replay take row locks without the
-    /// gate, so no path can form a cycle. A row lock is never held while
-    /// taking the gate.
-    insert_gate: RwLock<()>,
+    /// Batches currently inside `insert_published` (Relaxed evidence peak).
+    native_commits_in_flight: AtomicU64,
+    /// Lifetime maximum of `native_commits_in_flight` (Relaxed gauge peak).
+    max_native_commits_in_flight: AtomicU64,
     /// The live NVMe-oF counters of the owning database, attached once the
-    /// write core exists. Evidence only: an unattached table (unit tests, a
-    /// refused producer) counts nothing.
+    /// write core exists. Evidence only (the commit-overlap gauge); an
+    /// unattached table (unit tests, a refused producer) counts nothing.
     publication_counters: OnceLock<Arc<LiveNvmeCounters>>,
     health: Arc<BackgroundHealth>,
     /// Owner drain lanes, attached once the coordinator's worker control
@@ -258,6 +231,15 @@ pub(crate) struct TableInner {
     /// flush frontier below the stored head (S5c2). Diagnostic; a relaxed
     /// counter is enough, nothing orders against it.
     latch_deferrals: AtomicU64,
+    /// Monotone `DropCells` floor: one above the highest dropped version, a
+    /// whole `BatchVersion` published through the cut cell. Raised before the
+    /// first cell clear and read after all cells are captured, so a stored
+    /// region cannot omit a clear that the durable cut does not cover.
+    ///
+    /// Recovery replay does not raise this floor: the owner fence seals and
+    /// syncs replayed DropCells bytes before the coordinator replays them, so
+    /// a replayed clear is already device-durable and cannot be lost.
+    drop_cells_floor: CutFront,
     /// Older-generation rows written without a known durable end (carried, not
     /// advanced). The coordinator seeds a position for every retained
     /// generation, so a non-zero value is a broken invariant that stays
@@ -267,6 +249,17 @@ pub(crate) struct TableInner {
     /// opener (native `Db::pending_promotion_threads`). `len()` is the shard
     /// count publication hashes against.
     pending_promotion_threads: Box<[OnceLock<thread::Thread>]>,
+    /// Per-keyspace offset of its first mutex in `pending_flags`.
+    pending_flag_offsets: Box<[usize]>,
+    /// Hybrid-owned dirty flags, one per `(keyspace, mutex)`.
+    pending_flags: Box<[DirtyFlag]>,
+    /// Hybrid-owned bounded queues of dirty `(keyspace, mutex)` pairs, one per
+    /// promotion shard. Producers push after commit and after releasing the
+    /// row lock; the promotion thread drains before taking a row lock.
+    pending_queues: Box<[DirtyQueue<(usize, usize)>]>,
+    /// Native `commit_pool_size` pool: parallel shard-group staging for one
+    /// multi-mutation batch; `None` means sequential on the publishing thread.
+    commit_pool: Option<rayon::ThreadPool>,
     /// See [`HybridTable::set_after_pin_sample`].
     #[cfg(test)]
     after_pin_sample: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -276,6 +269,31 @@ pub(crate) struct TableInner {
     /// See [`HybridTable::pause_after_member`].
     #[cfg(test)]
     insert_member_pause: Mutex<Option<InsertMemberPause>>,
+    /// Test-only: fail `insert_published` after staging the group containing
+    /// this staged member index (0-based), before `Transaction::commit`.
+    #[cfg(test)]
+    fail_insert_member: AtomicU64,
+    /// Test-only: panic `insert_published` after staging the group containing
+    /// this staged member index (0-based), before `Transaction::commit`.
+    #[cfg(test)]
+    panic_insert_member: AtomicU64,
+    /// Test-only: number of shard-group tasks executed through `commit_pool`.
+    #[cfg(test)]
+    commit_pool_tasks: AtomicUsize,
+}
+
+/// RAII decrement of [`TableInner::native_commits_in_flight`].
+struct InFlightCommit<'a> {
+    table: &'a TableInner,
+}
+
+impl Drop for InFlightCommit<'_> {
+    fn drop(&mut self) {
+        // Relaxed: the overlap gauge is evidence only, not a visibility edge.
+        self.table
+            .native_commits_in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl HybridTable {
@@ -306,6 +324,18 @@ impl HybridTable {
         visibility: VisibilityMode,
     ) -> Result<Self, LocalDbError> {
         config.validate()?;
+        for ks in shape.iter_ks() {
+            if ks.promote_during_relocation() {
+                return Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "distributed index refuses promotion for key space {}: \
+                         promotion and side WALs are off",
+                        ks.name()
+                    ),
+                ));
+            }
+        }
         let native_config = Arc::new(config.to_native_config());
         let health = Arc::new(BackgroundHealth::default());
         let index_wal = Wal::open_with_background_health(
@@ -394,6 +424,32 @@ impl HybridTable {
             cuts.clone(),
             index_blob_cache,
         ));
+        let mut pending_flag_offsets = Vec::with_capacity(shape.num_ks());
+        let mut pending_flag_count = 0usize;
+        for ks in shape.iter_ks() {
+            pending_flag_offsets.push(pending_flag_count);
+            pending_flag_count += ks.num_mutexes();
+        }
+        let pending_flags = (0..pending_flag_count)
+            .map(|_| DirtyFlag::new())
+            .collect::<Box<[_]>>();
+        let num_promotion_shards = config.num_pending_promotion_threads.max(1);
+        let pending_queues = (0..num_promotion_shards)
+            .map(|_| DirtyQueue::new(pending_flag_count))
+            .collect::<Box<[_]>>();
+        let commit_pool = if config.commit_pool_size > 0 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(config.commit_pool_size)
+                    .thread_name(|idx| format!("commit-pool-{}", idx))
+                    .build()
+                    .map_err(|error| {
+                        LocalDbError::new(format!("build hybrid commit pool: {error}"))
+                    })?,
+            )
+        } else {
+            None
+        };
         let (senders, receivers): (Vec<_>, Vec<_>) = (0..config.num_flusher_threads)
             .map(|_| mpsc::channel())
             .unzip();
@@ -415,10 +471,16 @@ impl HybridTable {
             .map_or(<BatchVersion as IndexCut>::NONE, |region| {
                 region.last_position()
             });
+        let opened_published_floor = region
+            .as_ref()
+            .map_or(<BatchVersion as IndexCut>::NONE, |region| {
+                region.published_floor
+            });
         let stored_cell_bytes = region
             .as_ref()
             .map(|region| region.cell_bytes.clone())
             .unwrap_or_default();
+        let stored_byte_counter = region.as_ref().map_or(0, |region| region.byte_counter);
         let allocation = Arc::new(AllocationView::new(partitions.len()));
         for (stream, partition) in partitions.iter().enumerate() {
             let stream = u32::try_from(stream)
@@ -436,40 +498,44 @@ impl HybridTable {
             locations,
             opened_fronts,
             opened_cut,
+            opened_published_floor,
             region_loaded: region.is_some(),
             region_load_ns,
             pass: Mutex::new(()),
-            #[cfg(test)]
-            spin_budget_ns: AtomicU64::new(LIVE_FENCE_SPIN_BUDGET_NS),
-            #[cfg(test)]
-            fence_spin_entries: AtomicU64::new(0),
-            #[cfg(test)]
-            fence_spin_settles: AtomicU64::new(0),
-            #[cfg(test)]
-            fence_gate_skips: AtomicU64::new(0),
             #[cfg(test)]
             pass_pause: Mutex::new(None),
             cuts,
             allocation,
             visibility,
-            insert_fence: AtomicU64::new(0),
-            insert_gate: RwLock::new(()),
+            native_commits_in_flight: AtomicU64::new(0),
+            max_native_commits_in_flight: AtomicU64::new(0),
             publication_counters: OnceLock::new(),
             health,
             streams: OnceLock::new(),
             latch_deferrals: AtomicU64::new(0),
+            drop_cells_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
             older_rows_without_end: AtomicU64::new(0),
             pending_promotion_threads: (0..config.num_pending_promotion_threads.max(1))
                 .map(|_| OnceLock::new())
                 .collect(),
+            pending_flag_offsets: pending_flag_offsets.into_boxed_slice(),
+            pending_flags,
+            pending_queues,
+            commit_pool,
             #[cfg(test)]
             after_pin_sample: Mutex::new(None),
             #[cfg(test)]
             naive_pin: AtomicBool::new(false),
             #[cfg(test)]
             insert_member_pause: Mutex::new(None),
+            #[cfg(test)]
+            fail_insert_member: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            panic_insert_member: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            commit_pool_tasks: AtomicUsize::new(0),
         });
-        inner.seed_cell_bytes(&stored_cell_bytes);
+        inner.seed_cell_bytes(&stored_cell_bytes, stored_byte_counter);
         // The threads hold only a `Weak`; dropping the handles detaches them and
         // they exit when the last table handle drops, as in native `Db`.
         drop(IndexFlusher::start_threads(
@@ -552,6 +618,8 @@ impl HybridTable {
                 stored: false,
                 forced: false,
                 promotion_cut,
+                replay_from: snapshot::stored_serving_replay_from(self),
+                deferred_sync: None,
             });
         }
         snapshot::rebuild_control_region(self, true, Some(promotion_cut), older)
@@ -591,14 +659,14 @@ impl TableInner {
     /// A reopened cell starts with `flushed_at = 0`, which the cadence reads as
     /// "as old as the counter": with the counter also starting at 0 every dirty
     /// cell would be force-flushed on the first pass (a storm, not one stale
-    /// flush). The stored per-cell positions are what the previous run last
-    /// wrote; the counter restarts at their maximum so no cell looks older than
-    /// the counter it is compared with. A missing entry leaves the cell at 0,
-    /// which the cadence treats as stale: the documented one-time flush.
-    fn seed_cell_bytes(&self, stored: &BTreeMap<(u8, CellId), u64>) {
-        let seed = max_flushed_at(stored);
-        if seed != 0 {
-            self.cuts.add_bytes(seed);
+    /// flush). The saved byte counter restores the counter position and the
+    /// saved per-cell positions restore each cell; a missing entry leaves the
+    /// cell at 0, which the cadence treats as stale (the documented one-time
+    /// flush). Replay then adds the value bytes of batches at or above the
+    /// saved published floor.
+    fn seed_cell_bytes(&self, stored: &BTreeMap<(u8, CellId), u64>, byte_counter: u64) {
+        if byte_counter != 0 {
+            self.cuts.add_bytes(byte_counter);
         }
         for ((ks, cell), bytes) in stored {
             let context = self.contexts.ks_context(KeySpace(*ks));
@@ -635,9 +703,9 @@ impl TableInner {
         (started, resume)
     }
 
-    /// Test-only: park the batch insert after member `member`, to force a
-    /// reader onto a half-inserted batch. Returns the entered and resume
-    /// channels; dropping `resume` unblocks the insert.
+    /// Test-only: park the batch insert after staging shard group
+    /// `group_ordinal`, before `Transaction::commit`. Returns the entered and
+    /// resume channels; dropping `resume` unblocks the insert.
     #[cfg(test)]
     pub(crate) fn pause_after_member(
         &self,
@@ -647,6 +715,23 @@ impl TableInner {
         let (resume, released) = mpsc::sync_channel(1);
         *self.insert_member_pause.lock() = Some((member, entered, released));
         (started, resume)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_insert_at_member(&self, member: usize) {
+        self.fail_insert_member
+            .store(member as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn panic_insert_at_member(&self, member: usize) {
+        self.panic_insert_member
+            .store(member as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_pool_task_count(&self) -> usize {
+        self.commit_pool_tasks.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -702,13 +787,13 @@ impl TableInner {
         self.loader.current()
     }
 
-    /// The cut a live point or batch read resolves at, and that
-    /// [`Self::get_value`] recognizes as the live read.
+    /// The cut a live point or batch read resolves at.
     ///
     /// `native` uses [`LIVE_CUT`], which admits every inserted entry of every
     /// epoch (a position's epoch is its fencing generation, far below the
-    /// maximum). The batch fence, not the cut, keeps a partially inserted batch
-    /// invisible. `global_prefix` is the published watermark, unchanged.
+    /// maximum). A committed pending batch becomes visible at `Transaction`
+    /// commit, never member by member. `global_prefix` is the published
+    /// watermark, unchanged.
     pub(crate) fn live_cut(&self) -> BatchVersion {
         match self.visibility {
             VisibilityMode::Native => LIVE_CUT,
@@ -716,171 +801,33 @@ impl TableInner {
         }
     }
 
-    /// Whether `cut` asks for the native live view (see [`Self::live_cut`]).
-    fn is_live_cut(&self, cut: BatchVersion) -> bool {
-        self.visibility.is_native() && cut == LIVE_CUT
-    }
-
-    /// Attaches the owning database's live counters for the fence evidence.
+    /// Attaches the owning database's live counters for the overlap gauge.
     /// Called once, after the write core exists; the first attachment wins.
     pub(crate) fn attach_publication_counters(&self, counters: Arc<LiveNvmeCounters>) {
         let _ = self.publication_counters.set(counters);
     }
 
-    /// One native-mode live resolution behind the batch fence.
-    ///
-    /// The actor sets bit 0 of the fence for one batch's member loop and clears
-    /// it after the last member. A reader that resolves inside that loop could
-    /// return one member of a half-inserted batch (a position, a resident
-    /// value, a tombstone or a miss: every variant is affected), so it resolves
-    /// again after the insert. The loop is bounded; a persistent overlap spins
-    /// briefly on the fence, then retries once bracketed by two even, equal
-    /// fence samples. An unchanged fence across that retry proves it saw a
-    /// whole-batch state and skips the gate; a fence that moved under it parks
-    /// on the insert gate, which the actor holds for exactly one member loop.
-    /// The read cannot spin forever and cannot return a partial batch: the
-    /// value returned is always one resolved under a frozen fence or the gate.
-    fn get_value_live(
-        &self,
-        ks: KeySpace,
-        key: &[u8],
-    ) -> Result<Option<ResolvedValue>, LocalDbError> {
-        let cut = LIVE_CUT;
-        for _ in 0..LIVE_FENCE_ATTEMPTS {
-            // Acquire pairs with the actor's Release clear: an even value here
-            // means no member loop is in progress at this instant.
-            let before = self.insert_fence.load(Ordering::Acquire);
-            if (before & 1) != 0 {
-                self.count_fence_reresolve();
-                break;
-            }
-            let resolved = self.resolve_value(ks, key, cut)?;
-            // An unchanged fence proves that no member loop completed between
-            // the two samples, so the resolution saw one whole-batch state.
-            if self.insert_fence.load(Ordering::Acquire) == before {
-                return Ok(resolved);
-            }
-            self.count_fence_reresolve();
-        }
-        // Spin on the same Acquire load before paying a futex round trip: the
-        // remaining hold is often a few microseconds, and an even sample ends
-        // the wait. The clock is read every `CLOCK_EVERY` iterations and the
-        // budget bounds a reader whose batch is genuinely still running.
-        #[cfg(test)]
-        let spin_budget_ns = self.spin_budget_ns.load(Ordering::Relaxed);
-        #[cfg(not(test))]
-        let spin_budget_ns = LIVE_FENCE_SPIN_BUDGET_NS;
-        let spin_started = std::time::Instant::now();
-        let mut polls = 0u32;
-        #[cfg(test)]
-        let mut spin_entered = false;
-        loop {
-            if self.insert_fence.load(Ordering::Acquire) & 1 == 0 {
-                #[cfg(test)]
-                if spin_entered {
-                    // The spin saw the hold end; the test observes that the
-                    // bounded spin path, not only the park, covered the tail.
-                    self.fence_spin_settles.fetch_add(1, Ordering::Relaxed);
-                }
-                break;
-            }
-            #[cfg(test)]
-            if !spin_entered {
-                spin_entered = true;
-                self.fence_spin_entries.fetch_add(1, Ordering::Relaxed);
-            }
-            polls = polls.wrapping_add(1);
-            if polls.is_multiple_of(LIVE_FENCE_SPIN_CLOCK_EVERY)
-                && nanos_since(spin_started) >= spin_budget_ns
-            {
-                break;
-            }
-            std::hint::spin_loop();
-        }
-        // One resolution attempt bounded by two even, equal fence samples,
-        // taken before any park. The fence only ever rises, so an even value
-        // that is unchanged across the attempt proves no member loop opened or
-        // completed inside it: the resolution saw one whole-batch state, and
-        // the gate and its second resolve are skipped. A moving fence falls
-        // through to the gate, which is the only place a park can happen.
-        let pre_park = self.insert_fence.load(Ordering::Acquire);
-        if (pre_park & 1) == 0 {
-            let resolved = self.resolve_value(ks, key, cut)?;
-            // Acquire pairs with the actor's Release: an unchanged even fence
-            // means the resolution above ran without any member loop in it.
-            if self.insert_fence.load(Ordering::Acquire) == pre_park {
-                #[cfg(test)]
-                self.fence_gate_skips.fetch_add(1, Ordering::Relaxed);
-                return Ok(resolved);
-            }
-            self.count_fence_reresolve();
-        }
-        let _gate = match self.insert_gate.try_read() {
-            Some(gate) => gate,
-            // A failed fast path is the only place a park can happen, so the
-            // duration histogram never touches an uncontended read.
-            None => {
-                self.note_fence_park_start();
-                let parked = std::time::Instant::now();
-                let gate = self.insert_gate.read();
-                self.note_fence_park_wait(nanos_since(parked));
-                gate
-            }
-        };
-        // The actor holds the write side for one bounded member loop, so this
-        // waits only for that loop. Reading under the shared side guarantees
-        // that no insert is in progress for the whole resolution.
-        self.resolve_value(ks, key, cut)
-    }
-
-    /// Test observation: live resolutions that observed an in-progress batch
-    /// insert. Zero without attached counters.
+    /// Test/evidence accessor: the lifetime maximum number of batches inside
+    /// `insert_published` at once.
     #[cfg(test)]
-    pub(crate) fn fence_reresolve_count(&self) -> u64 {
-        self.publication_counters
-            .get()
-            .map_or(0, |counters| counters.native_fence_reresolve_count())
+    pub(crate) fn max_concurrent_commits(&self) -> u64 {
+        self.max_native_commits_in_flight.load(Ordering::Relaxed)
     }
 
-    /// Test observation: live reads that entered the bounded fence spin, those
-    /// whose spin observed the fence settle, and those whose bracketed resolve
-    /// skipped the insert gate entirely.
-    #[cfg(test)]
-    pub(crate) fn fence_spin_counts(&self) -> (u64, u64, u64) {
-        (
-            self.fence_spin_entries.load(Ordering::Relaxed),
-            self.fence_spin_settles.load(Ordering::Relaxed),
-            self.fence_gate_skips.load(Ordering::Relaxed),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_fence_spin_budget_for_test(&self, budget: std::time::Duration) {
-        self.spin_budget_ns.store(
-            u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-    }
-
-    fn count_fence_reresolve(&self) {
+    fn begin_commit(&self) -> InFlightCommit<'_> {
+        let current = self
+            .native_commits_in_flight
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        self.max_native_commits_in_flight
+            .fetch_max(current, Ordering::Relaxed);
         if let Some(counters) = self.publication_counters.get() {
-            counters.record_native_fence_reresolve();
+            counters.record_native_commits_in_flight(current);
         }
+        InFlightCommit { table: self }
     }
 
-    fn note_fence_park_start(&self) {
-        if let Some(counters) = self.publication_counters.get() {
-            counters.record_native_insert_park_start();
-        }
-    }
-
-    fn note_fence_park_wait(&self, waited_ns: u64) {
-        if let Some(counters) = self.publication_counters.get() {
-            counters.record_native_insert_park_wait(waited_ns);
-        }
-    }
-
-    /// The index lookup behind [`Self::get_value`], without the live fence.
+    /// The index lookup behind [`Self::get_value`].
     fn resolve_value(
         &self,
         ks: KeySpace,
@@ -976,8 +923,15 @@ impl TableInner {
         self.cuts.bytes()
     }
 
+    #[cfg(test)]
     pub(crate) fn index_value_bytes(&self) -> u64 {
         self.cuts.bytes()
+    }
+
+    /// Summed byte tail over the serving owner streams, in the same unit as
+    /// each stored stream row's `replay_from`.
+    pub(crate) fn owner_stream_tail_bytes(&self) -> u64 {
+        self.allocation.tail_bytes()
     }
 
     pub(crate) fn loader(&self) -> &HybridLoader {
@@ -1015,6 +969,47 @@ impl TableInner {
         &self.contexts.ks_context(ks).ks_config
     }
 
+    fn mark_hybrid_dirty(&self, keyspace: KeySpace, mutex: usize) -> Option<usize> {
+        let offset = *self.pending_flag_offsets.get(keyspace.as_usize())?;
+        let flag = self.pending_flags.get(offset + mutex)?;
+        if !flag.mark() {
+            return None;
+        }
+        let shard = mutex % self.pending_queues.len();
+        self.pending_queues[shard]
+            .push((keyspace.as_usize(), mutex))
+            .then_some(shard)
+    }
+
+    /// Drains this promotion shard's hybrid queue and promotes every
+    /// `(keyspace, mutex)` whose flag is still set. The queue lock is released
+    /// before any row lock is taken.
+    ///
+    /// A promotion error is fatal: the worker calls `BackgroundHealth::record_error`,
+    /// so `check_background_health` refuses every later mutation and snapshot. The
+    /// database has stopped and a requeue is not needed.
+    fn promote_dirty_queue(&self, shard_idx: usize, num_shards: usize) -> Result<(), LocalDbError> {
+        self.table.fp.fp_promote_dirty_pending();
+        debug_assert_eq!(num_shards, self.pending_queues.len());
+        let Some(queue) = self.pending_queues.get(shard_idx) else {
+            return Ok(());
+        };
+        let mut entries = Vec::new();
+        queue.drain_into(&mut entries);
+        for (ks_idx, mutex) in entries {
+            let Some(offset) = self.pending_flag_offsets.get(ks_idx) else {
+                continue;
+            };
+            let Some(flag) = self.pending_flags.get(offset + mutex) else {
+                continue;
+            };
+            if flag.take() {
+                self.table.promote_pending_shard(self, ks_idx, mutex)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Cold: the snapshot pass is the only writer.
     pub(crate) fn region(&self) -> &Mutex<HybridRegionStore> {
         &self.region
@@ -1040,6 +1035,11 @@ impl TableInner {
     /// stored blobs, so recovery replay applies none (`replay::replay_into`).
     pub(crate) fn opened_cut(&self) -> BatchVersion {
         self.opened_cut
+    }
+
+    /// The exclusive published floor stored with the opened region.
+    pub(crate) fn opened_published_floor(&self) -> BatchVersion {
+        self.opened_published_floor
     }
 
     /// A stored control region was loaded at open.
@@ -1149,19 +1149,18 @@ impl TableInner {
     /// through the cut-checked lookup, at the watermark a live read samples.
     ///
     /// A live read in `native` visibility (the cut [`Self::live_cut`] returns)
-    /// resolves behind the batch fence, so it sees a batch whole or not at all,
-    /// as native `Transaction::commit` makes it. A cut-read (a held checkpoint,
-    /// a snapshot walk, a relocation view) never covers an in-progress batch:
-    /// the published floor advances only after the insert, so it needs no fence.
+    /// resolves through the cell's pending table: a committed batch becomes
+    /// visible at one `Transaction::commit`, so the read sees the batch whole
+    /// or not at all, as native `Transaction::commit` makes it. A cut-read (a
+    /// held checkpoint, a snapshot walk, a relocation view) also promotes
+    /// committed pending entries and filters by its cut; the published floor
+    /// advances only after the insert.
     pub(crate) fn get_value(
         &self,
         ks: KeySpace,
         key: &[u8],
         cut: BatchVersion,
     ) -> Result<Option<ResolvedValue>, LocalDbError> {
-        if self.is_live_cut(cut) {
-            return self.get_value_live(ks, key);
-        }
         self.resolve_value(ks, key, cut)
     }
 
@@ -1187,8 +1186,14 @@ impl TableInner {
         value: Bytes,
     ) {
         let context = self.contexts.ks_context(ks);
-        self.table
-            .refill_lru(context, reduced, position, full_key, value);
+        self.table.refill_lru(
+            context,
+            reduced,
+            position,
+            full_key,
+            value,
+            self.loader.as_ref(),
+        );
     }
 
     /// The next index entry of a cell, as of `cut` when one is given.
@@ -1503,13 +1508,18 @@ impl TableInner {
 
     /// Inserts one published batch's members and charges its bytes.
     ///
-    /// Publication calls this once per batch under its own ordering. In
-    /// `global_prefix` visibility a reader's cut is the applied front, which
-    /// this batch reaches only after the whole loop, so no reader observes a
-    /// partially inserted batch even though members land one at a time. In
-    /// `native` visibility the live cut admits the members as they land, and
-    /// the member loop runs behind the batch fence (`insert_fence`) and the
-    /// insert gate, so a live resolution sees the batch whole or not at all.
+    /// A single-mutation batch follows native `Db::insert`: it calls
+    /// `LargeTable::insert` / `remove` directly under the row lock, with no
+    /// `Transaction`, pending entry or promotion wake. One key is atomic by
+    /// itself, and `LargeTable::insert` already checks the flush threshold.
+    ///
+    /// A batch with two or more mutations stages every member in its cell's
+    /// `PendingTable` under one row lock per `(keyspace, mutex)` group, then
+    /// makes the whole batch visible with one `Transaction::commit`, exactly
+    /// as native `Db::do_write_batch`. A live read promotes committed entries
+    /// under its row lock, so it sees each batch whole or not at all; an
+    /// uncommitted pending entry is invisible. `global_prefix` keeps its
+    /// published-cut filter; both visibility modes share this path.
     ///
     /// A `Put` carries the value the batch wrote, so the native per-cell LRU is
     /// filled at the visibility point and only there: a batch that never
@@ -1532,91 +1542,174 @@ impl TableInner {
                 self.contexts.ks_context(missing.keyspace).name()
             )));
         }
-        if !self.visibility.is_native() {
-            // `global_prefix` reads exclude this batch until the whole insert
-            // moved the published floor, so no reader can see it half inserted
-            // and the fence costs nothing here.
-            return self.insert_members(mutations, value_bytes);
-        }
-        // Native visibility: one batch is visible as a unit at the moment this
-        // loop finishes, as native `Transaction::commit` makes it. Hold the
-        // gate across the loop only, and set the fence before the first member:
-        // a reader that samples the fence around its resolution either sees the
-        // pre-batch state (an unchanged even value) or resolves again.
-        let _gate = self.insert_gate.write();
-        let before = self.insert_fence.fetch_add(1, Ordering::AcqRel);
-        debug_assert_eq!(before & 1, 0, "one native batch insert at a time");
-        // One clock pair per batch, never per member: the hold is the member
-        // loop the live readers wait for, and it is off the read fast path.
-        let hold_started = std::time::Instant::now();
-        let result = self.insert_members(mutations, value_bytes);
-        // Release pairs with the reader's Acquire: the even value publishes
-        // every member inserted above. Release the gate before the evidence
-        // update so a reader parked on it wakes on the publication, not on a
-        // counter.
-        self.insert_fence.fetch_add(1, Ordering::Release);
-        drop(_gate);
-        if let Some(counters) = self.publication_counters.get() {
-            counters.record_native_insert_hold(nanos_since(hold_started));
-        }
-        result
-    }
-
-    /// The member loop of [`Self::insert_published`], under the caller's fence.
-    fn insert_members(
-        &self,
-        mutations: &[PublishedMutation<'_>],
-        value_bytes: u64,
-    ) -> Result<(), LocalDbError> {
         self.cuts.add_bytes(value_bytes);
-        let shards = self.pending_promotion_threads.len();
-        let mut wake = vec![false; shards];
-        // The index is consumed by the test-only member pause; a production
-        // build has no use for it.
-        #[allow(
-            clippy::unused_enumerate_index,
-            reason = "the index feeds the cfg(test) member pause only"
-        )]
-        for (_member, mutation) in mutations.iter().enumerate() {
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        let _in_flight = self.begin_commit();
+        if mutations.len() == 1 {
+            return self.insert_one(&mutations[0]);
+        }
+
+        let mut staged = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
             let context = self.contexts.ks_context(mutation.keyspace);
             let key = Bytes::copy_from_slice(mutation.key);
             let reduced = context.ks_config.reduced_key_bytes(key.clone());
-            match (mutation.kind, mutation.value) {
-                (RecordKind::Put, Some(value)) => self.table.insert(
-                    context,
-                    reduced.clone(),
-                    key,
-                    mutation.position,
-                    value,
-                    self.loader.as_ref(),
-                )?,
+            let cell = context.ks_config.cell_id(&reduced);
+            let mutex = context.ks_config.mutex_for_cell(&cell);
+            let op = match (mutation.kind, mutation.value) {
+                (RecordKind::Put, Some(value)) => PendingBatchOp::Insert {
+                    reduced_key: reduced,
+                    lru_update: context
+                        .ks_config
+                        .value_cache_size()
+                        .is_some()
+                        .then(|| (key, value.clone())),
+                },
                 (RecordKind::Put, None) => {
-                    // Checked above; the arm keeps the match total without a
-                    // panic if the two ever disagree.
                     return Err(LocalDbError::new("published put carries no resident value"));
                 }
-                (RecordKind::Delete, _) => {
-                    self.table.remove(
-                        context,
-                        reduced.clone(),
-                        mutation.position,
-                        self.loader.as_ref(),
-                    )?;
+                (RecordKind::Delete, _) => PendingBatchOp::Remove {
+                    reduced_key: reduced,
+                },
+            };
+            staged.push(StagedMutation {
+                keyspace: mutation.keyspace,
+                mutex,
+                cell,
+                op,
+                position: mutation.position,
+            });
+        }
+        // Stable sort keeps batch order within one shard (same-key order).
+        staged.sort_by_key(|mutation| (mutation.keyspace.0, mutation.mutex));
+        let transaction = Transaction::default();
+        let mut ranges = Vec::new();
+        let mut touched: SmallVec<[(KeySpace, usize); 16]> = SmallVec::new();
+        let mut start = 0usize;
+        while start < staged.len() {
+            let keyspace = staged[start].keyspace;
+            let mutex = staged[start].mutex;
+            let mut end = start + 1;
+            while end < staged.len()
+                && staged[end].keyspace.0 == keyspace.0
+                && staged[end].mutex == mutex
+            {
+                end += 1;
+            }
+            ranges.push((start, end));
+            touched.push((keyspace, mutex));
+            start = end;
+        }
+        let apply_range = |(start, end): (usize, usize)| -> Result<(), LocalDbError> {
+            let keyspace = staged[start].keyspace;
+            let mutex = staged[start].mutex;
+            let ops: SmallVec<[(CellId, &PendingBatchOp, VersionPosition); 16]> = staged
+                [start..end]
+                .iter()
+                .map(|mutation| (mutation.cell.clone(), &mutation.op, mutation.position))
+                .collect();
+            let context = self.contexts.ks_context(keyspace);
+            self.table
+                .apply_pending_batch(context, mutex, &ops, &transaction);
+            #[cfg(test)]
+            {
+                let fail_at = self.fail_insert_member.load(Ordering::Relaxed);
+                if fail_at >= start as u64 && fail_at < end as u64 {
+                    self.fail_insert_member.store(u64::MAX, Ordering::Relaxed);
+                    return Err(LocalDbError::new("injected insert member failure"));
+                }
+                let panic_at = self.panic_insert_member.load(Ordering::Relaxed);
+                if panic_at >= start as u64 && panic_at < end as u64 {
+                    self.panic_insert_member.store(u64::MAX, Ordering::Relaxed);
+                    panic!("injected insert member panic");
                 }
             }
-            let mutex = self.table.mark_pending_dirty_for(context, &reduced);
-            wake[mutex % shards] = true;
+            Ok(())
+        };
+        if let Some(pool) = &self.commit_pool {
+            use rayon::prelude::*;
             #[cfg(test)]
-            self.run_insert_member_pause(_member);
+            let failed = AtomicBool::new(false);
+            pool.install(|| {
+                ranges
+                    .par_iter()
+                    .enumerate()
+                    .with_min_len(1)
+                    .for_each(|(group, &range)| {
+                        #[cfg(test)]
+                        {
+                            let _: usize = self.commit_pool_tasks.fetch_add(1, Ordering::Relaxed);
+                            if apply_range(range).is_err() {
+                                failed.store(true, Ordering::Relaxed);
+                            } else {
+                                self.run_insert_member_pause(group);
+                            }
+                        }
+                        #[cfg(not(test))]
+                        {
+                            let _ = group;
+                            let _ = apply_range(range);
+                        }
+                    });
+            });
+            #[cfg(test)]
+            if failed.load(Ordering::Relaxed) {
+                return Err(LocalDbError::new("injected insert member failure"));
+            }
+        } else {
+            #[cfg(not(test))]
+            for &range in &ranges {
+                apply_range(range)?;
+            }
+            #[cfg(test)]
+            for (group, &range) in ranges.iter().enumerate() {
+                apply_range(range)?;
+                self.run_insert_member_pause(group);
+            }
         }
-        // Native unparks the shards its batch's mutex shards hash to; the hybrid
-        // publishes cell by cell, so it does the same for every touched shard.
-        for (shard, touched) in wake.iter().enumerate() {
-            if *touched && let Some(worker) = self.pending_promotion_threads[shard].get() {
+        transaction.commit();
+        // Mark the hybrid dirty queue after commit (the row locks were
+        // already released), and wake only a shard whose queue went from
+        // empty to non-empty.
+        let mut wake: SmallVec<[usize; 8]> = SmallVec::new();
+        for (keyspace, mutex) in touched {
+            if let Some(shard) = self.mark_hybrid_dirty(keyspace, mutex)
+                && !wake.contains(&shard)
+            {
+                wake.push(shard);
+            }
+        }
+        for shard in wake {
+            if let Some(worker) = self.pending_promotion_threads[shard].get() {
                 worker.unpark();
             }
         }
         Ok(())
+    }
+
+    fn insert_one(&self, mutation: &PublishedMutation<'_>) -> Result<(), LocalDbError> {
+        let context = self.contexts.ks_context(mutation.keyspace);
+        let key = Bytes::copy_from_slice(mutation.key);
+        let reduced = context.ks_config.reduced_key_bytes(key.clone());
+        match (mutation.kind, mutation.value) {
+            (RecordKind::Put, Some(value)) => self.table.insert(
+                context,
+                reduced,
+                key,
+                mutation.position,
+                value,
+                self.loader.as_ref(),
+            ),
+            (RecordKind::Put, None) => {
+                Err(LocalDbError::new("published put carries no resident value"))
+            }
+            (RecordKind::Delete, _) => {
+                self.table
+                    .remove(context, reduced, mutation.position, self.loader.as_ref())
+            }
+        }
     }
 
     /// Advances the contiguous applied prefix, which is also the visible one.
@@ -1650,12 +1743,33 @@ impl TableInner {
         ks: KeySpace,
         from: CellId,
         to: CellId,
-        _version: BatchVersion,
+        version: BatchVersion,
     ) -> Result<(), LocalDbError> {
         self.check_background_health()?;
+        // Publish the whole floor version before the first cell clear. A
+        // snapshot captures every cell under the same row locks and reads the
+        // floor after the capture, so a clear it sees always has its floor in
+        // view; the cut cell publishes epoch and sequence as one value.
+        self.drop_cells_floor.advance(BatchVersion {
+            epoch: version.epoch,
+            sequence: version.sequence.saturating_add(1),
+        });
         let context = self.contexts.ks_context(ks);
-        self.table.drop_cells_in_range(context, &from, &to);
+        self.table.drop_cells_in_range_hybrid(context, &from, &to);
         Ok(())
+    }
+
+    /// The exclusive version through which a stored region must be durable
+    /// after any `DropCells` clear already applied to the index. Recovery
+    /// replay does not raise it: the owner fence and seal sync replayed
+    /// DropCells bytes before the coordinator reads them.
+    pub(crate) fn drop_cells_floor(&self) -> BatchVersion {
+        self.drop_cells_floor.get()
+    }
+
+    /// The coordinator's durable cut, fed by the persisted durable-cut record.
+    pub(crate) fn durable_cut(&self) -> BatchVersion {
+        self.cuts.durable()
     }
 
     /// Native `Db::check_background_health`: once a flusher (or any worker the
@@ -1805,6 +1919,10 @@ impl Loader for TableInner {
         run_before_flushed_at_bytes_hook();
         self.loader.flushed_at_bytes(cut)
     }
+
+    fn insert_anchor_bound(&self) -> BatchVersion {
+        self.loader.insert_anchor_bound()
+    }
 }
 
 impl FlusherHost<VersionPosition> for TableInner {
@@ -1818,7 +1936,7 @@ impl FlusherHost<VersionPosition> for TableInner {
         let context = self.contexts.ks_context(ks);
         let dropped = self
             .table
-            .update_flushed_index(context, &cell, original, new_levels);
+            .update_flushed_index_with_loader(context, &cell, self, original, new_levels);
         self.loader.retire_index_blobs(&dropped);
     }
 
@@ -1826,7 +1944,7 @@ impl FlusherHost<VersionPosition> for TableInner {
         let context = self.contexts.ks_context(ks);
         let dropped = self
             .table
-            .update_relocated_index(context, &cell, new_levels);
+            .update_relocated_index_with_loader(context, &cell, self, new_levels);
         self.loader.retire_index_blobs(&dropped);
     }
 
@@ -1886,11 +2004,7 @@ fn start_pending_promotion_job(
                         .pending_promotion_job_time_mcs
                         .clone()
                         .mcs_timer();
-                    if let Err(error) =
-                        table
-                            .table
-                            .promote_dirty_pending(table.as_ref(), shard_idx, num_shards)
-                    {
+                    if let Err(error) = table.promote_dirty_queue(shard_idx, num_shards) {
                         // `BackgroundHealth::record_error` speaks native `DbError`;
                         // the hybrid error carries the same kind and text.
                         let failure = DbError::Io(std::io::Error::new(

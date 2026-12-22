@@ -17,10 +17,7 @@ pub(crate) use imp::*;
 ///
 /// A timeout (`result` 0), an interrupt and an error event leave the eventfd
 /// counter empty, so only `POLLIN` justifies the drain read.
-#[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
-    expect(dead_code, reason = "only the Linux wait interprets poll results")
-)]
+#[cfg(test)]
 pub(crate) fn poll_reported_readable(result: libc::c_int, revents: libc::c_short) -> bool {
     result > 0 && revents & libc::POLLIN != 0
 }
@@ -58,7 +55,7 @@ pub(crate) enum Sqe {
         fixed_file: bool,
     },
     /// Wait until `fd` reports `POLLIN`. The owner uses it on the worker wake
-    /// eventfd, so a producer or committer write posts a CQE and wakes a
+    /// eventfd, so a producer write posts a CQE and wakes a
     /// blocked `io_uring_enter`; the eventfd counter is read by the owner when
     /// the completion is reaped. One-shot: the owner re-arms it.
     PollAdd { fd: std::os::fd::RawFd },

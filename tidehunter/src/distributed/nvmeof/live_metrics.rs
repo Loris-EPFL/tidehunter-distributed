@@ -493,17 +493,6 @@ counter_fields!(
     /// Acknowledged writes that waited for the published prefix to cover them.
     wait_readable_ns,
     wait_readable_samples,
-    /// Native visibility: live point resolutions that re-resolved or parked on
-    /// the insert gate because a batch insert overlapped them.
-    native_fence_reresolves,
-    /// Native visibility: one batch's member loop duration (the hold a live
-    /// reader waits for) and the batches measured, a clock pair per batch.
-    native_insert_hold_ns,
-    native_insert_hold_samples,
-    /// Native visibility: time a live read actually parked on the insert gate,
-    /// and the parks measured. A failed fast path is the only park.
-    native_insert_park_ns,
-    native_insert_park_samples,
     /// Native visibility: acknowledged writes that skipped the published-floor
     /// wait (the slot outcome is the acknowledgement).
     native_ack_waits_avoided,
@@ -527,7 +516,9 @@ counter_fields!(
     lane_inflight_op_max,
     // Deepest per-slot dependent mailbox observed at a gate registration
     // (parallel publication), peak.
-    max_parallel_dependents;
+    max_parallel_dependents,
+    // Most batches inside `insert_published` at once (Relaxed gauge peak).
+    max_native_commits_in_flight;
     hist:
     // Shape of released leased frames, one increment per frame (no allocation,
     // fixed buckets). Bucket boundaries are documented on the mapping
@@ -838,6 +829,7 @@ impl LiveNvmeCounters {
         self.leased_inbox_spin_skips.fetch_add(1, Ordering::Relaxed);
     }
     /// The poll slices one parked wait spent. Each slice is one `ppoll` call.
+    #[cfg(test)]
     pub(crate) fn record_leased_worker_wait_polls(&self, polls: u64) {
         // Relaxed: independent wait evidence, not queue-state publication.
         self.leased_worker_wait_polls
@@ -1347,67 +1339,17 @@ impl LiveNvmeCounters {
             .fetch_add(waited_ns, Ordering::Relaxed);
     }
 
-    /// Test observation: live resolutions that re-resolved or parked on the
-    /// insert gate. Relaxed; nothing orders against it.
-    #[cfg(test)]
-    pub(crate) fn native_fence_reresolve_count(&self) -> u64 {
-        self.native_fence_reresolves.load(Ordering::Relaxed)
-    }
-
     /// Test observation: acknowledgements that skipped the floor wait.
     #[cfg(test)]
     pub(crate) fn native_ack_wait_avoided_count(&self) -> u64 {
         self.native_ack_waits_avoided.load(Ordering::Relaxed)
     }
 
-    /// Test observation: one batch's member loop duration, and the samples.
-    #[cfg(test)]
-    pub(crate) fn native_insert_hold_ns(&self) -> u64 {
-        self.native_insert_hold_ns.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn native_insert_hold_samples(&self) -> u64 {
-        self.native_insert_hold_samples.load(Ordering::Relaxed)
-    }
-
-    /// Test observation: live reads that decided to park on the insert gate
-    /// (recorded when the gate's fast path failed, before the blocking read).
-    #[cfg(test)]
-    pub(crate) fn native_insert_park_samples(&self) -> u64 {
-        self.native_insert_park_samples.load(Ordering::Relaxed)
-    }
-
-    /// One live resolution that re-resolved or parked on the insert gate
-    /// because a native-visibility batch insert overlapped it.
-    pub(crate) fn record_native_fence_reresolve(&self) {
-        // Relaxed: evidence only, not a visibility barrier.
-        self.native_fence_reresolves.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One native-visibility batch's member loop: its duration and a sample.
-    pub(crate) fn record_native_insert_hold(&self, held_ns: u64) {
-        // Relaxed: per-batch evidence, no ordering against publication.
-        self.native_insert_hold_ns
-            .fetch_add(held_ns, Ordering::Relaxed);
-        self.native_insert_hold_samples
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One live read that is about to block on the insert gate. Recorded
-    /// before the blocking read so the count observes the park even while it
-    /// waits; the duration follows in [`Self::record_native_insert_park_wait`].
-    pub(crate) fn record_native_insert_park_start(&self) {
-        // Relaxed: evidence only, not a visibility barrier.
-        self.native_insert_park_samples
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The wait of the park recorded by [`Self::record_native_insert_park_start`].
-    pub(crate) fn record_native_insert_park_wait(&self, waited_ns: u64) {
-        // Relaxed: evidence only, not a visibility barrier.
-        self.native_insert_park_ns
-            .fetch_add(waited_ns, Ordering::Relaxed);
+    /// One batch entered the index-apply window with `count` batches in it.
+    pub(crate) fn record_native_commits_in_flight(&self, count: u64) {
+        // Relaxed: gauge peak, not an event sum or a visibility barrier.
+        self.max_native_commits_in_flight
+            .fetch_max(count, Ordering::Relaxed);
     }
 
     /// One acknowledged write whose acknowledgement needed no published-floor

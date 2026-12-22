@@ -164,34 +164,40 @@ is the earlier contract, unchanged.
 |---|---|---|
 | A returned put guarantees | Its own batch is inserted | Its batch is inserted and every earlier batch of every owner is published |
 | Live read cut | All inserted entries (`HybridTable::live_cut`, a maximum epoch and sequence) | Published watermark (`HybridTable::current`) |
-| Batch atomic for live readers | Yes: the batch fence (`TableInner::insert_fence`) makes a resolution inside one member loop resolve again after it | Yes: the cut excludes the whole batch |
-| Same-key versions visible out of order | No: the dependency registry inserts a lower version first | No |
+| Batch visibility for live readers | One `Transaction` commit marks every member committed. Every read of a key after commit returns sees its committed member, and once one member is seen every later read sees all members; a promotion scan is not a snapshot across keys, as single-node | Yes: the cut excludes the whole batch |
+| Same-key versions visible out of order | No: the dependency registry publishes a lower version first | No |
 | Cross-key order between concurrent batches | Insert order (any order) | Version order |
 | Snapshot, held checkpoint, iterator at a held cut, relocation, `DropCells`, durable cut, recovery | Global published floor (unchanged) | Global published floor |
 | Sui `Db::checkpoint()` | Drains, then pins (as `RemoteDatabase::checkpoint`) | Drains, then pins |
 | Acknowledgement waits for another owner or batch | No: the slot outcome is installed after its own insert | Yes, for the published prefix |
 
-The fence is one `AtomicU64` on the table. The publication actor sets bit 0
-before the first member of one batch lands and clears it with a `Release` store
-after the last; the remaining bits are a monotone insert generation. A live
-read samples the word, resolves, and samples it again: an unchanged even value
-proves that no batch insert completed during the resolution, so the answer is
-one whole-batch state. Otherwise it resolves again, and after a bounded number
-of attempts it parks on the insert gate (`RwLock`), which the actor holds for
-exactly one member loop. `global_prefix` takes neither side of the gate.
-Lock order is gate then `LargeTable` row lock; flush, promotion, relocation and
-replay take row locks without the gate, so the two cannot form a cycle. The
-fence needs one publication thread; the engine has one publication actor and no
-insert fan-out setting, so both modes satisfy it.
+There is no table-wide insert gate or fence. A multi-mutation batch stages
+every member in its cell's `PendingTable` under one `LargeTable` row lock per
+`(keyspace, mutex)` group, then commits every member with one
+`Transaction::commit`; a single-mutation batch calls `LargeTable::insert` or
+`remove` directly. A live point read promotes committed pending entries under
+the cell's row lock. A promotion scan checks each staged entry's commit flag,
+so a scan that races `Transaction::commit` can promote one member and leave
+another pending; a scan is not a snapshot across keys, as in single-node. An
+uncommitted or reverted entry stays invisible. After `Transaction::commit`
+returns, every later read of a key promotes and sees its committed member;
+once a reader has seen one member of a committed batch, every later read sees
+all its members, and a member left pending by a racing pass is promoted by a
+later pass. Parallel harvesters publish batches concurrently, and only
+groups on the same mutex shard contend on a row lock. Lock order is row locks
+only (the promotion queue lock is never held with a row lock); flush, promotion,
+relocation and replay take row locks without any insert gate, so no cycle can
+form.
 
 Native visibility makes a live reader observe a batch before the global
 published floor covers it, and an acknowledgement return before the floor
 covers it. The durable cut, the stored control region and recovery are
 unchanged: recovery keeps a prefix of the version order, and the set of batches
 that can be visible and then lost is the same set, only visible for longer. A
-live iterator (`sui/iter.rs` `live_iterator`, `cut: None`) keeps its previous
-behaviour: it walks the live index with no fence and can observe one member of
-an in-progress batch. The `native` fence covers point and batch reads; a held
+live iterator (`sui/iter.rs` `live_iterator`, `cut: None`) walks the same
+pending-entry index: an uncommitted batch's members stay invisible until its
+`Transaction::commit`, then each committed member is visible when its cell is
+scanned, cell by cell (there is no cross-cell snapshot for iterators). A held
 checkpoint never covers an in-progress batch, because the published floor
 advances only after the insert.
 
@@ -207,17 +213,12 @@ or below a stored position applies again with no change (idempotent by
 version). Replay has no length limit, as in native: the suffix is bounded only
 by the snapshot cadence (`snapshot_written_bytes`, 8 GiB in Sui).
 
-`RemoteDatabaseConfig::recovery` (`RecoveryContract`, serde `snake_case`)
-selects how far that owner-stream replay may go. `native` is the default and
-the contract above: every CRC-valid frame from the replay-from position up to
-the first missing or invalid frame is recovered, so an uncertain write whose
-reply was lost is recovered. `committed_witness` is the opt-in stricter bound:
-a frame is released only after a commit record covering it is on the device,
-and recovery stops at that record, so a frame that no record covers is never
-replayed and an uncertain write is dropped on reopen. The key is absent from a
-document that does not name it, absent means `native`, and an unknown value
-fails at parse. The contract is fixed for the lifetime of one open and does not
-change the acknowledgement tier or the crash-loss set.
+Recovery is native Tidehunter's rule: every CRC-valid frame from the
+replay-from position up to the first missing or invalid frame is recovered, so
+an uncertain write whose reply was lost is recovered. The `committed_witness`
+recovery contract was removed from the main line (the design record is on
+`feat/nvmeof-extras`): a config document that names `recovery` fails at parse,
+and an authority directory that holds a commit ledger is refused at open.
 
 The stored region names one row per serving stream and one row per retained
 older generation (`hybrid/region.rs` `older_replay_from`). An older row is the
@@ -411,11 +412,11 @@ Gauges of the capacity path (exported by `sui.rs`, with `snapshot_latch_deferral
   It is a count, not a database failure.
 - `retirement_busy_replies`: retirement requests the owner answered `Busy`
   because another lifecycle operation held the gate. The coordinator retries.
-- `deferred_retirements` (`FileMaintenanceStats` in `tcp/inventory.rs`):
-  retirement deferrals of the idle window. A file that became dead together
-  with the last rolled file waits for the next retirement request after a lease
-  adoption, or for the next open. The engine does not export this counter to
-  the Sui metrics (open owner item).
+- `deferred_retirements` (`PartitionStats` in `storage.rs`, summed over owners
+  and exported through `storage_stats`): retirement finish
+  passes deferred because the allocator had not passed a victim. A sealed
+  victim is always past the allocator, so an idle owner unlinks dead files
+  without waiting for a new allocation.
 
 These counters mean "non-zero = defect or operator-visible state". The first
 two use the dynamic `stat` label of the `tidehunter_adapter` metric in the Sui
@@ -542,10 +543,10 @@ Accepted weakenings against the Exact index (owner decision, 2026-11-20):
   instead. The parity row "dispatch-instant observation is not available after
   the hybrid" records it, including that the proof is code-level until the
   test runs on a compilable tree.
-- `Client::checkpoint_position` (`tcp/checkpoint.rs:26`) is a retained
-  test-observability path. It asks the owner for a synced position bound, and
-  production code sends no such request after the hybrid. The wire variant
-  `Request::CheckpointPosition` stays because the owner answers it.
+- `Client::checkpoint_position` had no live caller after the hybrid and is
+  removed. Protocol 42 retires `CheckpointPosition`: request tag 9 and response
+  tag 0 stay reserved and are never reused. A peer that sends the retired tag
+  gets an error.
 
 ## 12. File map
 

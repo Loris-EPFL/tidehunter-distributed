@@ -532,6 +532,10 @@ pub(crate) struct ReplayOutcome {
     pub(crate) skipped_dead: u64,
     /// Encoded bytes of the batches the index received.
     pub(crate) tail_bytes: u64,
+    /// Sum of the member-frame `address.len` over indexed point batches and
+    /// skipped relocated copies at or above the stored published floor; range
+    /// clears add nothing, as they add nothing to the live counter.
+    pub(crate) tail_value_bytes: u64,
     /// Relocated-copy batches skipped: durable owner batches that consumed an
     /// allocator version but were never published, so replaying their members
     /// would let a stale copy override a newer user write of the same key.
@@ -549,6 +553,10 @@ pub(crate) struct ReplayReport {
     /// canonical batch payload bytes, not owner WAL bytes (which include
     /// framing, padding and retired extents).
     pub(crate) tail_bytes: u64,
+    /// Sum of the member-frame `address.len` over indexed point batches and
+    /// relocated copies at or above the stored published floor; range clears
+    /// add nothing, as they add nothing to the live counter.
+    pub(crate) tail_value_bytes: u64,
     /// Time spent inside the replay driver.
     pub(crate) tail_replay_ns: u64,
     /// Batches Version B refused; still in their owner WALs.
@@ -766,6 +774,9 @@ pub(crate) struct HybridReplaySource<P: OwnerPages, K: FnMut(BatchVersion) -> bo
     /// The cut of the control region this open loaded: every batch below it is
     /// in the stored blobs, so none is yielded. Fixed at construction.
     region_cut: BatchVersion,
+    /// The stored exclusive published floor: replay adds value bytes only for
+    /// batches at or above this version. Fixed at construction.
+    count_from: BatchVersion,
     streams: Vec<Stream>,
     ready: BinaryHeap<Reverse<(BatchVersion, usize)>>,
     current: Option<BatchCursor>,
@@ -790,6 +801,7 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
         fronts: &[StreamFront],
         live_streams: &[(u32, u64)],
         region_cut: BatchVersion,
+        count_from: BatchVersion,
         page_limit: usize,
         fragment_bytes: u64,
         locations: &LocationTable,
@@ -822,6 +834,7 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
             pages,
             keep,
             region_cut,
+            count_from,
             streams,
             ready: BinaryHeap::new(),
             current: None,
@@ -927,6 +940,12 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                 continue;
             }
             if batch.is_relocated() {
+                if version >= self.count_from {
+                    self.outcome.tail_value_bytes = self
+                        .outcome
+                        .tail_value_bytes
+                        .saturating_add(u64::from(address.len));
+                }
                 // A relocation copy is a durable owner batch that consumed an
                 // allocator version and was never published. Its members are
                 // older values copied to a new place, so inserting them would
@@ -985,6 +1004,15 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> ReplaySource<VersionPosition
                     .outcome
                     .tail_bytes
                     .saturating_add(cursor.batch.encoded().len() as u64);
+                // A range clear adds no value bytes live, so it adds none here;
+                // a point batch at or above the stored published floor adds the
+                // same member-frame length publication counted.
+                if cursor.version >= self.count_from && cursor.range.is_none() {
+                    self.outcome.tail_value_bytes = self
+                        .outcome
+                        .tail_value_bytes
+                        .saturating_add(u64::from(cursor.address.len));
+                }
                 self.current = None;
                 continue;
             }
@@ -1080,6 +1108,7 @@ pub(crate) fn replay_pages<P: OwnerPages>(
         fronts,
         live_streams,
         table.opened_cut(),
+        table.opened_published_floor(),
         page_limit,
         fragment_bytes,
         table.locations(),
@@ -1087,13 +1116,14 @@ pub(crate) fn replay_pages<P: OwnerPages>(
     .map_err(LocalDbError::component)?;
     let replay_started = std::time::Instant::now();
     let mut spill_stats = crate::wal_replay::ReplaySpillStats::default();
-    let outcome = crate::wal_replay::replay_wal(
+    let outcome = crate::wal_replay::replay_wal::<_, _, _, true>(
         table.large_table(),
         table.shape(),
         source,
         table.metrics(),
         table.loader(),
         &mut spill_stats,
+        Some(usize::MAX),
     )
     .map_err(LocalDbError::component)?;
     let tail_replay_ns = u64::try_from(replay_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1107,6 +1137,7 @@ pub(crate) fn replay_pages<P: OwnerPages>(
             .saturating_sub(outcome.relocated_skipped)
             .saturating_sub(outcome.below_cut_skipped),
         tail_bytes: outcome.tail_bytes,
+        tail_value_bytes: outcome.tail_value_bytes,
         tail_replay_ns,
         discarded: outcome.discarded,
         skipped_dead: outcome.skipped_dead,

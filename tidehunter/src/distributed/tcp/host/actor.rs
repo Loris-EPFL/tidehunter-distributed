@@ -19,7 +19,7 @@ use super::{HostCore, HostStep, identity};
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::shape_compat;
 use crate::distributed::storage::PartitionLog;
-use crate::distributed::tcp::{LIFECYCLE_TIMEOUT, StorageNode, TcpError, TcpLimits};
+use crate::distributed::tcp::{LIFECYCLE_TIMEOUT, StorageNode, TcpError, TcpLimits, WakeFd};
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
 use parking_lot::Mutex;
@@ -57,7 +57,49 @@ pub(crate) struct DropAck {
     pub generation: u64,
 }
 
-type Reply<T> = SyncSender<Result<T, TcpError>>;
+/// The session side of one actor reply: the channel and its completion wake.
+pub(crate) struct Reply<T> {
+    receiver: Receiver<Result<T, TcpError>>,
+    wake: Arc<WakeFd>,
+}
+
+impl<T> Reply<T> {
+    pub(crate) fn try_recv(&self) -> Result<Result<T, TcpError>, mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv(self) -> Result<Result<T, TcpError>, mpsc::RecvError> {
+        self.receiver.recv()
+    }
+
+    pub(crate) fn wake(&self) -> &WakeFd {
+        &self.wake
+    }
+}
+
+/// The actor side of one reply. Drop runs after a reply or when the job is
+/// discarded or unwinds: it closes the channel before waking the waiter, so
+/// the waiter sees the value or the disconnect.
+pub(crate) struct ReplySender<T> {
+    sender: Option<SyncSender<Result<T, TcpError>>>,
+    wake: Arc<WakeFd>,
+}
+
+impl<T> ReplySender<T> {
+    fn send(mut self, value: Result<T, TcpError>) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(value);
+        }
+    }
+}
+
+impl<T> Drop for ReplySender<T> {
+    fn drop(&mut self) {
+        self.sender.take();
+        let _ = self.wake.signal();
+    }
+}
 
 enum Job {
     Provision {
@@ -66,12 +108,12 @@ enum Job {
         request: Box<ProvisionRequest>,
         limits: TcpLimits,
         principal: [u8; 32],
-        reply: Reply<ProvisionAck>,
+        reply: ReplySender<ProvisionAck>,
     },
     Drop {
         request: DropRequest,
         principal: [u8; 32],
-        reply: Reply<DropAck>,
+        reply: ReplySender<DropAck>,
     },
 }
 
@@ -109,15 +151,17 @@ impl ActorHandle {
         })
     }
 
-    fn submit<T>(
-        &self,
-        make: impl FnOnce(Reply<T>) -> Job,
-    ) -> Result<Receiver<Result<T, TcpError>>, TcpError> {
-        let (reply, receiver) = mpsc::sync_channel(1);
+    fn submit<T>(&self, make: impl FnOnce(ReplySender<T>) -> Job) -> Result<Reply<T>, TcpError> {
+        let wake = Arc::new(WakeFd::for_progress("host lifecycle reply")?);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let reply = ReplySender {
+            sender: Some(sender),
+            wake: Arc::clone(&wake),
+        };
         let sender = self.sender.lock().clone();
         let sender = sender.ok_or_else(|| TcpError::new("owner lifecycle actor stopped"))?;
         match sender.try_send(make(reply)) {
-            Ok(()) => Ok(receiver),
+            Ok(()) => Ok(Reply { receiver, wake }),
             Err(TrySendError::Full(_)) => Err(TcpError::with_kind(
                 io::ErrorKind::WouldBlock,
                 "owner lifecycle queue full",
@@ -133,7 +177,7 @@ impl ActorHandle {
         request: ProvisionRequest,
         limits: TcpLimits,
         principal: [u8; 32],
-    ) -> Result<Receiver<Result<ProvisionAck, TcpError>>, TcpError> {
+    ) -> Result<Reply<ProvisionAck>, TcpError> {
         self.submit(|reply| Job::Provision {
             request: Box::new(request),
             limits,
@@ -146,7 +190,7 @@ impl ActorHandle {
         &self,
         request: DropRequest,
         principal: [u8; 32],
-    ) -> Result<Receiver<Result<DropAck, TcpError>>, TcpError> {
+    ) -> Result<Reply<DropAck>, TcpError> {
         self.submit(|reply| Job::Drop {
             request,
             principal,
@@ -182,14 +226,14 @@ impl Actor {
                     principal,
                     reply,
                 } => {
-                    let _ = reply.try_send(self.provision(*request, limits, principal));
+                    reply.send(self.provision(*request, limits, principal));
                 }
                 Job::Drop {
                     request,
                     principal,
                     reply,
                 } => {
-                    let _ = reply.try_send(self.drop_database(request, principal));
+                    reply.send(self.drop_database(request, principal));
                 }
             }
         }
@@ -541,34 +585,37 @@ impl Actor {
         if let Some(node) = removed {
             self.closing.insert(*database, node);
         }
-        let Some(mut node) = self.closing.remove(database) else {
+        let Some(node) = self.closing.remove(database) else {
             return Ok(());
         };
         let deadline = Instant::now() + LIFECYCLE_TIMEOUT;
-        loop {
-            match Arc::try_unwrap(node) {
-                Ok(node) => {
-                    return if self.core.r1_events.is_some() {
-                        node.finish_r1_events()
-                    } else {
-                        Ok(())
-                    };
+        if !self.core.wait_sessions(database, deadline) {
+            self.closing.insert(*database, node);
+            return Err(TcpError::with_kind(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "DropDatabase {}: sessions did not release the database",
+                    identity::database_hex(database)
+                ),
+            ));
+        }
+        match Arc::try_unwrap(node) {
+            Ok(node) => {
+                if self.core.r1_events.is_some() {
+                    node.finish_r1_events()
+                } else {
+                    Ok(())
                 }
-                Err(shared) if Instant::now() >= deadline => {
-                    self.closing.insert(*database, shared);
-                    return Err(TcpError::with_kind(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "DropDatabase {}: sessions did not release the database",
-                            identity::database_hex(database)
-                        ),
-                    ));
-                }
-                Err(shared) => {
-                    node = shared;
-                    // Sessions observe the close within one sweep.
-                    thread::sleep(Duration::from_millis(5));
-                }
+            }
+            Err(shared) => {
+                self.closing.insert(*database, shared);
+                Err(TcpError::with_kind(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "DropDatabase {}: sessions did not release the database",
+                        identity::database_hex(database)
+                    ),
+                ))
             }
         }
     }

@@ -69,7 +69,7 @@ pub(super) fn connect(
 ///
 /// Only a write resume's session rebuild uses this: its first request is a
 /// `SessionProbe`, answered inline by the reactor, so it never waits for the
-/// owner's control queue or its owner-wide flush barrier. The tag ships with a
+/// owner's control queue. The tag ships with a
 /// protocol bump; a peer that predates it refuses at the preface, so the resume
 /// fails closed before any request.
 pub(super) fn connect_probe(
