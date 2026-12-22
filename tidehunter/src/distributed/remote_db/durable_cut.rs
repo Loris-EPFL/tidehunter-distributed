@@ -642,6 +642,9 @@ struct Shared {
     /// Test hook: one count per completed owner-poller park, in endpoint order.
     #[cfg(test)]
     park_samples: Box<[AtomicU64]>,
+    /// Test hook: one count per entered owner-poller park, in endpoint order.
+    #[cfg(test)]
+    park_entries: Box<[AtomicU64]>,
     /// Test hook: how many nudge requests `wait_through` issued per owner.
     #[cfg(test)]
     owner_nudges: Box<[AtomicU64]>,
@@ -799,6 +802,8 @@ impl DurableCut {
             persisted_events: Mutex::new(None),
             #[cfg(test)]
             park_samples: (0..owners).map(|_| AtomicU64::new(0)).collect(),
+            #[cfg(test)]
+            park_entries: (0..owners).map(|_| AtomicU64::new(0)).collect(),
             #[cfg(test)]
             owner_nudges: (0..owners).map(|_| AtomicU64::new(0)).collect(),
         });
@@ -982,7 +987,7 @@ impl DurableCut {
         receiver
     }
 
-    /// Test hook: how many times the poller of `owner` has entered its idle
+    /// Test hook: how many times the poller of `owner` completed its idle
     /// park. Relaxed: the caller polls it until it moves, and the park is what
     /// it waits for, not the value.
     #[cfg(test)]
@@ -991,6 +996,15 @@ impl DurableCut {
             .park_samples
             .get(owner)
             .map_or(0, |samples| samples.load(Ordering::Relaxed))
+    }
+
+    /// Test hook: how many times the poller of `owner` entered its idle park.
+    #[cfg(test)]
+    pub(super) fn park_entries(&self, owner: usize) -> u64 {
+        self.shared
+            .park_entries
+            .get(owner)
+            .map_or(0, |entries| entries.load(Ordering::Relaxed))
     }
 
     /// Test hook: how many nudge requests `wait_through` issued to `owner`.
@@ -1107,8 +1121,11 @@ fn poll_owner(
         let idle = state.receipted.load(Ordering::Acquire) <= state.synced.load(Ordering::Acquire);
         if idle && !state.nudge.load(Ordering::Acquire) {
             #[cfg(test)]
+            Shared::bump(&shared.park_entries[owner]);
+            let stopped = shared.park(control, idle_wait);
+            #[cfg(test)]
             Shared::bump(&shared.park_samples[owner]);
-            if shared.park(control, idle_wait) {
+            if stopped {
                 return;
             }
             continue;
