@@ -350,16 +350,12 @@ fn owner_exports(fixture: &Fixture) -> Vec<(u64, u64, u64)> {
 /// current file, and the archive open re-exports the retained sealed files of
 /// the previous generation read-only (one archive namespace per archived file);
 /// reads of the sealed generation then reuse those permanent exports and create
-/// no new export. `flush` certifies every batch at the owners before the close
-/// on the native tier; the synchronous tier has nothing unsynced, so it needs
-/// none and never tracks a durable cut.
-fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
+/// no new export. The flush certifies every batch at the owners before close.
+fn clean_restart(fixture: Fixture, label: &str) {
     let db = fixture.open();
     let epoch = db.epoch();
     write_keys(&fixture, &db, 1);
-    if flush {
-        db.core.flush_durable().expect("flush");
-    }
+    db.core.flush_durable().expect("flush");
     db.shutdown().expect("clean shutdown");
     drop(db);
     for node in &fixture.nodes {
@@ -379,24 +375,17 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
         recovery.checkpoint_loaded,
         "{label}: the clean close stored a control region"
     );
-    if track_cut {
-        assert_eq!(
-            recovery.recovered_epochs,
-            [RecoveredCut {
-                epoch,
-                recovered_end: u64::from(KEYS),
-                last_persisted_cut: None,
-                recovered_below_last: false,
-                reason: RecoveryReason::None,
-            }],
-            "{label}: the recovered epoch ends after the replayed prefix: {recovery:?}"
-        );
-    } else {
-        assert!(
-            recovery.recovered_epochs.is_empty(),
-            "{label}: an untracked epoch writes no recovery report: {recovery:?}"
-        );
-    }
+    assert_eq!(
+        recovery.recovered_epochs,
+        [RecoveredCut {
+            epoch,
+            recovered_end: u64::from(KEYS),
+            last_persisted_cut: None,
+            recovered_below_last: false,
+            reason: RecoveryReason::None,
+        }],
+        "{label}: the recovered epoch ends after the replayed prefix: {recovery:?}"
+    );
     assert_eq!(
         recovery.cut_discarded_batches, 0,
         "{label}: the reopen discarded no batch: {recovery:?}"
@@ -483,12 +472,7 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
 
 #[test]
 fn clean_restart_replays_only_the_tail_and_creates_no_export() {
-    clean_restart(
-        Fixture::new(),
-        true,
-        true,
-        "native, flushed before the close",
-    );
+    clean_restart(Fixture::new(), "flushed before the close");
 }
 
 #[test]
