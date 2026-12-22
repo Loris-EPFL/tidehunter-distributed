@@ -1,5 +1,5 @@
 use super::super::pipeline_tests::Fixture;
-use super::{AuthorityStep, set_step_hook};
+use super::{AuthorityStep, drop_tx, read_authority_manifest, set_step_hook};
 use crate::Decision;
 use crate::db::DbError;
 use crate::distributed::codec::Mutation;
@@ -52,7 +52,7 @@ fn open(fixture: &Fixture, shape: KeyShape) -> Arc<Db> {
         .expect("open the distributed adapter")
 }
 
-fn write(db: &Db, ks: crate::key_shape::KeySpace, key: u32, value: u8) {
+fn write(db: &Arc<Db>, ks: crate::key_shape::KeySpace, key: u32, value: u8) {
     db.insert(ks, key.to_be_bytes().to_vec(), vec![value; 32])
         .expect("insert");
 }
@@ -164,16 +164,7 @@ fn assert_reopen_recovers_after_crash_at(step: AuthorityStep) {
         ("beta", fixed(), 1),
         ("gamma", fixed(), 1),
     ]);
-    let crash_step = step;
-    set_step_hook(Some(Arc::new(move |current| {
-        if current == crash_step {
-            Err(std::io::Error::other(format!(
-                "injected crash at {crash_step:?}"
-            )))
-        } else {
-            Ok(())
-        }
-    })));
+    crash_at(step);
     let crashed = Db::open_remote_local_fixture(
         &authority_path(&fixture),
         extended.clone(),
@@ -182,9 +173,9 @@ fn assert_reopen_recovers_after_crash_at(step: AuthorityStep) {
     set_step_hook(None);
     assert!(crashed.is_err(), "open must fail at {step:?}");
     let manifest_path = authority_path(&fixture).join(MANIFEST);
-    let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+    let manifest = read_authority_manifest(&manifest_path).expect("read manifest");
     assert!(
-        manifest.contains("gamma"),
+        manifest.shape_yaml.contains("gamma"),
         "the extended manifest is durable before owner provisioning: {step:?}"
     );
 
@@ -205,6 +196,105 @@ fn reopen_recovers_after_a_manifest_crash() {
 #[test]
 fn reopen_recovers_after_an_owner_update_crash() {
     assert_reopen_recovers_after_crash_at(AuthorityStep::ProvisionAfterOwner(0));
+}
+
+#[test]
+fn reopen_recovers_after_a_ready_crash() {
+    assert_reopen_recovers_after_crash_at(AuthorityStep::ProvisionAfterReady);
+}
+
+fn crash_at(step: AuthorityStep) {
+    set_step_hook(Some(Arc::new(move |current| {
+        if current == step {
+            Err(std::io::Error::other(format!("injected crash at {step:?}")))
+        } else {
+            Ok(())
+        }
+    })));
+}
+
+#[test]
+fn owner_restart_after_partial_adoption_converges() {
+    let initial = shape(&[("alpha", fixed(), 1)]);
+    let mut fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let db = open(&fixture, initial);
+    write(&db, db.ks("alpha"), 1, 11);
+    close(db);
+
+    let extended = shape(&[("alpha", fixed(), 1), ("gamma", fixed(), 1)]);
+    crash_at(AuthorityStep::ProvisionAfterOwner(0));
+    let crashed = RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone());
+    set_step_hook(None);
+    assert!(crashed.is_err(), "open stops after the first owner adopts");
+
+    fixture.stop_owners();
+    fixture
+        .restart_owners()
+        .expect("restart both owner processes");
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone())
+            .expect("the restarted owners converge on the appended shape");
+    assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
+    reopened
+        .write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+        .expect("write the appended table");
+    assert_eq!(read_remote(&mut reopened, 1, 2), Some(22));
+    reopened.shutdown().expect("close");
+}
+
+#[test]
+fn drop_after_a_schema_change_drops_every_owner() {
+    let initial = shape(&[("alpha", fixed(), 1)]);
+    let mut fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let database = fixture.config.storage.database;
+    let db = open(&fixture, initial);
+    write(&db, db.ks("alpha"), 1, 11);
+    close(db);
+    let extended = shape(&[("alpha", fixed(), 1), ("gamma", fixed(), 1)]);
+    let db = open(&fixture, extended);
+    write(&db, db.ks("gamma"), 2, 22);
+    close(db);
+    fixture.nodes.clear();
+
+    drop_tx::drop_remote(&path).expect("drop the extended database");
+    assert!(!path.exists(), "the authority directory is removed");
+    for host in &fixture.hosts {
+        assert!(
+            host.database(&database).is_none(),
+            "every owner drops the extended database"
+        );
+    }
+}
+
+#[test]
+fn refused_identity_mismatch_leaves_the_manifest_unchanged() {
+    let initial = shape(&[("alpha", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let db = open(&fixture, initial);
+    write(&db, db.ks("alpha"), 1, 11);
+    close(db);
+    let manifest_path = path.join(MANIFEST);
+    let before = std::fs::read(&manifest_path).expect("read manifest");
+    let extended = shape(&[("alpha", fixed(), 1), ("gamma", fixed(), 1)]);
+    let mut config = fixture.config.clone();
+    config.live_nvme.host_id = [9; 16];
+    let error = RemoteDatabase::open_local_live_fixture(&path, &extended, config)
+        .err()
+        .expect("wrong live identity is refused");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+    assert_eq!(
+        std::fs::read(&manifest_path).expect("read manifest after refusal"),
+        before,
+        "a refused identity changes no durable state"
+    );
+
+    let reopened = open(&fixture, extended);
+    assert_eq!(read(&reopened, reopened.ks("alpha"), 1), Some(vec![11; 32]));
+    write(&reopened, reopened.ks("gamma"), 2, 22);
+    close(reopened);
 }
 
 #[test]
@@ -307,6 +397,7 @@ fn client_crash_and_reopen_with_appended_table_keeps_confirmed_write() {
     db.core.test_hooks.lock().skip_shutdown_checkpoint = true;
     db.shutdown()
         .expect("crash without a coordinator checkpoint");
+    drop(db);
 
     let extended = shape(&[("alpha", fixed(), 1), ("gamma", fixed(), 1)]);
     let mut db = RemoteDatabase::open_local_live_fixture(
@@ -333,17 +424,18 @@ fn owner_shape_crash_between_two_streams_converges_without_new_incarnation() {
     let initial = shape(&[("alpha", fixed(), 1)]);
     let fixture = fixture(initial.clone());
     let path = authority_path(&fixture);
-    let mut first =
-        RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
-            .expect("open");
+    let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open");
     let database = first.database_id();
     first
         .write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
         .expect("write");
     first.shutdown().expect("close first generation");
+    drop(first);
     let second = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
         .expect("second open");
     second.shutdown().expect("close second generation");
+    drop(second);
 
     let node = fixture.hosts[0]
         .database(&database)

@@ -287,6 +287,9 @@ impl Actor {
                         format!("ProvisionDatabase {hex}: principal differs"),
                     ));
                 }
+                if matches!(entry.state, HostState::Dropping { .. }) {
+                    return Err(invalid_input(format!("database {hex} is dropping")));
+                }
                 let stored_shape =
                     KeyShape::from_yaml(&entry.spec.shape_yaml).map_err(|error| {
                         corrupt(format!("ProvisionDatabase {hex}: stored shape: {error}"))

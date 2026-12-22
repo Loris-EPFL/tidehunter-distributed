@@ -1532,6 +1532,7 @@ impl Db {
     pub(crate) fn shared_write_gate_for_test(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
         self.writes.read()
     }
+    /// The remote backend returns the reconciled shape; the native backend returns the persisted registry, which omits callback closures on a config-only reopen.
     pub fn shape(&self) -> &KeyShape {
         &self.shape
     }

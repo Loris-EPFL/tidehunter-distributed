@@ -63,7 +63,7 @@ pub(crate) fn validate_shape(shape: &KeyShape) -> Result<(), ShapeCompatError> {
             "shape has {count} key spaces; the maximum is {MAX_KEY_SPACES}"
         )));
     }
-    let mut names = HashSet::with_capacity(count);
+    let mut live_names = HashSet::with_capacity(count);
     for (index, desc) in shape.iter_ks().enumerate() {
         if desc.id().as_usize() != index {
             return Err(ShapeCompatError::invalid_data(format!(
@@ -72,12 +72,22 @@ pub(crate) fn validate_shape(shape: &KeyShape) -> Result<(), ShapeCompatError> {
                 desc.id().as_usize()
             )));
         }
-        if !names.insert(desc.name()) {
+        if !desc.destroyed() && !live_names.insert(desc.name()) {
             return Err(ShapeCompatError::invalid(format!(
                 "duplicate key space name '{}' at canonical position {index}",
                 desc.name()
             )));
         }
+    }
+    Ok(())
+}
+
+fn validate_declared_shape(shape: &KeyShape) -> Result<(), ShapeCompatError> {
+    validate_shape(shape)?;
+    if shape.iter_ks().any(KeySpaceDesc::destroyed) {
+        return Err(ShapeCompatError::invalid(
+            "declared shape contains a destroyed key space",
+        ));
     }
     Ok(())
 }
@@ -189,12 +199,7 @@ pub(crate) fn reconcile(
     declared: KeyShape,
     registry: Option<&KeyShape>,
 ) -> Result<ReconciledShape, ShapeCompatError> {
-    validate_shape(&declared)?;
-    if declared.iter_ks().any(KeySpaceDesc::destroyed) {
-        return Err(ShapeCompatError::invalid(
-            "declared shape contains a destroyed key space",
-        ));
-    }
+    validate_declared_shape(&declared)?;
     if let Some(registry) = registry {
         validate_shape(registry)?;
         let live: HashMap<&str, &KeySpaceDesc> = registry

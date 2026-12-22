@@ -1037,36 +1037,6 @@ impl PartitionLog {
         Self::recover_sealed_impl(path, expected, metrics, false)
     }
 
-    /// Adopt a compatible canonical shape before WAL recovery. The stored
-    /// registration must keep the same entries and may only be extended by
-    /// appended keyspaces; the replacement is atomic and idempotent.
-    pub(crate) fn update_registration_shape(
-        path: &Path,
-        expected: &PartitionConfig,
-        expected_shape: &KeyShape,
-    ) -> Result<(), StorageError> {
-        let registration_path = path.join(REGISTRATION);
-        let mut registration: Registration = read_metadata(&registration_path)?;
-        if registration.format != 5 || registration.config != *expected {
-            return Err(StorageError::Invalid(
-                "registration differs from expected inventory/configuration",
-            ));
-        }
-        let stored = KeyShape::from_yaml(&registration.shape_yaml)
-            .map_err(|_| StorageError::Invalid("invalid stored key shape"))?;
-        crate::distributed::shape_compat::prefix_extension(&stored, expected_shape)
-            .map_err(|_| StorageError::Invalid("registered key shape differs"))?;
-        let shape_yaml = expected_shape
-            .to_yaml()
-            .map_err(|_| StorageError::Invalid("invalid key shape"))?;
-        if registration.shape_yaml != shape_yaml {
-            registration.shape_yaml = shape_yaml;
-            let metadata = encode_metadata(&registration)?;
-            install_metadata(path, REGISTRATION, &metadata).map_err(StorageError::from)?;
-        }
-        Ok(())
-    }
-
     fn recover_sealed_impl(
         path: &Path,
         expected: &PartitionConfig,
@@ -5368,6 +5338,36 @@ impl PartitionLog {
             .store(end.physical_end, Ordering::Release);
         Ok(())
     }
+}
+
+/// Adopt a compatible canonical shape before WAL recovery. The stored
+/// registration must keep the same entries and may only be extended by
+/// appended keyspaces; the replacement is atomic and idempotent.
+pub(crate) fn update_registration_shape(
+    path: &Path,
+    expected: &PartitionConfig,
+    expected_shape: &KeyShape,
+) -> Result<(), StorageError> {
+    let registration_path = path.join(REGISTRATION);
+    let mut registration: Registration = read_metadata(&registration_path)?;
+    if registration.format != 5 || registration.config != *expected {
+        return Err(StorageError::Invalid(
+            "registration differs from expected inventory/configuration",
+        ));
+    }
+    let stored = KeyShape::from_yaml(&registration.shape_yaml)
+        .map_err(|_| StorageError::Invalid("invalid stored key shape"))?;
+    crate::distributed::shape_compat::prefix_extension(&stored, expected_shape)
+        .map_err(|_| StorageError::Invalid("registered key shape differs"))?;
+    let shape_yaml = expected_shape
+        .to_yaml()
+        .map_err(|_| StorageError::Invalid("invalid key shape"))?;
+    if registration.shape_yaml != shape_yaml {
+        registration.shape_yaml = shape_yaml;
+        let metadata = encode_metadata(&registration)?;
+        install_metadata(path, REGISTRATION, &metadata).map_err(StorageError::from)?;
+    }
+    Ok(())
 }
 
 /// True when every byte in `bytes` is zero. Whole words compare as one `u64`,

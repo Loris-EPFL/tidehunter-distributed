@@ -683,7 +683,8 @@ impl NodeInventory {
                     let active = epoch.state == EpochState::Active;
                     crate::distributed::storage::update_registration_shape(
                         &path, &expected, &shape,
-                    )?;
+                    )
+                    .map_err(TcpError::component)?;
                     let log = if PartitionLog::is_live_path(&path).map_err(TcpError::component)? {
                         let target = live_target.as_mut().ok_or_else(|| {
                             TcpError::new(
@@ -1223,19 +1224,36 @@ impl NodeInventory {
         let shape_yaml = shape.to_yaml().map_err(TcpError::component)?;
         #[cfg(test)]
         let fail_after = ADOPT_SHAPE_FAIL_AFTER.load(std::sync::atomic::Ordering::Relaxed);
-        for (index, log) in inventory.logs.values().enumerate() {
+        #[cfg(test)]
+        let mut adopted = 0;
+        for log in inventory.logs.values() {
             log.adopt_shape(shape.clone())
                 .map_err(TcpError::component)?;
             #[cfg(test)]
-            if fail_after != 0 && index + 1 >= fail_after {
-                ADOPT_SHAPE_FAIL_AFTER.store(0, std::sync::atomic::Ordering::Relaxed);
-                return Err(TcpError::new("injected crash between owner streams"));
+            {
+                adopted += 1;
+                if fail_after != 0 && adopted >= fail_after {
+                    ADOPT_SHAPE_FAIL_AFTER.store(0, std::sync::atomic::Ordering::Relaxed);
+                    return Err(TcpError::new("injected crash between owner streams"));
+                }
             }
         }
+        let mut manifest = inventory.manifest.clone();
+        manifest.shape_yaml = shape_yaml.clone();
+        let bytes = encode_metadata(&manifest).map_err(TcpError::component)?;
+        let revision = inventory
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| TcpError::new("owner inventory revision exhausted"))?;
+        let root = inventory.config.root.clone();
+        inventory
+            .released(|| install_metadata(&root, MANIFEST, &bytes))
+            .map_err(TcpError::component)?;
+        inventory.manifest = manifest;
+        inventory.revision = revision;
         inventory.shape = shape;
-        inventory.config.shape_yaml = shape_yaml.clone();
-        inventory.manifest.shape_yaml = shape_yaml;
-        Self::persist_manifest(inventory)
+        inventory.config.shape_yaml = shape_yaml;
+        Ok(())
     }
 
     #[cfg(test)]

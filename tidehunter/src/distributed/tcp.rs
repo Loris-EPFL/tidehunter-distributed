@@ -254,7 +254,10 @@ impl NodeConfig {
         if self.partition.inventory.epoch != 1 || self.partition.inventory.segment_generation != 1 {
             return Err(TcpError::new("invalid node epoch/configuration template"));
         }
-        KeyShape::from_yaml(&self.shape_yaml).map_err(TcpError::component)
+        let shape = KeyShape::from_yaml(&self.shape_yaml).map_err(TcpError::component)?;
+        crate::distributed::shape_compat::validate_shape(&shape)
+            .map_err(|error| TcpError::with_kind(error.kind(), format!("node shape: {error}")))?;
+        Ok(shape)
     }
 
     fn validate_reads(&self) -> Result<(), TcpError> {

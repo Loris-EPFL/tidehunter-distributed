@@ -20,10 +20,7 @@ fn compatibility_ignores_runtime_key_space_settings() {
     let stored = shape(&[("root", KeyIndexing::fixed(4), 1)]);
     let requested = shape(&[("root", KeyIndexing::fixed(4), 9)]);
     assert!(same_compatible(&stored, &requested).is_ok());
-    assert_eq!(
-        prefix_extension(&stored, &requested).expect("same shape is a prefix"),
-        false
-    );
+    assert!(!prefix_extension(&stored, &requested).expect("same shape is a prefix"));
 }
 
 #[test]
@@ -51,10 +48,7 @@ fn prefix_extension_allows_only_appended_keyspaces() {
         ("beta", KeyIndexing::fixed(4), 2),
         ("gamma", KeyIndexing::fixed(4), 2),
     ]);
-    assert_eq!(
-        prefix_extension(&stored, &extended).expect("gamma is appended"),
-        true
-    );
+    assert!(prefix_extension(&stored, &extended).expect("gamma is appended"));
     let reordered = shape(&[
         ("beta", KeyIndexing::fixed(4), 1),
         ("alpha", KeyIndexing::fixed(4), 1),
@@ -122,7 +116,7 @@ fn validate_shape_rejects_more_than_255_keyspaces() {
     let spaces = value
         .as_mapping_mut()
         .expect("shape mapping")
-        .get_mut(&serde_yaml::Value::from("key_spaces"))
+        .get_mut(serde_yaml::Value::from("key_spaces"))
         .expect("key_spaces field")
         .as_sequence_mut()
         .expect("key_spaces sequence");
@@ -133,7 +127,7 @@ fn validate_shape_rejects_more_than_255_keyspaces() {
         let inner = entry
             .as_mapping_mut()
             .expect("entry mapping")
-            .get_mut(&serde_yaml::Value::from("inner"))
+            .get_mut(serde_yaml::Value::from("inner"))
             .expect("inner field")
             .as_mapping_mut()
             .expect("inner mapping");

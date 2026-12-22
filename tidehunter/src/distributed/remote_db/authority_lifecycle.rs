@@ -381,7 +381,15 @@ pub(super) fn open_authority(
             ));
         }
         resolve_identity(config, manifest.storage.database)?;
-        if manifest.storage != config.storage || manifest.endpoints != config.endpoints {
+        if manifest.storage != config.storage
+            || manifest.endpoints != config.endpoints
+            || manifest
+                .live_nvme_identity
+                .as_ref()
+                .map(|(host_nqn, host_id)| (host_nqn.as_str(), *host_id))
+                != Some((config.live_nvme.host_nqn.as_str(), config.live_nvme.host_id))
+            || config.live_nvme.owner_identities != manifest.live_nvme_owner_identities
+        {
             return Err(invalid_input(
                 "authority configuration differs from the recorded authority",
             ));
