@@ -3521,7 +3521,6 @@ fn the_resume_ceiling_still_expires_with_a_live_lease() {
 #[test]
 fn session_probe_bypasses_a_parked_flush_barrier() {
     use crate::distributed::storage::LivePausePoint;
-    use std::time::Duration;
     let fixture = Fixture::new(64 * 1024);
     let mut writer = fixture.writer();
     let mut status_client = fixture.client();
@@ -3604,7 +3603,6 @@ fn session_probe_bypasses_a_parked_flush_barrier() {
 #[test]
 fn a_probe_first_session_keeps_certificate_revalidation() {
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
     let fixture = Fixture::new(64 * 1024);
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
     let mut probe = Client::connect_probe(

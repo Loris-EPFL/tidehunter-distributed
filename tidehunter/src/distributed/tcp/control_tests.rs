@@ -2836,10 +2836,7 @@ pub(super) mod live_fencing {
                 .epoch;
             sent.send((status.active_epoch, epoch)).unwrap();
         });
-        assert_eq!(
-            received.recv_timeout(PROGRESS_CAP).unwrap(),
-            (Some(1), 1)
-        );
+        assert_eq!(received.recv_timeout(PROGRESS_CAP).unwrap(), (Some(1), 1));
         reader.join().unwrap();
         assert!(matches!(
             completions.try_recv(),

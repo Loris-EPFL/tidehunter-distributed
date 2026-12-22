@@ -19,7 +19,7 @@ use crate::distributed::write_timeline::WriteTimeline;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 struct Scenario {
     fixture: Fixture,

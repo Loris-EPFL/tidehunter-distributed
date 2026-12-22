@@ -4,7 +4,7 @@ use crate::distributed::tcp;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 fn progress_until(
     client: &mut Client,
