@@ -1792,6 +1792,13 @@ impl<P: IndexPosition> LargeTable<P> {
     /// lock is not equivalent: a concurrent promote can replace the levels
     /// between the load and the update.
     #[cfg(feature = "experimental-distributed")]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "test-facing wrapper; production uses the cleanup variant"
+        )
+    )]
     pub(crate) fn update_cell_index<L: Loader<Position = P>, R>(
         &self,
         context: &KsContext,
