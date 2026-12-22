@@ -2281,7 +2281,6 @@ impl RemoteDatabase {
         // substitute for complete inventory or evidence of absent records.
         recovery_stats.fencing_ns = elapsed(fencing_started);
         // The hybrid durable front is fed from the persisted durable-cut record.
-        let tracked = true;
         let partitions: Vec<u32> = config
             .endpoints
             .iter()
@@ -2395,13 +2394,11 @@ impl RemoteDatabase {
         recovery_stats.checkpoint_load_ns = table.region_load_ns();
         // Recovery stops at the first missing batch in version order; epochs
         // below the loaded region cut are already in the stored index.
-        let mut cut_plan = tracked.then(|| {
-            durable_cut::RecoveryPlan::new(
-                loaded_record,
-                config.storage.database,
-                table.opened_cut(),
-            )
-        });
+        let mut cut_plan = durable_cut::RecoveryPlan::new(
+            loaded_record,
+            config.storage.database,
+            table.opened_cut(),
+        );
         // The streams to replay are the retained generations each owner holds,
         // all strictly older than this open's fencing generation (Sealed or
         // Abandoned). The serving generation is new (A17): its owner stream
@@ -2456,7 +2453,7 @@ impl RemoteDatabase {
             replay_into(
                 &table,
                 &mut transport,
-                |version| cut_plan.as_mut().is_none_or(|plan| plan.keep(version)),
+                |version| cut_plan.keep(version),
                 &fronts,
                 &live_streams,
             )?
@@ -2480,46 +2477,43 @@ impl RemoteDatabase {
         if matches!(interruption, Some(OpenInterruption::DuringReplay)) {
             return Err(LocalDbError::new("injected interruption during WAL replay"));
         }
-        recovery_stats.cut_discarded_batches = cut_plan.as_ref().map_or(0, |plan| plan.discarded);
-        let mut cut_record = None;
-        if let Some(plan) = cut_plan {
-            let recovery_result = plan.finish(epoch, &served_retained);
-            for recovered in &recovery_result.recovered {
-                eprintln!(
-                    "DURABLE CUT RECOVERED: epoch={} recovered_end={} last_persisted_cut={} missing={} reason={}",
-                    recovered.epoch,
-                    recovered.recovered_end,
-                    recovered
-                        .last_persisted_cut
-                        .map_or_else(|| "none".to_owned(), |cut| cut.to_string()),
-                    recovered.recovered_below_last,
-                    recovered.reason.as_str()
-                );
-            }
-            recovery_stats.recovered_below_persisted_total = recovery_result
-                .recovered
-                .iter()
-                .filter(|recovered| recovered.recovered_below_last)
-                .count() as u64;
-            recovery_stats.epochs_stopped_by_older_total = recovery_result
-                .recovered
-                .iter()
-                .filter(|recovered| recovered.reason == RecoveryReason::OlderEpoch)
-                .count() as u64;
-            recovery_stats.recovered_epochs = recovery_result.recovered;
-            let stored_head = table.opened_stored_head();
-            let recovered_state_cut = recovery_result.recovered_state_cut;
-            if stored_head > recovered_state_cut {
-                return Err(LocalDbError::new(format!(
-                    "stored index may reflect writes above the recovered end: stored_head=({}, {}), recovered_state_cut=({}, {}). The database must be loaded again.",
-                    stored_head.epoch,
-                    stored_head.sequence,
-                    recovered_state_cut.epoch,
-                    recovered_state_cut.sequence
-                )));
-            }
-            cut_record = recovery_result.record;
+        recovery_stats.cut_discarded_batches = cut_plan.discarded;
+        let recovery_result = cut_plan.finish(epoch, &served_retained);
+        for recovered in &recovery_result.recovered {
+            eprintln!(
+                "DURABLE CUT RECOVERED: epoch={} recovered_end={} last_persisted_cut={} missing={} reason={}",
+                recovered.epoch,
+                recovered.recovered_end,
+                recovered
+                    .last_persisted_cut
+                    .map_or_else(|| "none".to_owned(), |cut| cut.to_string()),
+                recovered.recovered_below_last,
+                recovered.reason.as_str()
+            );
         }
+        recovery_stats.recovered_below_persisted_total = recovery_result
+            .recovered
+            .iter()
+            .filter(|recovered| recovered.recovered_below_last)
+            .count() as u64;
+        recovery_stats.epochs_stopped_by_older_total = recovery_result
+            .recovered
+            .iter()
+            .filter(|recovered| recovered.reason == RecoveryReason::OlderEpoch)
+            .count() as u64;
+        recovery_stats.recovered_epochs = recovery_result.recovered;
+        let stored_head = table.opened_stored_head();
+        let recovered_state_cut = recovery_result.recovered_state_cut;
+        if stored_head > recovered_state_cut {
+            return Err(LocalDbError::new(format!(
+                "stored index may reflect writes above the recovered end: stored_head=({}, {}), recovered_state_cut=({}, {}). The database must be loaded again.",
+                stored_head.epoch,
+                stored_head.sequence,
+                recovered_state_cut.epoch,
+                recovered_state_cut.sequence
+            )));
+        }
+        let mut cut_record = recovery_result.record;
         recovery_stats.tail_replay_ns = elapsed(replay_started);
         // W1: one thread per database retires a queue a resume detached. It
         // starts before the workers so no resume can find the channel closed.
@@ -2665,41 +2659,39 @@ impl RemoteDatabase {
         // trim may rewrite the open-time record, which the actor then owns.
         let durable_cut_config = config.durable_cut;
         let fragment_bytes = config.storage.fragment_bytes;
-        let durable_cut_targets: Option<Vec<durable_cut::PollTarget>> = tracked.then(|| {
-            config
-                .endpoints
-                .iter()
-                .map(|endpoint| {
-                    let mut tls = config.tls.clone();
-                    tls.server_name = endpoint.server_name.clone();
-                    let address = endpoint.address.clone();
-                    let client_config = tls_config.clone();
-                    let timeout = config.timeout;
-                    // Owners register with the epoch-1 inventory, as in `transports`.
-                    let expected = config.partition_config(1, endpoint.partition);
-                    let shape = shape.clone();
-                    durable_cut::PollTarget {
-                        partition: endpoint.partition,
-                        // The owner requires a Status handshake on every new
-                        // session. Status reports the in-memory inventory and
-                        // does not flush the owner's logs. The first session
-                        // opens in `start`, before this epoch can append; the
-                        // lane waits on readiness and the poller's stop wake.
-                        connect: Box::new(move |stop| {
-                            Client::connect_progress_shared(
-                                &address,
-                                &tls,
-                                client_config.clone(),
-                                timeout,
-                                expected.clone(),
-                                &shape,
-                                stop,
-                            )
-                        }),
-                    }
-                })
-                .collect()
-        });
+        let durable_cut_targets: Vec<durable_cut::PollTarget> = config
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                let mut tls = config.tls.clone();
+                tls.server_name = endpoint.server_name.clone();
+                let address = endpoint.address.clone();
+                let client_config = tls_config.clone();
+                let timeout = config.timeout;
+                // Owners register with the epoch-1 inventory, as in `transports`.
+                let expected = config.partition_config(1, endpoint.partition);
+                let shape = shape.clone();
+                durable_cut::PollTarget {
+                    partition: endpoint.partition,
+                    // The owner requires a Status handshake on every new
+                    // session. Status reports the in-memory inventory and
+                    // does not flush the owner's logs. The first session
+                    // opens in `start`, before this epoch can append; the
+                    // lane waits on readiness and the poller's stop wake.
+                    connect: Box::new(move |stop| {
+                        Client::connect_progress_shared(
+                            &address,
+                            &tls,
+                            client_config.clone(),
+                            timeout,
+                            expected.clone(),
+                            &shape,
+                            stop,
+                        )
+                    }),
+                }
+            })
+            .collect();
         // Older retained streams are seeded from the tail their owner reported in
         // the fence sweep (`owner_tails`), never from what replay read: a lower
         // value would make a generation look covered sooner and stop the
@@ -2832,21 +2824,19 @@ impl RemoteDatabase {
             #[cfg(test)]
             trim_crash,
         )?;
-        if let Some(targets) = durable_cut_targets {
-            let cut = durable_cut::DurableCut::start(
-                epoch,
-                durable_cut_config,
-                fragment_bytes,
-                targets,
-                database.core.table.cuts().clone(),
-                Some(Arc::clone(&database.core.publisher.shared)),
-            )?;
-            database
-                .core
-                .durable_cut
-                .set(cut)
-                .map_err(|_| LocalDbError::new("durable cut actor already attached"))?;
-        }
+        let cut = durable_cut::DurableCut::start(
+            epoch,
+            durable_cut_config,
+            fragment_bytes,
+            durable_cut_targets,
+            database.core.table.cuts().clone(),
+            Some(Arc::clone(&database.core.publisher.shared)),
+        )?;
+        database
+            .core
+            .durable_cut
+            .set(cut)
+            .map_err(|_| LocalDbError::new("durable cut actor already attached"))?;
         if let Some(guard) = &mut live_open_guard {
             guard.disarm();
         }
@@ -3351,7 +3341,7 @@ impl RemoteDatabase {
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.core.stats.recovery()
     }
-    /// Durable-cut progress of this epoch; `enabled` is false when untracked.
+    /// Durable-cut progress of this epoch; `enabled` is false after shutdown.
     pub fn durable_cut_stats(&self) -> DurableCutStats {
         self.core.durable_cut_stats()
     }
