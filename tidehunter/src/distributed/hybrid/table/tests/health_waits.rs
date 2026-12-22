@@ -2,11 +2,14 @@
 //! a failed index save leaves a cell's pending-flush marker set forever.
 
 use super::{Fixture, version};
-use crate::background_health::BackgroundThread;
-use crate::db::DbError;
 use crate::distributed::codec::RecordKind;
+use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::table::RelocationApply;
 use crate::failpoints::FailPoint;
+use crate::key_shape::KeySpace;
+use crate::wal::WalFailPointsInner;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -32,24 +35,48 @@ fn waiting_signal(fixture: &Fixture) -> mpsc::Receiver<()> {
     waiting
 }
 
-/// One published put in the fixture's single cell, with its flush left pending.
-fn pending_put(name: &str) -> (Fixture, crate::key_shape::KeySpace) {
-    let fixture = Fixture::new(name);
-    fixture.publish(RecordKind::Put, 1, 2, 1_000);
-    fixture.table.advance_applied(version(3));
-    let ks = fixture.ks();
-    let context = fixture.table.contexts().ks_context(ks);
-    let cell = fixture.table.shape().ks(ks).cell_id(&[1; 4]);
+/// A cell whose index save is running on a flusher thread. Sending on the
+/// returned channel makes that save fail: the flusher panics in the index WAL
+/// write, so the pending-flush marker is never cleared.
+fn saving_cell(name: &str) -> (Fixture, KeySpace, mpsc::Sender<()>) {
+    let fixture = Fixture::with_config(
+        name,
+        HybridIndexConfig {
+            max_dirty_keys: 1,
+            ..HybridIndexConfig::default()
+        },
+    );
+    let (entered_tx, entered) = mpsc::channel();
+    let (fail, fail_rx) = mpsc::channel();
+    let fail_rx = Mutex::new(fail_rx);
     fixture
         .table
-        .large_table()
-        .set_pending_flush_for_test(context, &cell, true);
-    (fixture, ks)
+        .loader()
+        .index_writer()
+        .fp
+        .0
+        .store(Arc::new(WalFailPointsInner {
+            fp_multi_write_before_write_buf: FailPoint::from_fn(move || {
+                let _ = entered_tx.send(());
+                let _ = fail_rx.lock().recv_timeout(BOUND);
+                panic!("injected index save failure");
+            }),
+            ..Default::default()
+        }));
+    // The second key puts the cell over `max_dirty_keys` and queues the save.
+    fixture.publish(RecordKind::Put, 1, 1, 1_000);
+    fixture.table.advance_applied(version(2));
+    fixture.publish(RecordKind::Put, 2, 2, 2_000);
+    entered
+        .recv_timeout(BOUND)
+        .expect("the flusher must start the index save");
+    let ks = fixture.ks();
+    (fixture, ks, fail)
 }
 
 #[test]
 fn update_cell_index_wait_returns_the_background_error() {
-    let (fixture, ks) = pending_put("hybrid-health-update-wait");
+    let (fixture, ks, fail) = saving_cell("hybrid-health-update-wait");
     let waiting = waiting_signal(&fixture);
     let table = fixture.table.clone();
     let (result_tx, result_rx) = mpsc::channel();
@@ -61,11 +88,7 @@ fn update_cell_index_wait_returns_the_background_error() {
     waiting
         .recv_timeout(BOUND)
         .expect("the update must wait for the pending flush");
-    fixture
-        .table
-        .inner
-        .health
-        .record_error(BackgroundThread::Flusher, &DbError::CrCorrupted);
+    fail.send(()).expect("the save is still running");
     let outcome = result_rx
         .recv_timeout(BOUND)
         .expect("the wait must end with the recorded background error");
@@ -79,7 +102,7 @@ fn update_cell_index_wait_returns_the_background_error() {
 
 #[test]
 fn range_drop_wait_returns_the_background_error() {
-    let (fixture, ks) = pending_put("hybrid-health-range-drop-wait");
+    let (fixture, ks, fail) = saving_cell("hybrid-health-range-drop-wait");
     let waiting = waiting_signal(&fixture);
     let table = fixture.table.clone();
     let (result_tx, result_rx) = mpsc::channel();
@@ -91,11 +114,7 @@ fn range_drop_wait_returns_the_background_error() {
     waiting
         .recv_timeout(BOUND)
         .expect("the range drop must wait for the pending flush");
-    fixture
-        .table
-        .inner
-        .health
-        .record_error(BackgroundThread::Flusher, &DbError::CrCorrupted);
+    fail.send(()).expect("the save is still running");
     let outcome = result_rx
         .recv_timeout(BOUND)
         .expect("the wait must end with the recorded background error");
