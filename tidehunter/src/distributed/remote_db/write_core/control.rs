@@ -81,7 +81,8 @@ impl WriteCore {
     ) -> Result<StoredSnapshot, LocalDbError> {
         let mut synced = false;
         loop {
-            let snapshot = self.table.snapshot_with(&self.older_streams()?)?;
+            let (older, durable_ends) = self.region_streams()?;
+            let snapshot = self.table.snapshot_with(&older, &durable_ends)?;
             let Some(target) = snapshot.deferred_sync else {
                 return Ok(snapshot);
             };
@@ -122,20 +123,35 @@ impl WriteCore {
         &self,
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
+        let (older, durable_ends) = self.region_streams()?;
         self.table
-            .snapshot_for_relocation_with(q, &self.older_streams()?)
+            .snapshot_for_relocation_with(q, &older, &durable_ends)
     }
 
-    /// Every retained older `(owner partition, fencing generation)` stream: the
-    /// manifest's retained set below the serving generation, each with the
-    /// publisher position's `durable_end`.
+    /// What one store needs to know about the owner streams.
+    ///
+    /// First, every retained older `(owner partition, fencing generation)`
+    /// stream: the manifest's retained set below the serving generation, each
+    /// with the publisher position's `durable_end`.
+    ///
+    /// Second, per owner partition, the proven durable byte end of its serving
+    /// stream: the end the owner reported as synced to the durable cut. Without
+    /// a durable cut an owner syncs before it acknowledges, so the published
+    /// end is durable. The end only rises, so an earlier read stays a safe
+    /// bound.
     ///
     /// Read cold from one actor capture, the way `take_snapshot` reads it, and
     /// released before the pass starts (no lock is held across the store). The
     /// retained set changes only at open (`fencing_generations::maintain`) or by
     /// an offline trim, and an older stream is sealed, so the set and its ends
     /// cannot change between this read and the store that uses it.
-    pub(super) fn older_streams(&self) -> Result<Vec<OlderStream>, LocalDbError> {
+    #[allow(
+        clippy::type_complexity,
+        reason = "the two inputs of one store; a struct would only rename them"
+    )]
+    pub(super) fn region_streams(
+        &self,
+    ) -> Result<(Vec<OlderStream>, Vec<(u32, u64)>), LocalDbError> {
         // A failed capture must fail the store, never shorten it: a region that
         // does not name a retained generation loses that stream's replay floor.
         let state = self.capture_publisher()?;
@@ -154,7 +170,23 @@ impl WriteCore {
                 });
             }
         }
-        Ok(streams)
+        let durable_ends = self
+            .config
+            .endpoints
+            .iter()
+            .enumerate()
+            .map(|(node, endpoint)| {
+                let end = match self.durable_cut.get() {
+                    Some(cut) => cut.synced_end(node),
+                    None => state
+                        .positions
+                        .get(&(endpoint.partition, self.epoch))
+                        .map_or(0, |position| position.durable_end),
+                };
+                (endpoint.partition, end)
+            })
+            .collect();
+        Ok((streams, durable_ends))
     }
 
     /// One consistent view of the checkpoint-visible state, taken from the
@@ -544,7 +576,11 @@ impl WriteCore {
             cut.stop();
         }
         let started = Instant::now();
-        self.reads.stop();
+        if let Err(error) = self.reads.stop()
+            && result.is_ok()
+        {
+            result = Err(error);
+        }
         self.stats
             .shutdown_join_ns
             .store(elapsed(started), Ordering::Relaxed);

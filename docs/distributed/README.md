@@ -8,8 +8,8 @@ Navigation only. Removed designs are archived at tag
   capacity.
 - [Durability tiers](DURABILITY_TIERS.md) — `native` and `synchronous`
   acknowledgement, version B durable-prefix recovery.
-- [Distributed read tuning](../distributed-read-tuning.md) — read lanes, queue
-  geometry, pinning, and the RDMA budget.
+- [Distributed read tuning](../distributed-read-tuning.md) — direct read
+  rings, queue geometry, and the RDMA budget.
 - [Model](MODEL.md) — the bounded executable protocol model.
 - [Cloud and CI testing](CLOUD_AND_CI_TESTING.md) — local, kernel NVMe/TCP
   loopback CI and GCP validation surfaces.

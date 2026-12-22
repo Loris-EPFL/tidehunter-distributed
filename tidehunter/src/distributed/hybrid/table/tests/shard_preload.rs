@@ -159,7 +159,7 @@ impl ShardedFixture {
         let head = version(u64::from(SHARDED_KEYS) + 1);
         table.advance_applied(head);
         cuts.set_durable(head);
-        let stored = rebuild_control_region(&table, true, Some(head), &[])
+        let stored = rebuild_control_region(&table, true, Some(head), &[], &[])
             .expect("promote and unload sharded cell");
         assert!(stored.stored, "initial promotion must store a region");
 

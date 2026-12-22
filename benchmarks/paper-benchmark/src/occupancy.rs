@@ -43,25 +43,6 @@ pub struct OccupancySnapshot {
     pub leased_write_ns: u64,
     /// Samples of `leased_write_ns`; zero means unavailable.
     pub leased_write_samples: u64,
-    /// Caller-inline reads that fell back to the lane because live drains were pending.
-    pub read_inline_fallback_drain: u64,
-    /// Caller-inline reads that fell back because every lane was in a control turn.
-    pub read_inline_fallback_busy: u64,
-    /// Caller-inline reads that fell back because the inline ring or cache was unavailable.
-    pub read_inline_fallback_ring: u64,
-    /// Caller-inline reads that fell back because no cached grant was ready
-    /// (including a lost cached controller).
-    pub read_inline_fallback_grant: u64,
-    /// Caller-inline reads that fell back because flight admission credit was exhausted.
-    pub read_inline_fallback_credit: u64,
-    /// Caller-inline reads that fell back because admission was paused.
-    pub read_inline_fallback_paused: u64,
-    /// Caller-inline reads that joined an existing coalesced flight.
-    pub read_inline_fallback_coalesced: u64,
-    /// Contended attempts to reap a shared inline flight (leader contention).
-    pub live_inline_reap_contentions: u64,
-    /// Handoffs of an inline reap from one caller to another.
-    pub live_inline_reap_handoffs: u64,
 }
 
 /// Occupancy of one measured row.
@@ -85,26 +66,6 @@ pub struct OccupancySummary {
     pub leased_write_ns: u64,
     /// Row delta of the sampled owner-side write completions.
     pub leased_write_samples: u64,
-    /// Row delta of caller-inline reads that fell back because drains were pending.
-    pub read_inline_fallback_drain: u64,
-    /// Row delta of caller-inline reads that fell back because lanes were busy.
-    pub read_inline_fallback_busy: u64,
-    /// Row delta of caller-inline reads that fell back because the ring was unavailable.
-    pub read_inline_fallback_ring: u64,
-    /// Row delta of caller-inline reads that fell back for lack of a cached grant.
-    pub read_inline_fallback_grant: u64,
-    /// Row delta of caller-inline reads that fell back for lack of credit.
-    pub read_inline_fallback_credit: u64,
-    /// Row delta of caller-inline reads that fell back because admission was paused.
-    pub read_inline_fallback_paused: u64,
-    /// Row delta of caller-inline reads that joined a coalesced flight.
-    pub read_inline_fallback_coalesced: u64,
-    /// Sum of all caller-inline fallback deltas in the row.
-    pub read_inline_fallbacks: u64,
-    /// Row delta of contended inline-flight reap attempts.
-    pub live_inline_reap_contentions: u64,
-    /// Row delta of inline reap handoffs between callers.
-    pub live_inline_reap_handoffs: u64,
 }
 
 impl OccupancySummary {
@@ -158,70 +119,6 @@ impl OccupancySummary {
             leased_write_samples: packed_delta(
                 final_snapshot.leased_write_samples,
                 baseline.leased_write_samples,
-            ),
-            read_inline_fallback_drain: packed_delta(
-                final_snapshot.read_inline_fallback_drain,
-                baseline.read_inline_fallback_drain,
-            ),
-            read_inline_fallback_busy: packed_delta(
-                final_snapshot.read_inline_fallback_busy,
-                baseline.read_inline_fallback_busy,
-            ),
-            read_inline_fallback_ring: packed_delta(
-                final_snapshot.read_inline_fallback_ring,
-                baseline.read_inline_fallback_ring,
-            ),
-            read_inline_fallback_grant: packed_delta(
-                final_snapshot.read_inline_fallback_grant,
-                baseline.read_inline_fallback_grant,
-            ),
-            read_inline_fallback_credit: packed_delta(
-                final_snapshot.read_inline_fallback_credit,
-                baseline.read_inline_fallback_credit,
-            ),
-            read_inline_fallback_paused: packed_delta(
-                final_snapshot.read_inline_fallback_paused,
-                baseline.read_inline_fallback_paused,
-            ),
-            read_inline_fallback_coalesced: packed_delta(
-                final_snapshot.read_inline_fallback_coalesced,
-                baseline.read_inline_fallback_coalesced,
-            ),
-            read_inline_fallbacks: packed_delta(
-                final_snapshot.read_inline_fallback_drain,
-                baseline.read_inline_fallback_drain,
-            )
-            .saturating_add(packed_delta(
-                final_snapshot.read_inline_fallback_busy,
-                baseline.read_inline_fallback_busy,
-            ))
-            .saturating_add(packed_delta(
-                final_snapshot.read_inline_fallback_ring,
-                baseline.read_inline_fallback_ring,
-            ))
-            .saturating_add(packed_delta(
-                final_snapshot.read_inline_fallback_grant,
-                baseline.read_inline_fallback_grant,
-            ))
-            .saturating_add(packed_delta(
-                final_snapshot.read_inline_fallback_credit,
-                baseline.read_inline_fallback_credit,
-            ))
-            .saturating_add(packed_delta(
-                final_snapshot.read_inline_fallback_paused,
-                baseline.read_inline_fallback_paused,
-            ))
-            .saturating_add(packed_delta(
-                final_snapshot.read_inline_fallback_coalesced,
-                baseline.read_inline_fallback_coalesced,
-            )),
-            live_inline_reap_contentions: packed_delta(
-                final_snapshot.live_inline_reap_contentions,
-                baseline.live_inline_reap_contentions,
-            ),
-            live_inline_reap_handoffs: packed_delta(
-                final_snapshot.live_inline_reap_handoffs,
-                baseline.live_inline_reap_handoffs,
             ),
         }
     }

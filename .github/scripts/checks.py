@@ -30,6 +30,9 @@ BACKEND_FEATURE_SETS = (
     "valkey-tcp",
     "rocksdb",
 )
+# The campaign benchmark with its local five-owner fixture, and its generator.
+PAPER_BENCHMARK = ("-p", "paper-benchmark", "-p", "paper-benchmark-generator",
+                   "--features", "paper-benchmark/local-fixture")
 SOFTWARE_STREAM_TESTS = (
     "software_provider_preserves_stream_bytes_across_reused_buffers",
     "software_provider_timeout_poison_and_teardown_preserve_buffer_lifetimes",
@@ -310,6 +313,7 @@ def check(profile, env, shard=None):
         # never compiles it, and only a feature-gated job would see a warning.
         cargo(env, "clippy", "-p", "kv-research", "--all-targets", "--features", "test-utils",
               "--", "-D", "warnings")
+        cargo(env, "clippy", *PAPER_BENCHMARK, "--all-targets", "--", "-D", "warnings")
         # The sync core is built by tidehunter without the model feature; the
         # shuttle pass compiles the models and the shuttle-typed core.
         cargo(env, "clippy", "-p", "tidehunter-sync-core", "--all-targets", "--", "-D", "warnings")
@@ -333,6 +337,7 @@ def check(profile, env, shard=None):
         cargo_test(env, ("-p", "tidehunter", "--features",
                          "experimental-distributed,test-utils,test_methods"), shard)
         cargo_test(env, ("-p", "kv-research", "--features", "test-utils"), shard)
+        cargo_test(env, PAPER_BENCHMARK, shard)
         # Shuttle models run in seconds and do not need the service build.
         cargo_test(env, ("-p", "tidehunter-sync-core", "--features", "shuttle"), None)
         # The ordinary unit coverage (`slots`, `floor`, `committer`) is gated
