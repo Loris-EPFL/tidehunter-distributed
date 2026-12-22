@@ -4,7 +4,7 @@
 use super::*;
 
 /// The bound for the prepared-grant wait. It only ends a failed wait.
-const GRANT_WAIT: Duration = Duration::from_secs(5);
+const GRANT_WAIT: Duration = crate::distributed::test_bounds::PROGRESS_CAP;
 /// The bound for a put that must complete while a seal sync is parked.
 const PUT_WAIT: Duration = Duration::from_secs(30);
 

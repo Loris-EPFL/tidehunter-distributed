@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::distributed::tcp::live_client::leased_tests::Fixture;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -268,14 +269,14 @@ fn replay_page_waits_behind_a_running_exclusive_control() {
     }));
     let fence = std::thread::spawn(move || fencer.fence_to(3));
     assert!(
-        entered_rx.recv_timeout(WAIT_CAP).is_ok(),
+        entered_rx.recv_timeout(PROGRESS_CAP).is_ok(),
         "the held fence never started, so no exclusive control owns the slot"
     );
     blocked.reactor.control_cap = Some(WAIT_CAP);
     let page = std::thread::spawn(move || blocked.replay_live_wal_page(2, 1, 0, 1, through));
     // Follow observed progress: the owner holds the fence and now holds the
     // page request too, so the page waits for the exclusive slot.
-    let admitted_by = Instant::now() + WAIT_CAP;
+    let admitted_by = Instant::now() + PROGRESS_CAP;
     while source.fixture.node.control.pending_requests_for_test() < 2 {
         assert!(
             Instant::now() < admitted_by,
@@ -421,7 +422,7 @@ fn replay_page_completes_while_a_stream_request_is_active() {
         })
     });
     assert!(
-        stream_entered.recv_timeout(WAIT_CAP).is_ok(),
+        stream_entered.recv_timeout(PROGRESS_CAP).is_ok(),
         "the position proof never took its append ticket"
     );
     let (before, dropped) = owner_events::snapshot();
@@ -435,7 +436,7 @@ fn replay_page_completes_while_a_stream_request_is_active() {
     let page = std::thread::spawn(move || page_reader.replay_live_wal_page(2, 1, 0, 1, through));
     // Follow observed progress: the owner starts the page control and replies
     // to it while the position proof still holds its append ticket.
-    let replied_by = Instant::now() + WAIT_CAP;
+    let replied_by = Instant::now() + PROGRESS_CAP;
     let page_id = loop {
         let (events, dropped) = owner_events::snapshot();
         assert_eq!(
@@ -553,7 +554,7 @@ fn a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering() {
         .node
         .control
         .set_flush_barrier_cap_for_test(WAIT_CAP);
-    let answered_by = Instant::now() + WAIT_CAP;
+    let answered_by = Instant::now() + PROGRESS_CAP;
     let mut answered = false;
     let mut id = flush_queue + 5;
     while Instant::now() < answered_by {
@@ -622,7 +623,7 @@ fn a_shutdown_barrier_does_not_hold_the_queue_lock() {
     let probe_node = source.fixture.node.clone();
     let (probe_tx, probe_rx) = std::sync::mpsc::sync_channel(1);
     let probe = std::thread::spawn(move || {
-        let by = Instant::now() + WAIT_CAP;
+        let by = Instant::now() + PROGRESS_CAP;
         let mut seen = false;
         while Instant::now() < by {
             if probe_node.control.stopped_for_test() {
@@ -633,7 +634,7 @@ fn a_shutdown_barrier_does_not_hold_the_queue_lock() {
         }
         let _ = probe_tx.send(seen);
     });
-    let seen = probe_rx.recv_timeout(WAIT_CAP).unwrap_or(false);
+    let seen = probe_rx.recv_timeout(PROGRESS_CAP).unwrap_or(false);
     // Release the flusher on every path, so a failed probe cannot strand the
     // shutdown thread.
     persist_resume.send(()).expect("the paused flush is live");
