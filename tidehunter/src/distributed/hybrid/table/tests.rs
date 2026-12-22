@@ -1502,15 +1502,8 @@ fn a_file_path_blob_validates_its_own_tag_after_the_row_lock() {
         max_index_maps: Some(3),
         ..HybridIndexConfig::default()
     };
-    let table = HybridTable::open(
-        dir.path(),
-        shape(),
-        &config,
-        cuts,
-        Metrics::new(),
-        &[0],
-    )
-    .expect("open table");
+    let table = HybridTable::open(dir.path(), shape(), &config, cuts, Metrics::new(), &[0])
+        .expect("open table");
     let desc = table.shape().iter_ks().next().expect("keyspace");
     let ks = desc.id();
     let loader = table.loader();
@@ -1530,36 +1523,37 @@ fn a_file_path_blob_validates_its_own_tag_after_the_row_lock() {
         loader.flush(ks, &data).expect("churn the index window");
     }
     let reader = loader.index_reader(valid_at).expect("open valid reader");
-    assert!(
-        matches!(reader, crate::wal::WalRandomRead::Tagged(_)),
-        "the reader must defer file-path tag validation past the row lock"
+    let found = desc
+        .index_format()
+        .lookup_unloaded::<VersionPosition>(desc, &reader, &[7; 4], table.metrics())
+        .expect("the file-backed valid reader finds its key");
+    assert_eq!(
+        found.batch(),
+        version(11),
+        "the file-backed blob reads its body"
     );
-    loader
-        .validate_index_reader(&reader)
-        .expect("the valid blob's own tag is accepted");
 
-    let bad_reader = loader.index_reader(bad_at).expect("open bad reader");
-    assert!(matches!(
-        bad_reader,
-        crate::wal::WalRandomRead::Tagged(_)
-    ));
-    let error = loader
-        .validate_index_reader(&bad_reader)
-        .expect_err("a new untagged blob is not covered by an older accepted tag");
+    let _bad_reader = loader
+        .index_reader(bad_at)
+        .expect("a file-backed blob opens without reading its tag under the row lock");
+    let _bad_scan = loader
+        .index_scan_reader(bad_at)
+        .expect("a file-backed scan opens without reading its tag under the row lock");
+    let context = table.contexts().ks_context(ks);
+    let cell = table.shape().ks(ks).cell_id(&[7; 4]);
+    table
+        .large_table()
+        .with_entry_for_test(context, &cell, |entry| {
+            entry.set_levels_for_test(crate::index::levels::IndexLevels::single(bad_at));
+        });
+    let error = table
+        .get(ks, &[7; 4], version(3))
+        .expect_err("a table read of the untagged blob returns a typed refusal");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
     assert!(
         error.message().contains("no V5 format tag"),
         "the deferred refusal names the missing tag: {error}"
     );
-
-    let scan = loader
-        .index_scan_reader(bad_at)
-        .expect("open bad scan reader");
-    assert!(matches!(scan, crate::wal::WalRandomRead::Tagged(_)));
-    let error = loader
-        .validate_index_reader(&scan)
-        .expect_err("a scan reader validates its own blob");
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
 }
 
 #[test]

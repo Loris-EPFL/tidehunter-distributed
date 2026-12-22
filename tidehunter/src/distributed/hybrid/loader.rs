@@ -51,8 +51,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Fixed prefix tag on every hybrid index blob: magic, blob format version,
 /// position row length and reserved bytes. The tag sits after the WAL entry
@@ -186,9 +186,7 @@ impl TaggedReader {
                 inner: TaggedInner::File(file.skip(offset)),
                 validated: self.validated,
             }),
-            TaggedInner::CachedFill(fill) => {
-                WalRandomRead::Mapped(fill.read(offset..fill.len()))
-            }
+            TaggedInner::CachedFill(fill) => WalRandomRead::Mapped(fill.read(offset..fill.len())),
         }
     }
 }
@@ -811,10 +809,7 @@ impl HybridLoader {
     /// Validates the fixed V5 format tag of a mapped blob now (memory only) or
     /// wraps a `File` reader so its tag is validated on first use outside the
     /// row lock. A missing or wrong tag fails closed.
-    fn validate_or_wrap_tag(
-        &self,
-        full: WalRandomRead,
-    ) -> Result<WalRandomRead, LocalDbError> {
+    fn validate_or_wrap_tag(&self, full: WalRandomRead) -> Result<WalRandomRead, LocalDbError> {
         match full {
             WalRandomRead::Mapped(bytes) => {
                 validate_blob_tag(
