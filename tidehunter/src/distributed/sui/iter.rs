@@ -467,14 +467,6 @@ impl HybridIterSource {
         let cut = self.cut;
         let latched = cut.is_some();
         let refill = !latched && desc.value_cache_size().is_some();
-        // A Fixed or VariableLength index key is the full key, so the value
-        // reader's position-keyed cache is valid. A Reduction or Hash index key
-        // is not the full key; the scan needs the key the member carries, so it
-        // uses the entry reader, which deliberately bypasses that cache.
-        let use_value_cache = matches!(
-            desc.key_indexing(),
-            KeyIndexing::Fixed(_) | KeyIndexing::VariableLength
-        );
         let prefix_reduced = matches!(
             desc.key_indexing(),
             KeyIndexing::Reduction(_, range) if range.start == 0
@@ -560,20 +552,11 @@ impl HybridIterSource {
                 rows.push((entry.key.clone(), *position));
             }
         }
-        let batch: Result<Vec<Option<(Bytes, Bytes)>>, LocalDbError> = if rows.is_empty() {
+        let batch = if rows.is_empty() {
             Ok(Vec::new())
         } else {
             let fetch_started = Instant::now();
-            let result = if use_value_cache {
-                reader.read_many(ks, &rows).map(|values| {
-                    rows.iter()
-                        .zip(values)
-                        .map(|((key, _), value)| value.map(|value| (key.clone(), value)))
-                        .collect()
-                })
-            } else {
-                reader.read_many_entries(ks, &rows)
-            };
+            let result = reader.read_many_entries(ks, &rows);
             timing.fetch_ns = timing.fetch_ns.saturating_add(nanos_since(fetch_started));
             result
         };
@@ -694,17 +677,6 @@ impl HybridIterSource {
                                     .map(|again| again.value))
                             };
                             let read_started = Instant::now();
-                            let read_row = || {
-                                if use_value_cache {
-                                    reader
-                                        .read_with_resolve(ks, &key, position, resolve, latched)
-                                        .map(|value| value.map(|value| (key.clone(), value)))
-                                } else {
-                                    reader.read_entry_with_resolve(
-                                        ks, &key, position, resolve, latched,
-                                    )
-                                }
-                            };
                             #[cfg(test)]
                             let row = if let Some(fault) = self.scalar_fault {
                                 match fault {
@@ -718,10 +690,13 @@ impl HybridIterSource {
                                     }
                                 }
                             } else {
-                                read_row()
+                                reader.read_entry_with_resolve(
+                                    ks, &key, position, resolve, latched,
+                                )
                             };
                             #[cfg(not(test))]
-                            let row = read_row();
+                            let row = reader
+                                .read_entry_with_resolve(ks, &key, position, resolve, latched);
                             timing.fetch_ns =
                                 timing.fetch_ns.saturating_add(nanos_since(read_started));
                             match row {
