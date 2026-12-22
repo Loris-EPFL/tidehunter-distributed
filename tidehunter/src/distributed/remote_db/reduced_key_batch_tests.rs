@@ -309,15 +309,8 @@ fn assert_a_shared_reduction_binds_the_own_key(cache: usize) {
     let queries = [first.clone(), second.clone(), second.clone(), first.clone()];
     let submissions = db.remote_for_test().live_read_submission_count();
     let values = db.multi_get(ks, &queries);
-    if cache > 0 {
-        assert_eq!(
-            db.remote_for_test().live_read_submission_count(),
-            submissions,
-            "the resident entry of the unloaded cell answers without an owner read",
-        );
-    }
     let expected: [Option<Vec<u8>>; 4] = [None, Some(vec![0x22; 8]), Some(vec![0x22; 8]), None];
-    for (slot, expected) in expected.iter().enumerate() {
+    for (slot, (query, expected)) in queries.iter().zip(&expected).enumerate() {
         assert_eq!(
             values[slot]
                 .as_ref()
@@ -326,7 +319,34 @@ fn assert_a_shared_reduction_binds_the_own_key(cache: usize) {
             expected.as_deref(),
             "slot {slot} of the shared reduction",
         );
+        assert_eq!(
+            db.get(ks, query).expect("scalar read").as_deref(),
+            expected.as_deref(),
+            "the scalar read of slot {slot}",
+        );
+        assert_eq!(
+            db.exists(ks, query).expect("presence read"),
+            expected.is_some(),
+            "the presence of slot {slot}",
+        );
     }
+    if cache > 0 {
+        assert_eq!(
+            db.remote_for_test().live_read_submission_count(),
+            submissions,
+            "the resident entry of the unloaded cell answers without an owner read",
+        );
+    }
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = db
+        .iterator(ks)
+        .map(|row| row.expect("iterator row"))
+        .map(|(key, value)| (key.to_vec(), value.to_vec()))
+        .collect();
+    assert_eq!(
+        rows,
+        [(second.clone(), vec![0x22; 8])],
+        "the iterator yields the one member of the shared entry under its own key",
+    );
 
     // Writing the first key again moves the entry to its member; the second key
     // becomes the absent one, and the scalar read still agrees with the batch.
