@@ -485,15 +485,20 @@ impl ClientWorker {
                             // plus the members of every frame still in
                             // flight: the caller occupancy the coalescing
                             // bound divides by `p_min`. The bound is
-                            // structural, not a timer.
-                            let unresolved = queued
-                                .iter()
-                                .map(|item| match item {
-                                    WorkerItem::Append(batches, _) => batches.len(),
-                                    WorkerItem::Control(_) => 0,
-                                })
-                                .sum::<usize>()
-                                .saturating_add(client.leased_members_in_flight());
+                            // structural, not a timer. Only the adaptive rule
+                            // reads it, so the default does not walk the
+                            // queue.
+                            let unresolved = match policy.seal.mode {
+                                LeasedSealMode::Adaptive => queued
+                                    .iter()
+                                    .map(|item| match item {
+                                        WorkerItem::Append(batches, _) => batches.len(),
+                                        WorkerItem::Control(_) => 0,
+                                    })
+                                    .sum::<usize>()
+                                    .saturating_add(client.leased_members_in_flight()),
+                                LeasedSealMode::WorkConserving => 0,
+                            };
                             let k_target =
                                 policy.seal.k_target(unresolved, client.leased_seal_limit());
                             // `max_wait_us == 0` keeps the default path free
