@@ -387,10 +387,11 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     # Each profile carries its own cap. The leased profiles split their test
-    # suites into four name shards: the measured longest shard is 38 minutes
-    # against 72 minutes for the whole profile. The old 120-minute wall killed
-    # both jobs with every test passing (runs 45472973711 and 45478909841,
-    # attempt 1).
+    # suites into name shards: the distributed profile into four (the longest
+    # measured 38 minutes against 72 for the whole profile), the fabric profile,
+    # which runs only what its features add and the transport tests, into two.
+    # The old 120-minute wall killed both jobs with every test passing (runs
+    # 45472973711 and 45478909841, attempt 1).
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
@@ -443,25 +444,13 @@ jobs:
             name: Leased OFI Tests shard 0
             setup: fabric
             shard: 0
-            shards: 4
+            shards: 2
             timeout: 75
           - profile: fabric
             name: Leased OFI Tests shard 1
             setup: fabric
             shard: 1
-            shards: 4
-            timeout: 75
-          - profile: fabric
-            name: Leased OFI Tests shard 2
-            setup: fabric
-            shard: 2
-            shards: 4
-            timeout: 75
-          - profile: fabric
-            name: Leased OFI Tests shard 3
-            setup: fabric
-            shard: 3
-            shards: 4
+            shards: 2
             timeout: 75
           - profile: software-fabric
             name: Software OFI Tests
