@@ -402,19 +402,18 @@ impl ValueReader {
         })
     }
 
-    /// Fetch one member frame, preferring the caller-owned inline lane.
-    ///
-    /// The inline path borrows an idle lane's cached grant and skips the reactor
-    /// hop, exactly as the scalar get did; it falls back to the admitted lane
-    /// path when no lane is idle. Admission pressure (`BACKPRESSURE`,
-    /// `BYTE_BUDGET`) is load, not failure: the caller parks on admission
-    /// progress and retries the same position.
+    /// Fetch one member frame on the calling thread's private ring.
     fn fetch(&self, position: VersionPosition, extra_bytes: usize) -> Result<Bytes, LocalDbError> {
         let (node, address) = self.resolve(position)?;
         let deadline = Instant::now() + self.read_timeout;
-        // Held after a lane refusal until lane work is admitted or the read
-        // takes another route: new inline admissions on this owner are refused
-        // while it is held, so the waiting lane request is not starved.
+        if self.lanes.has_direct_reads() {
+            let mut frames =
+                self.lanes
+                    .read_member_before(node, &address, extra_bytes, deadline, None)?;
+            return frames
+                .pop()
+                .ok_or_else(|| LocalDbError::new("direct member read returned no value"));
+        }
         let mut lane_priority: Option<LaneWorkPriority> = None;
         loop {
             let generation = self.lanes.admission_generation();
@@ -433,10 +432,6 @@ impl ValueReader {
                     return request.finish_member();
                 }
                 Err(error) if lane_inline_refusal(&error) => {
-                    // A peer's inline flight holds this lane. Publish lane-work
-                    // priority, then wait event-driven until a lane retires its
-                    // inline flight or the request deadline expires; no fixed
-                    // retry slice. New inline admissions are refused meanwhile.
                     if lane_priority.is_none() {
                         lane_priority = self.lanes.lane_work_priority(node);
                     }
@@ -448,13 +443,7 @@ impl ValueReader {
                     }
                 }
                 Err(error) if admission_error(&error) => {
-                    // Admission credit (or a paused/closed authority) refused
-                    // the lane route. Drop lane-work priority so inline
-                    // admissions are not blocked behind an unrelated wait.
                     lane_priority = None;
-                    // Every release that can clear admission bumps the
-                    // generation before it notifies, so park on that progress
-                    // instead of retrying in a spin.
                     self.lanes.wait_admission(generation, Some(deadline))?;
                 }
                 Err(error) => return Err(error),
@@ -683,13 +672,11 @@ impl ValueReader {
         position.resolve(&self.locations)
     }
 
-    /// Run a read batch to completion, retrying while admission is full.
-    ///
-    /// The batch owns its admitted requests; a full read service is load, not a
-    /// failure, so the caller parks on admission progress instead of spinning.
+    /// Run a read page on the calling thread's private ring.
     fn drain(&self, batch: &mut ReadBatch) -> Result<(), LocalDbError> {
-        // The batch owns the single absolute deadline of this call, so a
-        // dispatch wave, an admission park and a member retry all share it.
+        if self.lanes.has_direct_reads() {
+            return batch.read_direct(&self.lanes);
+        }
         let deadline = batch.deadline();
         let mut lane_priority: Option<(usize, LaneWorkPriority)> = None;
         while !batch.complete() {
@@ -698,9 +685,6 @@ impl ValueReader {
                 Ok(()) => {
                     if batch.is_idle() {
                         if let Some(node) = batch.take_lane_inline_refusal() {
-                            // A peer's inline flight held this owner's lane.
-                            // Rebuild priority when the refused owner changes:
-                            // its predicate belongs to that owner's lane.
                             if !matches!(
                                 lane_priority.as_ref(),
                                 Some((owner, _)) if *owner == node
@@ -721,9 +705,6 @@ impl ValueReader {
                             self.lanes.wait_admission(generation, Some(deadline))?;
                         }
                     } else {
-                        // A wave was admitted: lane work got its turn, so let
-                        // new inline admissions use the lanes again while the
-                        // batch waits for completion.
                         lane_priority = None;
                         batch.finish_one()?;
                     }

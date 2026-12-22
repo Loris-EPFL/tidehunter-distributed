@@ -38,7 +38,7 @@ use crate::distributed::nvmeof::live_io::{
 use crate::distributed::nvmeof::live_metrics::{
     LiveNamespaceIdentity, LiveNvmeCounters, LiveRouteEvidence, LiveTimingStage,
 };
-use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
+use crate::distributed::nvmeof::live_namespace::{LiveNamespace, LiveNamespaceAccess};
 use crate::distributed::nvmeof::live_pool::{
     LiveControllerLease, LiveControllerPool, LivePoolAcquisition, PoolWakeWaiter,
 };
@@ -55,6 +55,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use tidehunter_sync_core::read::{Acquire, Release, Retire, RetireGate};
 
 pub(crate) const LIVE_READ_CACHE_CAPACITY: usize = 32;
 /// Default bound on requests one lane holds in flight.
@@ -752,6 +753,7 @@ impl GrantScope {
         };
         usize::try_from(slot).ok()
     }
+    #[cfg(test)]
     fn has_slot(&self, generation: u64, file: u64) -> bool {
         self.slot_index(generation, file)
             .and_then(|index| self.slots.get(index))
@@ -950,6 +952,37 @@ enum Opened {
     /// controller pool had no free slot. The next progress pass retries.
     Retry,
 }
+
+impl InFlightRequest {
+    /// One-member request used by the direct control actor to reuse the
+    /// existing grant open path.
+    fn new_single(position: PhysicalValueAddress, deadline: Instant) -> Self {
+        Self {
+            positions: vec![position],
+            deadline,
+            retries: 0,
+            controller_losses: 0,
+            io_deadline: None,
+            trace: None,
+            members: vec![MemberState {
+                slot: Slot::Pending,
+                resolved: None,
+            }],
+            output: vec![None],
+            pending: 1,
+            first_pending: 0,
+            flights: 0,
+            error: None,
+            submitted_at: None,
+            last_cqe: None,
+            waiting_pool: false,
+            waiting_pins: false,
+            open_controller_loss: false,
+            connect_retries: 0,
+            connect_since: None,
+        }
+    }
+}
 enum Group {
     Submitted,
     /// The grant has no credit now; retry after one of its flights completes.
@@ -1054,6 +1087,89 @@ fn read_controller_lost(
     retryable_lost_read(error, probe())
 }
 
+/// One attached namespace file of a grant in the direct read path.
+///
+/// The slot owns the namespace handle and the owner pin reference for the
+/// file. A read takes an active reference through [`FileSlot::try_acquire`]
+/// after admission and releases it only after the terminal CQE, including a
+/// quarantined completion. Retirement clears the snapshot entry, starts the
+/// [`RetireGate`], and releases the owner pin when the gate reports no active
+/// reader. The handle and pin therefore outlive every DMA reference.
+pub(crate) struct FileSlot {
+    namespace: Arc<LiveNamespace>,
+    gate: RetireGate,
+    key: PinKey,
+    lease: Option<Arc<LiveControllerLease>>,
+}
+
+impl FileSlot {
+    fn new(
+        namespace: Arc<LiveNamespace>,
+        key: PinKey,
+        lease: Option<Arc<LiveControllerLease>>,
+    ) -> Self {
+        Self {
+            namespace,
+            gate: RetireGate::new(),
+            key,
+            lease,
+        }
+    }
+
+    /// The controller lease this file's namespace belongs to, if any.
+    pub(crate) fn lease(&self) -> Option<&Arc<LiveControllerLease>> {
+        self.lease.as_ref()
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        self.namespace.file.as_raw_fd()
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.namespace.bytes
+    }
+
+    pub(crate) fn pin_key(&self) -> PinKey {
+        self.key
+    }
+
+    /// Take one active reference. False means the slot is retiring; when the
+    /// back-off released the last active reference of a deferred retirement,
+    /// `notify` is true and the caller must publish a retire-pending notice.
+    pub(crate) fn try_acquire(&self) -> Result<(), bool> {
+        match self.gate.try_enter() {
+            Acquire::Entered => Ok(()),
+            Acquire::Retiring { notify } => Err(notify),
+        }
+    }
+
+    /// Release one active reference. `Ok(true)` means the last active
+    /// reference noticed a deferred retirement and the actor must be warned.
+    pub(crate) fn release(&self) -> Result<bool, ()> {
+        match self.gate.release() {
+            Release::Released { notify } => Ok(notify),
+            Release::Underflow => Err(()),
+        }
+    }
+
+    /// Start retirement. True means no active reference remains and the pin
+    /// may be released now; false means the last release will notify.
+    pub(crate) fn begin_retire(&self) -> bool {
+        match self.gate.begin_retire() {
+            Retire::Retired => true,
+            Retire::Deferred => false,
+        }
+    }
+
+    pub(crate) fn active(&self) -> usize {
+        self.gate.active()
+    }
+
+    pub(crate) fn is_retiring(&self) -> bool {
+        self.gate.is_retiring()
+    }
+}
+
 /// One lane's long driver hold: a control exchange that can keep the lane
 /// driver for the whole controller teardown bound (a lost-controller eviction,
 /// an idle grant close or the final drain). A caller of the same owner on
@@ -1142,6 +1258,14 @@ impl Drop for ControlTurnGuard<'_> {
 /// grant's `LiveIo` credit. A full lane returns the request to the caller.
 pub(crate) struct LiveReadCache {
     grants: Vec<Grant>,
+    /// Direct-read file slots keyed by `(grant id, slot index)`. The lane
+    /// path also fills this map so one attach path serves both routes.
+    files: HashMap<(u64, usize), Arc<FileSlot>>,
+    /// File slots whose retirement was deferred while a reader held them.
+    pending_retire: Vec<Arc<FileSlot>>,
+    /// True for the owner-wide control cache: it never creates a shared ring
+    /// or attaches a namespace to a ring.
+    control_only: bool,
     /// The lane's one read ring and one in-flight buffer budget, shared by
     /// every subsystem grant of this `(lane, owner)` pair. One progress owner
     /// (the lane worker, or a caller holding the cache borrow) drives all
@@ -1312,7 +1436,7 @@ impl LiveReadCache {
         self.ring_polled = None;
         self.ring_epoch = self.ring_epoch.wrapping_add(1);
         for grant in &mut self.grants {
-            Self::release_grant_pin_refs(&self.owner_pins, grant);
+            Self::release_grant_pin_refs_from_scope(&self.owner_pins, grant);
             grant.scope.slots.fill(None);
         }
         self.ring_recorded = LiveIoStats::default();
@@ -1329,6 +1453,9 @@ impl LiveReadCache {
     pub(crate) fn with_max_requests(max_requests: usize) -> Self {
         Self {
             grants: Vec::with_capacity(LIVE_READ_CACHE_CAPACITY),
+            files: HashMap::new(),
+            pending_retire: Vec::new(),
+            control_only: false,
             ring: None,
             inline_ring: None,
             ring_polled: None,
@@ -1411,6 +1538,19 @@ impl LiveReadCache {
 
     pub(crate) fn set_owner_lane(&mut self, lane: usize) {
         self.owner_lane = Some(lane);
+    }
+
+    /// Build the owner-wide control cache for direct reads. It publishes
+    /// immutable grant snapshots and never creates a lane ring.
+    pub(crate) fn for_control() -> Self {
+        let mut cache = Self::with_max_requests(1);
+        cache.control_only = true;
+        cache
+    }
+
+    /// The pool-capacity wake descriptor captured at lane build.
+    pub(crate) fn pool_wake_fd(&self) -> Option<RawFd> {
+        self.pool_wake.as_ref().map(PoolWakeWaiter::wake_fd)
     }
 
     pub(crate) fn owner_pins(&self) -> &Arc<OwnerPins> {
@@ -1924,6 +2064,27 @@ impl LiveReadCache {
     }
 
     /// Whether this grant holds no I/O, so it can be retired or made room for.
+    /// Whether any direct reader holds or is retiring a file slot of this
+    /// grant. A grant with an active direct read cannot be retired or evicted.
+    fn direct_grant_busy(&self, index: usize) -> bool {
+        let Some(grant) = self.grants.get(index) else {
+            return true;
+        };
+        self.files.iter().any(|((grant_id, _), slot)| {
+            *grant_id == grant.id && (slot.active() > 0 || slot.is_retiring())
+        })
+    }
+
+    /// Whether a cached grant can be evicted for capacity: no legacy request
+    /// outstanding and no active direct file slot. A broken idle grant is a
+    /// preferred eviction candidate.
+    fn grant_evictable(&self, index: usize) -> bool {
+        let Some(grant) = self.grants.get(index) else {
+            return false;
+        };
+        grant.outstanding() == 0 && !self.direct_grant_busy(index)
+    }
+
     fn grant_idle(&self, index: usize) -> bool {
         let grant = &self.grants[index];
         let inline_uses = self.inline_grants.values().any(|state| {
@@ -1932,7 +2093,8 @@ impl LiveReadCache {
                 .iter()
                 .any(|flight| flight.grants().contains(&grant.id))
         });
-        grant.outstanding() == 0 && grant.inline_ops == 0 && !inline_uses
+        let direct_busy = self.direct_grant_busy(index);
+        grant.outstanding() == 0 && grant.inline_ops == 0 && !inline_uses && !direct_busy
     }
 
     /// Detach every namespace slot a grant filled in the shared rings.
@@ -1963,7 +2125,7 @@ impl LiveReadCache {
         if grant.ring_epoch == self.ring_epoch {
             self.detach_grant_slots(&grant.scope);
         }
-        Self::release_grant_pin_refs(&self.owner_pins, &grant);
+        self.release_grant_pin_refs(&grant);
         self.fold_stats(client.live_counters.as_deref());
         drop(grant);
         self.rebuild_grant_lookup();
@@ -1978,8 +2140,36 @@ impl LiveReadCache {
     }
 
     /// Release the shared pin references for every namespace slot attached to
-    /// a grant. Called before a grant is dropped or its slots are cleared.
-    fn release_grant_pin_refs(pins: &OwnerPins, grant: &Grant) {
+    /// a grant, removing direct file slots first. Called before a grant is
+    /// dropped or its slots are cleared.
+    fn release_grant_pin_refs(&mut self, grant: &Grant) {
+        let scope = &grant.scope;
+        for slot_index in 0..scope.slots.len() {
+            let file_slot = self.files.remove(&(grant.id, slot_index));
+            let attached =
+                file_slot.is_some() || scope.slots.get(slot_index).is_some_and(Option::is_some);
+            if !attached {
+                continue;
+            }
+            let Some((generation, file)) = scope.slot_identity(slot_index) else {
+                continue;
+            };
+            if let Some(file_slot) = file_slot {
+                if file_slot.begin_retire() {
+                    self.owner_pins.detach(file_slot.pin_key());
+                } else {
+                    self.pending_retire.push(file_slot);
+                }
+            } else {
+                self.owner_pins
+                    .detach((grant.authority, scope.partition, generation, file));
+            }
+        }
+    }
+
+    /// Release the shared pin references fallback used for test fixtures that
+    /// attach namespace slots without a direct file slot.
+    fn release_grant_pin_refs_from_scope(pins: &OwnerPins, grant: &Grant) {
         let scope = &grant.scope;
         if let Some(map) = &scope.archive_slots {
             for (&(generation, file), &slot) in map {
@@ -2067,42 +2257,19 @@ impl LiveReadCache {
             if !self.grant_idle(index) || grant.ring_epoch != self.ring_epoch {
                 continue;
             }
-            if let Some(map) = &grant.scope.archive_slots {
-                for (&(generation, file), &slot) in map {
-                    let slot_index = slot as usize;
-                    if grant
-                        .scope
-                        .slots
-                        .get(slot_index)
-                        .is_none_or(Option::is_none)
-                    {
-                        continue;
-                    }
-                    let key = (grant.authority, grant.scope.partition, generation, file);
-                    if keep == Some(key) {
-                        continue;
-                    }
-                    if victim.is_none_or(|(used, _, _)| grant.last_used < used) {
-                        victim = Some((grant.last_used, index, slot_index));
-                    }
-                }
-                continue;
-            }
-            for (slot_index, slot) in grant.scope.slots.iter().enumerate() {
-                if slot.is_none() {
+            for slot_index in 0..grant.scope.slots.len() {
+                if !self.slot_attached(index, slot_index) {
                     continue;
                 }
-                let file = grant
-                    .scope
-                    .subsystem
-                    .saturating_mul(grant.scope.files_per_subsystem)
-                    .saturating_add(slot_index as u64);
-                let key = (
-                    grant.authority,
-                    grant.scope.partition,
-                    grant.scope.generation,
-                    file,
-                );
+                if let Some(file_slot) = self.direct_file_at(index, slot_index)
+                    && (file_slot.active() > 0 || file_slot.is_retiring())
+                {
+                    continue;
+                }
+                let Some((generation, file)) = grant.scope.slot_identity(slot_index) else {
+                    continue;
+                };
+                let key = (grant.authority, grant.scope.partition, generation, file);
                 if keep == Some(key) {
                     continue;
                 }
@@ -2115,26 +2282,118 @@ impl LiveReadCache {
             return false;
         };
         let slot = self.grants[index].scope.slots[slot_index].take();
-        let Some(slot) = slot else {
+        if let Some(slot) = slot {
+            if let Some(ring) = &mut self.ring {
+                ring.detach(slot);
+            }
+            if let Some(ring) = &mut self.inline_ring {
+                ring.detach(slot);
+            }
+        }
+        let grant = &self.grants[index];
+        let grant_id = grant.id;
+        let Some((generation, file)) = grant.scope.slot_identity(slot_index) else {
             return false;
         };
-        if let Some(ring) = &mut self.ring {
-            ring.detach(slot);
+        let key = (grant.authority, grant.scope.partition, generation, file);
+        if let Some(file_slot) = self.files.remove(&(grant_id, slot_index)) {
+            if file_slot.begin_retire() {
+                self.owner_pins.detach(key)
+            } else {
+                self.pending_retire.push(file_slot);
+                false
+            }
+        } else {
+            self.owner_pins.detach(key)
         }
-        if let Some(ring) = &mut self.inline_ring {
-            ring.detach(slot);
+    }
+
+    /// Retire the direct file slots of one generation's victim WAL files.
+    /// Returns true when every victim slot is gone from the grant cache and no
+    /// unrepired pin reference remains; a deferred slot stays in
+    /// `pending_retire` and its last reader (or the reaper) sends the retire
+    /// notice. The control actor never blocks for an active reader here.
+    pub(crate) fn evict_direct_retirement(
+        &mut self,
+        client: &mut Client,
+        generation: u64,
+        files: &WalFileOffsets,
+    ) -> Result<bool, TcpError> {
+        self.sync_client_session(client);
+        let file_bytes = client.expected.wal_file_bytes;
+        let victims: Vec<u64> = files
+            .as_slice()
+            .iter()
+            .map(|offset| offset / file_bytes)
+            .collect();
+        let mut deferred = false;
+        let mut matched = Vec::<(u64, usize, u64, u64)>::new();
+        for (index, grant) in self.grants.iter().enumerate() {
+            for slot_index in 0..grant.scope.slots.len() {
+                let Some(file_slot) = self.direct_file_at(index, slot_index) else {
+                    continue;
+                };
+                let Some((slot_generation, slot_file)) = grant.scope.slot_identity(slot_index)
+                else {
+                    continue;
+                };
+                if slot_generation == generation && victims.contains(&slot_file) {
+                    matched.push((grant.id, slot_index, slot_generation, slot_file));
+                    let _ = file_slot;
+                }
+            }
         }
-        let scope = &self.grants[index].scope;
-        let Some((generation, file)) = scope.slot_identity(slot_index) else {
-            return false;
-        };
-        let key = (
-            self.grants[index].authority,
-            scope.partition,
+        for (grant_id, slot_index, _, _) in matched {
+            let Some(index) = self.grants.iter().position(|grant| grant.id == grant_id) else {
+                continue;
+            };
+            if let Some(slot) = self.grants[index].scope.slots[slot_index].take() {
+                if let Some(ring) = &mut self.ring {
+                    ring.detach(slot);
+                }
+                if let Some(ring) = &mut self.inline_ring {
+                    ring.detach(slot);
+                }
+            }
+            let Some(file_slot) = self.files.remove(&(grant_id, slot_index)) else {
+                continue;
+            };
+            if file_slot.begin_retire() {
+                self.owner_pins.detach(file_slot.pin_key());
+            } else {
+                self.pending_retire.push(file_slot);
+                deferred = true;
+            }
+        }
+        let pins_released = self.owner_pins.release_retired_files(
+            client,
             generation,
-            file,
-        );
-        self.owner_pins.detach(key)
+            file_bytes,
+            files.as_slice(),
+        )?;
+        self.release_pending(client)?;
+        Ok(!deferred && pins_released)
+    }
+
+    /// Complete pending retirements whose last active reader has released.
+    /// Returns whether any pin was released (the caller publishes/wakes).
+    pub(crate) fn finish_pending_retire(&mut self) -> bool {
+        let mut released = false;
+        let mut keep = Vec::new();
+        for file_slot in self.pending_retire.drain(..) {
+            if file_slot.begin_retire() {
+                self.owner_pins.detach(file_slot.pin_key());
+                released = true;
+            } else {
+                keep.push(file_slot);
+            }
+        }
+        self.pending_retire = keep;
+        released
+    }
+
+    pub(crate) fn has_pending_retire(&self) -> bool {
+        !self.pending_retire.is_empty()
     }
 
     /// The cached grant that serves `position` under the current authority. A
@@ -2144,6 +2403,74 @@ impl LiveReadCache {
     /// Lookup is direct through `grant_lookup`. The linear fallback is only
     /// for unit fixtures that push grants into `grants` themselves; every
     /// production mutation keeps the map in step.
+    fn slot_attached(&self, grant_index: usize, slot_index: usize) -> bool {
+        let Some(grant) = self.grants.get(grant_index) else {
+            return false;
+        };
+        grant
+            .scope
+            .slots
+            .get(slot_index)
+            .is_some_and(Option::is_some)
+            || self.files.contains_key(&(grant.id, slot_index))
+    }
+
+    fn has_grant_slot(&self, grant_index: usize, generation: u64, file: u64) -> bool {
+        let Some(grant) = self.grants.get(grant_index) else {
+            return false;
+        };
+        let Some(slot_index) = grant.scope.slot_index(generation, file) else {
+            return false;
+        };
+        self.slot_attached(grant_index, slot_index)
+    }
+
+    /// The direct file slot for one position, if its grant and namespace are
+    /// attached and the slot is not retiring.
+    pub(crate) fn direct_file(&self, position: &PhysicalValueAddress) -> Option<Arc<FileSlot>> {
+        let (grant_index, slot_index) = self.find_grant(position)?;
+        let grant = self.grants.get(grant_index)?;
+        let file = self.files.get(&(grant.id, slot_index))?.clone();
+        (!file.is_retiring()).then_some(file)
+    }
+
+    /// The direct file slot for a grant and slot index.
+    fn direct_file_at(&self, grant_index: usize, slot_index: usize) -> Option<Arc<FileSlot>> {
+        let grant = self.grants.get(grant_index)?;
+        self.files.get(&(grant.id, slot_index)).cloned()
+    }
+
+    /// The current immutable snapshot of attached direct file slots. The
+    /// control actor calls this after every grant or slot mutation.
+    pub(crate) fn direct_snapshot(
+        &self,
+        authority: u64,
+        session: u64,
+    ) -> Vec<((u64, u32, u64), Arc<FileSlot>)> {
+        let mut snapshot = Vec::new();
+        for (index, grant) in self.grants.iter().enumerate() {
+            if !self.grant_usable(grant, authority, session) {
+                continue;
+            }
+            for slot_index in 0..grant.scope.slots.len() {
+                if !self.slot_attached(index, slot_index) {
+                    continue;
+                }
+                let Some((generation, file)) = grant.scope.slot_identity(slot_index) else {
+                    continue;
+                };
+                let Some(file_slot) = self.direct_file_at(index, slot_index) else {
+                    continue;
+                };
+                if file_slot.is_retiring() {
+                    continue;
+                }
+                snapshot.push(((generation, grant.scope.partition, file), file_slot));
+            }
+        }
+        snapshot
+    }
+
     fn find_grant(&self, position: &PhysicalValueAddress) -> Option<(usize, usize)> {
         let authority = self.authority();
         let session = self.client_session;
@@ -2178,11 +2505,7 @@ impl LiveReadCache {
                     None => None,
                 };
                 if let Some(slot_index) = slot_index
-                    && grant
-                        .scope
-                        .slots
-                        .get(slot_index)
-                        .is_some_and(Option::is_some)
+                    && self.slot_attached(index, slot_index)
                 {
                     return Some((index, slot_index));
                 }
@@ -2196,11 +2519,7 @@ impl LiveReadCache {
             }
             let file = position.offset / grant.scope.file_bytes;
             let slot_index = grant.scope.slot_index(position.segment_generation, file)?;
-            grant
-                .scope
-                .slots
-                .get(slot_index)
-                .is_some_and(Option::is_some)
+            self.slot_attached(index, slot_index)
                 .then_some((index, slot_index))
         })
     }
@@ -2216,11 +2535,7 @@ impl LiveReadCache {
         let grant = self.grants.get(resolved.grant_index)?;
         if grant.id != resolved.grant_id
             || !self.grant_usable(grant, self.authority(), self.client_session)
-            || grant
-                .scope
-                .slots
-                .get(resolved.slot_index)
-                .is_none_or(Option::is_none)
+            || !self.slot_attached(resolved.grant_index, resolved.slot_index)
         {
             return None;
         }
@@ -2489,11 +2804,12 @@ impl LiveReadCache {
             let archive = client
                 .live_archive(authority)
                 .ok_or_else(|| TcpError::new("live archive snapshot is not open"))?;
-            Some(
-                archive
-                    .resolve(generation, file)
-                    .ok_or_else(|| TcpError::new("live WAL file is not in the archive snapshot"))?,
-            )
+            Some(archive.resolve(generation, file).ok_or_else(|| {
+                TcpError::with_kind(
+                    std::io::ErrorKind::NotFound,
+                    "live WAL file is not in the archive snapshot",
+                )
+            })?)
         } else {
             None
         };
@@ -2541,7 +2857,7 @@ impl LiveReadCache {
             {
                 return Err(TcpError::new("live subsystem failed; reopen the database"));
             }
-            if self.grants[index].scope.has_slot(generation, file) {
+            if self.has_grant_slot(index, generation, file) {
                 return Ok(Opened::Grant(index));
             }
             let key = (authority, partition, generation, file);
@@ -2580,7 +2896,7 @@ impl LiveReadCache {
             let since = *state.connect_since.get_or_insert_with(Instant::now);
             let deadline = connect_budget(state.deadline, since, connect_timeout);
             if let Some(index) = self.find_grant_key(grant_generation, partition, subsystem) {
-                if self.grants[index].scope.has_slot(generation, file) {
+                if self.has_grant_slot(index, generation, file) {
                     return Ok(Opened::Grant(index));
                 }
                 #[cfg(any(test, feature = "test-utils"))]
@@ -2633,11 +2949,11 @@ impl LiveReadCache {
             return Err(TcpError::new("live subsystem failed; reopen the database"));
         }
         if self.grants.len() >= self.grant_capacity {
-            let victim = lru_victim(self.grants.iter().enumerate().map(|(index, grant)| {
+            let victim = lru_victim((0..self.grants.len()).map(|index| {
                 (
                     index,
-                    !grant.broken && grant.outstanding() == 0,
-                    grant.last_used,
+                    self.grant_evictable(index),
+                    self.grants[index].last_used,
                 )
             }));
             let Some(victim) = victim else {
@@ -2800,6 +3116,233 @@ impl LiveReadCache {
         }
     }
 
+    /// Resolve one position to an attached direct file slot, opening or
+    /// pinning its grant when needed. `Ok(None)` means the open needs a pin or
+    /// pool wake before it can make progress.
+    pub(crate) fn resolve_direct(
+        &mut self,
+        client: &mut Client,
+        epoch: u64,
+        position: PhysicalValueAddress,
+        deadline: Instant,
+        connect_timeout: Duration,
+    ) -> Result<Option<Arc<FileSlot>>, TcpError> {
+        self.sync_client_session(client);
+        if let Some(slot) = self.direct_file(&position) {
+            return Ok(Some(slot));
+        }
+        let mut state = InFlightRequest::new_single(position, deadline);
+        match self.open_grant(client, epoch, &mut state, 0, connect_timeout)? {
+            Opened::Grant(_index) => self.direct_file(&position).map(Some).ok_or_else(|| {
+                TcpError::with_kind(
+                    std::io::ErrorKind::NotFound,
+                    "live namespace slot was not attached",
+                )
+            }),
+            Opened::Retry => Ok(None),
+            Opened::NoCapacity => Err(TcpError::with_kind(
+                std::io::ErrorKind::WouldBlock,
+                "live read grant capacity full",
+            )),
+        }
+    }
+
+    /// Retire every direct file slot whose grant is marked broken by a failed
+    /// read, or whose lease a lost-controller verdict evicted. The caller has
+    /// already released its active references for these files; a slot with a
+    /// concurrent reader stays in `pending_retire` until its last release
+    /// notifies the control actor. Lost-controller failures evict the lease
+    /// first so a fresh grant reconnects instead of reusing the dead one.
+    pub(crate) fn retire_direct_failure(
+        &mut self,
+        client: &mut Client,
+        files: &[Arc<FileSlot>],
+        lost: bool,
+    ) -> Result<(), TcpError> {
+        self.sync_client_session(client);
+        let mut target_grant_ids = Vec::<u64>::new();
+        let mut target_leases = Vec::<Arc<LiveControllerLease>>::new();
+        for file_slot in files {
+            let Some(grant_id) = self.files.iter().find_map(|((grant_id, _), slot)| {
+                Arc::ptr_eq(slot, file_slot).then_some(*grant_id)
+            }) else {
+                continue;
+            };
+            let Some(grant) = self.grants.iter().find(|grant| grant.id == grant_id) else {
+                continue;
+            };
+            if !target_grant_ids.contains(&grant_id) {
+                target_grant_ids.push(grant_id);
+            }
+            if let Some(lease) = grant.lease.clone()
+                && !target_leases.iter().any(|known| Arc::ptr_eq(known, &lease))
+            {
+                target_leases.push(lease);
+            }
+        }
+        if lost {
+            for lease in &target_leases {
+                if let Some(pool) = client.live_pool.as_ref() {
+                    let teardown =
+                        super::controller_teardown_deadline(self.lane_connect_timeout_ms);
+                    if let Err(error) = pool.evict_lost(&lease.binding().nqn, teardown) {
+                        return Err(TcpError::with_kind(
+                            error.kind(),
+                            format!("live read cannot evict the lost controller: {error}"),
+                        ));
+                    }
+                }
+            }
+            if !target_leases.is_empty()
+                && let Some(counters) = self.lane_counters.as_ref()
+            {
+                counters.record_read_controller_resume();
+            }
+            let mut ids = Vec::new();
+            for grant in &mut self.grants {
+                let shares_lease = grant.lease.as_ref().is_some_and(|lease| {
+                    target_leases
+                        .iter()
+                        .any(|target| Arc::ptr_eq(lease, target))
+                });
+                if shares_lease || target_grant_ids.contains(&grant.id) {
+                    grant.broken = true;
+                    grant.lost = true;
+                    ids.push(grant.id);
+                }
+            }
+            target_grant_ids = ids;
+        } else {
+            for grant in &mut self.grants {
+                if target_grant_ids.contains(&grant.id) {
+                    grant.broken = true;
+                    self.failed_subsystems
+                        .insert((grant.scope.generation, grant.scope.subsystem));
+                }
+            }
+        }
+        for grant_id in target_grant_ids {
+            self.retire_direct_grant_slots(grant_id);
+        }
+        self.retire_broken(client);
+        if self.finish_pending_retire() {
+            let _ = self.release_pins(client);
+        }
+        Ok(())
+    }
+
+    /// Start retirement of every direct file slot of one grant and wake a
+    /// retirement waiter once a deferred slot may have released.
+    fn retire_direct_grant_slots(&mut self, grant_id: u64) {
+        let Some(index) = self.grants.iter().position(|grant| grant.id == grant_id) else {
+            return;
+        };
+        let slot_count = self.grants[index].scope.slots.len();
+        for slot_index in 0..slot_count {
+            let ring_slot = self.grants[index].scope.slots[slot_index].take();
+            if let Some(slot) = ring_slot {
+                if let Some(ring) = &mut self.ring {
+                    ring.detach(slot);
+                }
+                if let Some(ring) = &mut self.inline_ring {
+                    ring.detach(slot);
+                }
+            }
+            if let Some(file_slot) = self.files.remove(&(grant_id, slot_index)) {
+                if file_slot.begin_retire() {
+                    self.owner_pins.detach(file_slot.pin_key());
+                } else {
+                    self.pending_retire.push(file_slot);
+                }
+            }
+        }
+        self.owner_pins.wake_retirement_waiter();
+    }
+
+    /// Close every control-cache grant and release its owner pins. Used when
+    /// the read service pauses for a controller switch or stops.
+    pub(crate) fn shutdown_control(&mut self, client: &mut Client) -> Result<(), TcpError> {
+        let mut index = 0;
+        while index < self.grants.len() {
+            if self.grant_idle(index) {
+                self.retire(client, index)?;
+            } else {
+                index += 1;
+            }
+        }
+        let pending = std::mem::take(&mut self.pending_retire);
+        let mut remain = Vec::new();
+        for slot in pending {
+            if slot.begin_retire() {
+                self.owner_pins.detach(slot.pin_key());
+            } else {
+                remain.push(slot);
+            }
+        }
+        self.pending_retire = remain;
+        self.release_pins(client)?;
+        if self.pending_retire.is_empty() {
+            Ok(())
+        } else {
+            Err(TcpError::new(
+                "live read pending retire still has active readers",
+            ))
+        }
+    }
+
+    /// Attach one resolved namespace handle to a cached grant and create its
+    /// direct file slot. The lane path also attaches the handle to its shared
+    /// ring; the owner control cache has no ring and skips that step.
+    fn attach_handle_to_grant(
+        &mut self,
+        index: usize,
+        handle: Arc<LiveNamespace>,
+        generation: u64,
+        file: u64,
+    ) -> Result<(), TcpError> {
+        let grant = self
+            .grants
+            .get(index)
+            .ok_or_else(|| TcpError::new("live grant missing"))?;
+        let slot_index = grant
+            .scope
+            .slot_index(generation, file)
+            .ok_or_else(|| TcpError::new("live namespace slot mapping missing"))?;
+        let key = (grant.authority, grant.scope.partition, generation, file);
+        let grant_id = grant.id;
+        let mut ring_slot = None;
+        if let Some(ring) = &mut self.ring {
+            let slot = ring.attach(handle.clone()).map_err(TcpError::component)?;
+            let inline_slot = if let Some(inline) = &mut self.inline_ring {
+                match inline.attach(handle.clone()) {
+                    Ok(inline_slot) => Some(inline_slot),
+                    Err(error) => {
+                        ring.detach(slot);
+                        return Err(TcpError::component(error));
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(inline_slot) = inline_slot
+                && inline_slot != slot
+            {
+                ring.detach(slot);
+                if let Some(inline) = &mut self.inline_ring {
+                    inline.detach(inline_slot);
+                }
+                return Err(TcpError::new("inline queue slot differs"));
+            }
+            ring_slot = Some(slot);
+        }
+        let file_slot = Arc::new(FileSlot::new(handle, key, self.grants[index].lease.clone()));
+        self.files.insert((grant_id, slot_index), file_slot);
+        if let Some(slot) = ring_slot {
+            self.grants[index].scope.slots[slot_index] = Some(slot);
+        }
+        Ok(())
+    }
+
     /// Attach one WAL namespace of an already cached subsystem grant. The
     /// caller has already pinned the file (`ensure_pin`), so the grant may
     /// serve reads of this namespace without exposing the file to retirement.
@@ -2812,65 +3355,26 @@ impl LiveReadCache {
         file: u64,
         deadline: Instant,
     ) -> Result<(), TcpError> {
-        (|| -> Result<(), TcpError> {
-            let lease = self.grants[index]
-                .lease
-                .clone()
-                .ok_or_else(|| TcpError::new("live controller lease unavailable"))?;
-            let _setup =
-                LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
-            let (handle, _) = lease
-                .namespace(
-                    name.nsid,
-                    name.uuid,
-                    LiveNamespaceAccess::ReadShared,
-                    deadline,
-                )
-                .map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::TimedOut {
-                        TcpError::with_kind(error.kind(), error.to_string())
-                    } else {
-                        super::namespace_open_error(error)
-                    }
-                })?;
-            let slot = {
-                let ring = self
-                    .ring
-                    .as_mut()
-                    .ok_or_else(|| TcpError::new("shared lane ring missing"))?;
-                ring.attach(handle.clone()).map_err(TcpError::component)?
-            };
-            let inline_slot = if let Some(inline) = &mut self.inline_ring {
-                match inline.attach(handle) {
-                    Ok(inline_slot) => Some(inline_slot),
-                    Err(error) => {
-                        if let Some(ring) = &mut self.ring {
-                            ring.detach(slot);
-                        }
-                        return Err(TcpError::component(error));
-                    }
+        let lease = self.grants[index]
+            .lease
+            .clone()
+            .ok_or_else(|| TcpError::new("live controller lease unavailable"))?;
+        let _setup = LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
+        let (handle, _) = lease
+            .namespace(
+                name.nsid,
+                name.uuid,
+                LiveNamespaceAccess::ReadShared,
+                deadline,
+            )
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::TimedOut {
+                    TcpError::with_kind(error.kind(), error.to_string())
+                } else {
+                    super::namespace_open_error(error)
                 }
-            } else {
-                None
-            };
-            if let Some(inline_slot) = inline_slot
-                && inline_slot != slot
-            {
-                if let Some(ring) = &mut self.ring {
-                    ring.detach(slot);
-                }
-                if let Some(inline) = &mut self.inline_ring {
-                    inline.detach(inline_slot);
-                }
-                return Err(TcpError::new("inline queue slot differs"));
-            }
-            let slot_index = self.grants[index]
-                .scope
-                .slot_index(generation, file)
-                .ok_or_else(|| TcpError::new("live namespace slot mapping missing"))?;
-            self.grants[index].scope.slots[slot_index] = Some(slot);
-            Ok(())
-        })()
+            })?;
+        self.attach_handle_to_grant(index, handle, generation, file)
     }
 
     fn open_permanent(
@@ -2972,7 +3476,7 @@ impl LiveReadCache {
             }
         }
         if let Some(index) = reusable
-            && self.grants[index].scope.has_slot(authority, file)
+            && self.has_grant_slot(index, authority, file)
         {
             return Ok(Opened::Grant(index));
         }
@@ -3009,7 +3513,7 @@ impl LiveReadCache {
             }
         };
         if let Some(index) = reusable {
-            if self.grants[index].scope.has_slot(authority, file) {
+            if self.has_grant_slot(index, authority, file) {
                 return Ok(Opened::Grant(index));
             }
             let _setup =
@@ -3033,42 +3537,7 @@ impl LiveReadCache {
                             super::namespace_open_error(error)
                         }
                     })?;
-                let slot = {
-                    let ring = self
-                        .ring
-                        .as_mut()
-                        .ok_or_else(|| TcpError::new("shared lane ring missing"))?;
-                    ring.attach(handle.clone()).map_err(TcpError::component)?
-                };
-                let inline_slot = if let Some(inline) = &mut self.inline_ring {
-                    match inline.attach(handle) {
-                        Ok(inline_slot) => Some(inline_slot),
-                        Err(error) => {
-                            if let Some(ring) = &mut self.ring {
-                                ring.detach(slot);
-                            }
-                            return Err(TcpError::component(error));
-                        }
-                    }
-                } else {
-                    None
-                };
-                if let Some(inline_slot) = inline_slot
-                    && inline_slot != slot
-                {
-                    if let Some(ring) = &mut self.ring {
-                        ring.detach(slot);
-                    }
-                    if let Some(inline) = &mut self.inline_ring {
-                        inline.detach(inline_slot);
-                    }
-                    return Err(TcpError::new("inline queue slot differs"));
-                }
-                let slot_index = self.grants[index]
-                    .scope
-                    .slot_index(authority, file)
-                    .ok_or_else(|| TcpError::new("live namespace slot mapping missing"))?;
-                self.grants[index].scope.slots[slot_index] = Some(slot);
+                self.attach_handle_to_grant(index, handle, authority, file)?;
                 Ok::<(), TcpError>(())
             })();
             if let Err(error) = result {
@@ -3118,11 +3587,11 @@ impl LiveReadCache {
             geometry,
         };
         if self.grants.len() >= self.grant_capacity {
-            let victim = lru_victim(self.grants.iter().enumerate().map(|(index, grant)| {
+            let victim = lru_victim((0..self.grants.len()).map(|index| {
                 (
                     index,
-                    !grant.broken && grant.outstanding() == 0,
-                    grant.last_used,
+                    self.grant_evictable(index),
+                    self.grants[index].last_used,
                 )
             }));
             let Some(victim) = victim else {
@@ -3560,12 +4029,28 @@ impl LiveReadCache {
                 geometry.poll_queues
             )));
         }
-        if self.ring_polled.is_some_and(|polled| polled != lane_polled) {
-            return Err(failed(
-                "live lane namespace io_poll mode differs from the shared ring",
-            ));
+        if self.control_only {
+            if poll_unsupported {
+                return Err(failed(format!(
+                    "polled read ring refused for controller {} namespace {}: block device has queue/io_poll!=1",
+                    lease.binding().nqn,
+                    opened.namespace_path.display()
+                )));
+            }
+            if self.ring_polled.is_some_and(|polled| polled != lane_polled) {
+                return Err(failed(
+                    "live read namespace io_poll mode differs from the service ring mode",
+                ));
+            }
+            self.ring_polled = Some(lane_polled);
+        } else {
+            if self.ring_polled.is_some_and(|polled| polled != lane_polled) {
+                return Err(failed(
+                    "live lane namespace io_poll mode differs from the shared ring",
+                ));
+            }
         }
-        if self.ring.is_none() {
+        if !self.control_only && self.ring.is_none() {
             let ring = LiveIo::new_shared(
                 namespace.block_size,
                 config.max_inflight_requests,
@@ -3633,38 +4118,44 @@ impl LiveReadCache {
             }
         }
         if attach {
-            let slot = {
-                let ring = self
-                    .ring
-                    .as_mut()
-                    .ok_or_else(|| failed("shared lane ring missing"))?;
-                ring.attach(namespace.clone()).map_err(failed)?
-            };
-            let inline_slot = if let Some(inline) = &mut self.inline_ring {
-                match inline.attach(namespace) {
-                    Ok(inline_slot) => Some(inline_slot),
-                    Err(error) => {
-                        if let Some(ring) = &mut self.ring {
+            let slot_index = (target.nsid - 1) as usize;
+            let key = scope
+                .slot_identity(slot_index)
+                .map(|(generation, file)| (authority_epoch, scope.partition, generation, file))
+                .ok_or_else(|| failed("live namespace slot mapping missing"))?;
+            let mut ring_slot = None;
+            if let Some(ring) = &mut self.ring {
+                let slot = ring.attach(namespace.clone()).map_err(failed)?;
+                let inline_slot = if let Some(inline) = &mut self.inline_ring {
+                    match inline.attach(namespace.clone()) {
+                        Ok(inline_slot) => Some(inline_slot),
+                        Err(error) => {
                             ring.detach(slot);
+                            return Err(failed(error));
                         }
-                        return Err(failed(error));
                     }
-                }
-            } else {
-                None
-            };
-            if let Some(inline_slot) = inline_slot
-                && inline_slot != slot
-            {
-                if let Some(ring) = &mut self.ring {
+                } else {
+                    None
+                };
+                if let Some(inline_slot) = inline_slot
+                    && inline_slot != slot
+                {
                     ring.detach(slot);
+                    if let Some(inline) = &mut self.inline_ring {
+                        inline.detach(inline_slot);
+                    }
+                    return Err(failed("inline queue slot differs"));
                 }
-                if let Some(inline) = &mut self.inline_ring {
-                    inline.detach(inline_slot);
-                }
-                return Err(failed("inline queue slot differs"));
+                ring_slot = Some(slot);
             }
-            scope.slots[(target.nsid - 1) as usize] = Some(slot);
+            let lease = lease.clone();
+            self.files.insert(
+                (id, slot_index),
+                Arc::new(FileSlot::new(namespace, key, Some(lease))),
+            );
+            if let Some(slot) = ring_slot {
+                scope.slots[slot_index] = Some(slot);
+            }
         }
         Ok(Grant {
             id,

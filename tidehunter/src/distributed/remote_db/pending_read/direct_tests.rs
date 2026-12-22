@@ -1,0 +1,346 @@
+//! Correctness tests of the direct per-thread ring read path.
+
+use super::*;
+use crate::distributed::codec::{CompleteBatch, Mutation};
+use crate::distributed::durability::DurabilityTier;
+use crate::distributed::hybrid::location::{LocationTable, StreamLocation};
+use crate::distributed::hybrid::position::VersionPosition;
+use crate::distributed::hybrid::read::ValueReader;
+use crate::distributed::nvmeof::live_connect::LiveConnectionRegistry;
+use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+use crate::distributed::remote_db::RemoteEndpoint;
+use crate::distributed::remote_db::read_cache::ReadCache;
+use crate::distributed::tcp::leased_tests::Fixture;
+use crate::distributed::types::PhysicalValueAddress;
+use crate::distributed::write_timeline::WriteTimeline;
+use crate::key_shape::{KeyShape, KeySpace};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Case {
+    _fixture: Fixture,
+    reads: Arc<ReadService>,
+    reader: ValueReader,
+    shape: Arc<KeyShape>,
+    locations: Arc<LocationTable>,
+    positions: Vec<VersionPosition>,
+    frames: Vec<Bytes>,
+    key: Bytes,
+    values: Vec<Bytes>,
+    _registry: tempdir::TempDir,
+}
+
+impl Case {
+    fn new(batches: usize) -> Self {
+        Self::build(batches, 32, WAIT)
+    }
+
+    fn with_timeout(batches: usize, read_timeout: Duration) -> Self {
+        Self::build(batches, 32, read_timeout)
+    }
+
+    fn build(batches: usize, max_pending_reads: usize, read_timeout: Duration) -> Self {
+        let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
+        let mut client = fixture.writer();
+        let registry_dir = tempdir::TempDir::new("direct-registry").expect("temp registry");
+        let registry = LiveConnectionRegistry::open(
+            &registry_dir.path().join("registry"),
+            crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
+        )
+        .expect("registry");
+        let pool = Arc::new(LiveControllerPool::new(registry, 64, 8).expect("pool"));
+        client.set_live_pool(Arc::clone(&pool));
+        let partition = fixture.config.partition.partition;
+        let mut written = Vec::with_capacity(batches);
+        let mut positions = Vec::with_capacity(batches);
+        for sequence in 0..batches {
+            let batch = fixture.batch(sequence as u64);
+            let receipts = client
+                .submit_and_drain_leased_group(
+                    1,
+                    vec![batch.clone()],
+                    &WriteTimeline::default(),
+                    partition,
+                )
+                .expect("leased write");
+            positions.push(position(&batch, receipts[0].appended().address()));
+            written.push(batch);
+        }
+        let frames = written
+            .iter()
+            .zip(&positions)
+            .map(|(batch, position)| member_frame(batch, position))
+            .collect();
+        let values = written.iter().map(put_value).collect();
+        let key = put_key(&written[0]);
+        client
+            .wait_leased_control(&mut Vec::new(), None)
+            .expect("control settled");
+
+        let mut config = crate::distributed::remote_db::pipeline_tests::coordinator_config(
+            1,
+            128,
+            2,
+            fixture.tls.clone(),
+        );
+        config.storage.database = fixture.config.partition.inventory.database;
+        config.storage.partitions = fixture.config.partition.inventory.partitions.clone();
+        config.storage.batch_limits = fixture.config.partition.batch_limits;
+        config.storage.group_limits = fixture.config.partition.group_limits;
+        config.storage.fragment_bytes = fixture.config.partition.fragment_bytes;
+        config.storage.wal_file_bytes = fixture.config.partition.wal_file_bytes;
+        config.storage.max_batches_per_partition = fixture.config.partition.max_batches;
+        config.storage.max_reference_metadata_bytes =
+            fixture.config.partition.max_reference_metadata_bytes;
+        config.endpoints = vec![RemoteEndpoint {
+            partition,
+            address: fixture.endpoint.clone(),
+            server_name: fixture.tls.server_name.clone(),
+        }];
+        config.tls = fixture.tls.clone();
+        config.read_lanes = Some(1);
+        config.max_pending_reads = max_pending_reads;
+        config.max_pending_read_bytes = 16 * 1024 * 1024;
+        config.timeout = WAIT;
+        config.live_nvme = client.live_config_for_test().expect("live config");
+
+        let mut pin_client = fixture.writer();
+        pin_client.set_live_pool(Arc::clone(&pool));
+        let clients = vec![pin_client, client];
+        let reads = Arc::new(
+            ReadService::from_clients(
+                &config,
+                1,
+                clients,
+                &mut RecoveryStats::default(),
+                Arc::new(std::sync::OnceLock::new()),
+            )
+            .expect("read service"),
+        );
+        let shape = Arc::new(KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape"));
+        let locations = Arc::new(
+            LocationTable::from_stored(
+                &[StreamLocation {
+                    partition,
+                    generation: 1,
+                }],
+                &[partition],
+            )
+            .expect("locations"),
+        );
+        let reader = ValueReader::new(
+            Arc::clone(&reads),
+            Arc::new(ReadCache::new(1024 * 1024)),
+            Arc::clone(&shape),
+            Arc::clone(&locations),
+            read_timeout,
+        );
+        Self {
+            _fixture: fixture,
+            reads,
+            reader,
+            shape,
+            locations,
+            positions,
+            frames,
+            key,
+            values,
+            _registry: registry_dir,
+        }
+    }
+
+    fn new_reader(&self, read_timeout: Duration) -> ValueReader {
+        ValueReader::new(
+            Arc::clone(&self.reads),
+            Arc::new(ReadCache::new(1024 * 1024)),
+            Arc::clone(&self.shape),
+            Arc::clone(&self.locations),
+            read_timeout,
+        )
+    }
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        self.reads.stop();
+    }
+}
+
+fn position(batch: &CompleteBatch, batch_address: PhysicalValueAddress) -> VersionPosition {
+    let descriptor = batch.record_descriptors()[0];
+    let entry = &batch.encoded()
+        [descriptor.offset as usize + 8..(descriptor.offset + descriptor.len) as usize];
+    VersionPosition::member(
+        batch.version(),
+        0,
+        batch_address,
+        0,
+        descriptor,
+        crc32fast::hash(entry),
+    )
+    .expect("valid position")
+}
+
+fn member_frame(batch: &CompleteBatch, position: &VersionPosition) -> Bytes {
+    let descriptor = batch.record_descriptors()[0];
+    assert_eq!(
+        descriptor.len,
+        position.len(),
+        "the position names this member"
+    );
+    Bytes::copy_from_slice(
+        &batch.encoded()[descriptor.offset as usize..(descriptor.offset + descriptor.len) as usize],
+    )
+}
+
+fn only_put(batch: &CompleteBatch) -> (&Bytes, &Bytes) {
+    match &batch.mutations()[0] {
+        Mutation::Put { key, value, .. } => (key, value),
+        other => panic!("the fixture batch is not a put: {other:?}"),
+    }
+}
+
+fn put_value(batch: &CompleteBatch) -> Bytes {
+    only_put(batch).1.clone()
+}
+
+fn put_key(batch: &CompleteBatch) -> Bytes {
+    only_put(batch).0.clone()
+}
+
+#[test]
+fn direct_batch_and_scalar_reads_return_values_in_input_order() {
+    let case = Case::new(8);
+    assert!(case.reads.has_direct_reads(), "direct reads are built");
+    let order = [3usize, 0, 5, 3, 1];
+    let rows: Vec<(Bytes, VersionPosition)> = order
+        .iter()
+        .map(|&index| (case.key.clone(), case.positions[index]))
+        .collect();
+    let batch = case
+        .reader
+        .read_many(KeySpace(0), &rows)
+        .expect("direct batch reads");
+    assert_eq!(batch.len(), order.len(), "every requested slot returns");
+    for (slot, &index) in order.iter().enumerate() {
+        assert_eq!(
+            batch[slot].as_ref(),
+            Some(&case.values[index]),
+            "batch slot {slot} carries the value of position {index}"
+        );
+    }
+    let created = case.reads.direct_rings_created_for_test();
+    assert!(
+        (1..=32).contains(&created),
+        "lazy ring creation stays inside the configured bound: {created}"
+    );
+
+    let fresh = case.new_reader(WAIT);
+    for index in [2usize, 4, 6, 0] {
+        let value = fresh
+            .read(KeySpace(0), &case.key, case.positions[index])
+            .expect("direct scalar read")
+            .expect("the member is a put");
+        assert_eq!(
+            value, case.values[index],
+            "scalar read returns the value of position {index}"
+        );
+    }
+}
+
+#[test]
+fn direct_thread_reuses_its_ring_across_sequential_reads() {
+    let case = Case::new(4);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    for index in 0..4 {
+        let frames = case
+            .reads
+            .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+            .expect("direct read");
+        assert_eq!(frames.len(), 1, "read {index} returns one member");
+    }
+    assert_eq!(
+        case.reads.direct_rings_created_for_test(),
+        1,
+        "one sequential calling thread keeps its checked-out ring"
+    );
+}
+
+#[test]
+fn direct_deadline_error_is_transient_and_the_next_read_succeeds() {
+    let case = Case::with_timeout(1, Duration::from_nanos(1));
+    let error = case
+        .reader
+        .read(KeySpace(0), &case.key, case.positions[0])
+        .expect_err("an expired deadline rejects the read");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "the deadline keeps its typed kind: {error}"
+    );
+    case.reads
+        .ensure_healthy()
+        .expect("a deadline does not poison the authority");
+    let fresh = case.new_reader(WAIT);
+    let value = fresh
+        .read(KeySpace(0), &case.key, case.positions[0])
+        .expect("the next read succeeds")
+        .expect("the member is a put");
+    assert_eq!(
+        value, case.values[0],
+        "the successful read returns the value"
+    );
+}
+
+#[test]
+fn direct_reads_resume_after_retirement_pause() {
+    let case = Case::new(1);
+    let pause = case
+        .reads
+        .pause_live_for_retirement()
+        .expect("idle direct service pauses");
+    drop(pause);
+    let fresh = case.new_reader(WAIT);
+    let value = fresh
+        .read(KeySpace(0), &case.key, case.positions[0])
+        .expect("read after resume")
+        .expect("the member is a put");
+    assert_eq!(value, case.values[0], "the resumed read returns the value");
+}
+
+#[test]
+fn two_hundred_fifty_six_callers_complete_with_bounded_lazy_rings() {
+    let case = Case::build(1, 256, WAIT);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let expected = case.frames[0].clone();
+    let reads = Arc::clone(&case.reads);
+    let barrier = Arc::new(Barrier::new(256));
+    let mut handles = Vec::with_capacity(256);
+    for _ in 0..256 {
+        let reads = Arc::clone(&reads);
+        let barrier = Arc::clone(&barrier);
+        let expected = expected.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let frames = reads
+                .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+                .expect("caller read completes");
+            assert_eq!(frames.len(), 1, "one member returns");
+            assert_eq!(frames[0], expected, "the caller reads the exact frame");
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("caller thread completes");
+    }
+    let created = case.reads.direct_rings_created_for_test();
+    assert!(
+        (1..=256).contains(&created),
+        "ring creation stays bounded by max_pending_reads: {created}"
+    );
+}

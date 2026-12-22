@@ -39,6 +39,7 @@ impl State {
             stopped: AtomicBool::new(false),
             admission: super::admission::Admission::new(owners),
             admission_paused: AtomicBool::new(false),
+            direct_pool: Mutex::new(None),
             admission_wait_pause: Mutex::new(None),
             flight_ready: (0..slots_per_owner * owners)
                 .map(|_| FlightSignal::new())

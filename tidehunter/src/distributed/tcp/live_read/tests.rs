@@ -4200,3 +4200,228 @@ fn archive_broken_or_session_changed_grant_invalidates_cached_member() {
     lane.cache.client_session = lane.cache.grants[0].session;
     assert_eq!(lane.cache.cached_resolution(&state, 0), Some((0, 0)));
 }
+
+fn direct_file_slot(lane: &Lane, key: PinKey) -> Arc<FileSlot> {
+    let namespace = Arc::new(
+        LiveNamespace::open_local_file(
+            &lane._dir.path().join("wal-0"),
+            8192,
+            4096,
+            LiveNamespaceAccess::ReadShared,
+        )
+        .expect("local namespace"),
+    );
+    Arc::new(FileSlot::new(namespace, key, None))
+}
+
+fn direct_control_cache_with_grant(lane: &mut Lane, slot: &Arc<FileSlot>) -> LiveReadCache {
+    lane.client.expected.wal_file_bytes = 8192;
+    let mut cache = LiveReadCache::for_control();
+    cache.set_wal_file_bytes(8192);
+    cache.set_grant_capacity(4);
+    cache.grants.push(Grant {
+        id: 1,
+        scope: GrantScope {
+            generation: 1,
+            partition: 2,
+            subsystem: 0,
+            files_per_subsystem: 1,
+            file_bytes: 8192,
+            slots: vec![None],
+            archive_slots: None,
+        },
+        authority: 1,
+        session: 1,
+        active: 0,
+        inline_ops: 0,
+        ring_epoch: 0,
+        last_used: 0,
+        broken: false,
+        retirement: None,
+        lost: false,
+        #[cfg(test)]
+        controller_lost: None,
+        lease: None,
+    });
+    cache.files.insert((1, 0), Arc::clone(slot));
+    cache.rebuild_grant_lookup();
+    cache
+}
+
+#[test]
+fn resolve_direct_reopens_a_live_file_while_a_prior_slot_retires() {
+    use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+    let mut lane = lane(4);
+    let pool = Arc::new(
+        LiveControllerPool::new(
+            LiveConnectionRegistry::open(
+                &lane._dir.path().join("direct-resolve-registry"),
+                crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
+            )
+            .expect("registry"),
+            8,
+            4,
+        )
+        .expect("pool"),
+    );
+    lane.client.set_live_pool(Arc::clone(&pool));
+    lane.client.synthetic_permanent_pin = true;
+    lane.client.expected.wal_file_bytes = 8192;
+    let config = lane.client.live_config.clone().expect("live config");
+    let partition = lane.client.expected.partition;
+    let database = lane.client.expected.inventory.database;
+    let name = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 1, 0);
+    let target = crate::distributed::nvmeof::live_connect::LiveConnectTarget {
+        nqn: name.nqn,
+        uuid: name.uuid,
+        nsid: name.nsid,
+        bytes: 8192,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+        geometry: config.queue_geometry,
+    };
+    pool.register_local_target(
+        &target,
+        LiveNamespaceAccess::ReadShared,
+        lane._dir.path().join("wal-0"),
+    )
+    .expect("local target");
+    lane.client.live_exports = Some((
+        1,
+        crate::distributed::tcp::LiveExportInfo {
+            address: "127.0.0.1".into(),
+            service: 4420,
+            transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+            wal_file_bytes: 8192,
+            block_size: 4096,
+            exported_files: 1,
+        },
+        1,
+    ));
+    let key = (1, partition, 1, 0);
+    let mut cache = LiveReadCache::for_control();
+    cache.set_wal_file_bytes(8192);
+    cache.set_grant_capacity(4);
+    cache.pending_retire.push(direct_file_slot(&lane, key));
+    let position = PhysicalValueAddress {
+        partition,
+        segment_generation: 1,
+        offset: 0,
+        len: 64,
+    };
+    let resolved = cache
+        .resolve_direct(
+            &mut lane.client,
+            1,
+            position,
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .expect("a pending retirement is not a retired live file");
+    assert!(
+        resolved.is_some(),
+        "the still-live file reopens while its older slot drains"
+    );
+}
+
+#[test]
+fn evict_retirement_releases_a_cached_unreferenced_pin() {
+    let mut lane = lane(4);
+    lane.client.expected.wal_file_bytes = 8192;
+    let pins = Arc::new(OwnerPins::new_without_waker(4));
+    let key: PinKey = (1, 2, 1, 0);
+    let lease = pins.acquire_synthetic(
+        key,
+        PinLocation {
+            bytes: 8192,
+            block_size: 4096,
+            address: String::new(),
+            service: 0,
+            transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+            path: None,
+        },
+    );
+    drop(lease);
+    assert_eq!(
+        pins.count(),
+        1,
+        "the synthetic pin is cached with zero refs"
+    );
+    let mut cache = LiveReadCache::for_control();
+    cache.set_wal_file_bytes(8192);
+    cache.set_owner_pins(Arc::clone(&pins));
+    let files = WalFileOffsets::from_file_indices(&[0], 8192);
+    let released = cache
+        .evict_direct_retirement(&mut lane.client, 1, &files)
+        .expect("eviction runs");
+    assert!(released, "the unreferenced victim pin is released");
+    assert_eq!(
+        pins.count(),
+        0,
+        "no cached victim pin survives retirement eviction"
+    );
+}
+
+#[test]
+fn capacity_eviction_skips_a_grant_with_an_active_direct_reader() {
+    let mut lane = lane(4);
+    let slot = direct_file_slot(&lane, (1, 2, 1, 0));
+    slot.try_acquire().expect("active direct reference");
+    let mut cache = direct_control_cache_with_grant(&mut lane, &slot);
+    assert!(
+        !cache.grant_evictable(0),
+        "a grant with an active direct reader is not an eviction victim"
+    );
+    let error = cache
+        .retire(&mut lane.client, 0)
+        .expect_err("a busy direct grant is not retired");
+    assert!(
+        error.to_string().contains("I/O in flight"),
+        "retirement names the active reader: {error}"
+    );
+    slot.release().expect("reference releases");
+    assert!(
+        cache.grant_evictable(0),
+        "the same grant is evictable after its reader releases"
+    );
+}
+
+#[test]
+fn shutdown_control_keeps_a_deferred_slot_until_its_reader_releases() {
+    let mut lane = lane(4);
+    let slot = direct_file_slot(&lane, (1, 2, 1, 0));
+    slot.try_acquire().expect("active direct reference");
+    let mut cache = direct_control_cache_with_grant(&mut lane, &slot);
+    let file_slot = cache.files.remove(&(1, 0)).expect("file slot");
+    assert!(
+        !file_slot.begin_retire(),
+        "the active reader defers retirement"
+    );
+    cache.pending_retire.push(file_slot);
+    let error = cache
+        .shutdown_control(&mut lane.client)
+        .expect_err("an active deferred slot blocks quiesce");
+    assert!(
+        error.to_string().contains("pending retire"),
+        "quiesce reports the deferred slot: {error}"
+    );
+    assert_eq!(
+        cache.pending_retire.len(),
+        1,
+        "the deferred slot is retained until its reader releases"
+    );
+    assert_eq!(
+        slot.release(),
+        Ok(true),
+        "the last reader notifies retirement"
+    );
+    cache
+        .shutdown_control(&mut lane.client)
+        .expect("the released service quiesces");
+    assert!(
+        cache.pending_retire.is_empty() && cache.grants.is_empty(),
+        "pins and grants finish draining"
+    );
+}

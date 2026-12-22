@@ -1,0 +1,1747 @@
+//! Direct per-thread ring reads.
+//!
+//! One calling thread owns a private `io_uring` ring for one read call. It
+//! submits every SQE of the call in one enter, waits with the call's deadline
+//! and reaps its own completion. No other caller reaps for it.
+//!
+//! Shared state on the read path is limited to:
+//! - the per-owner immutable grant snapshot (`ArcSwap`, read only);
+//! - the global pending-read admission pair;
+//! - one active-reference count per distinct file slot of the call;
+//! - the bounded ring pool slot, checked out once per call.
+//!
+//! Cold work (opening a grant, pinning an archive file, retiring a victim,
+//! evicting a lost controller) runs on one owner control actor. A caller that
+//! times out hands its ring, file-slot references and admission reservation to
+//! one bounded reaper until the terminal CQE retires them.
+
+use super::admission::Reservation;
+use super::{
+    BYTE_BUDGET, PositionHashBuilder, ReadTraceChild, State, deadline_error, member_charge,
+    transport_error,
+};
+use crate::distributed::nvmeof::live_io::{LiveIo, LiveIoError, LiveIoResult, LiveSubmitOutcome};
+use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
+use crate::distributed::storage::LocalDbError;
+use crate::distributed::tcp::live_read::{FileSlot, LiveReadCache, OwnerPins, WalFileOffsets};
+use crate::distributed::tcp::{Client, TcpError};
+use crate::distributed::types::PhysicalValueAddress;
+use arc_swap::ArcSwap;
+use minibytes::Bytes;
+use parking_lot::{Condvar, Mutex};
+use smallvec::SmallVec;
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
+use tidehunter_sync_core::read::{Checkout, RingPool};
+
+/// One page is at most 256 members and merges only shrink it.
+const READ_RING_ENTRIES: usize = 256;
+const LIVE_BLOCK_SIZE: u32 = 4096;
+/// The existing fail-stop bound from `live_io.rs`; the reaper never frees a
+/// buffer before its terminal CQE.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// On a missed eventfd wake, a waiter rechecks the snapshot/control state
+/// after this slice instead of sleeping until its deadline.
+const OWNER_WAKE_SLICE: Duration = Duration::from_millis(5);
+/// Retry an idempotent read once after a verifiably lost controller.
+const MAX_CONTROLLER_LOSSES: u8 = 1;
+/// Submission-time retries when the ring reports no free credit.
+const MAX_START_RETRIES: u8 = 2;
+/// Bounded re-resolve attempts when a retiring file slot wins the race.
+const MAX_RETIRE_RACES: u32 = 64;
+/// Bounded control-actor resolve rounds for one cold command.
+const MAX_RESOLVE_ROUNDS: u32 = 16;
+/// Control mailbox slots beyond the admitted read bound for quiesce/evict
+/// commands. The mailbox total is `max_pending_reads + CONTROL_SLACK`.
+const CONTROL_SLACK: usize = 16;
+const REQUEST_ID: u64 = 1;
+
+/// Dense lookup key of one file slot: `(generation, partition, file)`.
+type FileKey = (u64, u32, u64);
+
+thread_local! {
+    /// Per-thread ring slot hint. A TLS read/write only, never a shared line.
+    static RING_HINT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Startup inputs for one owner control actor.
+pub(super) struct OwnerStartup {
+    pub(super) client: Arc<Mutex<Client>>,
+    pub(super) owner_pins: Arc<OwnerPins>,
+}
+
+/// Immutable grant snapshot published by one owner control actor.
+#[derive(Default)]
+struct GrantSnapshot {
+    map: HashMap<FileKey, Arc<FileSlot>, PositionHashBuilder>,
+}
+
+impl GrantSnapshot {
+    fn lookup(
+        &self,
+        wal_file_bytes: u64,
+        position: &PhysicalValueAddress,
+    ) -> Option<Arc<FileSlot>> {
+        if wal_file_bytes == 0 {
+            return None;
+        }
+        let file = position.offset / wal_file_bytes;
+        let slot = self
+            .map
+            .get(&(position.segment_generation, position.partition, file))?;
+        (!slot.is_retiring()).then(|| Arc::clone(slot))
+    }
+}
+
+type ResolveReply = Result<Option<Arc<FileSlot>>, TcpError>;
+type EvictReply = Result<bool, TcpError>;
+type FailureReply = Result<(), TcpError>;
+type QuiesceReply = Result<(), TcpError>;
+type ShutdownReply = ();
+
+enum ControlCommand {
+    Resolve {
+        position: PhysicalValueAddress,
+        deadline: Instant,
+        reply: mpsc::SyncSender<ResolveReply>,
+    },
+    EvictRetirement {
+        generation: u64,
+        files: WalFileOffsets,
+        reply: mpsc::SyncSender<EvictReply>,
+    },
+    RetireFailure {
+        files: Vec<Arc<FileSlot>>,
+        lost: bool,
+        reply: mpsc::SyncSender<FailureReply>,
+    },
+    Quiesce {
+        reply: mpsc::SyncSender<QuiesceReply>,
+    },
+    Shutdown {
+        reply: mpsc::SyncSender<ShutdownReply>,
+    },
+}
+
+struct MailboxState {
+    queue: VecDeque<ControlCommand>,
+    actor: Option<Thread>,
+    closed: bool,
+}
+
+/// Bounded command mailbox for one owner control actor. Senders never
+/// allocate queue nodes; a full mailbox waits on its deadline and retries.
+struct Mailbox {
+    state: Mutex<MailboxState>,
+    capacity: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ControlSendError {
+    Closed,
+    TimedOut,
+}
+
+impl Mailbox {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(MailboxState {
+                queue: VecDeque::with_capacity(capacity.min(64)),
+                actor: None,
+                closed: false,
+            }),
+            capacity,
+        }
+    }
+
+    fn send(&self, command: ControlCommand, deadline: Instant) -> Result<(), ControlSendError> {
+        loop {
+            let mut state = self.state.lock();
+            if state.closed {
+                return Err(ControlSendError::Closed);
+            }
+            if state.queue.len() < self.capacity {
+                state.queue.push_back(command);
+                if let Some(actor) = &state.actor {
+                    actor.unpark();
+                }
+                return Ok(());
+            }
+            drop(state);
+            if Instant::now() >= deadline {
+                return Err(ControlSendError::TimedOut);
+            }
+            // Cold path: the mailbox holds more than `max_pending_reads`
+            // control commands. Sleep briefly so the actor drains one first.
+            thread::sleep(Duration::from_micros(50));
+        }
+    }
+
+    fn unpark(&self) {
+        let state = self.state.lock();
+        if let Some(actor) = &state.actor {
+            actor.unpark();
+        }
+    }
+
+    fn register_actor(&self) {
+        self.state.lock().actor = Some(thread::current());
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        state.queue.clear();
+        if let Some(actor) = &state.actor {
+            actor.unpark();
+        }
+    }
+}
+
+/// A condition-variable notification of control progress on one owner.
+/// Waiters never share a drainable eventfd, so one waiter cannot consume the
+/// wake of another.
+struct WaitNotify {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl WaitNotify {
+    fn new() -> Self {
+        Self {
+            generation: Mutex::new(0),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        *self.generation.lock()
+    }
+
+    fn notify_all(&self) {
+        let mut generation = self.generation.lock();
+        *generation = generation.wrapping_add(1);
+        drop(generation);
+        self.changed.notify_all();
+    }
+
+    fn wait_changed(&self, observed: u64, deadline: Instant) {
+        let mut generation = self.generation.lock();
+        if *generation == observed {
+            self.changed.wait_until(&mut generation, deadline);
+        }
+    }
+}
+
+/// One owner's published grant table, control mailbox and wait state.
+struct OwnerControl {
+    mailbox: Arc<Mailbox>,
+    snapshot: Arc<ArcSwap<GrantSnapshot>>,
+    wait: Arc<WaitNotify>,
+    retire_pending: Arc<AtomicBool>,
+}
+
+impl OwnerControl {
+    /// Publish a deferred-retirement notice. The sticky `unpark` token cannot
+    /// be lost between the actor's check and its park; the flag is the source
+    /// of truth and the actor clears it with `swap(false, SeqCst)`.
+    fn mark_retire_pending(&self) {
+        // SeqCst: the actor clears and checks this flag in the same total
+        // order as the file slot's retirement handshake.
+        self.retire_pending.store(true, Ordering::SeqCst);
+        self.mailbox.unpark();
+    }
+
+    fn send(&self, command: ControlCommand, deadline: Instant) -> Result<(), ControlSendError> {
+        self.mailbox.send(command, deadline)
+    }
+}
+
+struct RingSlab {
+    slots: Box<[Mutex<Option<LiveIo>>]>,
+    pool: Arc<RingPool>,
+    max_bytes: usize,
+    polled: bool,
+    #[cfg(test)]
+    created: std::sync::atomic::AtomicUsize,
+}
+
+impl RingSlab {
+    fn new(max_rings: usize, max_bytes: usize, polled: bool) -> Self {
+        let count = max_rings.max(1);
+        Self {
+            slots: (0..count).map(|_| Mutex::new(None)).collect(),
+            pool: Arc::new(RingPool::new(count)),
+            max_bytes,
+            polled,
+            #[cfg(test)]
+            created: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Take the ring of one checked-out slot, creating it lazily on first use.
+    fn take_ring(&self, slot: usize) -> Result<LiveIo, LocalDbError> {
+        let mut guard = self.slots[slot].lock();
+        if let Some(ring) = guard.take() {
+            return Ok(ring);
+        }
+        let ring = LiveIo::new_read_ring(
+            LIVE_BLOCK_SIZE,
+            READ_RING_ENTRIES,
+            self.max_bytes,
+            self.polled,
+        )
+        .map_err(|error| LocalDbError::new(format!("create read ring: {error}")))?;
+        #[cfg(test)]
+        self.created.fetch_add(1, Ordering::Relaxed);
+        Ok(ring)
+    }
+
+    /// Return an idle ring to its slot and wake one waiting caller.
+    fn put(&self, slot: usize, ring: LiveIo) {
+        *self.slots[slot].lock() = Some(ring);
+        self.pool.release(slot);
+    }
+
+    /// Drop a ring that can no longer serve reads (a recorded ring failure
+    /// with no outstanding operations) and make the slot available for a fresh
+    /// lazy ring.
+    fn discard(&self, slot: usize, ring: LiveIo) {
+        drop(ring);
+        self.pool.release(slot);
+    }
+}
+
+struct QuarantineJob {
+    slot: usize,
+    ring: LiveIo,
+    files: SmallVec<[(Arc<FileSlot>, usize); 4]>,
+    reservation: Option<Reservation>,
+    drain_deadline: Instant,
+}
+
+struct ReaperShared {
+    queue: Mutex<VecDeque<QuarantineJob>>,
+    wake: OwnedFd,
+    stop: AtomicBool,
+    slab: Arc<RingSlab>,
+    state: Arc<State>,
+    owners: Arc<Box<[OwnerControl]>>,
+}
+
+impl ReaperShared {
+    fn push(&self, job: QuarantineJob) {
+        self.queue.lock().push_back(job);
+        let _ = crate::distributed::sys::signal_eventfd(self.wake.as_raw_fd());
+    }
+}
+
+/// One in-flight read call: its private ring, distinct file-slot references
+/// and admission reservation. `Drop` returns them or hands the ring to the
+/// reaper if an operation is still outstanding, covering a panic or a thread
+/// exit with leaked I/O.
+struct ActiveCall<'a> {
+    direct: &'a DirectReads,
+    slot: usize,
+    ring: Option<LiveIo>,
+    files: SmallVec<[(Arc<FileSlot>, usize); 4]>,
+    reservation: Option<Reservation>,
+    io_deadline: Instant,
+}
+
+impl<'a> ActiveCall<'a> {
+    fn new(direct: &'a DirectReads, slot: usize, ring: LiveIo, io_deadline: Instant) -> Self {
+        Self {
+            direct,
+            slot,
+            ring: Some(ring),
+            files: SmallVec::new(),
+            reservation: None,
+            io_deadline,
+        }
+    }
+
+    #[allow(
+        clippy::expect_used,
+        reason = "the ring stays Some from ActiveCall::new until finish or quarantine"
+    )]
+    fn ring(&self) -> &LiveIo {
+        self.ring.as_ref().expect("active call ring")
+    }
+
+    #[allow(
+        clippy::expect_used,
+        reason = "the ring stays Some from ActiveCall::new until finish or quarantine"
+    )]
+    fn ring_mut(&mut self) -> &mut LiveIo {
+        self.ring.as_mut().expect("active call ring")
+    }
+
+    fn set_reservation(&mut self, reservation: Reservation) {
+        self.reservation = Some(reservation);
+    }
+
+    /// Acquire one active reference per distinct file slot after admission.
+    /// Returns `false` when a slot won retirement; every acquired reference
+    /// is released with the same SeqCst notification rule before returning.
+    fn acquire_files(&mut self, resolved: &[(Arc<FileSlot>, usize)]) -> Result<bool, LocalDbError> {
+        for (slot, node) in resolved {
+            match slot.try_acquire() {
+                Ok(()) => self.files.push((Arc::clone(slot), *node)),
+                Err(notify) => {
+                    if notify && let Some(owner) = self.direct.owners.get(*node) {
+                        owner.mark_retire_pending();
+                    }
+                    self.release_files()?;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Release every active file-slot reference. A `true` notification means
+    /// this was the last reader of a deferred retirement; its owner control
+    /// actor is unparked to finish the pin release.
+    fn release_files(&mut self) -> Result<(), LocalDbError> {
+        let mut failure = None;
+        while let Some((slot, node)) = self.files.pop() {
+            match slot.release() {
+                Ok(true) => {
+                    if let Some(owner) = self.direct.owners.get(node) {
+                        owner.mark_retire_pending();
+                    }
+                }
+                Ok(false) => {}
+                Err(()) => {
+                    let message = "file slot active reference underflow";
+                    super::super::record_first_failure(
+                        &self.direct.state.first_failure,
+                        None,
+                        None,
+                        "read_credit",
+                        &message,
+                    );
+                    self.direct.state.poison();
+                    if failure.is_none() {
+                        failure = Some(LocalDbError::new(message));
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Return the ring and release every reference after a terminal CQE.
+    fn finish(mut self) -> Result<(), LocalDbError> {
+        let release = self.release_files();
+        self.reservation = None;
+        if let Some(ring) = self.ring.take() {
+            if ring.fatal() {
+                self.direct.slab.discard(self.slot, ring);
+            } else if ring.outstanding() == 0 {
+                self.direct.slab.put(self.slot, ring);
+            } else {
+                self.quarantine_ring(ring);
+            }
+        }
+        release
+    }
+
+    /// Move the ring, file-slot references and admission reservation to the
+    /// reaper. The terminal CQE releases them later.
+    fn quarantine(&mut self) {
+        let Some(ring) = self.ring.take() else {
+            return;
+        };
+        self.quarantine_ring(ring);
+    }
+
+    fn quarantine_ring(&mut self, ring: LiveIo) {
+        let job = QuarantineJob {
+            slot: self.slot,
+            ring,
+            files: std::mem::take(&mut self.files),
+            reservation: self.reservation.take(),
+            drain_deadline: self.io_deadline + DRAIN_TIMEOUT,
+        };
+        self.direct.reaper.push(job);
+    }
+}
+
+impl Drop for ActiveCall<'_> {
+    fn drop(&mut self) {
+        if let Some(ring) = self.ring.take() {
+            if ring.outstanding() > 0 {
+                self.quarantine_ring(ring);
+            } else {
+                let _ = self.release_files();
+                self.reservation = None;
+                if ring.fatal() {
+                    self.direct.slab.discard(self.slot, ring);
+                } else {
+                    self.direct.slab.put(self.slot, ring);
+                }
+            }
+        } else {
+            let _ = self.release_files();
+            self.reservation = None;
+        }
+    }
+}
+
+/// Bounded per-thread read engine of one read service.
+pub(super) struct DirectReads {
+    state: Arc<State>,
+    owners: Arc<Box<[OwnerControl]>>,
+    io_timeouts: Box<[Option<Duration>]>,
+    slab: Arc<RingSlab>,
+    reaper: Arc<ReaperShared>,
+    reaper_thread: Mutex<Option<JoinHandle<()>>>,
+    control_threads: Mutex<Vec<JoinHandle<()>>>,
+    wal_file_bytes: u64,
+    timeout: Duration,
+}
+
+impl DirectReads {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the service construction takes the read geometry and owner startup once"
+    )]
+    pub(super) fn new(
+        state: Arc<State>,
+        epoch: u64,
+        wal_file_bytes: u64,
+        max_requests: usize,
+        max_bytes: usize,
+        polled: bool,
+        grant_capacity: usize,
+        timeout: Duration,
+        startup: Vec<OwnerStartup>,
+    ) -> Result<Self, LocalDbError> {
+        let slab = Arc::new(RingSlab::new(max_requests, max_bytes, polled));
+        // Poison and stop close the pool so every parked checkout returns
+        // without waiting for a slot that a dead authority will never return.
+        *state.direct_pool.lock() = Some(Arc::clone(&slab.pool));
+        let owners_count = startup.len();
+        let mailbox_capacity = max_requests.saturating_add(CONTROL_SLACK).max(1);
+        let mut owners = Vec::with_capacity(owners_count);
+        let mut control_threads = Vec::with_capacity(owners_count);
+        let mut io_timeouts = Vec::with_capacity(owners_count);
+        for (node, OwnerStartup { client, owner_pins }) in startup.into_iter().enumerate() {
+            let snapshot = Arc::new(ArcSwap::from_pointee(GrantSnapshot::default()));
+            let retire_pending = Arc::new(AtomicBool::new(false));
+            let wait = Arc::new(WaitNotify::new());
+            let mailbox = Arc::new(Mailbox::new(mailbox_capacity));
+            let mut cache = LiveReadCache::for_control();
+            let (counters, io_timeout, pool, connect_timeout_ms) = {
+                let client_guard = client.lock();
+                client_guard.read_lane_context()
+            };
+            cache
+                .set_lane_context(counters, io_timeout, pool, connect_timeout_ms)
+                .map_err(transport_error)?;
+            cache.set_wal_file_bytes(wal_file_bytes);
+            cache.set_grant_capacity(grant_capacity);
+            cache.set_owner_pins(Arc::clone(&owner_pins));
+            cache.set_authority_handle(Arc::clone(&state.serving_generation));
+            {
+                let mut client_guard = client.lock();
+                if client_guard.live_nvme_configured() {
+                    let exports = client_guard.open_live_exports(epoch);
+                    if exports.is_err() {
+                        state
+                            .diagnostics
+                            .live_exports_prefetch_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    if client_guard.has_archive_plan() {
+                        client_guard
+                            .open_live_archive(epoch)
+                            .map_err(transport_error)?;
+                    }
+                    let connect_deadline =
+                        Instant::now() + Duration::from_millis(cache.lane_connect_timeout_ms());
+                    if exports.is_ok() {
+                        cache.prefetch_current_grants(&mut client_guard, epoch, connect_deadline);
+                    }
+                    if client_guard.has_archive_plan() {
+                        cache
+                            .prefetch_archive_grants(&mut client_guard, epoch, connect_deadline)
+                            .map_err(transport_error)?;
+                    }
+                    if exports.is_ok() {
+                        state
+                            .diagnostics
+                            .live_exports_prefetched
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let owner_control = OwnerControl {
+                mailbox: Arc::clone(&mailbox),
+                snapshot: Arc::clone(&snapshot),
+                wait: Arc::clone(&wait),
+                retire_pending: Arc::clone(&retire_pending),
+            };
+            owners.push(owner_control);
+            io_timeouts.push(io_timeout);
+            let authority = Arc::clone(&state.serving_generation);
+            let mailbox_for_thread = Arc::clone(&mailbox);
+            let wait_for_thread = Arc::clone(&wait);
+            let state_for_thread = Arc::clone(&state);
+            let handle = thread::Builder::new()
+                .name(format!("wal-read-control-{node}"))
+                .spawn(move || {
+                    mailbox_for_thread.register_actor();
+                    let panic_state = Arc::clone(&state_for_thread);
+                    let panic_mailbox = Arc::clone(&mailbox_for_thread);
+                    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        run_owner_control(
+                            cache,
+                            client,
+                            epoch,
+                            authority,
+                            snapshot,
+                            retire_pending,
+                            mailbox_for_thread,
+                            wait_for_thread,
+                            connect_timeout_ms,
+                            &state_for_thread,
+                        );
+                    }));
+                    if result.is_err() {
+                        panic_state.poison();
+                        panic_mailbox.close();
+                    }
+                })
+                .map_err(LocalDbError::component)?;
+            control_threads.push(handle);
+        }
+        let owners = Arc::new(owners.into_boxed_slice());
+        let wake_fd = crate::distributed::sys::eventfd().map_err(LocalDbError::component)?;
+        let reaper = Arc::new(ReaperShared {
+            queue: Mutex::new(VecDeque::with_capacity(slab.pool.slots().min(64))),
+            wake: wake_fd,
+            stop: AtomicBool::new(false),
+            slab: Arc::clone(&slab),
+            state: Arc::clone(&state),
+            owners: Arc::clone(&owners),
+        });
+        let reaper_for_thread = Arc::clone(&reaper);
+        let reaper_thread = thread::Builder::new()
+            .name("wal-read-reaper".into())
+            .spawn(move || run_reaper(&reaper_for_thread))
+            .map_err(LocalDbError::component)?;
+        Ok(Self {
+            state,
+            owners,
+            io_timeouts: io_timeouts.into_boxed_slice(),
+            slab,
+            reaper,
+            reaper_thread: Mutex::new(Some(reaper_thread)),
+            control_threads: Mutex::new(control_threads),
+            wal_file_bytes,
+            timeout,
+        })
+    }
+
+    /// Resolve one position to its attached file slot, asking the owner
+    /// control actor on a snapshot miss. A temporary pin or capacity wait
+    /// returns after one owner wake slice and retries within the deadline.
+    fn resolve_one(
+        &self,
+        node: usize,
+        position: PhysicalValueAddress,
+        deadline: Instant,
+    ) -> Result<Arc<FileSlot>, LocalDbError> {
+        let owner = self
+            .owners
+            .get(node)
+            .ok_or_else(|| LocalDbError::new("read owner index out of range"))?;
+        let mut reconnect_retries = 0u8;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(deadline_error("remote read deadline expired"));
+            }
+            if self.state.failed.load(Ordering::Acquire)
+                || self.state.stopped.load(Ordering::Acquire)
+            {
+                return Err(LocalDbError::new("read authority is poisoned or closed"));
+            }
+            {
+                let snapshot = owner.snapshot.load();
+                if let Some(slot) = snapshot.lookup(self.wal_file_bytes, &position) {
+                    return Ok(slot);
+                }
+            }
+            let (reply, responses) = mpsc::sync_channel(1);
+            let command = ControlCommand::Resolve {
+                position,
+                deadline,
+                reply,
+            };
+            match owner.send(command, deadline) {
+                Ok(()) => {}
+                Err(ControlSendError::TimedOut) => {
+                    return Err(deadline_error("remote read deadline expired"));
+                }
+                Err(ControlSendError::Closed) => {
+                    return Err(LocalDbError::new("read control actor stopped"));
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(deadline_error("remote read deadline expired"));
+            }
+            match responses.recv_timeout(remaining) {
+                Ok(Ok(Some(slot))) => {
+                    if slot.is_retiring() {
+                        continue;
+                    }
+                    return Ok(slot);
+                }
+                Ok(Ok(None)) => {
+                    self.wait_owner_wake(owner, deadline)?;
+                }
+                Ok(Err(error)) => {
+                    if error.kind() == io::ErrorKind::ConnectionAborted
+                        && reconnect_retries < MAX_CONTROLLER_LOSSES
+                        && Instant::now() < deadline
+                    {
+                        reconnect_retries += 1;
+                        continue;
+                    }
+                    return Err(transport_error(error));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(deadline_error("remote read deadline expired"));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(LocalDbError::new("read control actor stopped"));
+                }
+            }
+        }
+    }
+
+    /// Wait for owner control progress, a pin release or a cold snapshot
+    /// publication, bounded by the call deadline and one recheck slice for
+    /// the pin-full path where a reader's plain release does not notify the
+    /// control actor.
+    fn wait_owner_wake(&self, owner: &OwnerControl, deadline: Instant) -> Result<(), LocalDbError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(deadline_error("remote read deadline expired"));
+        }
+        let until = deadline.min(now + OWNER_WAKE_SLICE);
+        let observed = owner.wait.generation();
+        owner.wait.wait_changed(observed, until);
+        Ok(())
+    }
+
+    /// Send a retirement/failure notice to every owner whose files take part.
+    /// The actor processes owner state under its own client lock.
+    fn retire_files(
+        &self,
+        resolved: &[(Arc<FileSlot>, usize)],
+        lost: bool,
+        deadline: Instant,
+    ) -> Result<(), LocalDbError> {
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        let mut owners_done: SmallVec<[usize; 2]> = SmallVec::new();
+        for (slot, node) in resolved {
+            if lost && !slot.lease().is_some_and(|lease| lease.controller_lost()) {
+                continue;
+            }
+            if owners_done.contains(node) {
+                continue;
+            }
+            owners_done.push(*node);
+            let files: Vec<Arc<FileSlot>> = resolved
+                .iter()
+                .filter(|(other, other_node)| {
+                    *other_node == *node
+                        && (!lost || other.lease().is_some_and(|lease| lease.controller_lost()))
+                })
+                .map(|(other, _)| Arc::clone(other))
+                .collect();
+            let Some(owner) = self.owners.get(*node) else {
+                continue;
+            };
+            let (reply, responses) = mpsc::sync_channel(1);
+            let command = ControlCommand::RetireFailure { files, lost, reply };
+            match owner.send(command, deadline) {
+                Ok(()) => {}
+                Err(ControlSendError::TimedOut) => {
+                    return Err(deadline_error("remote read deadline expired"));
+                }
+                Err(_) => {
+                    return Err(LocalDbError::new("read control actor stopped"));
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(deadline_error("remote read deadline expired"));
+            }
+            match responses.recv_timeout(remaining) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(transport_error(error)),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(deadline_error("remote read deadline expired"));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(LocalDbError::new("read control actor stopped"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn protocol_error(&self, message: &'static str) -> LocalDbError {
+        super::super::record_first_failure(
+            &self.state.first_failure,
+            None,
+            None,
+            "live_read_protocol",
+            &message,
+        );
+        self.state.poison();
+        LocalDbError::new(message)
+    }
+
+    fn ring_error(&self, error: &LiveIoError) -> LocalDbError {
+        super::super::record_first_failure(
+            &self.state.first_failure,
+            None,
+            None,
+            "live_read_ring",
+            error,
+        );
+        self.state.poison();
+        LocalDbError::new(format!("live read ring failed: {error}"))
+    }
+
+    /// Check whether a failed direct read lost its controller, with the same
+    /// bounded short-read probe as the lane path.
+    fn lost_verdict(
+        resolved: &[(Arc<FileSlot>, usize)],
+        error: &io::Error,
+        deadline: Instant,
+    ) -> bool {
+        let probe = || {
+            resolved
+                .iter()
+                .any(|(slot, _)| slot.lease().is_some_and(|lease| lease.controller_lost()))
+        };
+        if retryable_lost_read(error, probe()) {
+            return true;
+        }
+        if error.kind() != io::ErrorKind::UnexpectedEof {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        thread::sleep(crate::distributed::tcp::CONTROLLER_LOSS_REPROBE.min(deadline - now));
+        retryable_lost_read(error, probe())
+    }
+
+    /// One read call: resolve all distinct positions, submit every SQE in one
+    /// private ring and return the member frames in input order.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the call carries the read deadline, trace and service limits from the caller"
+    )]
+    pub(super) fn read_members(
+        &self,
+        members: &[(usize, PhysicalValueAddress)],
+        extra_bytes: usize,
+        deadline: Instant,
+        trace: Option<&ReadTraceChild>,
+        max_requests: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<Bytes>, LocalDbError> {
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+        if members.len() > READ_RING_ENTRIES {
+            return Err(LocalDbError::new("read request exceeds page bound"));
+        }
+        // Duplicate positions inside one call read once and expand in input
+        // order. Cross-caller coalescing is deliberately absent.
+        let mut unique: Vec<(usize, PhysicalValueAddress)> = Vec::with_capacity(members.len());
+        let mut slots_for_member: Vec<usize> = Vec::with_capacity(members.len());
+        if members.len() <= 32 {
+            for &(node, position) in members {
+                let index = unique
+                    .iter()
+                    .position(|(known_node, known)| *known_node == node && *known == position)
+                    .unwrap_or_else(|| {
+                        unique.push((node, position));
+                        unique.len() - 1
+                    });
+                slots_for_member.push(index);
+            }
+        } else {
+            let mut index: HashMap<(usize, PhysicalValueAddress), usize, PositionHashBuilder> =
+                HashMap::with_capacity_and_hasher(members.len(), PositionHashBuilder);
+            for &(node, position) in members {
+                let index = *index.entry((node, position)).or_insert_with(|| {
+                    unique.push((node, position));
+                    unique.len() - 1
+                });
+                slots_for_member.push(index);
+            }
+        }
+        // Charge all requested members' metadata once; the call's reservation
+        // covers the input slots and the aligned plan blocks.
+        let mut base_charge = extra_bytes
+            .checked_add(512)
+            .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
+        for &(_, position) in members {
+            base_charge = base_charge
+                .checked_add(member_charge(&position)?)
+                .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
+        }
+        if base_charge > max_bytes {
+            return Err(LocalDbError::new(BYTE_BUDGET));
+        }
+        if self.wal_file_bytes == 0 {
+            return Err(LocalDbError::new("live WAL file size is not set"));
+        }
+
+        let mut controller_losses = 0u8;
+        let mut start_retries = 0u8;
+        let mut retire_races = 0u32;
+        loop {
+            if self.state.failed.load(Ordering::Acquire)
+                || self.state.stopped.load(Ordering::Acquire)
+            {
+                return Err(LocalDbError::new("read authority is poisoned or closed"));
+            }
+            if Instant::now() >= deadline {
+                return Err(deadline_error("remote read deadline expired"));
+            }
+            let mut resolved: Vec<(Arc<FileSlot>, usize)> = Vec::with_capacity(unique.len());
+            for (node, position) in &unique {
+                resolved.push((self.resolve_one(*node, *position, deadline)?, *node));
+            }
+            // One active reference per distinct file slot, not per member.
+            let mut distinct: SmallVec<[(Arc<FileSlot>, usize); 4]> = SmallVec::new();
+            for (slot, node) in &resolved {
+                if !distinct.iter().any(|(known, _)| Arc::ptr_eq(known, slot)) {
+                    distinct.push((Arc::clone(slot), *node));
+                }
+            }
+
+            let hint = RING_HINT.with(Cell::get);
+            let ring_slot = match self.slab.pool.checkout_until(hint, deadline, || {
+                self.state.failed.load(Ordering::Acquire)
+                    || self.state.stopped.load(Ordering::Acquire)
+            }) {
+                Checkout::Ring(slot) => slot,
+                Checkout::Stopped => {
+                    return Err(LocalDbError::new("read authority is poisoned or closed"));
+                }
+                Checkout::TimedOut => {
+                    return Err(deadline_error("remote read deadline expired"));
+                }
+            };
+            RING_HINT.with(|cell| {
+                cell.set(ring_slot);
+            });
+            let ring = match self.slab.take_ring(ring_slot) {
+                Ok(ring) => ring,
+                Err(error) => {
+                    self.slab.pool.release(ring_slot);
+                    return Err(error);
+                }
+            };
+            let mut io_timeout: Option<Duration> = None;
+            for (_, node) in &distinct {
+                if let Some(timeout) = self.io_timeouts.get(*node).copied().flatten() {
+                    io_timeout = Some(io_timeout.map_or(timeout, |current| current.min(timeout)));
+                }
+            }
+            let io_deadline = match io_timeout {
+                Some(timeout) => deadline.min(Instant::now() + timeout),
+                None => deadline,
+            };
+            let mut call = ActiveCall::new(self, ring_slot, ring, io_deadline);
+
+            let mut ranges = SmallVec::<[(RawFd, u64, u64, usize); 8]>::new();
+            for (index, (_, position)) in unique.iter().enumerate() {
+                let slot = &resolved[index].0;
+                let offset = position.offset % self.wal_file_bytes;
+                let end = offset.checked_add(u64::from(position.len)).ok_or_else(|| {
+                    LocalDbError::with_kind(io::ErrorKind::InvalidData, "member range overflow")
+                })?;
+                if end > slot.bytes() {
+                    return Err(LocalDbError::with_kind(
+                        io::ErrorKind::InvalidData,
+                        "member range exceeds live namespace",
+                    ));
+                }
+                let len = usize::try_from(position.len).map_err(|_| {
+                    LocalDbError::with_kind(io::ErrorKind::InvalidData, "member length overflow")
+                })?;
+                ranges.push((slot.fd(), slot.bytes(), offset, len));
+            }
+            let plan = match call.ring().plan_read_request_direct(&ranges) {
+                Ok(plan) => plan,
+                Err(LiveIoError::Invalid(message)) => {
+                    return Err(LocalDbError::with_kind(
+                        io::ErrorKind::InvalidData,
+                        format!("live read plan: {message}"),
+                    ));
+                }
+                Err(other) => {
+                    return Err(LocalDbError::new(format!("live read plan: {other}")));
+                }
+            };
+            let charge = base_charge
+                .checked_add(plan.bytes())
+                .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
+            if charge > max_bytes {
+                return Err(LocalDbError::new(BYTE_BUDGET));
+            }
+
+            let observed = self.state.admission_generation();
+            // SeqCst: pause sets its flag and reads the retained counters; one
+            // side of the handshake observes the other.
+            if self.state.admission_paused.load(Ordering::SeqCst) {
+                drop(call);
+                self.state.wait_admission(observed, Some(deadline))?;
+                continue;
+            }
+            let Some(reservation) = self.state.reserve(1, charge, max_requests, max_bytes) else {
+                drop(call);
+                self.state.wait_admission(observed, Some(deadline))?;
+                continue;
+            };
+            if self.state.admission_paused.load(Ordering::SeqCst) {
+                drop(reservation);
+                drop(call);
+                self.state.wait_admission(observed, Some(deadline))?;
+                continue;
+            }
+            call.set_reservation(reservation);
+            match call.acquire_files(&distinct) {
+                Ok(true) => {}
+                Ok(false) => {
+                    retire_races += 1;
+                    if retire_races > MAX_RETIRE_RACES {
+                        return Err(LocalDbError::new("live read retirement did not settle"));
+                    }
+                    // Return the ring and refund admission before re-resolving.
+                    drop(call);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+
+            match call
+                .ring_mut()
+                .submit_planned_direct(REQUEST_ID, plan, io_deadline, trace)
+            {
+                Ok(LiveSubmitOutcome::Submitted) => {}
+                Ok(LiveSubmitOutcome::Full) | Err(LiveIoError::Full) => {
+                    drop(call);
+                    start_retries += 1;
+                    if start_retries > MAX_START_RETRIES {
+                        return Err(LocalDbError::new("live read ring has no free credit"));
+                    }
+                    continue;
+                }
+                Err(LiveIoError::Timeout) => {
+                    drop(call);
+                    self.state
+                        .note_read_timeout(resolved.first().map_or(0, |(_, node)| *node));
+                    return Err(deadline_error("remote read deadline expired"));
+                }
+                Err(other) => {
+                    let outstanding = call.ring().outstanding();
+                    let error = self.ring_error(&other);
+                    if outstanding > 0 {
+                        call.quarantine();
+                    } else {
+                        let _ = call.finish();
+                    }
+                    return Err(error);
+                }
+            }
+
+            let mut completion = None;
+            let mut progress_error = None;
+            loop {
+                let node = resolved.first().map_or(0, |(_, node)| *node);
+                if Instant::now() >= io_deadline {
+                    match call.ring_mut().progress() {
+                        Ok(mut completions) => {
+                            if let Some(done) = completions.pop() {
+                                completion = Some(done);
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            progress_error = Some(error);
+                            break;
+                        }
+                    }
+                    self.state.note_read_timeout(node);
+                    if call.ring().outstanding() > 0 {
+                        call.quarantine();
+                    } else {
+                        let _ = call.finish();
+                    }
+                    return Err(deadline_error("remote read I/O deadline expired"));
+                }
+                let pending = call.ring().outstanding();
+                if pending == 0 {
+                    match call.ring_mut().progress() {
+                        Ok(mut completions) => {
+                            if let Some(done) = completions.pop() {
+                                completion = Some(done);
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            progress_error = Some(error);
+                            break;
+                        }
+                    }
+                    let error = self.protocol_error("live read completed without a result");
+                    let _ = call.finish();
+                    return Err(error);
+                }
+                if call.ring().polled() {
+                    match call.ring_mut().progress() {
+                        Ok(mut completions) => {
+                            if let Some(done) = completions.pop() {
+                                completion = Some(done);
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            progress_error = Some(error);
+                            break;
+                        }
+                    }
+                    std::hint::spin_loop();
+                    thread::yield_now();
+                    continue;
+                }
+                let remaining = io_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    continue;
+                }
+                let waited = call.ring_mut().submit_and_wait_reads(pending, remaining);
+                if let Err(error) = waited {
+                    match error {
+                        other => {
+                            let outstanding = call.ring().outstanding();
+                            let local = self.ring_error(&other);
+                            if outstanding > 0 {
+                                call.quarantine();
+                            } else {
+                                let _ = call.finish();
+                            }
+                            return Err(local);
+                        }
+                    }
+                }
+                match call.ring_mut().progress() {
+                    Ok(mut completions) => {
+                        if let Some(done) = completions.pop() {
+                            completion = Some(done);
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        progress_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = progress_error {
+                let outstanding = call.ring().outstanding();
+                let local = self.ring_error(&error);
+                if outstanding > 0 {
+                    call.quarantine();
+                } else {
+                    let _ = call.finish();
+                }
+                return Err(local);
+            }
+            let Some(completion) = completion else {
+                let error = self.protocol_error("live read produced no completion");
+                let _ = call.finish();
+                return Err(error);
+            };
+            if completion.id != REQUEST_ID {
+                let error = self.protocol_error("unexpected live read completion id");
+                let _ = call.finish();
+                return Err(error);
+            }
+            let node = resolved.first().map_or(0, |(_, node)| *node);
+            let failed_fd = completion.failed_fd;
+            match completion.result {
+                Ok(LiveIoResult::Reads(records)) => {
+                    if records.len() != unique.len() {
+                        let error = self.protocol_error("live read count mismatch");
+                        let _ = call.finish();
+                        return Err(error);
+                    }
+                    let mut output = Vec::with_capacity(members.len());
+                    for &index in &slots_for_member {
+                        output.push(records[index].clone());
+                    }
+                    let release = call.finish();
+                    // Poison or fence wins the handoff race: withhold the
+                    // result even though the I/O completed.
+                    if self.state.failed.load(Ordering::Acquire)
+                        || self.state.stopped.load(Ordering::Acquire)
+                    {
+                        return Err(LocalDbError::new("read authority is poisoned or closed"));
+                    }
+                    release?;
+                    return Ok(output);
+                }
+                Ok(LiveIoResult::Written | LiveIoResult::Flushed) => {
+                    let error = self.protocol_error("unexpected live write completion");
+                    let _ = call.finish();
+                    return Err(error);
+                }
+                Err(LiveIoError::Timeout) => {
+                    let release = call.finish();
+                    self.state.note_read_timeout(node);
+                    release?;
+                    return Err(deadline_error("remote read I/O deadline expired"));
+                }
+                Err(LiveIoError::Io(error)) => {
+                    let mut affected: SmallVec<[(Arc<FileSlot>, usize); 1]> = match failed_fd {
+                        Some(fd) => distinct
+                            .iter()
+                            .filter(|(slot, _)| slot.fd() == fd)
+                            .cloned()
+                            .collect(),
+                        None => distinct.iter().cloned().collect(),
+                    };
+                    if affected.is_empty() {
+                        affected.extend(distinct.iter().cloned());
+                    }
+                    let lost = Self::lost_verdict(&affected, &error, io_deadline);
+                    let release = call.finish();
+                    release?;
+                    if lost {
+                        if controller_losses >= MAX_CONTROLLER_LOSSES {
+                            return Err(LocalDbError::with_kind(
+                                io::ErrorKind::ConnectionAborted,
+                                "live read lost its controller again within one request",
+                            ));
+                        }
+                        self.retire_files(&affected, true, deadline)?;
+                        controller_losses += 1;
+                        continue;
+                    }
+                    self.retire_files(&affected, false, deadline)?;
+                    return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
+                }
+                Err(other) => {
+                    let error = self.ring_error(&other);
+                    let _ = call.finish();
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn rings_created_for_test(&self) -> usize {
+        self.slab.created.load(Ordering::Relaxed)
+    }
+
+    /// Retire the victim file slots of one archive generation. Waits on the
+    /// owner pin retirement wake and retries while a deferred slot drains.
+    pub(super) fn evict_retirement_grants(
+        &self,
+        node: usize,
+        generation: u64,
+        files: &WalFileOffsets,
+    ) -> bool {
+        let Some(owner) = self.owners.get(node) else {
+            return false;
+        };
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let (reply, responses) = mpsc::sync_channel(1);
+            let command = ControlCommand::EvictRetirement {
+                generation,
+                files: files.clone(),
+                reply,
+            };
+            match owner.send(command, deadline) {
+                Ok(()) => {}
+                Err(_) => return false,
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match responses.recv_timeout(remaining) {
+                Ok(Ok(true)) => return true,
+                Ok(Ok(false)) | Ok(Err(_)) => {}
+                Err(mpsc::RecvTimeoutError::Timeout)
+                | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return false;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let now = Instant::now();
+            let until = deadline.min(now + OWNER_WAKE_SLICE);
+            let observed = owner.wait.generation();
+            owner.wait.wait_changed(observed, until);
+        }
+    }
+
+    /// Close every owner control cache and release its idle pins.
+    pub(super) fn quiesce(&self) -> Result<(), LocalDbError> {
+        let deadline = Instant::now() + self.timeout;
+        for owner in self.owners.iter() {
+            let (reply, responses) = mpsc::sync_channel(1);
+            owner
+                .send(ControlCommand::Quiesce { reply }, deadline)
+                .map_err(|_| {
+                    LocalDbError::new("live read grant drain is busy; retry retirement")
+                })?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(LocalDbError::new(
+                    "live read grant drain timed out; retry retirement",
+                ));
+            }
+            match responses.recv_timeout(remaining) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(LocalDbError::new(error.to_string())),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(LocalDbError::new(
+                        "live read grant drain timed out; retry retirement",
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(LocalDbError::new(
+                        "live read grant drain lost a control actor",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop the pool, control actors and reaper. Callers have already drained
+    /// admitted reads; quarantined rings drain on the reaper first.
+    pub(super) fn stop(&self) {
+        self.state.stopped.store(true, Ordering::Release);
+        self.slab.pool.close();
+        self.state.wake_all_admission_waiters();
+        let _ = self.quiesce();
+        let deadline = Instant::now() + self.timeout;
+        for owner in self.owners.iter() {
+            let (reply, responses) = mpsc::sync_channel(1);
+            if owner
+                .send(ControlCommand::Shutdown { reply }, deadline)
+                .is_ok()
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _ = responses.recv_timeout(remaining);
+            }
+        }
+        let mut threads = self.control_threads.lock();
+        for handle in threads.drain(..) {
+            let _ = handle.join();
+        }
+        drop(threads);
+        self.reaper.stop.store(true, Ordering::SeqCst);
+        let _ = crate::distributed::sys::signal_eventfd(self.reaper.wake.as_raw_fd());
+        if let Some(handle) = self.reaper_thread.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Grant and retirement service of one owner control actor.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the actor owns one owner's cache, client, snapshot and wake handles"
+)]
+fn run_owner_control(
+    mut cache: LiveReadCache,
+    client: Arc<Mutex<Client>>,
+    epoch: u64,
+    authority: Arc<AtomicU64>,
+    snapshot: Arc<ArcSwap<GrantSnapshot>>,
+    retire_pending: Arc<AtomicBool>,
+    mailbox: Arc<Mailbox>,
+    wait: Arc<WaitNotify>,
+    connect_timeout_ms: u64,
+    state: &State,
+) {
+    loop {
+        service_retire(
+            &mut cache,
+            &client,
+            &snapshot,
+            &retire_pending,
+            authority.load(Ordering::Acquire),
+            &wait,
+        );
+        let command = {
+            let mut mailbox_state = mailbox.state.lock();
+            if let Some(command) = mailbox_state.queue.pop_front() {
+                Some(command)
+            } else {
+                if !mailbox_state.closed && !retire_pending.load(Ordering::SeqCst) {
+                    drop(mailbox_state);
+                    thread::park();
+                }
+                None
+            }
+        };
+        let Some(command) = command else {
+            if mailbox.state.lock().closed && !retire_pending.load(Ordering::SeqCst) {
+                break;
+            }
+            continue;
+        };
+        match command {
+            ControlCommand::Resolve {
+                position,
+                deadline,
+                reply,
+            } => {
+                if state.failed.load(Ordering::Acquire) || state.stopped.load(Ordering::Acquire) {
+                    let _ = reply.try_send(Err(TcpError::with_kind(
+                        io::ErrorKind::Other,
+                        "read authority is poisoned or closed",
+                    )));
+                    continue;
+                }
+                let mut client_guard = client.lock();
+                let mut response = Ok(None);
+                for round in 0..MAX_RESOLVE_ROUNDS {
+                    let result = cache.resolve_direct(
+                        &mut client_guard,
+                        epoch,
+                        position,
+                        deadline,
+                        Duration::from_millis(connect_timeout_ms.max(1)),
+                    );
+                    match result {
+                        Ok(Some(slot)) => {
+                            response = Ok(Some(slot));
+                            break;
+                        }
+                        Ok(None) => {
+                            let mut progressed = cache.finish_pending_retire();
+                            if progressed {
+                                let _ = cache.release_pins(&mut client_guard);
+                            }
+                            if cache.release_one_idle_slot(None) {
+                                let _ = cache.release_pins(&mut client_guard);
+                                progressed = true;
+                            }
+                            if !progressed || round + 1 == MAX_RESOLVE_ROUNDS {
+                                response = Ok(None);
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            let _ = cache.finish_pending_retire();
+                            response = Ok(None);
+                            break;
+                        }
+                        Err(error) => {
+                            response = Err(error);
+                            break;
+                        }
+                    }
+                }
+                publish_snapshot(
+                    &cache,
+                    &client_guard,
+                    authority.load(Ordering::Acquire),
+                    &snapshot,
+                );
+                wait.notify_all();
+                drop(client_guard);
+                let _ = reply.try_send(response);
+            }
+            ControlCommand::EvictRetirement {
+                generation,
+                files,
+                reply,
+            } => {
+                let mut client_guard = client.lock();
+                let result = cache.evict_direct_retirement(&mut client_guard, generation, &files);
+                publish_snapshot(
+                    &cache,
+                    &client_guard,
+                    authority.load(Ordering::Acquire),
+                    &snapshot,
+                );
+                wait.notify_all();
+                drop(client_guard);
+                let _ = reply.try_send(result);
+            }
+            ControlCommand::RetireFailure { files, lost, reply } => {
+                let mut client_guard = client.lock();
+                let result = cache.retire_direct_failure(&mut client_guard, &files, lost);
+                publish_snapshot(
+                    &cache,
+                    &client_guard,
+                    authority.load(Ordering::Acquire),
+                    &snapshot,
+                );
+                wait.notify_all();
+                drop(client_guard);
+                let _ = reply.try_send(result);
+            }
+            ControlCommand::Quiesce { reply } => {
+                let mut client_guard = client.lock();
+                let result = cache.shutdown_control(&mut client_guard);
+                publish_snapshot(
+                    &cache,
+                    &client_guard,
+                    authority.load(Ordering::Acquire),
+                    &snapshot,
+                );
+                wait.notify_all();
+                drop(client_guard);
+                let _ = reply.try_send(result);
+            }
+            ControlCommand::Shutdown { reply } => {
+                let mut client_guard = client.lock();
+                let _ = cache.shutdown_control(&mut client_guard);
+                publish_snapshot(
+                    &cache,
+                    &client_guard,
+                    authority.load(Ordering::Acquire),
+                    &snapshot,
+                );
+                wait.notify_all();
+                drop(client_guard);
+                let _ = reply.try_send(());
+                mailbox.close();
+                break;
+            }
+        }
+    }
+}
+
+fn service_retire(
+    cache: &mut LiveReadCache,
+    client: &Arc<Mutex<Client>>,
+    snapshot: &ArcSwap<GrantSnapshot>,
+    retire_pending: &AtomicBool,
+    authority: u64,
+    wait: &WaitNotify,
+) {
+    if !retire_pending.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    if cache.has_pending_retire() && cache.finish_pending_retire() {
+        let mut client_guard = client.lock();
+        let _ = cache.release_pins(&mut client_guard);
+        publish_snapshot(cache, &client_guard, authority, snapshot);
+        wait.notify_all();
+    }
+}
+
+fn publish_snapshot(
+    cache: &LiveReadCache,
+    client: &Client,
+    authority: u64,
+    snapshot: &ArcSwap<GrantSnapshot>,
+) {
+    let entries = cache.direct_snapshot(authority, client.read_session());
+    let mut map = HashMap::with_capacity_and_hasher(entries.len(), PositionHashBuilder);
+    for (key, slot) in entries {
+        map.insert(key, slot);
+    }
+    snapshot.store(Arc::new(GrantSnapshot { map }));
+}
+
+fn run_reaper(shared: &ReaperShared) {
+    let mut jobs: Vec<QuarantineJob> = Vec::new();
+    loop {
+        {
+            let mut queue = shared.queue.lock();
+            jobs.extend(queue.drain(..));
+        }
+        if jobs.is_empty() && shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if jobs.is_empty() {
+            let mut pollfd = libc::pollfd {
+                fd: shared.wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized pollfd names the reaper's own eventfd;
+            // poll retains no pointer after it returns.
+            let result = unsafe { libc::poll(&mut pollfd, 1, -1) };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    abort_reaper(shared, &format!("reaper wake poll failed: {error}"));
+                }
+            }
+            if pollfd.revents != 0 {
+                let _ = crate::distributed::sys::consume_eventfd(pollfd.fd);
+            }
+            continue;
+        }
+        let now = Instant::now();
+        let mut timeout_ms = i32::MAX;
+        let mut polled = false;
+        for job in &jobs {
+            if job.ring.polled() {
+                polled = true;
+            }
+            let remaining = job.drain_deadline.saturating_duration_since(now);
+            if remaining.is_zero() && job.ring.outstanding() > 0 {
+                abort_reaper(
+                    shared,
+                    "quarantined read ring did not retire within the drain bound",
+                );
+            }
+            let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+            timeout_ms = timeout_ms.min(millis.max(0));
+        }
+        if polled {
+            timeout_ms = timeout_ms.min(1);
+        }
+        let mut fds = Vec::with_capacity(jobs.len() + 1);
+        fds.push(libc::pollfd {
+            fd: shared.wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for job in &jobs {
+            if !job.ring.polled() {
+                fds.push(libc::pollfd {
+                    fd: job.ring.ring_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
+        // SAFETY: every pollfd names a live descriptor held by the reaper's
+        // eventfd or a job ring owned by this thread; poll retains no pointer.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                abort_reaper(shared, &format!("reaper poll failed: {error}"));
+            }
+        }
+        if fds.first().is_some_and(|entry| entry.revents != 0) {
+            let _ = crate::distributed::sys::consume_eventfd(fds[0].fd);
+        }
+        let mut keep = Vec::with_capacity(jobs.len());
+        for mut job in jobs.drain(..) {
+            let progress = job.ring.progress();
+            match progress {
+                Ok(_) => {
+                    if job.ring.outstanding() == 0 {
+                        finish_job(shared, job);
+                        continue;
+                    }
+                }
+                Err(error) if job.ring.outstanding() == 0 => {
+                    super::super::record_first_failure(
+                        &shared.state.first_failure,
+                        None,
+                        None,
+                        "live_read_reaper",
+                        &error,
+                    );
+                    finish_job(shared, job);
+                    continue;
+                }
+                Err(_) => {}
+            }
+            if Instant::now() >= job.drain_deadline && job.ring.outstanding() > 0 {
+                abort_reaper(
+                    shared,
+                    "quarantined read ring did not retire within the drain bound",
+                );
+            }
+            keep.push(job);
+        }
+        jobs = keep;
+    }
+}
+
+fn finish_job(shared: &ReaperShared, mut job: QuarantineJob) {
+    if job.ring.outstanding() != 0 {
+        abort_reaper(shared, "reaper released a ring with outstanding operations");
+    }
+    while let Some((slot, node)) = job.files.pop() {
+        match slot.release() {
+            Ok(true) => {
+                if let Some(owner) = shared.owners.get(node) {
+                    owner.mark_retire_pending();
+                }
+            }
+            Ok(false) => {}
+            Err(()) => {
+                let message = "file slot active reference underflow";
+                super::super::record_first_failure(
+                    &shared.state.first_failure,
+                    None,
+                    None,
+                    "read_credit",
+                    &message,
+                );
+                shared.state.poison();
+            }
+        }
+    }
+    drop(job.reservation.take());
+    if job.ring.fatal() {
+        shared.slab.discard(job.slot, job.ring);
+    } else {
+        shared.slab.put(job.slot, job.ring);
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+fn abort_reaper(shared: &ReaperShared, message: &str) {
+    super::super::record_first_failure(
+        &shared.state.first_failure,
+        None,
+        None,
+        "live_read_reaper",
+        &message,
+    );
+    eprintln!("live read reaper: {message}");
+    std::process::abort();
+}

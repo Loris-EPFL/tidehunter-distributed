@@ -28,6 +28,7 @@ struct PlannedMember {
     plan: MemberPlan,
 }
 mod admission;
+mod direct;
 // `Credit` is held by flights, requests and batches alike; `Admission` owns
 // the one global budget.
 use self::admission::Admission;
@@ -519,6 +520,37 @@ impl ReadBatch {
         self.deadline
     }
 
+    /// Read the whole page on the caller's private ring. A wave above 256
+    /// members or the pending byte budget splits at member boundaries under
+    /// the same absolute deadline; duplicate positions inside a wave read
+    /// once.
+    pub(crate) fn read_direct(&mut self, service: &ReadService) -> Result<(), LocalDbError> {
+        if self.groups.is_empty() {
+            return Ok(());
+        }
+        let mut members = Vec::new();
+        let mut slots = Vec::new();
+        for (node, group) in self.groups.drain(..) {
+            for member in group {
+                members.push((node, member.position));
+                slots.push(member.slot);
+            }
+        }
+        let mut index = 0;
+        while index < members.len() {
+            let end = (index + MAX_REQUEST_MEMBERS).min(members.len());
+            read_direct_wave(
+                service,
+                &members[index..end],
+                &slots[index..end],
+                self.deadline,
+                &mut self.values,
+            )?;
+            index = end;
+        }
+        Ok(())
+    }
+
     pub(crate) fn complete(&self) -> bool {
         self.groups.is_empty() && self.reads.is_empty() && self.inline_waves.is_empty()
     }
@@ -803,6 +835,38 @@ impl ReadBatch {
             self.values[slot] = Some(value);
         }
         Ok(())
+    }
+}
+
+/// Read one direct wave, splitting in half when its admission charge exceeds
+/// the pending byte budget. A single member that still exceeds the budget
+/// returns the byte-budget error unchanged.
+fn read_direct_wave(
+    service: &ReadService,
+    members: &[(usize, PhysicalValueAddress)],
+    slots: &[usize],
+    deadline: Instant,
+    values: &mut [Option<Bytes>],
+) -> Result<(), LocalDbError> {
+    match service.read_members_before(members, deadline, None) {
+        Ok(frames) => {
+            if frames.len() != slots.len() {
+                return Err(LocalDbError::new("remote read count mismatch"));
+            }
+            for (slot, frame) in slots.iter().zip(frames) {
+                let cell = values
+                    .get_mut(*slot)
+                    .ok_or_else(|| LocalDbError::new("remote read result slot out of range"))?;
+                *cell = Some(frame);
+            }
+            Ok(())
+        }
+        Err(error) if error.message() == BYTE_BUDGET && members.len() > 1 => {
+            let mid = members.len() / 2;
+            read_direct_wave(service, &members[..mid], &slots[..mid], deadline, values)?;
+            read_direct_wave(service, &members[mid..], &slots[mid..], deadline, values)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1410,6 +1474,9 @@ struct State {
     stopped: AtomicBool,
     admission: Admission,
     admission_paused: AtomicBool,
+    /// Ring pool of the direct read path, closed when the authority poisons or
+    /// stops so every parked ring checkout wakes.
+    direct_pool: Mutex<Option<Arc<tidehunter_sync_core::read::RingPool>>>,
     /// Test-only one-shot pause at the admission wait, reporting the credit
     /// count and generation the waiter observed under the park lock.
     #[cfg(test)]
@@ -1469,6 +1536,9 @@ impl State {
         self.wake_inline_flights();
         self.wake_all_admission_waiters();
         self.wake_lane_work();
+        if let Some(pool) = self.direct_pool.lock().as_ref() {
+            pool.close();
+        }
     }
     /// Wake lane-work waiters with the poison/stop predicate changed.
     fn wake_lane_work(&self) {
@@ -2837,6 +2907,8 @@ impl ReactorHandle {
 
 pub(crate) struct ReadService {
     state: Arc<State>,
+    /// Direct per-thread ring read path.
+    direct: Option<Arc<direct::DirectReads>>,
     /// One lane set per owner, so admission of different owners never shares
     /// this lock.
     lanes: Box<[RwLock<Vec<Lane>>]>,
@@ -3286,6 +3358,7 @@ impl ReadService {
             stopped: AtomicBool::new(false),
             admission: Admission::new(owners),
             admission_paused: AtomicBool::new(false),
+            direct_pool: Mutex::new(None),
             #[cfg(test)]
             admission_wait_pause: Mutex::new(None),
             flight_ready: (0..flight_slots)
@@ -3347,6 +3420,7 @@ impl ReadService {
         });
         let mut service = Self {
             state,
+            direct: None,
             lanes: Vec::new().into_boxed_slice(),
             reactors: Vec::new().into_boxed_slice(),
             owner_pins: Vec::with_capacity(owners),
@@ -3367,6 +3441,7 @@ impl ReadService {
         let mut clients = clients.into_iter();
         let mut lanes_by_owner = Vec::with_capacity(owners);
         let mut reactors = Vec::with_capacity(owners);
+        let mut direct_startups = Vec::with_capacity(owners);
         for node in 0..owners {
             let base = node * read_lanes;
             let mut lanes = Vec::with_capacity(read_lanes);
@@ -3522,6 +3597,10 @@ impl ReadService {
             match thread {
                 Ok(thread) => {
                     service.thread.get_mut().push(thread);
+                    direct_startups.push(direct::OwnerStartup {
+                        client: Arc::clone(&lanes[0].client),
+                        owner_pins: Arc::clone(&owner_pins),
+                    });
                     lanes_by_owner.push(RwLock::new(lanes));
                     reactors.push(ReactorHandle::new(sender));
                 }
@@ -3530,6 +3609,19 @@ impl ReadService {
         }
         service.lanes = lanes_by_owner.into_boxed_slice();
         service.reactors = reactors.into_boxed_slice();
+        let polled = config.live_nvme.queue_geometry.poll_queues > 0;
+        let direct = direct::DirectReads::new(
+            Arc::clone(&service.state),
+            epoch,
+            config.storage.wal_file_bytes,
+            config.max_pending_reads,
+            config.max_pending_read_bytes,
+            polled,
+            config.read_grants_per_lane,
+            config.timeout,
+            direct_startups,
+        )?;
+        service.direct = Some(Arc::new(direct));
         Ok(service)
     }
     #[cfg(test)]
@@ -3570,6 +3662,22 @@ impl ReadService {
     /// When a victim is still pinned, wait on the owner pin set's release
     /// notification and retry; no spin loop or sleep.
     pub(super) fn evict_retirement_grants(
+        &self,
+        node: usize,
+        generation: u64,
+        files: &super::super::tcp::live_read::WalFileOffsets,
+    ) -> bool {
+        let direct_ok = self
+            .direct
+            .as_ref()
+            .is_none_or(|direct| direct.evict_retirement_grants(node, generation, files));
+        let lanes_ok = self.evict_retirement_grants_legacy(node, generation, files);
+        direct_ok && lanes_ok
+    }
+
+    /// Evict one owner's victim grants from the legacy lane caches. Removed
+    /// with the lane path.
+    fn evict_retirement_grants_legacy(
         &self,
         node: usize,
         generation: u64,
@@ -3652,6 +3760,9 @@ impl ReadService {
     #[cfg(test)]
     pub(super) fn pause_live_for_retirement(&self) -> Result<AdmissionPause, LocalDbError> {
         let pause = self.pause_idle_nvmeof(false)?;
+        if let Some(direct) = &self.direct {
+            direct.quiesce()?;
+        }
         let lanes = self
             .lanes
             .iter()
@@ -3740,6 +3851,13 @@ impl ReadService {
     pub(super) fn live_read_submissions_for_test(&self) -> u64 {
         self.state.live_read_submissions.load(Ordering::Relaxed)
     }
+
+    #[cfg(test)]
+    pub(super) fn direct_rings_created_for_test(&self) -> usize {
+        self.direct
+            .as_ref()
+            .map_or(0, |direct| direct.rings_created_for_test())
+    }
     /// Park the next admission wait before it blocks. Returns (entered,
     /// resume): the waiter reports the credit count and generation it observed
     /// under the park lock, then blocks until `resume` is sent. One shot.
@@ -3774,6 +3892,9 @@ impl ReadService {
             .collect()
     }
     pub(super) fn stop(&self) {
+        if let Some(direct) = &self.direct {
+            direct.stop();
+        }
         self.stop_actor();
         for lanes in &self.lanes {
             lanes.write().clear();
@@ -3961,6 +4082,57 @@ impl ReadService {
         deadline: Instant,
     ) -> Result<Option<Vec<Bytes>>, LocalDbError> {
         self.read_inline_traced(node, position, extra_bytes, deadline, None)
+    }
+
+    /// Whether this service serves reads through the direct per-thread ring
+    /// path instead of the legacy lane path.
+    pub(crate) fn has_direct_reads(&self) -> bool {
+        self.direct.is_some()
+    }
+
+    /// Read one member on a private ring owned by this calling thread.
+    pub(crate) fn read_member_before(
+        &self,
+        node: usize,
+        position: &PhysicalValueAddress,
+        extra_bytes: usize,
+        deadline: Instant,
+        trace: Option<&ReadTraceChild>,
+    ) -> Result<Vec<Bytes>, LocalDbError> {
+        let direct = self
+            .direct
+            .as_ref()
+            .ok_or_else(|| LocalDbError::new("direct read service unavailable"))?;
+        direct.read_members(
+            &[(node, *position)],
+            extra_bytes,
+            deadline,
+            trace,
+            self.max_requests,
+            self.max_bytes(),
+        )
+    }
+
+    /// Read several members of one page on a private ring owned by this
+    /// calling thread. Members are `(owner node, address)` in input order.
+    pub(crate) fn read_members_before(
+        &self,
+        members: &[(usize, PhysicalValueAddress)],
+        deadline: Instant,
+        trace: Option<&ReadTraceChild>,
+    ) -> Result<Vec<Bytes>, LocalDbError> {
+        let direct = self
+            .direct
+            .as_ref()
+            .ok_or_else(|| LocalDbError::new("direct read service unavailable"))?;
+        direct.read_members(
+            members,
+            0,
+            deadline,
+            trace,
+            self.max_requests,
+            self.max_bytes(),
+        )
     }
 
     fn read_inline_traced(
@@ -4367,6 +4539,8 @@ mod concurrent;
 
 #[cfg(test)]
 mod admission_tests;
+#[cfg(test)]
+mod direct_tests;
 #[cfg(test)]
 mod flight_wait_tests;
 #[cfg(test)]
