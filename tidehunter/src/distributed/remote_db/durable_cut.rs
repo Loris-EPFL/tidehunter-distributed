@@ -889,6 +889,9 @@ impl DurableCut {
         let mut guard = shared.advanced.lock();
         let mut nudge_at = Instant::now();
         loop {
+            if shared.stopping() {
+                return Err(LocalDbError::new("durable cut stopped"));
+            }
             if let Some(reason) = shared.failure.lock().clone() {
                 return Err(LocalDbError::durable_cut_failed(reason));
             }
@@ -990,7 +993,14 @@ impl DurableCut {
         let Some(running) = self.running.lock().take() else {
             return;
         };
-        self.shared.stopping.store(true, Ordering::Release);
+        // Set the stop flag under the waiters' lock and wake them: a waiter
+        // checks stopping under the same lock, so it either sees the flag or
+        // parks and is notified here, never waiting for its timeout.
+        {
+            let _guard = self.shared.advanced.lock();
+            self.shared.stopping.store(true, Ordering::Release);
+            self.shared.advanced_cv.notify_all();
+        }
         for owner in 0..running.pollers.len() {
             self.shared.wake_poller(owner);
         }

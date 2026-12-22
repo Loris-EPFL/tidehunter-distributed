@@ -128,8 +128,10 @@ impl WriteCore {
     /// batch below `next` is published and, on the Native tier, synced on its
     /// owner and covered by the persisted durable cut before this returns.
     ///
-    /// Concurrent writers take sequences at or above `next`, so they do not
-    /// extend this flush. A terminal owner failure returns
+    /// Concurrent writers take sequences at or above `next`. A write above the
+    /// target on another owner can add at most one sync of that owner (its next
+    /// sync covers the newer batch); if that owner is wedged, this flush ends in
+    /// the timeout below. A terminal owner failure returns
     /// [`LocalDbError::durable_cut_failed`]; a wedged owner returns a
     /// `TimedOut` error after `config.timeout`. On the Synchronous tier (no
     /// durable cut) each owner already synced every acknowledged batch before
