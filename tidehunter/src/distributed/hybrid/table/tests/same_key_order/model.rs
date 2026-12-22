@@ -165,9 +165,7 @@ impl Model {
             // The owners may be ahead of publication: the applied prefix, not
             // the durable cut, is what bounds a flush then.
             58..66 => {
-                self.durable = self
-                    .rng
-                    .gen_range(self.durable..=self.next_sequence + 2);
+                self.durable = self.rng.gen_range(self.durable..=self.next_sequence + 2);
                 self.fixture.durable(self.durable);
             }
             66..68 => self
@@ -259,12 +257,11 @@ fn run(name: &str, layout: fn() -> Layout, config: fn() -> HybridIndexConfig) {
             let fixture = &model.fixture;
             let context = fixture.table.contexts().ks_context(fixture.ks);
             assert!(
-                fixture
-                    .table
-                    .large_table()
-                    .with_entry_for_test(context, &fixture.cell(0), |entry| entry
-                        .levels()
-                        .is_sharded()),
+                fixture.table.large_table().with_entry_for_test(
+                    context,
+                    &fixture.cell(0),
+                    |entry| entry.levels().is_sharded()
+                ),
                 "{}: the cell never sharded",
                 model.case
             );

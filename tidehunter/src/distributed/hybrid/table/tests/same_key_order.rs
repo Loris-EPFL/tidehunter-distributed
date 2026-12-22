@@ -83,9 +83,7 @@ type Seen = Option<(u64, u32)>;
 
 fn seen(full_key: &[u8], answer: Option<ResolvedValue>) -> Seen {
     match answer? {
-        ResolvedValue::Position(found) => {
-            Some((found.batch().sequence, found.operation_index()))
-        }
+        ResolvedValue::Position(found) => Some((found.batch().sequence, found.operation_index())),
         ResolvedValue::Resident {
             full_key: resident_key,
             value,
@@ -148,8 +146,7 @@ struct Layout {
 
 impl Order {
     fn new(name: &str, layout: Layout, config: HybridIndexConfig) -> Self {
-        let mut ks_config =
-            KeySpaceConfig::new().with_unloaded_iterator(layout.unloaded_iterator);
+        let mut ks_config = KeySpaceConfig::new().with_unloaded_iterator(layout.unloaded_iterator);
         if layout.value_cache > 0 {
             ks_config = ks_config.with_value_cache_size(layout.value_cache);
         }
@@ -215,10 +212,7 @@ impl Order {
     }
 
     fn reduced(&self, key: usize) -> Vec<u8> {
-        self.shape
-            .ks(self.ks)
-            .reduce_key(&self.keys[key])
-            .to_vec()
+        self.shape.ks(self.ks).reduce_key(&self.keys[key]).to_vec()
     }
 
     fn cell(&self, key: usize) -> crate::cell::CellId {
@@ -422,8 +416,8 @@ fn batches_committed_in_reverse_order_keep_the_newer_version() {
                         let resume = resume;
                         let table = &fixture.table;
                         let (ks, keys) = (fixture.ks, &fixture.keys);
-                        let writer = scope
-                            .spawn(move || publish(table, ks, keys, parked, &parked_writes));
+                        let writer =
+                            scope.spawn(move || publish(table, ks, keys, parked, &parked_writes));
                         entered
                             .recv_timeout(Duration::from_secs(30))
                             .unwrap_or_else(|_| panic!("{case}: the first batch never parked"));
@@ -574,13 +568,9 @@ fn a_late_older_write_never_enters_the_value_cache() {
                 version(3),
                 "{case}: the older value was installed"
             );
-            fixture.table.refill_value(
-                fixture.ks,
-                reduced_key,
-                newer,
-                full_key,
-                value_of(3, 0),
-            );
+            fixture
+                .table
+                .refill_value(fixture.ks, reduced_key, newer, full_key, value_of(3, 0));
             assert!(
                 matches!(
                     fixture.get(0, fixture.table.live_cut()),
@@ -1062,11 +1052,7 @@ impl Relocated {
             .table
             .relocation_view(fixture.ks, &cell, scan_cut)
             .expect("relocation view");
-        let updates = [(
-            Bytes::from(fixture.reduced(0)),
-            self.original,
-            self.moved(),
-        )];
+        let updates = [(Bytes::from(fixture.reduced(0)), self.original, self.moved())];
         let mode = if drop_entries {
             RelocationApply::Drop
         } else {
