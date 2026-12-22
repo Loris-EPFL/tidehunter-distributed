@@ -498,6 +498,7 @@ fn owner_restart_after_mixed_stream_adoption_converges() {
     let extended = shape(&[("alpha", fixed(), 1), ("gamma", fixed(), 1)]);
     let crashed = RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone());
     node.clear_shape_adopt_fail_for_test();
+    drop(node);
     assert!(
         crashed.is_err(),
         "the first owner stops between its two streams"
