@@ -714,17 +714,15 @@ fn a_lower_uncommitted_batch_survives_a_higher_promoted_batch_snapshot_and_reope
 fn a_member_failure_before_commit_exposes_nothing_and_does_not_block_promotion() {
     let (_dir, table, cuts) = open(
         "hybrid-insert-member-failure",
-        single_cell_shape(),
+        sharded_shape(2),
         HybridIndexConfig::default(),
     );
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();
+    let gauge = table.contexts().ks_context(ks).pending_table_len.clone();
     let value = Bytes::from_static(b"v");
-    let keys = [
-        [0u8, 0, 0, 1],
-        [0u8, 0, 0, 2],
-        [0u8, 0, 0, 3],
-        [0u8, 0, 0, 4],
-    ];
+    let first_keys = keys_for_mutex(&table, ks, 0, 2);
+    let second_keys = keys_for_mutex(&table, ks, 1, 2);
+    let keys: Vec<[u8; 4]> = first_keys.iter().chain(second_keys.iter()).copied().collect();
     let mutations: Vec<PublishedMutation<'_>> = keys
         .iter()
         .map(|key| PublishedMutation {
@@ -743,6 +741,11 @@ fn a_member_failure_before_commit_exposes_nothing_and_does_not_block_promotion()
         error.message().contains("injected insert member failure"),
         "unexpected error: {error:?}"
     );
+    assert_eq!(
+        gauge.get(),
+        keys.len() as i64,
+        "both shard groups staged entries before the second group failed"
+    );
     for key in &keys {
         assert!(
             table
@@ -752,41 +755,42 @@ fn a_member_failure_before_commit_exposes_nothing_and_does_not_block_promotion()
             "a failed batch must expose no member to point reads"
         );
     }
-    let cell = table.shape().ks(ks).cell_id(&keys[0]);
-    for reverse in [false, true] {
-        assert!(
-            collect_cell_keys(&table, ks, &cell, reverse).is_empty(),
-            "a failed batch must expose no member to the live iterator"
-        );
+    assert_eq!(
+        gauge.get(),
+        0,
+        "point reads discard every reverted staged entry"
+    );
+    for cell_keys in [&first_keys, &second_keys] {
+        let cell = table.shape().ks(ks).cell_id(&cell_keys[0]);
+        for reverse in [false, true] {
+            assert!(
+                collect_cell_keys(&table, ks, &cell, reverse).is_empty(),
+                "a failed batch must expose no member to the live iterator"
+            );
+        }
     }
     // A second injected failure checked through the snapshot/flush path: the
     // reverted pending entries must be discarded, never block the pass.
-    let keys2 = [
-        [0u8, 0, 0, 5],
-        [0u8, 0, 0, 6],
-        [0u8, 0, 0, 7],
-        [0u8, 0, 0, 8],
-    ];
-    let mutations2: Vec<PublishedMutation<'_>> = keys2
-        .iter()
-        .map(|key| PublishedMutation {
-            keyspace: ks,
-            key,
-            kind: RecordKind::Put,
-            position: position(13, 200),
-            value: Some(&value),
-        })
-        .collect();
-    table.fail_insert_at_member(1);
+    table.fail_insert_at_member(2);
     table
-        .insert_published(&mutations2, 64)
+        .insert_published(&mutations, 64)
         .expect_err("second injected member failure");
+    assert_eq!(
+        gauge.get(),
+        keys.len() as i64,
+        "the second failed batch staged both groups before failing"
+    );
     table.advance_applied(version(14));
     cuts.set_durable(version(14));
     table
         .snapshot_for_relocation(version(14))
         .expect("a reverted pending batch must not block snapshot or flush");
-    for key in &keys2 {
+    assert_eq!(
+        gauge.get(),
+        0,
+        "snapshot promotion discards every reverted staged entry"
+    );
+    for key in &keys {
         assert!(
             table
                 .get_value(ks, key, table.live_cut())
