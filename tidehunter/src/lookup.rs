@@ -2,6 +2,7 @@ use crate::file_reader::FileReader;
 use minibytes::Bytes;
 use std::ops::Range;
 
+#[derive(Clone)]
 pub struct FileRange {
     reader: FileReader,
     range: Range<u64>,

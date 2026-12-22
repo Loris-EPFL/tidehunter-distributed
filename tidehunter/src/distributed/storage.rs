@@ -4839,6 +4839,21 @@ impl PartitionLog {
     }
 
     #[cfg(test)]
+    pub(crate) fn preleased_record_extent_contains_for_test(
+        &self,
+        address: crate::distributed::types::PhysicalValueAddress,
+    ) -> bool {
+        let state = self.state.lock();
+        let Some(end) = address.offset.checked_add(u64::from(address.len)) else {
+            return false;
+        };
+        state
+            .next_live_extent
+            .as_ref()
+            .is_some_and(|open| address.offset >= open.extent.start && end <= open.extent.end)
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_test_lease_publication(
         &self,
         inventory_wait_ns: u64,
