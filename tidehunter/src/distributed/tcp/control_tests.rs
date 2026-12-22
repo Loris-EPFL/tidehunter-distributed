@@ -3937,13 +3937,16 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
         else {
             panic!("expected live lease");
         };
+        // Publish the fenced epoch's export before fencing it, so the old
+        // writable subsystem is always present for the archive sweep to tear
+        // down regardless of preparer scheduling.
+        let old = node.log_for_test(1);
+        live_fencing::wait_prepared(&old, 1);
+        drop(old);
         assert!(matches!(
             live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
             Response::Status(_)
         ));
-        // Let the fenced epoch's first export finish before stopping the
-        // preparer, so the twin and the failing node start from the same
-        // configfs state regardless of worker scheduling.
         let next = node.log_for_test(2);
         live_fencing::wait_prepared(&next, 1);
         drop(next);
