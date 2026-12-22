@@ -371,48 +371,68 @@ fn truncation_survives_every_later_crash() {
     }
 }
 
-/// A small stale-unload threshold must count the replayed suffix in the index
-/// byte counter. Without it, the replayed cells stay fresh forever and the
-/// replayed tail grows on every close/reopen even though each phase writes
-/// less than the threshold.
+/// The saved byte counter plus replay at or above the saved published floor
+/// must restore the live counter across four reopens. In this quiet fixture no
+/// batch publishes between the floor and counter reads, so the overcount bound
+/// (the admitted in-flight ring) is zero and every reopen must match exactly.
+/// Removing the replay byte addition leaves the counter below the pre-close
+/// value and fails the lower bound.
 #[test]
-fn replayed_bytes_accumulate_in_the_index_counter_across_reopens() {
-    const THRESHOLD: u64 = 1024;
+fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
     const PHASE_VALUE: usize = 512;
     let fixture = Fixture::new_with_root(
-        tempdir::TempDir::new("durable-cut-replay-counter").unwrap(),
+        tempdir::TempDir::new("durable-cut-byte-pair").unwrap(),
         1,
         128,
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.index.snapshot_unload_threshold = THRESHOLD;
+            config.durable_cut = quiet();
+            config.index.snapshot_unload_threshold = 0;
             config.index.snapshot_written_bytes = u64::MAX;
             config.index.unload_jitter_pct = 0;
         },
         |_| {},
-    )
-    .synchronous();
-    let mut replayed = Vec::new();
-    for phase in 0..4u32 {
-        let db = fixture.open();
-        if phase > 0 {
-            replayed.push(db.recovery_stats().tail_bytes);
-        }
-        let mutation = Mutation::Put {
-            keyspace: KeySpace(0),
-            key: (phase + 1).to_be_bytes().to_vec().into(),
-            value: vec![(phase % 251) as u8; PHASE_VALUE].into(),
-        };
-        db.write_batch(fixture.operation(0, u64::from(phase) + 1), vec![mutation])
-            .unwrap();
-        db.shutdown().unwrap();
-    }
-    let bound = THRESHOLD + PHASE_VALUE as u64 + 256;
-    assert!(
-        replayed.iter().all(|&bytes| bytes <= bound),
-        "the replayed tail grew past the threshold plus one phase: {replayed:?} bound={bound}"
     );
+    let put_value = |key: u32, value: u8| Mutation::Put {
+        keyspace: KeySpace(0),
+        key: key.to_be_bytes().to_vec().into(),
+        value: vec![value; PHASE_VALUE].into(),
+    };
+    let mut db = fixture.open();
+    let mut observed = Vec::new();
+    for phase in 0..4u32 {
+        let first = db
+            .write_batch(
+                fixture.operation(0, u64::from(phase) * 2 + 1),
+                vec![put_value(phase * 2 + 1, (phase + 1) as u8)],
+            )
+            .unwrap();
+        db.core
+            .await_copies_durable(first)
+            .expect("sync the first batch");
+        db.core.flush_index().expect("store the region pair");
+        db.write_batch(
+            fixture.operation(0, u64::from(phase) * 2 + 2),
+            vec![put_value(phase * 2 + 2, (phase + 11) as u8)],
+        )
+        .unwrap();
+        let before_close = db.index_value_bytes();
+        crash(db);
+        db = fixture.open();
+        let after = db.index_value_bytes();
+        observed.push((phase, before_close, after));
+        assert!(
+            after >= before_close,
+            "reopen {phase}: replay must restore the saved counter: before={before_close}, after={after}, all={observed:?}"
+        );
+        assert_eq!(
+            after - before_close,
+            0,
+            "reopen {phase}: quiet overcount bound is zero: before={before_close}, after={after}, all={observed:?}"
+        );
+    }
+    db.shutdown().unwrap();
 }
 
 #[test]

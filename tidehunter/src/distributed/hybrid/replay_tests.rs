@@ -217,7 +217,9 @@ fn source_at<P: OwnerPages, K: FnMut(BatchVersion) -> bool>(
 ) -> Result<HybridReplaySource<P, K>, ReplaySourceError> {
     let live = live_of(fronts);
     let locations = locations_for(fronts, &live);
-    HybridReplaySource::new(pages, keep, fronts, &live, region_cut, 8, 64, &locations)
+    HybridReplaySource::new(
+        pages, keep, fronts, &live, region_cut, region_cut, 8, 64, &locations,
+    )
 }
 
 /// Acknowledges everything below `exclusive` in epoch 1, like a plan whose open
@@ -421,6 +423,7 @@ fn a_front_for_a_dead_generation_is_skipped() {
         &fronts,
         &[(0, 2)],
         NO_CUT,
+        NO_CUT,
         8,
         64,
         &locations,
@@ -444,6 +447,7 @@ fn a_live_generation_without_a_front_is_refused() {
         |_| true,
         &fronts,
         &[(0, 1), (0, 2)],
+        NO_CUT,
         NO_CUT,
         8,
         64,
@@ -632,6 +636,7 @@ fn invalid_pages_are_rejected() {
         |_| true,
         &fronts,
         &[(0, 1)],
+        NO_CUT,
         NO_CUT,
         1,
         64,

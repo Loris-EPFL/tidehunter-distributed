@@ -1,4 +1,4 @@
-//! Control-region V5 and the byte-cadence arithmetic of the hybrid index.
+//! Control-region V6 and the byte-cadence arithmetic of the hybrid index.
 //!
 //! Native Tidehunter stores a [`ControlRegion`] (sentinel, version, bincode)
 //! whose cut is a local WAL offset. The hybrid control region stores the same
@@ -18,12 +18,12 @@
 //!   durable.
 //!
 //! The file uses the native layout — 8-byte sentinel `u64::MAX`, 4-byte
-//! little-endian version, then the bincode payload — with version 5 from
+//! little-endian version, then the bincode payload — with version 6 from
 //! [`IndexCut::CONTROL_REGION_VERSION`]. The native V3 reader refuses it and
-//! this reader refuses V1/V2/V3/V4 (plan invariant I9): a hybrid directory is
-//! never silently reinterpreted as a native one, whose 12-byte positions would
-//! be read as 48-byte positions, and a V5 binary refuses a V4 region instead
-//! of reinterpreting its 48-byte rows as 28-byte rows.
+//! this reader refuses every other version (plan invariant I9): a hybrid
+//! directory is never silently reinterpreted as a native one, whose 12-byte
+//! positions would be read as 48-byte positions, and a V6 binary refuses a V5
+//! region instead of migrating its old byte-counter semantics.
 
 use super::location::{LocationTable, LocationTableBuilder, MAX_LOCATIONS, StreamLocation};
 use crate::cell::CellId;
@@ -142,6 +142,11 @@ pub(crate) struct HybridControlRegion {
     /// Append-only location table: ID `i` names `locations[i]`. Never truncated
     /// or reused, so an old index row can never resolve to another stream.
     pub(crate) locations: Vec<StreamLocation>,
+    /// Live value-byte counter at this store. Reopen restarts the counter here.
+    pub(crate) byte_counter: u64,
+    /// Exclusive published floor read immediately before `byte_counter` at this
+    /// store. Replay adds only bytes of batches at or above this version.
+    pub(crate) published_floor: BatchVersion,
 }
 
 impl HybridControlRegion {
@@ -152,12 +157,16 @@ impl HybridControlRegion {
         streams: Vec<StreamFront>,
         cell_bytes: BTreeMap<(u8, CellId), u64>,
         locations: Vec<StreamLocation>,
+        byte_counter: u64,
+        published_floor: BatchVersion,
     ) -> Self {
         Self {
             region: ControlRegion::new(snapshot, cut, key_shape),
             streams,
             cell_bytes,
             locations,
+            byte_counter,
+            published_floor,
         }
     }
 
@@ -355,9 +364,15 @@ impl HybridRegionStore {
         let found = read_u32(&bytes, 8);
         let expected = <BatchVersion as IndexCut>::CONTROL_REGION_VERSION;
         if found != expected {
+            let reason = if found == 5 {
+                "version 5 is an older hybrid format and is refused without migration; \
+                 load the database new"
+            } else {
+                "a native version-3 or Exact directory is also refused"
+            };
             return Err(LocalDbError::new(format!(
                 "control region {} has version {found}; the hybrid index requires \
-                 version {expected} (a native version-3 or Exact directory is refused)",
+                 version {expected} ({reason})",
                 path.display(),
             )));
         }
@@ -422,7 +437,7 @@ impl HybridRegionStore {
             ))
         })?;
 
-        let temp = self.path.with_extension("v5.tmp");
+        let temp = self.path.with_extension("v6.tmp");
         let write = || -> std::io::Result<()> {
             let mut file = fs::File::create(&temp)?;
             file.write_all(&serialized)?;
@@ -537,12 +552,6 @@ pub(crate) fn snapshot_due(current: u64, stored: u64, snapshot_written_bytes: u6
 /// Native staleness threshold: `current - snapshot_unload_threshold`.
 pub(crate) fn stale_threshold(current: u64, snapshot_unload_threshold: u64) -> u64 {
     current.saturating_sub(snapshot_unload_threshold)
-}
-
-/// Highest per-cell byte position, used to seed `current` on open so a cell
-/// whose `flushed_at` is above the replayed tails can never wrap.
-pub(crate) fn max_flushed_at(cell_bytes: &BTreeMap<(u8, CellId), u64>) -> u64 {
-    cell_bytes.values().copied().max().unwrap_or(0)
 }
 
 #[cfg(test)]

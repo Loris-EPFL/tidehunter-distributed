@@ -426,6 +426,16 @@ pub(crate) fn rebuild_control_region(
     // at the next store. The cut is this store's own, computed above and
     // already drained to, so the rows and the cut are one claim.
     let streams = region_rows(table, &region, cut, older);
+    // Record the live byte counter with the exclusive published floor. Read
+    // the floor first, then the counter: every batch below the floor was
+    // published before the floor read and is therefore in the counter, so
+    // replaying only batches at or above the floor can never undercount. A
+    // batch published between the two reads is in the counter and at or above
+    // the floor, so it is counted once by the counter and once by replay. That
+    // overcount is bounded by the admitted in-flight write ring: at most its
+    // batch bound, each batch at most the configured encoded-byte limit.
+    let published_floor = table.current();
+    let byte_counter = table.value_bytes();
     let next_region = HybridControlRegion::new(
         snapshot.data,
         cut,
@@ -433,6 +443,8 @@ pub(crate) fn rebuild_control_region(
         streams,
         table.cell_bytes(),
         table.locations().stored(),
+        byte_counter,
+        published_floor,
     );
     // Fail closed: a region over the stream or cell bound is never written
     // (and never truncated), so the previous region stays authoritative.
