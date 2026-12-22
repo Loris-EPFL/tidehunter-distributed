@@ -131,6 +131,7 @@ impl IndexPosition for V4Position {
     type Extra = tidehunter::test_utils::CadenceEntryExtra;
     type RequestCut = BatchVersion;
     const SEPARATE_CADENCE: bool = true;
+    const REQUEST_CUT: bool = true;
 
     const LENGTH: usize = 48;
 

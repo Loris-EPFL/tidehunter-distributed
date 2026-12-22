@@ -139,18 +139,8 @@ pub enum WriteOrder {
     Stale,
 }
 
-#[cfg(test)]
-std::thread_local! {
-    /// Number of full-table clones made on this thread. Flush completion must
-    /// mutate in place when the cell is the only owner; tests reset and assert
-    /// this to catch an accidental extra `Arc` keeping `make_mut` cloning.
-    static INDEX_TABLE_CLONE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 impl<P: IndexPosition> Clone for IndexTable<P> {
     fn clone(&self) -> Self {
-        #[cfg(test)]
-        INDEX_TABLE_CLONE_COUNT.with(|count| count.set(count.get() + 1));
         Self {
             data: self.data.clone(),
             key_bytes: self.key_bytes,
