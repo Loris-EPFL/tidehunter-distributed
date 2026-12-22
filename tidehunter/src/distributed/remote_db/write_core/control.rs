@@ -19,6 +19,16 @@ const COPY_DURABLE_LAG_MULTIPLE: u32 = 8;
 /// large `lag_ms` must not turn it into an hours-long stall.
 const COPY_DURABLE_WAIT_CAP: Duration = Duration::from_secs(120);
 
+/// A `wait_through` timeout is retryable: it defers a cadence snapshot and is
+/// returned to an explicit `flush_index` caller without fail-stop. Terminal
+/// owner failures set `cut_failed` and are not matched here.
+fn wait_through_timeout(error: &LocalDbError) -> bool {
+    error.kind() == std::io::ErrorKind::TimedOut
+        || error
+            .message()
+            .contains("durable cut did not cover sequence")
+}
+
 impl WriteCore {
     pub(in crate::distributed::remote_db) fn drain(&self) -> Result<(), LocalDbError> {
         self.ensure_healthy()
@@ -43,8 +53,10 @@ impl WriteCore {
     ) -> Result<StoredSnapshot, LocalDbError> {
         let next = self.sequencer.next();
         self.wait_published_before(next)?;
-        let result = self.snapshot_table();
-        if let Err(error) = &result {
+        let result = self.snapshot_table_with_timeout(true);
+        if let Err(error) = &result
+            && !wait_through_timeout(error)
+        {
             self.fail(LocalDbError::new(error.message()));
         }
         result
@@ -55,7 +67,53 @@ impl WriteCore {
     pub(in crate::distributed::remote_db) fn snapshot_table(
         &self,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.table.snapshot_with(&self.older_streams()?)
+        self.snapshot_table_with_timeout(false)
+    }
+
+    /// One bounded sync attempt and one retry per snapshot pass. A slow owner
+    /// leaves the previous region and files in place as a deferred pass (the
+    /// next cadence check retries); a terminal owner or store failure is
+    /// returned as an error. An explicit `flush_index` asks for the timeout as
+    /// its caller's error instead.
+    fn snapshot_table_with_timeout(
+        &self,
+        timeout_is_error: bool,
+    ) -> Result<StoredSnapshot, LocalDbError> {
+        let mut synced = false;
+        loop {
+            let snapshot = self.table.snapshot_with(&self.older_streams()?)?;
+            let Some(target) = snapshot.deferred_sync else {
+                return Ok(snapshot);
+            };
+            if synced {
+                // The floor moved again while this pass waited. Defer to the
+                // next cadence check rather than looping without a bound.
+                return Ok(snapshot);
+            }
+            // A DropCells clear captured by this pass is not yet proven on the
+            // owners. Sync through its version and retry the pass once; no
+            // snapshot lock is held while waiting. A Synchronous race can see
+            // the floor before advance_applied sets its durable front; return
+            // the pass as deferred so the next check stores it.
+            let Some(cut) = self.durable_cut.get() else {
+                return Ok(snapshot);
+            };
+            if target.epoch != self.epoch {
+                return Err(LocalDbError::new(format!(
+                    "snapshot target {target:?} is outside epoch {}",
+                    self.epoch
+                )));
+            }
+            let lag = Duration::from_millis(self.config.durable_cut.lag_ms);
+            let renudge = lag.min(DURABLE_PROGRESS_MAX_WAIT);
+            match cut.wait_through(target.sequence, self.config.timeout, renudge) {
+                Ok(()) => synced = true,
+                Err(error) if !timeout_is_error && !error.is_durable_cut_failed() => {
+                    return Ok(snapshot);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// A snapshot that covers a relocation scan cut; see
