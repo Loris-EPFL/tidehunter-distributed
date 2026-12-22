@@ -82,23 +82,32 @@ pub(super) fn verify_counts(_profile: LeasedCase, metrics: &LiveNvmeMetrics, dir
     assert_eq!(flushes, 0, "native writes submitted a namespace flush");
 }
 
-#[test]
-fn write_model_leased_seeded_crashes() {
-    for index in 0..2 {
-        let case = Case::new(
-            0x5a17 + index as u64,
-            [1, 2, 4][index % 3],
-            index % 2 != 0,
-            profile(index),
-        );
-        run_case(&case);
-        for boundary in boundaries(&case) {
-            run_case(&Case {
-                boundary: boundary.into(),
-                ..case.clone()
-            });
-        }
+/// One seed, uncrashed and crashed at every boundary. One test per seed, so
+/// that CI shards can run the seeds apart.
+fn seeded_crashes(index: usize) {
+    let case = Case::new(
+        0x5a17 + index as u64,
+        [1, 2, 4][index % 3],
+        !index.is_multiple_of(2),
+        profile(index),
+    );
+    run_case(&case);
+    for boundary in boundaries(&case) {
+        run_case(&Case {
+            boundary: boundary.into(),
+            ..case.clone()
+        });
     }
+}
+
+#[test]
+fn write_model_leased_seeded_crashes_seed_5a17() {
+    seeded_crashes(0);
+}
+
+#[test]
+fn write_model_leased_seeded_crashes_seed_5a18() {
+    seeded_crashes(1);
 }
 
 #[test]

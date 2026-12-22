@@ -441,8 +441,8 @@ counter_fields!(
     /// Parallel publication: bounded claim CAS losses — a harvester found
     /// the generation already claimed or resolved and did nothing.
     parallel_claim_contentions,
-    /// One harvested frame's `publish_one` wall time (sum and sample count;
-    /// the ratio is the mean per-frame publication cost on the harvester).
+    /// Wall time of the sampled publications, every 64th sequence (sum and
+    /// sample count; the ratio is the mean publication cost).
     parallel_publish_one_ns,
     parallel_publish_one_samples,
     /// One tracker pass's lag: the sequencer window above the cursor at the

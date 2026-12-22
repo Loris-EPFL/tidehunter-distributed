@@ -1,4 +1,5 @@
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 
 #[test]
 fn leased_round_publishes_the_contiguous_prefix_under_one_state_acquisition() {
@@ -114,7 +115,7 @@ fn leased_adoption_during_an_unlocked_close_is_refused_and_publishes_nothing() {
     let token = extent.token;
     let auth = authority(&config);
     let close = std::thread::spawn(move || closer.adopt_live_extent(auth, token, 4096, true));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     // The extent is closing but its unlocked suffix scan has not finished. An
     // adoption that would publish past the close frontier is refused with the
     // retryable class, and it publishes nothing.
@@ -157,7 +158,7 @@ fn leased_position_proof_completes_while_an_adoption_round_validates() {
     let token = extent.token;
     let auth = authority(&config);
     let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, 4096, false));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     // The adoption holds its round gate but no state lock while it validates.
     // A checkpoint position proof therefore completes without waiting for it.
     assert_eq!(log.persist_wal_through(0).unwrap(), 0);
@@ -208,7 +209,7 @@ fn adopted_prefix_probe_answers_above_a_held_round_gate() {
                 .map(|(summary, _)| summary)
         });
         entered
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the background round holds the extent gate");
         scope.spawn(|| {
             let result = log
@@ -216,7 +217,7 @@ fn adopted_prefix_probe_answers_above_a_held_round_gate() {
                 .map(|(summary, _)| summary);
             let _ = probe_reply.send(result);
         });
-        let probe = probe_done.recv_timeout(Duration::from_secs(5));
+        let probe = probe_done.recv_timeout(PROGRESS_CAP);
         resume.send(()).expect("release the background round");
         let summary = round
             .join()

@@ -42,7 +42,7 @@ REMOVED = {'preparation_workers', 'scan_prefetch_pages', 'max_index_bytes',
            'durability_tier', 'leased_durability', 'leased_sync',
            'leased_flush_min_frame_bytes', 'recovery', 'visibility',
            'parallel_publication', 'publication_defer_finalize',
-           'publication_combine_budget_us'}
+           'publication_combine_budget_us', 'read_lanes', 'pin_read_lanes'}
 
 
 class GeneratedDocumentsAreCurrent(unittest.TestCase):
@@ -50,10 +50,12 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
         candidate = os.environ.get('KV_RESEARCH_BIN')
         if candidate:
             path = Path(candidate)
-        else:
-            path = Path(__file__).resolve().parents[3] / 'target/release/kv-research'
+            if not path.is_file():
+                self.fail(f'KV_RESEARCH_BIN names a missing file: {path}')
+            return path
+        path = Path(__file__).resolve().parents[3] / 'target/release/kv-research'
         if not path.is_file():
-            self.fail(f'build kv-research (or set KV_RESEARCH_BIN); {path} is missing')
+            self.skipTest(f'build kv-research (or set KV_RESEARCH_BIN); {path} is missing')
         return path
 
     def assert_documents(self, directory, config, nodes, *, transport, owners, wal):

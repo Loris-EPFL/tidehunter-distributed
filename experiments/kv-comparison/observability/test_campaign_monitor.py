@@ -641,7 +641,9 @@ class CampaignMonitorBoundaries(unittest.TestCase):
         state, _, result = self.initialize_selection()
         monitor.select_case(self.spec, self.job, result)
         with patch.object(monitor, 'query', side_effect=OSError('not listening')):
-            answer = monitor.finish_case(self.spec, self.job, result, status='failed', timeout_seconds=0.03)
+            # The operation bound also covers the work before the observation
+            # loop, so it must not decide the result on a slow host.
+            answer = monitor.finish_case(self.spec, self.job, result, status='failed', timeout_seconds=120)
         self.assertFalse(answer['complete'])
         self.assertFalse(answer['final_observed'])
         self.assertTrue(answer['gaps'])

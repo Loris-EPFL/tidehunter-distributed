@@ -11,11 +11,17 @@ description = "Lock-free synchronisation cores of the distributed read path, wit
 # feature is enabled only by this crate's model tests, never by tidehunter.
 # Apache-2.0; shuttle 0.9.10 is the tested release (survey §6.2).
 shuttle = { version = "=0.9.10", optional = true }
+# MIT, tokio-rs; 0.7.3 (November 2026). Model tests only: checks orderings that
+# shuttle runs as SeqCst.
+loom = { version = "=0.7.3", optional = true }
 
 [features]
 default = []
 # Swaps the std atomics for shuttle's measured types and compiles the models.
 shuttle = ["dep:shuttle"]
+# Swaps the std types for Loom's and compiles the Loom models. Excludes
+# `shuttle`; refused in a release build.
+loom = ["dep:loom"]
 # Compiles the floor's observation counters outside this crate's own tests.
 # `tidehunter` enables it from its `[dev-dependencies]` entry only, so the
 # release build never writes a counter (the counters are inert in tests too).

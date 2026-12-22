@@ -10,7 +10,8 @@ use std::sync::atomic::Ordering;
 
 pub(in crate::distributed::remote_db) struct WorkerPolicy {
     pub storage: PartitionConfig,
-    pub max_pending_batches: usize,
+    /// Unfinished batches of this owner: the owner queue capacity.
+    pub window: usize,
     pub append_occupancy: usize,
     pub append_bytes: AppendByteBudget,
     /// `RemoteDatabaseConfig::leased_submit_redrain`; only leased live writes
@@ -26,7 +27,7 @@ pub(in crate::distributed::remote_db) struct WorkerPolicy {
 impl WorkerPolicy {
     pub(in crate::distributed::remote_db) fn new(
         storage: PartitionConfig,
-        max_pending_batches: usize,
+        window: usize,
         append_occupancy: usize,
         leased_submit_redrain: bool,
         seal: LeasedSealPolicy,
@@ -45,7 +46,7 @@ impl WorkerPolicy {
         .map_err(LocalDbError::new)?;
         Ok(Self {
             storage,
-            max_pending_batches,
+            window,
             append_occupancy,
             append_bytes,
             leased_submit_redrain,

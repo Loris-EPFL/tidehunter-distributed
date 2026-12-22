@@ -564,7 +564,7 @@ impl HybridTable {
     pub(crate) fn snapshot_with(
         &self,
         older: &[OlderStream],
-        durable_ends: &[(u32, u64)],
+        durable_ends: &[(u32, &AtomicU64)],
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
         snapshot::rebuild_control_region(self, false, None, older, durable_ends)
@@ -590,7 +590,7 @@ impl HybridTable {
         &self,
         q: BatchVersion,
         older: &[OlderStream],
-        durable_ends: &[(u32, u64)],
+        durable_ends: &[(u32, &AtomicU64)],
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
         let promotion_cut = self.last_processed();

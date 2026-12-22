@@ -653,6 +653,36 @@ def sui_workload(job):
     return result
 
 
+# Paper job settings that name the arm's engine side and are not compared.
+ARM_SPECIFIC_PAPER_KEYS = frozenset(("client_backend", "fill_rate", "batch_limits"))
+
+
+def compare_arm_jobs(native_job, distributed_job):
+    """Refuse two cells that would not run the same rows with the same settings.
+
+    A row that sets `live_poll_queues` tests a distributed transport option and
+    has no single-node counterpart; every other row and setting must be equal.
+    """
+    def shared(job):
+        paper = {key: value for key, value in job["paper"].items()
+                 if key not in ARM_SPECIFIC_PAPER_KEYS}
+        paper["workloads"] = [row for row in paper["workloads"]
+                              if row.get("live_poll_queues") is None]
+        return {"value_size": job["value_size"], **paper}
+
+    native, distributed = shared(native_job), shared(distributed_job)
+    differences = [key for key in sorted(set(native) | set(distributed))
+                   if key != "workloads" and native.get(key) != distributed.get(key)]
+    native_rows, distributed_rows = native["workloads"], distributed["workloads"]
+    if native_rows != distributed_rows:
+        names = lambda rows: [row["name"] for row in rows]
+        differences.append(
+            f"rows or their order: single node {names(native_rows)}, "
+            f"distributed {names(distributed_rows)}")
+    if differences:
+        raise MatchedSettingsError("the arms differ: " + "; ".join(differences))
+
+
 def binary_sha256(path):
     """SHA-256 of an arm binary; None when the path is not given."""
     if path is None:

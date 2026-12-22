@@ -4,6 +4,7 @@ use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::live_storage::{
     LiveGroupDescriptor, LiveWriteExtent, extend_live_receipt_digest,
 };
+use crate::distributed::test_bounds::PROGRESS_CAP;
 
 mod leased_declared_invalid_frames_cases;
 mod leased_prefix_round_cases;
@@ -331,7 +332,7 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
             let result = owner.persist_appended_profiled(&mut profile);
             (result, profile)
         });
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         assert!(log.persistence.is_locked());
         let owner = log.clone();
         let auth = authority(&config);
@@ -340,7 +341,7 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
             tx.send(owner.prelease_live_extent(auth, current.token))
                 .unwrap();
         });
-        let granted = rx.recv_timeout(Duration::from_secs(5));
+        let granted = rx.recv_timeout(PROGRESS_CAP);
         let before_resume = (log.synced_frontier(), log.appended_frontier(), log.stats());
         if fail {
             log.fail_live_frontier.store(1, Ordering::Release);
@@ -395,7 +396,7 @@ fn prepared_prelease_bypasses_position_root_install_without_changing_cut() {
     let (entered, resume) = log.pause_live(LivePausePoint::PositionRootLocked);
     let owner = log.clone();
     let proof = std::thread::spawn(move || owner.persist_wal_through(through));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(log.persistence.is_locked());
     let owner = log.clone();
     let auth = authority(&config);
@@ -404,7 +405,7 @@ fn prepared_prelease_bypasses_position_root_install_without_changing_cut() {
         tx.send(owner.prelease_live_extent(auth, current.token))
             .unwrap();
     });
-    let granted = rx.recv_timeout(Duration::from_secs(5));
+    let granted = rx.recv_timeout(PROGRESS_CAP);
     let root_before_resume = fs::read(log.path.join(super::super::wal_replay::ROOT)).unwrap();
     let cut_before_resume = log.position_frontier_for_test();
     let receipt_before_resume = log.synced_frontier();
@@ -438,7 +439,7 @@ fn unprepared_prelease_waits_for_persistence_and_namespace_witness() {
             tx.send(owner.prelease_live_extent(auth, current.token))
                 .unwrap();
         });
-        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiting.recv_timeout(PROGRESS_CAP).unwrap();
         assert!(matches!(
             rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
@@ -446,7 +447,7 @@ fn unprepared_prelease_waits_for_persistence_and_namespace_witness() {
         assert!(log.state.lock().next_live_extent.is_none());
         release_wait.send(()).unwrap();
         drop(persistence);
-        syncing.recv_timeout(Duration::from_secs(5)).unwrap();
+        syncing.recv_timeout(PROGRESS_CAP).unwrap();
         assert!(matches!(
             rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
@@ -460,7 +461,7 @@ fn unprepared_prelease_waits_for_persistence_and_namespace_witness() {
             log.fail_next_inventory_witness(false);
         }
         release_sync.send(()).unwrap();
-        let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let result = rx.recv_timeout(PROGRESS_CAP).unwrap();
         grant.join().unwrap();
         if fail_witness {
             assert!(matches!(result, Err(StorageError::Unknown(_))));
@@ -498,8 +499,8 @@ fn concurrent_preleases_share_validation_and_never_overlap() {
         }));
     }
     barrier.wait();
-    let first = rx.recv_timeout(Duration::from_secs(5));
-    let second = rx.recv_timeout(Duration::from_secs(5));
+    let first = rx.recv_timeout(PROGRESS_CAP);
+    let second = rx.recv_timeout(PROGRESS_CAP);
     drop(persistence);
     for worker in workers {
         worker.join().unwrap();
@@ -571,7 +572,7 @@ fn prepared_fast_validation_rejects_stale_terminal_and_wrong_epoch_requests() {
         ));
         tx.send(()).unwrap();
     });
-    let complete = rx.recv_timeout(Duration::from_secs(5));
+    let complete = rx.recv_timeout(PROGRESS_CAP);
     drop(persistence);
     worker.join().unwrap();
     complete.unwrap();
@@ -603,7 +604,7 @@ fn prepared_live_file_grant_does_no_namespace_work() {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let auth = authority(&config);
     let worker = std::thread::spawn(move || tx.send(owner.lease_live_extent(auth)).unwrap());
-    let result = rx.recv_timeout(Duration::from_secs(5));
+    let result = rx.recv_timeout(PROGRESS_CAP);
     let hook_entered = entered.try_recv().is_ok();
     drop(resume); // Unblock a broken implementation before reporting failure.
     worker.join().unwrap();
@@ -700,7 +701,7 @@ fn same_file_prelease_completes_during_file_preparation() {
     let (entered, resume) = log.pause_live(LivePausePoint::PrepareBeforePublish);
     let owner = log.clone();
     let preparation = std::thread::spawn(move || owner.prepare_next_live_file());
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     let owner = log.clone();
     let auth = authority(&config);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -708,7 +709,7 @@ fn same_file_prelease_completes_during_file_preparation() {
         tx.send(owner.prelease_live_extent(auth, first.token))
             .unwrap()
     });
-    let result = rx.recv_timeout(Duration::from_secs(5));
+    let result = rx.recv_timeout(PROGRESS_CAP);
     resume.send(()).unwrap();
     grant.join().unwrap();
     result.unwrap().unwrap();
@@ -738,7 +739,7 @@ fn late_file_preparation_does_not_republish_after_a_grant() {
     let (entered, resume) = log.pause_live(LivePausePoint::PrepareBeforePublish);
     let owner = log.clone();
     let preparation = std::thread::spawn(move || owner.prepare_next_live_file());
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     let second = log
         .prelease_live_extent(authority(&config), first.token)
         .unwrap()
@@ -766,12 +767,12 @@ fn seal_during_file_preparation_prevents_publication() {
     let (entered, resume) = log.pause_live(LivePausePoint::PrepareBeforePublish);
     let owner = log.clone();
     let preparation = std::thread::spawn(move || owner.prepare_next_live_file());
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     let owner = log.clone();
     let auth = authority(&config);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let seal = std::thread::spawn(move || tx.send(owner.seal_live_epoch(auth, || Ok(()))).unwrap());
-    let sealed = rx.recv_timeout(Duration::from_secs(5));
+    let sealed = rx.recv_timeout(PROGRESS_CAP);
     resume.send(()).unwrap();
     seal.join().unwrap();
     sealed.unwrap().unwrap();
@@ -856,7 +857,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
                 let (entered, resume) = log.pause_next_persist();
                 let owner = log.clone();
                 let sync = std::thread::spawn(move || owner.persist_appended());
-                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                entered.recv_timeout(PROGRESS_CAP).unwrap();
                 assert!(log.persistence.is_locked());
                 let owner = log.clone();
                 let auth = authority(&config);
@@ -865,7 +866,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
                     tx.send(owner.prelease_live_extent(auth, current.token))
                         .unwrap();
                 });
-                let granted = rx.recv_timeout(Duration::from_secs(5));
+                let granted = rx.recv_timeout(PROGRESS_CAP);
                 if granted.is_err() {
                     // Unblock a broken serialized implementation before failure.
                     resume.send(()).unwrap();
@@ -1141,7 +1142,7 @@ fn lease_prepares_file_without_holding_state_lock() {
         tx.send(result).expect("lease result receiver");
     });
     entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the lease reached WAL file preparation");
     assert!(
         log.state.try_lock().is_some(),
@@ -1149,7 +1150,7 @@ fn lease_prepares_file_without_holding_state_lock() {
     );
     resume.send(()).unwrap();
     worker.join().unwrap();
-    rx.recv_timeout(Duration::from_secs(5))
+    rx.recv_timeout(PROGRESS_CAP)
         .expect("the lease completed")
         .expect("the lease succeeded");
 }
