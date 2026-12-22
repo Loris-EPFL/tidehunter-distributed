@@ -782,12 +782,40 @@ fn timeline_preserves_validation_error_without_inventing_batch() {
     let operation = fixture.operation(1, 903);
     let sample = trace.begin(19).unwrap();
     trace.operation(sample, operation);
-    let result = db.write_batch_traced(operation, Vec::new(), Some(sample));
+    let invalid = Mutation::Put {
+        keyspace: KeySpace(0),
+        key: vec![0u8; 3].into(),
+        value: vec![0u8; 4].into(),
+    };
+    let result = db.write_batch_traced(operation, vec![invalid], Some(sample));
     assert!(result.is_err());
     trace.complete(sample, result.err().map(|e| e.to_string()));
     let export = db.finish_write_timeline().unwrap();
     assert!(export.records[0].error.is_some());
     assert!(export.records[0].batch.is_none());
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn empty_write_batch_is_ok_without_a_write() {
+    let fixture = Fixture::new();
+    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    let _empty = db
+        .write_batch(fixture.operation(0, 900), Vec::new())
+        .expect("an empty batch is a successful no-op");
+    assert!(
+        db.published_frontier()
+            .expect("frontier observation")
+            .is_none(),
+        "an empty batch publishes nothing"
+    );
+    let written = db
+        .write_batch(fixture.operation(0, 901), vec![put(0, 1)])
+        .expect("the next write succeeds");
+    assert_eq!(
+        written.sequence, 0,
+        "an empty batch allocated no version before the next write"
+    );
     db.shutdown().unwrap();
 }
 
