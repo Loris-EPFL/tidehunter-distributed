@@ -511,6 +511,13 @@ impl ReadService {
         self.direct.stop_polls_for_test()
     }
 
+    #[cfg(test)]
+    pub(super) fn direct_pause_next_read_entry(
+        &self,
+    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        self.direct.pause_next_read_entry()
+    }
+
     /// Hold one admitted credit for an admission-wait test.
     #[cfg(test)]
     pub(crate) fn hold_admission_for_test(

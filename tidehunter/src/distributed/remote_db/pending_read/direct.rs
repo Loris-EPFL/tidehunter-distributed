@@ -703,9 +703,15 @@ pub(super) struct DirectReads {
     active_reads: ActiveCalls,
     #[cfg(test)]
     stop_polls: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    entry_pause: Mutex<Option<EntryPause>>,
     stop_done: AtomicBool,
     stop_failed: AtomicBool,
 }
+
+/// One-shot test pause: the read reports that it arrived, then waits.
+#[cfg(test)]
+type EntryPause = (mpsc::SyncSender<()>, mpsc::Receiver<()>);
 
 impl DirectReads {
     #[allow(
@@ -871,6 +877,8 @@ impl DirectReads {
             active_reads: ActiveCalls::new(SHARDS),
             #[cfg(test)]
             stop_polls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            entry_pause: Mutex::new(None),
             stop_done: AtomicBool::new(false),
             stop_failed: AtomicBool::new(false),
         })
@@ -882,6 +890,11 @@ impl DirectReads {
     /// a control actor.
     fn warm_snapshots(&self, members: &[(usize, PhysicalValueAddress)]) -> Option<Snapshots> {
         if self.state.serving_generation.load(Ordering::Acquire) != self.epoch {
+            return None;
+        }
+        // The test hook of `resolve_one`, which takes it, also covers this path.
+        #[cfg(test)]
+        if self.slab.next_resolve_cold.load(Ordering::SeqCst) {
             return None;
         }
         let mut snapshots = Snapshots::new();
@@ -1174,6 +1187,15 @@ impl DirectReads {
             return Err(LocalDbError::new("read request exceeds page bound"));
         }
         let _active = self.active_reads.enter(home_shard());
+        #[cfg(test)]
+        {
+            // Taken before the wait: a parked read holds no lock.
+            let pause = self.entry_pause.lock().take();
+            if let Some((entered, resume)) = pause {
+                let _ = entered.send(());
+                let _ = resume.recv();
+            }
+        }
         // Duplicate positions inside one call read once and expand in input
         // order. Cross-caller coalescing is deliberately absent.
         let mut unique: Vec<(usize, PhysicalValueAddress)> = Vec::with_capacity(members.len());
@@ -1756,6 +1778,15 @@ impl DirectReads {
     #[cfg(test)]
     pub(super) fn stop_polls_for_test(&self) -> usize {
         self.stop_polls.load(Ordering::Acquire)
+    }
+
+    /// Parks the next read once it is counted and before it takes a ring.
+    #[cfg(test)]
+    pub(super) fn pause_next_read_entry(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (entered, parked) = mpsc::sync_channel(1);
+        let (resume, released) = mpsc::sync_channel(1);
+        *self.entry_pause.lock() = Some((entered, released));
+        (parked, resume)
     }
 
     #[cfg(test)]
