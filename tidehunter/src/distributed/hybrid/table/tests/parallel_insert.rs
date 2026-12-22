@@ -722,7 +722,11 @@ fn a_member_failure_before_commit_exposes_nothing_and_does_not_block_promotion()
     let value = Bytes::from_static(b"v");
     let first_keys = keys_for_mutex(&table, ks, 0, 2);
     let second_keys = keys_for_mutex(&table, ks, 1, 2);
-    let keys: Vec<[u8; 4]> = first_keys.iter().chain(second_keys.iter()).copied().collect();
+    let keys: Vec<[u8; 4]> = first_keys
+        .iter()
+        .chain(second_keys.iter())
+        .copied()
+        .collect();
     let mutations: Vec<PublishedMutation<'_>> = keys
         .iter()
         .map(|key| PublishedMutation {

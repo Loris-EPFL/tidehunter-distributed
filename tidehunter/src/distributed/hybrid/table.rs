@@ -663,11 +663,7 @@ impl TableInner {
     }
 
     #[cfg(test)]
-    fn after_staged_group(
-        &self,
-        group: usize,
-        range: (usize, usize),
-    ) -> Result<(), LocalDbError> {
+    fn after_staged_group(&self, group: usize, range: (usize, usize)) -> Result<(), LocalDbError> {
         let fail_at = self.fail_insert_member.load(Ordering::Relaxed);
         if fail_at >= range.0 as u64 && fail_at < range.1 as u64 {
             self.fail_insert_member.store(u64::MAX, Ordering::Relaxed);
