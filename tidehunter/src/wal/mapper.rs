@@ -705,7 +705,7 @@ impl WalMapperThread {
                 0,
             );
         }
-        if ids.iter().any(|id| *id == current) {
+        if ids.contains(&current) {
             return (
                 Err(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
