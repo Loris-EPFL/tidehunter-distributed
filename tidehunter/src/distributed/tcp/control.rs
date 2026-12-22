@@ -295,8 +295,6 @@ struct Shared {
     // storage lock. A test holds the append ticket without blocking the flusher.
     #[cfg(test)]
     before_stream_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    session_barrier_waits: std::sync::atomic::AtomicU64,
     /// Test-only: owner-wide flush barriers this owner enqueued, so a test can
     /// see that a request took no flush instead of inferring it from a timing.
     #[cfg(test)]
@@ -688,8 +686,6 @@ impl ControlOwner {
             #[cfg(test)]
             control_log_sink: Mutex::new(None),
             #[cfg(test)]
-            session_barrier_waits: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
             flush_barriers_sent: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             owner_failed_answers: std::sync::atomic::AtomicU64::new(0),
@@ -788,19 +784,6 @@ impl ControlOwner {
 
     pub(super) fn durability(&self) -> DurabilityConfig {
         self.shared.durability.lock().config
-    }
-
-    #[cfg(test)]
-    pub(super) fn note_session_barrier_wait(&self) {
-        // Relaxed: test observation only, not a synchronization hand-off.
-        self.shared
-            .session_barrier_waits
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(super) fn session_barrier_waits(&self) -> u64 {
-        self.shared.session_barrier_waits.load(Ordering::Relaxed)
     }
 
     /// Test hook: cap of one flush barrier, so a test sees the named timeout.
