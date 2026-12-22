@@ -853,9 +853,7 @@ impl ClientWorker {
                                     profile_requests += 1;
                                     write_profile.lock().sampled_requests += 1;
                                 }
-                                if let Err((members, error)) =
-                                    client.attach_leased_members(id, members)
-                                {
+                                if let Err(error) = client.attach_leased_members(id, &mut members) {
                                     let message = error.to_string();
                                     for (version, _, reply) in members {
                                         let _ = reply
