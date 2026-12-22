@@ -52,7 +52,7 @@ use super::sequencer::{Resolution, SlotData, SlotPublication};
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
-use crate::lock_metrics::{CacheLine, ShardedCounter};
+use crate::lock_metrics::ShardedCounter;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -61,6 +61,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tidehunter_sync_core::CacheLine;
 
 /// Control requests the actor keeps queued. A full inbox means the actor is
 /// behind a burst; the producer waits with its own deadline instead of growing
