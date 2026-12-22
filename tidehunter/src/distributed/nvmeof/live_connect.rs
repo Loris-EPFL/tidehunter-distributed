@@ -1527,6 +1527,13 @@ impl LiveController {
         }
         Ok(u32::try_from(nsids.len()).unwrap_or(u32::MAX))
     }
+
+    /// Test-only view of the delete namespace count.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn namespace_count_for_test(&self) -> io::Result<u32> {
+        self.namespace_count_for_delete()
+    }
+
     /// Raises the target keep-alive before a delete so nvmet does not expire
     /// the controller while the host removes its namespaces. A lost controller
     /// and an empty controller skip the raise; a failed namespace count uses
