@@ -295,10 +295,6 @@ struct Shared {
     // storage lock. A test holds the append ticket without blocking the flusher.
     #[cfg(test)]
     before_stream_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test hook: runs when a newly submitted request is held at the queue
-    /// front by an active export or exclusive control.
-    #[cfg(test)]
-    pub(super) front_held: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test hook: runs after a control enqueues its flush barrier and before it
     /// waits for the barrier reply.
     #[cfg(test)]
@@ -657,8 +653,6 @@ impl ControlOwner {
             #[cfg(test)]
             before_stream_request: Mutex::new(None),
             #[cfg(test)]
-            front_held: Mutex::new(None),
-            #[cfg(test)]
             barrier_enqueued: Mutex::new(None),
             durability: Mutex::new(DurabilityState {
                 config: DurabilityConfig::default(),
@@ -868,17 +862,6 @@ impl ControlOwner {
         queue.bytes += work.charge;
         queue.work.push_back(work);
         queue.wake_for_front(&self.shared.ready);
-        #[cfg(test)]
-        let front_held = if queue.runnable().is_none() {
-            self.shared.front_held.lock().take()
-        } else {
-            None
-        };
-        drop(queue);
-        #[cfg(test)]
-        if let Some(hook) = front_held {
-            hook();
-        }
         Submit::Accepted
     }
     /// Final process teardown: prevent new controls only after the session
