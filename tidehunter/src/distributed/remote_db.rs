@@ -1725,9 +1725,10 @@ impl RemoteDatabase {
         self.core.metadata_history_bytes()
     }
 
-    /// The monotone value-byte counter that paces the snapshot cadence.
-    pub(crate) fn index_value_bytes(&self) -> u64 {
-        self.core.table.index_value_bytes()
+    /// Summed byte tail of the serving owner streams, the snapshot cadence
+    /// current position.
+    pub(crate) fn owner_stream_tail_bytes(&self) -> u64 {
+        self.core.table.owner_stream_tail_bytes()
     }
     /// One native snapshot pass (the cadence thread's call).
     pub(crate) fn snapshot_index(&self) -> Result<StoredSnapshot, LocalDbError> {
