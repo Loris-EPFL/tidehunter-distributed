@@ -2602,7 +2602,8 @@ impl ControlContext {
                 // Current as closed is refused as a mismatch before any second
                 // grant. If the owner had not applied it, the retried pair can
                 // overlap the old session and lose at live extent already open,
-                // which is a fail-stop, not a double grant.
+                // which is a fail-stop, not a double grant. This pair is used
+                // only when lease_ahead is false; the campaign default is true.
                 let next = if lease_next {
                     Some(self.lease_live_published(
                         epoch,
