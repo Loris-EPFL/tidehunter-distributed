@@ -10,7 +10,7 @@ use crate::distributed::hybrid::region::OlderStream;
 use crate::distributed::tcp::DURABLE_PROGRESS_MAX_WAIT;
 use crate::distributed::types::BatchVersion;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Lags of waiting a relocation copy's durability is allowed; see
@@ -136,10 +136,10 @@ impl WriteCore {
     /// with the publisher position's `durable_end`.
     ///
     /// Second, per owner partition, the proven durable byte end of its serving
-    /// stream: the end the owner reported as synced to the durable cut. Without
-    /// a durable cut an owner syncs before it acknowledges, so the published
-    /// end is durable. The end only rises, so an earlier read stays a safe
-    /// bound.
+    /// stream: the counter of the end the owner reported as synced to the
+    /// durable cut. The store reads it under its pass lock, so a later store
+    /// never names an earlier bound. Before the durable cut starts nothing of
+    /// this generation is proven durable, so the bound is zero.
     ///
     /// Read cold from one actor capture, the way `take_snapshot` reads it, and
     /// released before the pass starts (no lock is held across the store). The
@@ -152,7 +152,7 @@ impl WriteCore {
     )]
     pub(super) fn region_streams(
         &self,
-    ) -> Result<(Vec<OlderStream>, Vec<(u32, u64)>), LocalDbError> {
+    ) -> Result<(Vec<OlderStream>, Vec<(u32, &AtomicU64)>), LocalDbError> {
         // A failed capture must fail the store, never shorten it: a region that
         // does not name a retained generation loses that stream's replay floor.
         let state = self.capture_publisher()?;
@@ -171,20 +171,16 @@ impl WriteCore {
                 });
             }
         }
+        static NOTHING_DURABLE: AtomicU64 = AtomicU64::new(0);
+        let cut = self.durable_cut.get();
         let durable_ends = self
             .config
             .endpoints
             .iter()
             .enumerate()
             .map(|(node, endpoint)| {
-                let end = match self.durable_cut.get() {
-                    Some(cut) => cut.synced_end(node),
-                    None => state
-                        .positions
-                        .get(&(endpoint.partition, self.epoch))
-                        .map_or(0, |position| position.durable_end),
-                };
-                (endpoint.partition, end)
+                let end = cut.and_then(|cut| cut.synced_end(node));
+                (endpoint.partition, end.unwrap_or(&NOTHING_DURABLE))
             })
             .collect();
         Ok((streams, durable_ends))

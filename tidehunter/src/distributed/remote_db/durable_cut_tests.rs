@@ -88,7 +88,7 @@ fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
         .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
         .unwrap();
     db.core
-        .await_copies_durable(baseline)
+        .await_copies_durable(baseline, &std::sync::atomic::AtomicBool::new(false))
         .expect("sync the baseline batch");
     let log = fixture.nodes[0].log_for_test(epoch);
     let durable_end = log.durable_progress().synced_end;
@@ -160,7 +160,7 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
         .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
         .unwrap();
     db.core
-        .await_copies_durable(baseline)
+        .await_copies_durable(baseline, &std::sync::atomic::AtomicBool::new(false))
         .expect("sync the baseline batch");
     db.core.flush_index().expect("store the initial region");
     let ks = fixture.shape.iter_ks().next().expect("one keyspace");
@@ -1082,7 +1082,7 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
             )
             .unwrap();
         db.core
-            .await_copies_durable(first)
+            .await_copies_durable(first, &std::sync::atomic::AtomicBool::new(false))
             .expect("sync the first batch");
         db.core.flush_index().expect("store the region pair");
         db.write_batch(
