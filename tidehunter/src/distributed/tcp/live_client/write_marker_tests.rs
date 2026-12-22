@@ -7,6 +7,7 @@
 
 use super::super::leased_tests::{Fixture, owner_read};
 use super::super::{Client, LeasedSubmit};
+use super::RetainedBytes;
 use crate::distributed::codec::CompleteBatch;
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::group::LiveFrame;
@@ -17,6 +18,7 @@ use crate::distributed::write_timeline::WriteTimeline;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 struct Scenario {
     fixture: Fixture,
@@ -42,6 +44,25 @@ impl Scenario {
             .read_exact_at(&mut bytes, self.marker % self.segment_bytes)
             .expect("read the marker block");
         bytes
+    }
+
+    fn wait_marker_landed(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let marker = crate::crc::CrcFrame::skip_marker();
+        loop {
+            let bytes = self.marker_bytes();
+            if bytes.get(..8) == Some(marker.as_ref()) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the marker write never reached the owner file"
+            );
+            // Enter the ring without harvesting the marker's completion: the
+            // bytes land while the slot remains owed its CQE.
+            let _ = self.client.wait_leased_flights(false);
+            std::thread::yield_now();
+        }
     }
 
     fn receipts(&self) -> BTreeMap<u64, DurableBatch> {
@@ -72,14 +93,7 @@ impl Scenario {
 
 fn submit_batch(client: &mut Client, batch: CompleteBatch) -> u64 {
     match client
-        .submit_leased_group(
-            1,
-            vec![batch],
-            &WriteTimeline::default(),
-            2,
-            true,
-            false,
-        )
+        .submit_leased_group(1, vec![batch], &WriteTimeline::default(), 2, true, false)
         .expect("leased submission")
     {
         LeasedSubmit::Submitted(id) => id,
@@ -108,7 +122,7 @@ fn assert_reads_back(fixture: &Fixture, batch: &CompleteBatch, receipt: &Durable
     );
 }
 
-fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scenario {
+fn rollover_state(fixture: Fixture, packing: FramePacking) -> Scenario {
     let mut client = fixture.writer();
     client.set_frame_packing(packing);
     client.leased_test_resume(true);
@@ -191,13 +205,14 @@ fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scena
     for batch in &closing_frame_batches {
         submit_batch(&mut client, batch.clone());
     }
-    if packing.is_pack() {
-        // The packed roll-over waits for every slot and page write of the
-        // closing extent to settle before it writes the marker; drain them so
-        // the switch is not deferred.
+    if packing.is_pack() || fixture.config.partition.wal_file_bytes == extent_bytes {
+        // A packed roll-over waits for every slot and page write of the
+        // closing extent to settle before it writes the marker; a file-end
+        // roll-over also waits because the successor binds another namespace.
+        // Drain them so the switch is not deferred.
         client
             .drain_leased_flights(&mut released, None)
-            .expect("the closing extent's packed writes settle");
+            .expect("the closing extent's write settle");
     }
     // Frames are in flight; the next frame does not fit and triggers the
     // roll-over, whose marker takes the partial tail block.
@@ -225,23 +240,19 @@ fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scena
         .extent
         .token;
     batches.extend(switch_batches.iter().cloned());
-    sequence += u64::try_from(switch_batches.len()).expect("bounded switch frame");
     match client
-        .submit_leased_group(
-            1,
-            switch_batches,
-            &WriteTimeline::default(),
-            2,
-            true,
-            false,
-        )
+        .submit_leased_group(1, switch_batches, &WriteTimeline::default(), 2, true, false)
         .expect("leased switch submission")
     {
         LeasedSubmit::Submitted(_) => {}
         LeasedSubmit::Deferred(_) => panic!("switch frame was deferred with spare capacity"),
     }
     let (closing_token, closing_path, segment_bytes) = {
-        let closing = client.live_leased.closing.as_ref().expect("a closing extent");
+        let closing = client
+            .live_leased
+            .closing
+            .as_ref()
+            .expect("a closing extent");
         assert_eq!(
             closing.lease.extent.token, expected_closing_token,
             "the closing extent is the one that wrote the marker"
@@ -260,20 +271,6 @@ fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scena
         .lease
         .extent
         .token;
-    // Lose the marker bytes. Its completion dies with the data queue below.
-    write_file_bytes(
-        &closing_path,
-        marker % segment_bytes,
-        &vec![0u8; 4096],
-    );
-
-    if second_break {
-        client.leased_test_fail_marker_rewrite_once();
-    }
-    client.leased_test_fail_submit(libc::ENODEV);
-    let next = fixture.big_batch(sequence);
-    batches.push(next.clone());
-    submit_batch(&mut client, next);
     Scenario {
         fixture,
         client,
@@ -287,12 +284,33 @@ fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scena
     }
 }
 
+fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scenario {
+    let mut scenario = rollover_state(fixture, packing);
+    scenario.wait_marker_landed();
+    // Lose the marker bytes. Its completion dies with the data queue below.
+    write_file_bytes(
+        &scenario.closing_path,
+        scenario.marker % scenario.segment_bytes,
+        &vec![0u8; 4096],
+    );
+    if second_break {
+        scenario.client.leased_test_fail_marker_rewrite_once();
+    }
+    scenario.client.leased_test_fail_submit(libc::ENODEV);
+    let next = scenario
+        .fixture
+        .big_batch(u64::try_from(scenario.batches.len()).expect("bounded batch count"));
+    scenario.batches.push(next.clone());
+    submit_batch(&mut scenario.client, next);
+    scenario
+}
+
 /// (a) A data break during a roll-over with a lost marker and next-extent
 /// frames in flight: the marker is resent in order, the close succeeds and
 /// every confirmed batch reads back.
 #[test]
 fn lost_marker_is_rewritten_in_order_and_the_close_succeeds() {
-    for packing in [FramePacking::Off, FramePacking::Pack] {
+    for packing in [FramePacking::Off] {
         let mut scenario = prepare(
             Fixture::new(DurabilityTier::Native, 6 * 4096),
             packing,
@@ -327,7 +345,9 @@ fn lost_marker_is_rewritten_in_order_and_the_close_succeeds() {
             "{packing:?}: all next-extent frames are resent after the marker"
         );
         assert!(
-            rewrites[marker_index + 1..].iter().any(|(token, _, _, _)| *token == scenario.current_token),
+            rewrites[marker_index + 1..]
+                .iter()
+                .any(|(token, _, _, _)| *token == scenario.current_token),
             "{packing:?}: the next-extent frame is resent"
         );
         let marker = scenario.marker_bytes();
@@ -348,11 +368,12 @@ fn lost_marker_is_rewritten_in_order_and_the_close_succeeds() {
     }
 }
 
-/// (b) The same loss, then the owner restarts and reopens: the rewritten
-/// marker lets recovery reach every confirmed batch in the next extent.
+/// (b) The same loss, then the owner fences and recovers the log from disk in
+/// the same process: the rewritten marker lets recovery reach every confirmed
+/// batch in the next extent. This is a recovery check, not a process restart.
 #[test]
-fn lost_marker_then_owner_restart_loses_nothing_confirmed() {
-    for packing in [FramePacking::Off, FramePacking::Pack] {
+fn lost_marker_then_owner_recovery_loses_nothing_confirmed() {
+    for packing in [FramePacking::Off] {
         let mut scenario = prepare(
             Fixture::new(DurabilityTier::Native, 6 * 4096),
             packing,
@@ -407,7 +428,7 @@ fn lost_marker_then_owner_restart_loses_nothing_confirmed() {
 /// still succeeds with every batch readable.
 #[test]
 fn second_break_while_rewriting_the_marker_recovers() {
-    for packing in [FramePacking::Off, FramePacking::Pack] {
+    for packing in [FramePacking::Off] {
         let mut scenario = prepare(
             Fixture::new(DurabilityTier::Native, 6 * 4096),
             packing,
@@ -448,4 +469,291 @@ fn second_break_while_rewriting_the_marker_recovers() {
             .expect("the close succeeds after the retried marker rewrite");
         scenario.assert_all_readable();
     }
+}
+
+/// A marker whose own completion was harvested is already on disk: the
+/// common marker-only drain drops its retained entry at once, so no later
+/// close/resume rewrites it.
+#[test]
+fn completed_marker_is_dropped_before_close() {
+    let cases = [
+        (
+            Fixture::new(DurabilityTier::Native, 6 * 4096),
+            FramePacking::Pack,
+        ),
+        (
+            Fixture::new_at_file_end(DurabilityTier::Native, 6 * 4096),
+            FramePacking::Off,
+        ),
+        (
+            Fixture::new_at_file_end(DurabilityTier::Native, 6 * 4096),
+            FramePacking::Pack,
+        ),
+    ];
+    for (fixture, packing) in cases {
+        let mut scenario = rollover_state(fixture, packing);
+        assert!(
+            !scenario
+                .client
+                .live_leased
+                .retained
+                .iter()
+                .any(|frame| frame.token == scenario.closing_token
+                    && matches!(frame.payload, RetainedBytes::Skip)),
+            "{packing:?}: a completed marker stayed retained"
+        );
+        scenario
+            .client
+            .close_leased_extent(&mut scenario.released, None)
+            .expect("the close succeeds");
+        scenario.assert_all_readable();
+    }
+}
+
+/// The owner already applied the closing roll-over, but its reply died with
+/// the session. A later data break must not rewrite the closed extent (whose
+/// WAL file may already be sealed), and the closed summary settles its slots.
+#[test]
+fn close_done_with_lost_reply_then_break_skips_closed_extent() {
+    for at_file_end in [false, true] {
+        let fixture = if at_file_end {
+            Fixture::new_at_file_end(DurabilityTier::Native, 6 * 4096)
+        } else {
+            Fixture::new(DurabilityTier::Native, 6 * 4096)
+        };
+        let mut scenario = rollover_state(fixture, FramePacking::Off);
+        let closing = scenario
+            .client
+            .live_leased
+            .closing
+            .as_ref()
+            .expect("a closing extent");
+        let (epoch, token, cursor) = (
+            closing.lease.extent.segment.epoch,
+            closing.lease.extent.token,
+            closing.cursor(),
+        );
+        scenario.wait_marker_landed();
+        let marker_before = scenario.marker_bytes();
+        let closed = scenario
+            .client
+            .adopt_live_extent(epoch, token, cursor, true, false)
+            .expect("the owner closes the closing extent");
+        assert!(
+            closed.adoption.closed,
+            "at_file_end={at_file_end}: the owner reports the extent closed"
+        );
+        scenario
+            .client
+            .leased_test_mark_closing_close_in_flight(epoch, token, cursor);
+        scenario.client.leased_test_fail_submit(libc::ENODEV);
+        let next = scenario
+            .fixture
+            .big_batch(u64::try_from(scenario.batches.len()).expect("bounded batch count"));
+        scenario.batches.push(next.clone());
+        submit_batch(&mut scenario.client, next);
+        let rewrites = scenario.client.leased_test_rewrites();
+        assert!(
+            !rewrites
+                .iter()
+                .any(|(rewritten, _, _, _)| *rewritten == token),
+            "at_file_end={at_file_end}: resume rewrote a closed extent"
+        );
+        assert_eq!(
+            scenario.marker_bytes(),
+            marker_before,
+            "at_file_end={at_file_end}: the closed marker was not rewritten"
+        );
+        scenario
+            .client
+            .close_leased_extent(&mut scenario.released, None)
+            .expect("the close succeeds after the lost reply");
+        scenario.assert_all_readable();
+    }
+}
+
+/// A second data break after the close set `closed_at_owner`: the rewritten
+/// marker and closing frames are proved by the owner's closed summary, so the
+/// resume settles their slots without rewriting the closed extent.
+#[test]
+fn second_break_after_closed_at_owner_skips_closed_extent() {
+    let mut scenario = prepare(
+        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        FramePacking::Off,
+        false,
+    );
+    let closing = scenario
+        .client
+        .live_leased
+        .closing
+        .as_ref()
+        .expect("a closing extent");
+    assert!(
+        closing.closed_at_owner,
+        "the first resume closed the closing extent at the owner"
+    );
+    assert!(
+        scenario
+            .client
+            .live_leased
+            .slots
+            .has_token(closing.lease.extent.token),
+        "the closed extent still owns rewritten slots"
+    );
+    let closing_token = closing.lease.extent.token;
+    assert!(
+        !scenario
+            .client
+            .live_leased
+            .retained
+            .iter()
+            .any(|frame| frame.token == closing_token
+                && matches!(&frame.payload, RetainedBytes::Skip)),
+        "a closed extent still retained its marker"
+    );
+    let rewrites_before = scenario.client.leased_test_rewrites().len();
+    scenario.client.leased_test_fail_submit(libc::ENODEV);
+    let next = scenario
+        .fixture
+        .big_batch(u64::try_from(scenario.batches.len()).expect("bounded batch count"));
+    scenario.batches.push(next.clone());
+    submit_batch(&mut scenario.client, next);
+    let rewrites = scenario.client.leased_test_rewrites();
+    assert!(
+        !rewrites[rewrites_before..]
+            .iter()
+            .any(|(rewritten, _, _, _)| *rewritten == closing_token),
+        "the second resume rewrote a closed extent"
+    );
+    scenario
+        .client
+        .close_leased_extent(&mut scenario.released, None)
+        .expect("the close succeeds after the second break");
+    scenario.assert_all_readable();
+}
+
+/// Pruning an adopted current frame must not be blocked by the closing
+/// extent's tail marker in front of it in the retained queue.
+#[test]
+fn prune_retained_drops_adopted_current_frames_behind_closing_marker() {
+    let mut scenario = rollover_state(
+        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        FramePacking::Off,
+    );
+    let current_end = scenario
+        .client
+        .live_leased
+        .current
+        .as_ref()
+        .expect("a current extent")
+        .cursor();
+    let before = scenario.client.leased_test_retained();
+    assert!(
+        scenario
+            .client
+            .live_leased
+            .retained
+            .iter()
+            .any(|frame| frame.token == scenario.closing_token
+                && matches!(&frame.payload, RetainedBytes::Skip)),
+        "the closing marker is retained before pruning"
+    );
+    scenario
+        .client
+        .prune_retained(scenario.current_token, current_end);
+    assert!(
+        !scenario
+            .client
+            .live_leased
+            .retained
+            .iter()
+            .any(|frame| frame.token == scenario.current_token),
+        "the adopted current frame remained behind the closing marker"
+    );
+    let after = scenario.client.leased_test_retained();
+    assert!(
+        after.0 < before.0 && after.1 < before.1,
+        "pruning did not release retained count and bytes"
+    );
+    scenario
+        .client
+        .close_leased_extent(&mut scenario.released, None)
+        .expect("the close succeeds");
+    scenario.assert_all_readable();
+}
+
+/// Pruning the adopted current frame behind the closing marker lets a tight
+/// retained budget admit the next write instead of deferring forever.
+#[test]
+fn prune_retained_prevents_tight_budget_deferral() {
+    let mut scenario = rollover_state(
+        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        FramePacking::Off,
+    );
+    let closing_end = scenario
+        .client
+        .live_leased
+        .closing
+        .as_ref()
+        .expect("a closing extent")
+        .cursor();
+    let current_end = scenario
+        .client
+        .live_leased
+        .current
+        .as_ref()
+        .expect("a current extent")
+        .cursor();
+    scenario
+        .client
+        .prune_retained(scenario.closing_token, closing_end);
+    scenario
+        .client
+        .prune_retained(scenario.current_token, current_end);
+    scenario.client.leased_test_set_resume_retention(8192);
+    let next = scenario
+        .fixture
+        .batch(u64::try_from(scenario.batches.len()).expect("bounded batch count"));
+    scenario.batches.push(next.clone());
+    submit_batch(&mut scenario.client, next);
+    scenario
+        .client
+        .close_leased_extent(&mut scenario.released, None)
+        .expect("the close succeeds");
+    scenario.assert_all_readable();
+}
+
+/// A marker whose bytes landed but whose completion died with the queue is
+/// resent even when its bytes were never torn.
+#[test]
+fn lost_marker_completion_is_rewritten_without_tearing_bytes() {
+    let mut scenario = rollover_state(
+        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        FramePacking::Off,
+    );
+    scenario.wait_marker_landed();
+    let marker_before = scenario.marker_bytes();
+    scenario.client.leased_test_fail_submit(libc::ENODEV);
+    let next = scenario
+        .fixture
+        .big_batch(u64::try_from(scenario.batches.len()).expect("bounded batch count"));
+    scenario.batches.push(next.clone());
+    submit_batch(&mut scenario.client, next);
+    let rewrites = scenario.client.leased_test_rewrites();
+    assert!(
+        rewrites.iter().any(|(token, start, len, _)| {
+            *token == scenario.closing_token && *start == scenario.marker && *len == 4096
+        }),
+        "the lost marker completion was not rewritten"
+    );
+    assert_eq!(
+        scenario.marker_bytes(),
+        marker_before,
+        "the marker bytes were not torn"
+    );
+    scenario
+        .client
+        .close_leased_extent(&mut scenario.released, None)
+        .expect("the close succeeds");
+    scenario.assert_all_readable();
 }

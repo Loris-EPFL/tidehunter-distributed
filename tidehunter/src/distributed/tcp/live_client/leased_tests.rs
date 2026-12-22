@@ -34,12 +34,26 @@ impl Fixture {
         Self::new_with_partitions(tier, fragment, vec![2])
     }
     pub(crate) fn new_with_partitions(t: DurabilityTier, f: u64, parts: Vec<u32>) -> Self {
+        Self::new_with_file_extents(t, f, parts, 2)
+    }
+
+    /// One WAL file holds one extent, so the first extent's end is a file end.
+    pub(crate) fn new_at_file_end(tier: DurabilityTier, f: u64) -> Self {
+        Self::new_with_file_extents(tier, f, vec![2, 5], 1)
+    }
+
+    fn new_with_file_extents(
+        t: DurabilityTier,
+        f: u64,
+        parts: Vec<u32>,
+        extents_per_file: u64,
+    ) -> Self {
         let temp = tempdir::TempDir::new("leased-coordinator").unwrap();
         let mut config = tcp::tests::config(&temp.path().join("node"));
         config.partition.partition = parts[0];
         config.partition.inventory.partitions = parts;
         config.partition.fragment_bytes = f;
-        config.partition.wal_file_bytes = f * 2;
+        config.partition.wal_file_bytes = f * extents_per_file;
         config.partition.batch_limits.max_encoded_bytes = 8192;
         config.partition.group_limits.max_encoded_bytes = 16376.min(f as usize - 8);
         config.partition.max_batches = 4096;
