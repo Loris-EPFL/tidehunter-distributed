@@ -8,7 +8,8 @@
 //! * An uncontended acquisition adds one relaxed `fetch_add` on a counter that
 //!   shares the lock's cache line, nothing else.
 //! * Wait and hold time are measured only for an acquisition that found the
-//!   lock busy (`try_lock` failed), so an uncontended one reads no clock.
+//!   lock busy (`try_lock` failed), so an uncontended one reads no clock unless
+//!   its caller asks for the sample (`timed`).
 //!
 //! No wrapper here ever holds two locks. Callers that need several shards lock
 //! them in ascending shard index and document why.
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 mod tests;
 
 /// Cumulative lock activity of one shard. `hold_ns` covers the `hold_samples`
-/// timed holds: those of contended acquisitions.
+/// timed holds: those of contended acquisitions and those asked for.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ShardLockStats {
     pub acquisitions: u64,
@@ -135,6 +136,14 @@ impl<T> ShardMutex<T> {
 
     pub(crate) fn stats(&self) -> ShardLockStats {
         self.counters.snapshot()
+    }
+}
+
+impl<T> ShardMutexGuard<'_, T> {
+    /// Sample this hold although the lock was free: for a long hold.
+    pub(crate) fn timed(mut self) -> Self {
+        self.held_since.get_or_insert_with(Instant::now);
+        self
     }
 }
 

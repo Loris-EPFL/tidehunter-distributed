@@ -56,8 +56,10 @@
 //! # Retained memory
 //!
 //! Every fill the table stores is a copy of the value in an exact-size
-//! allocation (`detach`), whatever backs the caller's `Bytes`; a refused fill
-//! copies nothing. A value that is a
+//! allocation (`detach`), whatever backs the caller's `Bytes`. A refused fill
+//! copies nothing, except a value above [`COPY_UNDER_LOCK_BYTES`] that the
+//! table admits and then cannot place: its copy is made before the insertion.
+//! A value that is a
 //! slice of a pooled or aligned read block (live/sealed NVMe-oF reads, up to
 //! several KiB for a 1 KiB value) therefore never pins that block, and the
 //! charged payload equals the bytes the cache really retains. There is no
@@ -130,8 +132,8 @@ const BYTE_OWNER_BYTES: usize = size_of::<Box<[u8]>>() + 2 * size_of::<usize>();
 /// Most shards one cache uses. More shards than concurrent readers add only
 /// per-shard memory (one counter block of about 8 KiB each).
 const MAX_SHARDS: usize = 64;
-/// Smallest budget of one shard when the cache has several. This is also the
-/// largest record a sharded cache can hold.
+/// Smallest budget of one shard when the cache has several. A record must fit
+/// one shard, its metadata included.
 const MIN_SHARD_BYTES: usize = 1024 * 1024;
 /// Values up to this size are copied under the shard lock, so their insertion
 /// takes it once; a larger value would lengthen the hold too much.
@@ -1161,7 +1163,8 @@ impl ReadCache {
             return;
         }
         for shard in self.shards.iter() {
-            let mut table = shard.table.lock();
+            // A walk of every slot: its hold counts even when uncontended.
+            let mut table = shard.table.lock().timed();
             for slot in 0..table.slots.len() {
                 let evict = table.slots[slot].as_ref().is_some_and(|entry| {
                     entry.key.keyspace == keyspace.0 && entry.key.identity.batch < version

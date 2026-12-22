@@ -441,6 +441,11 @@ pub struct RemoteDatabaseConfig {
     )]
     pub tracker_linger_us: u64,
     /// Derivative verified-record cache. Zero disables it; never authoritative.
+    ///
+    /// A value is cached only if it fits one shard of the budget: at most about
+    /// 0.92 MiB at 8 and 64 MiB, 3.68 MiB at 256 MiB and 7.36 MiB at 512 MiB,
+    /// growing with the budget above that. Under the Sui policy the unprotected
+    /// keyspaces get three quarters of these.
     #[serde(default = "default_read_cache_bytes")]
     pub read_cache_bytes: usize,
     /// Explicit host slice for cache ownership and bounded pending read buffers.
@@ -2830,6 +2835,9 @@ impl RemoteDatabase {
     }
 
     /// Enqueue without acknowledging durability. Capacity rejection has no effect.
+    /// `operation` comes from the caller's own counter or generator, never from
+    /// untrusted input: the in-flight and receipt maps hash it with a seeded
+    /// hash that does not resist chosen collisions.
     pub fn submit(
         &self,
         operation: [u8; 16],
@@ -2855,6 +2863,9 @@ impl RemoteDatabase {
         self.core.drain()
     }
 
+    /// Write one batch and wait for its publication. `operation` comes from the
+    /// caller's own counter or generator, never from untrusted input: the maps
+    /// keyed by it do not resist chosen collisions.
     pub fn write_batch(
         &self,
         operation: [u8; 16],

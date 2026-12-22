@@ -1162,6 +1162,9 @@ impl ConcurrentRemoteDatabase {
 
     /// Submit one complete batch and wait for synced, ordered publication.
     ///
+    /// `operation` comes from the caller's own counter or generator, never from
+    /// untrusted input: the maps keyed by it do not resist chosen collisions.
+    ///
     /// # Errors
     /// Returns validation, admission-budget, storage, publication, or owner errors.
     /// An uncertain version requires recovery, not an assumed failed append.
