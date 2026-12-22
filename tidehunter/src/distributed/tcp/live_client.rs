@@ -4276,10 +4276,16 @@ impl super::Client {
             let Some(slot) = slots.slots.get_mut(index).and_then(Option::as_mut) else {
                 continue;
             };
-            if slot.released || !slot.completed {
+            if slot.released {
                 continue;
             }
-            if !slot.durable_at_completion && slot.id > flushed {
+            if !slot.completed || (!slot.durable_at_completion && slot.id > flushed) {
+                // The next extent is reachable only through this tail marker:
+                // recovery stops at a missing one, so no frame behind it is
+                // confirmed first. Frames of one extent do not wait.
+                if slot.frame_len == 0 {
+                    break;
+                }
                 continue;
             }
             slot.released = true;

@@ -3805,9 +3805,11 @@ fn release_leased_replies(
     members: Vec<(u64, LeasedMembers)>,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
-    let mut members: std::collections::HashMap<u64, LeasedMembers> = members.into_iter().collect();
+    // One release walk fills both lists, so their frame ids are in the same
+    // order; `members` may also name frames whose receipts went elsewhere.
+    let mut members = members.into_iter();
     for (id, receipts) in released.drain(..) {
-        let Some(mut frame_members) = members.remove(&id) else {
+        let Some((_, mut frame_members)) = members.find(|(member, _)| *member == id) else {
             return Err(std::io::Error::other(
                 "leased release exported no caller groups for a frame",
             )
