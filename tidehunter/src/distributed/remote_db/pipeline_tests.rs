@@ -93,6 +93,7 @@ pub(super) fn coordinator_config(
         max_admitted_batches: max_batches,
         max_pending_batches: 64,
         fixed_window: false,
+        pin_hash_owner: true,
         max_pending_bytes: 1024 * 1024,
         inbox_spin_us: 0,
         ack_spin_us: 0,
