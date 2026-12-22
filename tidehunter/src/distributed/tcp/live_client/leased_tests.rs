@@ -172,7 +172,6 @@ impl Fixture {
                         .max(128 * 1024),
                     connect_timeout_ms: 1000,
                     io_timeout_ms: 1000,
-                    inline_reads: true,
                     queue_geometry: Default::default(),
                     archive_io_queues: None,
                     archive_queue_size: None,
@@ -486,7 +485,6 @@ fn leased_acknowledge_cqe_and_match_owner_receipts() {
     {
         let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
-        let mut owner_reader = fixture.client();
         for sequence in 0..3 {
             let batch = fixture.batch(sequence);
             let previous_adoptions = fixture.metrics.snapshot().counts.adoption_sync_exchanges;
@@ -494,12 +492,6 @@ fn leased_acknowledge_cqe_and_match_owner_receipts() {
             let reference = batch
                 .record_reference(receipt.appended().address(), 0)
                 .unwrap();
-            let descriptor = batch.record_descriptors()[0];
-            let position = crate::distributed::types::OwnerPosition::member_address(
-                receipt.appended().address(),
-                descriptor,
-            )
-            .expect("member address fits");
             // No adoption exchange is needed to acknowledge the frame.
             let counts = fixture.metrics.snapshot().counts;
             assert_eq!(
@@ -507,34 +499,6 @@ fn leased_acknowledge_cqe_and_match_owner_receipts() {
                 previous_adoptions
             );
             assert_eq!(owner_read(&fixture, &reference), batch.mutations());
-            // This client test exercises the grant directly: pin the owner's
-            // real WAL inode without a control exchange (the same pin a
-            // serving-generation resolution now returns).
-            let mut cache = crate::distributed::tcp::live_read::LiveReadCache::default();
-            crate::distributed::tcp::live_read::tests::install_owner_local(
-                &mut cache,
-                &fixture.node,
-                position,
-            );
-            let member = batch.encoded()
-                [descriptor.offset as usize..(descriptor.offset + descriptor.len) as usize]
-                .to_vec();
-            let fetched = client
-                .live_read_records(
-                    &mut cache,
-                    1,
-                    &[position],
-                    Instant::now() + Duration::from_secs(2),
-                    None,
-                )
-                .unwrap();
-            assert_eq!(fetched.len(), 1);
-            assert_eq!(fetched[0].as_ref(), member.as_slice());
-            // The lane keeps its owner pin past `close`, so stop the cache to
-            // release it before the next iteration installs the fixture pin.
-            cache
-                .shutdown(&mut owner_reader, 1, &mut Vec::new())
-                .unwrap();
             client.settle_leased_extent(&mut Vec::new(), None).unwrap();
             let adopted = client.live_leased.current.as_mut().unwrap().adopted;
             assert_eq!(
@@ -1005,7 +969,6 @@ fn omitted_optional_keys_default_and_removed_write_mode_is_rejected() {
         "connect_timeout_ms": 1000, "io_timeout_ms": 1000,
     });
     let config: LiveClientConfig = serde_json::from_value(value.clone()).unwrap();
-    assert!(config.inline_reads);
     assert!(config.lease_ahead);
     assert!(!config.polled_writes);
     for (key, refused) in [
@@ -1948,6 +1911,14 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
     }
 }
 
+/// Released frame ids in id order: each frame releases when its own write
+/// completes, so their release order is not fixed.
+fn sorted_ids(released: &[(u64, Vec<tcp::DurableBatch>)]) -> Vec<u64> {
+    let mut ids: Vec<u64> = released.iter().map(|entry| entry.0).collect();
+    ids.sort_unstable();
+    ids
+}
+
 #[test]
 fn leased_window_releases_later_completions_before_the_held_front() {
     let fixture = Fixture::new(32768);
@@ -1978,7 +1949,7 @@ fn leased_window_releases_later_completions_before_the_held_front() {
             .all(|flight| flight.completed)
     });
     assert_eq!(
-        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        sorted_ids(&released),
         vec![2, 3, 4],
         "later completions release before the held front"
     );
@@ -2428,7 +2399,7 @@ fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
                 .is_some_and(|slot| slot.completed)
     });
     assert_eq!(
-        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        sorted_ids(&released),
         vec![2, 4],
         "completed slots release before the held front"
     );
@@ -2532,9 +2503,9 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
             .drain_leased_flights(&mut released, Some(&timeline))
             .unwrap();
         assert_eq!(
-            released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            sorted_ids(&released),
             (1..=window as u64).collect::<Vec<_>>(),
-            "window {window}: the sealed frames did not release in order"
+            "window {window}: not every sealed frame released once"
         );
     }
 }
@@ -2612,9 +2583,9 @@ fn leased_switch_with_slots_in_flight_releases_per_token() {
     client.leased_test_release_held();
     client.drain_leased_flights(&mut released, None).unwrap();
     assert_eq!(
-        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        sorted_ids(&released),
         vec![1, 2, 3],
-        "the closing grant's frames did not release in token order"
+        "the closing grant's frames did not all release"
     );
     assert!(
         client.live_leased.closing.is_some(),

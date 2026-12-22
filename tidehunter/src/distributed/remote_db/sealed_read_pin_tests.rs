@@ -33,9 +33,8 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<Vec<u8>> {
 /// a file could meet `enable=0`.
 #[test]
 fn a_serving_generation_read_holds_an_owner_pin() {
-    let mut fixture = super::pipeline_tests::Fixture::new();
+    let fixture = super::pipeline_tests::Fixture::new();
     // The lane route is the path under test, not an inline cached read.
-    fixture.config.live_nvme.inline_reads = false;
     let mut db = fixture.open();
     db.submit(fixture.operation(0, 0), vec![put(0, 1)]).unwrap();
     db.drain().unwrap();
@@ -55,8 +54,7 @@ fn a_serving_generation_read_holds_an_owner_pin() {
 /// never the unpinned permanent export of the earlier generation.
 #[test]
 fn a_sealed_generation_read_after_a_reopen_holds_an_owner_pin() {
-    let mut fixture = super::pipeline_tests::Fixture::new();
-    fixture.config.live_nvme.inline_reads = false;
+    let fixture = super::pipeline_tests::Fixture::new();
     let mut db = fixture.open();
     db.submit(fixture.operation(0, 0), vec![put(0, 1)]).unwrap();
     db.drain().unwrap();
@@ -107,9 +105,8 @@ fn a_sealed_generation_read_after_a_reopen_holds_an_owner_pin() {
 /// and a failed seal fails the close.
 #[test]
 fn close_releases_retained_lane_pins_before_seal() {
-    let mut fixture = super::pipeline_tests::Fixture::new();
+    let fixture = super::pipeline_tests::Fixture::new();
     // The lane route is the path under test, not an inline cached read.
-    fixture.config.live_nvme.inline_reads = false;
     let mut db = fixture.open();
     db.submit(fixture.operation(0, 0), vec![put(0, 1)]).unwrap();
     db.drain().unwrap();

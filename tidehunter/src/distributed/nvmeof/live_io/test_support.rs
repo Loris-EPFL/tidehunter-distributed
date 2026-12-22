@@ -49,17 +49,6 @@ impl LiveIo {
         }
     }
 
-    /// Fail every completion of every read whose target namespace is the one
-    /// currently attached at `slot` with `EIO`: the first CQE and the first
-    /// one-page command of its re-read both fail, so the operation exhausts
-    /// its retry and fails. The namespace is captured by its unique test id,
-    /// so a later attach that reuses the slot is not affected.
-    pub(crate) fn override_read_eio_for_slot(&mut self, slot: NamespaceSlot) {
-        if let Some(Some(namespace)) = self.attached.get(slot.0 as usize) {
-            self.failed_read_namespaces.push(namespace.test_id);
-        }
-    }
-
     /// Fail write request `id` with `EIO` on its first CQE and again on the
     /// first one-page command of its rewrite, so the operation fails.
     pub(crate) fn override_write_eio_exhausted(&mut self, id: u64) {
@@ -100,15 +89,6 @@ impl LiveIo {
     /// rewrite, reports `result`. Test only: the device keeps failing it.
     pub(crate) fn fail_write_completions_forever(&mut self, id: u64, result: i32) {
         self.failed_write_requests.push((id, result));
-    }
-
-    /// Terminal CQEs observed but not yet delivered, for the read path only.
-    ///
-    /// The hook `hold_completions` retires an operation and postpones its
-    /// delivery. A reader must treat that completion as outstanding: its
-    /// result has not been harvested, exactly like a CQE the ring still holds.
-    pub(crate) fn outstanding_with_held(&self) -> usize {
-        self.operations.len() + self.held_completions.len()
     }
 
     /// Safe upper bound for one member: its aligned block plus alignment slack.
