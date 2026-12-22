@@ -2783,9 +2783,11 @@ class CommandSafetyTests(unittest.TestCase):
         def request(index, req, **kwargs):
             if index == -1:
                 slow_started.set()
-                release.wait(5)
+                # Held past the wait below, so a return that waited for this
+                # host fails on any machine.
+                release.wait(240)
             elif index == 0:
-                self.assertTrue(slow_started.wait(5))
+                self.assertTrue(slow_started.wait(120))
                 raise controller.SafetyError("bad binding")
             return {"index": index}
         def run():
@@ -2799,12 +2801,12 @@ class CommandSafetyTests(unittest.TestCase):
         thread = threading.Thread(target=run)
         thread.start()
         try:
-            self.assertTrue(returned.wait(2), "snapshot failure waited for unrelated host")
+            self.assertTrue(returned.wait(120), "snapshot failure waited for unrelated host")
             self.assertEqual(len(errors), 1)
             self.assertIsInstance(errors[0], controller.SafetyError)
         finally:
             release.set()
-            thread.join(5)
+            thread.join(120)
 
     def test_timed_out_read_snapshot_reconciles_exact_receipt(self):
         config = config_fixture()

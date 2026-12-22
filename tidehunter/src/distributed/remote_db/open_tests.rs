@@ -9,6 +9,8 @@
 use super::pipeline_tests::Fixture;
 use super::tests::{checkpoint_put, fail_stop_without_checkpoint};
 use super::*;
+use crate::distributed::tcp::StorageNode;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::fs;
 
 /// A cut above every version of every epoch: the lookup answers "what is
@@ -350,16 +352,12 @@ fn owner_exports(fixture: &Fixture) -> Vec<(u64, u64, u64)> {
 /// current file, and the archive open re-exports the retained sealed files of
 /// the previous generation read-only (one archive namespace per archived file);
 /// reads of the sealed generation then reuse those permanent exports and create
-/// no new export. `flush` certifies every batch at the owners before the close
-/// on the native tier; the synchronous tier has nothing unsynced, so it needs
-/// none and never tracks a durable cut.
-fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
+/// no new export. The flush certifies every batch at the owners before close.
+fn clean_restart(fixture: Fixture, label: &str) {
     let db = fixture.open();
     let epoch = db.epoch();
     write_keys(&fixture, &db, 1);
-    if flush {
-        db.core.flush_durable().expect("flush");
-    }
+    db.core.flush_durable().expect("flush");
     db.shutdown().expect("clean shutdown");
     drop(db);
     for node in &fixture.nodes {
@@ -379,24 +377,17 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
         recovery.checkpoint_loaded,
         "{label}: the clean close stored a control region"
     );
-    if track_cut {
-        assert_eq!(
-            recovery.recovered_epochs,
-            [RecoveredCut {
-                epoch,
-                recovered_end: u64::from(KEYS),
-                last_persisted_cut: None,
-                recovered_below_last: false,
-                reason: RecoveryReason::None,
-            }],
-            "{label}: the recovered epoch ends after the replayed prefix: {recovery:?}"
-        );
-    } else {
-        assert!(
-            recovery.recovered_epochs.is_empty(),
-            "{label}: an untracked epoch writes no recovery report: {recovery:?}"
-        );
-    }
+    assert_eq!(
+        recovery.recovered_epochs,
+        [RecoveredCut {
+            epoch,
+            recovered_end: u64::from(KEYS),
+            last_persisted_cut: None,
+            recovered_below_last: false,
+            reason: RecoveryReason::None,
+        }],
+        "{label}: the recovered epoch ends after the replayed prefix: {recovery:?}"
+    );
     assert_eq!(
         recovery.cut_discarded_batches, 0,
         "{label}: the reopen discarded no batch: {recovery:?}"
@@ -483,12 +474,7 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
 
 #[test]
 fn clean_restart_replays_only_the_tail_and_creates_no_export() {
-    clean_restart(
-        Fixture::new(),
-        true,
-        true,
-        "native, flushed before the close",
-    );
+    clean_restart(Fixture::new(), "flushed before the close");
 }
 
 #[test]
@@ -572,4 +558,64 @@ fn open_records_resolved_settings_and_owner_served_settings() {
             .expect("reopened settings are JSON");
     assert_eq!(reopened["schema_version"], 1);
     db.shutdown().expect("clean reopen shutdown");
+}
+
+#[test]
+fn open_asks_every_owner_for_live_exports_at_once() {
+    let fixture = Fixture::new();
+    let (entered, parked) = std::sync::mpsc::sync_channel(1);
+    let (release, resumed) = std::sync::mpsc::sync_channel::<()>(1);
+    // The hooks run on owner control threads, which must not panic.
+    fixture.nodes[0].set_before_open_live_exports_hook(Box::new(move || {
+        let _ = entered.send(());
+        let _ = resumed.recv_timeout(PROGRESS_CAP);
+    }));
+    let (second, asked) = std::sync::mpsc::sync_channel(1);
+    fixture.nodes[1].set_before_open_live_exports_hook(Box::new(move || {
+        let _ = second.send(());
+    }));
+    std::thread::scope(|scope| {
+        let open = scope.spawn(|| fixture.open());
+        parked.recv_timeout(PROGRESS_CAP).unwrap();
+        asked
+            .recv_timeout(PROGRESS_CAP)
+            .expect("owner 1 is asked while owner 0 has not answered");
+        release.send(()).unwrap();
+        open.join().unwrap().shutdown().unwrap();
+    });
+}
+
+/// Owner 0 fails after owner 1 was asked too. The open returns owner 0's
+/// error, and the next open succeeds over what the failed one left on owner 1.
+#[test]
+fn a_failed_first_owner_fails_the_open_and_the_next_open_recovers() {
+    for (arm, expected) in [
+        (
+            StorageNode::fail_next_live_exports_for_test as fn(&StorageNode),
+            "injected live export failure",
+        ),
+        (
+            StorageNode::refuse_next_renewal_for_test,
+            "coordinator lease renewal to partition 0 at open: injected lease refusal",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let db = fixture.open();
+        write_keys(&fixture, &db, 1);
+        db.shutdown().expect("shutdown");
+        drop(db);
+
+        arm(&fixture.nodes[0]);
+        let error = fixture
+            .try_open_with(fixture.config.clone())
+            .err()
+            .expect("owner 0 fails the open");
+        assert!(error.to_string().contains(expected), "{error}");
+
+        let mut db = fixture.open();
+        assert_reads_back(&mut db);
+        db.write_batch(fixture.operation(0, 100), vec![checkpoint_put(KEYS, 9)])
+            .expect("write after the failed open");
+        db.shutdown().expect("shutdown");
+    }
 }

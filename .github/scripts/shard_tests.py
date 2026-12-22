@@ -135,9 +135,12 @@ def check_names(name, selected, code, _executed, outcomes):
     return code
 
 
-def run_shard(prefix, target, index, shards, env, cwd=None):
-    """Run one shard of `cargo test target` and check that every name ran."""
-    tests = list_tests(prefix, target, env, cwd)
+def run_shard(prefix, target, index, shards, env, cwd=None, listing=None):
+    """Run one shard of `cargo test target` and check that every name ran.
+
+    `listing` restricts the run to a subset of the names the target lists.
+    """
+    tests = list_tests(prefix, target, env, cwd) if listing is None else listing
     if not tests:
         raise RuntimeError(f"no test was listed for {target}")
     unit, docs = split(tests)

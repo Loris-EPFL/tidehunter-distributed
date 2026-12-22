@@ -14,11 +14,12 @@ use crate::distributed::group::LiveFrame;
 use crate::distributed::group::packed;
 use crate::distributed::remote_db::FramePacking;
 use crate::distributed::storage::DurableBatch;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 struct Scenario {
     fixture: Fixture,
@@ -85,7 +86,7 @@ impl Scenario {
     }
 
     fn wait_marker_landed(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PROGRESS_CAP;
         loop {
             if self.closing_extent_landed() {
                 return;
@@ -363,7 +364,7 @@ fn next_extent_frame_is_not_confirmed_before_the_tail_marker() {
                 let marker = client.live_leased.next_flight_id + 1;
                 client.leased_test_hold_completions(&[marker]);
             });
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while scenario
             .client
             .live_leased
@@ -929,7 +930,7 @@ fn skip_marker_above_incomplete_front_releases_without_a_receipt() {
     assert_eq!(submit_batch(&mut client, fixture.batch(0)), 1);
     client.write_leased_skip().expect("the tail marker submits");
     let mut released = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     loop {
         if client
             .live_leased

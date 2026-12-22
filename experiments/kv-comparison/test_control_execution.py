@@ -18,7 +18,8 @@ def _process_execute(root, key, request, deadline, entered, started, release, ca
         with calls.get_lock():
             calls.value += 1
         started.set()
-        if not release.wait(5):
+        # Longer than the parent's own waits: the parent releases it.
+        if not release.wait(240):
             raise TimeoutError("test callback release was not signalled")
         return {"status": "done", "items": [1, 2, 3]}
 
@@ -95,7 +96,7 @@ class ExecutionGateTests(unittest.TestCase):
             release = context.Event()
             calls = context.Value("i", 0)
             output = context.Queue()
-            deadline = time.time() + 10
+            deadline = time.time() + 240
             common = (str(root), "concurrent-operation", {"action": "put", "value": 9}, deadline)
             first = context.Process(
                 target=_process_execute,
@@ -108,15 +109,15 @@ class ExecutionGateTests(unittest.TestCase):
             processes = [first, second]
             try:
                 first.start()
-                self.assertTrue(started.wait(3), "first process did not enter callback")
+                self.assertTrue(started.wait(120), "first process did not enter callback")
                 second.start()
-                self.assertTrue(entered_b.wait(3), "duplicate process did not enter gate")
+                self.assertTrue(entered_b.wait(120), "duplicate process did not enter gate")
                 self.assertTrue(second.is_alive(), "duplicate process returned before first completion")
             finally:
                 release.set()
                 for process in processes:
                     if process.pid is not None:
-                        process.join(6)
+                        process.join(120)
                         if process.is_alive():
                             process.terminate()
                             process.join(2)
@@ -125,7 +126,7 @@ class ExecutionGateTests(unittest.TestCase):
                     self.assertFalse(process.is_alive(), "gate process exceeded bounded join")
                     self.assertEqual(process.exitcode, 0)
 
-            outputs = [output.get(timeout=2) for _ in range(2)]
+            outputs = [output.get(timeout=120) for _ in range(2)]
             self.assertTrue(all(item[0] == "ok" for item in outputs), outputs)
             self.assertEqual([item[1] for item in outputs], [
                 {"status": "done", "items": [1, 2, 3]},
@@ -199,8 +200,8 @@ class ExecutionGateTests(unittest.TestCase):
             )
             process.start()
             try:
-                self.assertTrue(started.wait(3), "crashing process did not enter callback")
-                process.join(4)
+                self.assertTrue(started.wait(120), "crashing process did not enter callback")
+                process.join(120)
             finally:
                 if process.is_alive():
                     process.terminate()

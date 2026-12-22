@@ -360,7 +360,7 @@ fn fatal_poison_during_an_incomplete_prefix_sync_blocks_durable_publication() {
     let worker = log.clone();
     let syncing = std::thread::spawn(move || worker.sync_for_frontier());
     entered
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
         .unwrap();
     log.poison_writer();
     resume.send(()).unwrap();
