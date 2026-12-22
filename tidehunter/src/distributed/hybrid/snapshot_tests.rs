@@ -256,7 +256,7 @@ fn a_drop_cells_clear_defers_the_store_until_its_floor_is_durable() {
     fixture.cuts.set_durable(version(6));
     fixture
         .table
-        .drop_cells(keyspace, cell.clone(), cell, version(7))
+        .drop_cells(keyspace, cell.clone(), cell.clone(), version(7))
         .expect("drop cells");
     let deferred = rebuild_control_region(&fixture.table, false, None, &[])
         .expect("the pass defers instead of failing");
@@ -275,7 +275,13 @@ fn a_drop_cells_clear_defers_the_store_until_its_floor_is_durable() {
         "the deferred clear must not remove the key from the stored region"
     );
 
+    // Reopen dropped the in-memory clear with the old region; apply the clear
+    // again once its version is durable and prove the next store keeps it.
     fixture.cuts.set_durable(version(8));
+    fixture
+        .table
+        .drop_cells(keyspace, cell.clone(), cell, version(7))
+        .expect("drop cells");
     let stored = rebuild_control_region(&fixture.table, false, None, &[])
         .expect("the durable clear must store");
     assert!(stored.stored, "the pass stores once the floor is durable");
@@ -303,7 +309,7 @@ fn a_forced_store_defers_a_captured_drop_floor_and_keeps_the_old_region() {
     fixture.cuts.set_durable(version(6));
     fixture
         .table
-        .drop_cells(keyspace, cell.clone(), cell, version(7))
+        .drop_cells(keyspace, cell.clone(), cell.clone(), version(7))
         .expect("drop cells");
     let deferred = rebuild_control_region(&fixture.table, true, Some(version(6)), &[])
         .expect("the forced pass defers instead of failing");
@@ -328,6 +334,10 @@ fn a_forced_store_defers_a_captured_drop_floor_and_keeps_the_old_region() {
     );
 
     fixture.cuts.set_durable(version(8));
+    fixture
+        .table
+        .drop_cells(keyspace, cell.clone(), cell, version(7))
+        .expect("drop cells");
     let stored = rebuild_control_region(&fixture.table, true, Some(version(6)), &[])
         .expect("the durable clear must store");
     assert!(

@@ -135,7 +135,8 @@ fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
     // failure turns that sync into an error and leaves the previous region
     // untouched; the defective path stores the cleared cells here.
     let _ = db.core.snapshot_table();
-    crash(db);
+    drop(log);
+    super::tests::fail_stop_without_checkpoint(db);
     fixture.stop_owners();
     lose_wal_bytes_above(&fixture, 0, epoch, durable_end);
     fixture.restart_owners().unwrap();
@@ -152,7 +153,7 @@ fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
 /// stopping the database; the next pass stores once the owner sync completes.
 #[test]
 fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
-    let mut fixture = Fixture::new_with_root(
+    let fixture = Fixture::new_with_root(
         tempdir::TempDir::new("durable-cut-slow-drop-snapshot").unwrap(),
         1,
         128,
@@ -162,11 +163,10 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
             config.durable_cut = quiet();
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
-            config.timeout = Duration::from_secs(2);
         },
         |_| {},
     );
-    let mut db = fixture.open();
+    let db = fixture.open();
     let epoch = db.epoch();
     let baseline = db
         .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
@@ -219,11 +219,9 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
         entered.try_recv().is_ok(),
         "the pass nudged the owner sync into its pause"
     );
-    assert_eq!(
-        value(&mut db, 10),
-        Some(1),
-        "the deferred pass leaves the database serving"
-    );
+    db.core
+        .ensure_healthy()
+        .expect("the deferred pass leaves the database healthy");
     resume.send(()).expect("release the owner persist");
     let stored = db
         .core

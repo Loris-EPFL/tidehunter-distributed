@@ -19,6 +19,16 @@ const COPY_DURABLE_LAG_MULTIPLE: u32 = 8;
 /// large `lag_ms` must not turn it into an hours-long stall.
 const COPY_DURABLE_WAIT_CAP: Duration = Duration::from_secs(120);
 
+/// A `wait_through` timeout is retryable: it defers a cadence snapshot and is
+/// returned to an explicit `flush_index` caller without fail-stop. Terminal
+/// owner failures set `cut_failed` and are not matched here.
+fn wait_through_timeout(error: &LocalDbError) -> bool {
+    error.kind() == std::io::ErrorKind::TimedOut
+        || error
+            .message()
+            .contains("durable cut did not cover sequence")
+}
+
 impl WriteCore {
     pub(in crate::distributed::remote_db) fn drain(&self) -> Result<(), LocalDbError> {
         self.ensure_healthy()
@@ -45,7 +55,7 @@ impl WriteCore {
         self.wait_published_before(next)?;
         let result = self.snapshot_table_with_timeout(true);
         if let Err(error) = &result
-            && error.kind() != std::io::ErrorKind::TimedOut
+            && !wait_through_timeout(error)
         {
             self.fail(LocalDbError::new(error.message()));
         }
@@ -98,7 +108,7 @@ impl WriteCore {
             let renudge = lag.min(DURABLE_PROGRESS_MAX_WAIT);
             match cut.wait_through(target.sequence, self.config.timeout, renudge) {
                 Ok(()) => synced = true,
-                Err(error) if error.kind() == std::io::ErrorKind::TimedOut && !timeout_is_error => {
+                Err(error) if !timeout_is_error && !error.is_durable_cut_failed() => {
                     return Ok(snapshot);
                 }
                 Err(error) => return Err(error),
