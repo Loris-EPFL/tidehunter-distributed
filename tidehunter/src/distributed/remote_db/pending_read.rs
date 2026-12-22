@@ -99,9 +99,11 @@ const MIN_MEMBER_BYTES: usize = 3 * 256
     + 64
     + 3 * (std::mem::size_of::<(PhysicalValueAddress, usize)>() + 1);
 
-/// Lower bound of the pending-read byte budget accepted at open. One member
-/// plus its block alignment and the direct call's fixed metadata must fit.
-pub(crate) const MIN_FLIGHT_BYTES: usize = MIN_MEMBER_BYTES + 512 + 4096;
+/// Lower bound of the pending-read byte budget accepted at open: one small
+/// member that crosses a block boundary must fit, with the call's fixed
+/// metadata, its payload (up to 256 bytes) and two 4 KiB blocks plus the
+/// 4095-byte plan slack.
+pub(crate) const MIN_FLIGHT_BYTES: usize = 512 + MIN_MEMBER_BYTES + 3 * 256 + 12_287;
 
 fn member_charge(position: &PhysicalValueAddress) -> Result<usize, LocalDbError> {
     let wire = (position.len as usize)

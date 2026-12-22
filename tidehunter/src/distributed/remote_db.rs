@@ -892,7 +892,7 @@ impl RemoteDatabaseConfig {
             .ok_or_else(|| LocalDbError::new("read memory charge overflows"))?;
         if needed > self.read_memory_allowance_bytes {
             return Err(LocalDbError::new(format!(
-                "read rings exceed the coordinator read memory allowance: {rings} rings x {ring_bytes} bytes, plus {} grants x {} bytes and {} owner pins x {} bytes metadata per owner over {owners} owners, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
+                "read rings exceed the coordinator read memory allowance: {rings} rings x {ring_bytes} bytes, plus {} read_grants_per_owner x {} bytes and {} owner pins x {} bytes metadata per owner over {owners} owners, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
                 self.read_grants_per_owner,
                 super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
                 self.owner_live_pin_capacity(),
@@ -1147,7 +1147,6 @@ impl RemoteDatabaseConfig {
                 .read_cache_bytes
                 .checked_add(self.max_pending_read_bytes)
                 .is_none_or(|bytes| bytes > self.read_memory_allowance_bytes)
-            || !(1..=256).contains(&self.read_grants_per_owner)
             || self.max_pending_reads == 0
             || self.write_profile_limit > 65_536
             || !(pending_read::MIN_FLIGHT_BYTES..=256 * 1024 * 1024)
@@ -1164,6 +1163,12 @@ impl RemoteDatabaseConfig {
             return Err(LocalDbError::new(
                 "invalid static TCP authority configuration",
             ));
+        }
+        if !(1..=256).contains(&self.read_grants_per_owner) {
+            return Err(LocalDbError::new(format!(
+                "read_grants_per_owner {} outside 1..=256",
+                self.read_grants_per_owner
+            )));
         }
         for endpoint in &self.endpoints {
             self.partition_config(1, endpoint.partition)
