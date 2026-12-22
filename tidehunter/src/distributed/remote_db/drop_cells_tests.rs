@@ -16,7 +16,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use smallvec::SmallVec;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// One keyspace `root`: 4-byte keys over 16 uniform cells of 2^28 keys.
 fn uniform_shape() -> KeyShape {
@@ -389,6 +389,25 @@ fn remote_drops_match_native_digests_before_and_after_restart() {
     native.wait_for_background_threads_to_finish().unwrap();
 }
 
+/// A write returns once its batch is published; the publishing thread warms the
+/// read cache, or evicts for a `DropCells`, after that.
+fn wait_cache_warmed(db: &Db) {
+    let core = db.remote_for_test().core_for_test();
+    let published = counters(db).1;
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        let warmed = core.test_hooks.lock().warmed_batches;
+        if warmed >= published {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "read cache warmed {warmed} of {published} published batches"
+        );
+        thread::yield_now();
+    }
+}
+
 #[test]
 fn drop_evicts_cached_values_and_a_pinned_cut_sees_only_surviving_rows() {
     let fixture = Fixture::new_with_shape(128, uniform_shape());
@@ -400,11 +419,13 @@ fn drop_evicts_cached_values_and_a_pinned_cut_sees_only_surviving_rows() {
         db.insert(ks, key(n), vec![n as u8; 8]).unwrap();
         assert!(db.get(ks, &key(n)).unwrap().is_some());
     }
+    wait_cache_warmed(&db);
     let cache = db.remote_for_test().read_cache_stats();
     assert!(cache.entries > 0, "post-publish warming caches the puts");
     let checkpoint = db.checkpoint();
     let (from, to) = integer_bounds(&db, ks, 0, 7);
     db.drop_cells_in_range(ks, &from, &to).unwrap();
+    wait_cache_warmed(&db);
     let after = db.remote_for_test().read_cache_stats();
     assert!(after.entries <= 8, "dropped entries stay cached: {after:?}");
     assert_eq!(
