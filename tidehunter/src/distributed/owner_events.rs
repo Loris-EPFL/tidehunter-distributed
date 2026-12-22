@@ -8,7 +8,7 @@
 //! 1 checkpoint, 2 retirement_files, 3 retire_files, 4 read_io_stats, 5 status,
 //! 6 fence, 7 append, 8 read, 9 recover, 10 seal, 11 stats, 12 read_profiled,
 //! 13 stats_detailed, 14 connection_profile, 15 operational_read_io_stats,
-//! 16 owner_timeline_arm, 17 owner_timeline_fetch, 18 checkpoint_position,
+//! 16 owner_timeline_arm, 17 owner_timeline_fetch, 18 retired checkpoint_position,
 //! 19 replay_wal, 20 retire_wal_files, 21 validate_record_references,
 //! 22 register_nvmeof_export, 23 release_nvmeof_export, 24 register_nvmeof_epoch_pin,
 //! 25 release_nvmeof_epoch_pin, 26 release_live_epoch_pin, 27 reserve_live_group,

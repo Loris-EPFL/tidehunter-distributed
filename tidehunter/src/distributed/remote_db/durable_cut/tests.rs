@@ -384,16 +384,17 @@ fn idle_owner_does_not_pin_the_cut() {
 }
 
 #[test]
-fn cut_never_moves_back_and_certification_raises_it() {
+fn cut_never_moves_back_and_stale_reports_do_not_lower_it() {
     let mut tracker = Tracker::new(1, &DurableCutConfig::default(), FRAGMENT);
     let now = Instant::now();
     tracker.report(0, 4, 10);
     assert_eq!(evaluate(&mut tracker, now, 4, &[4]).0, 4);
-    tracker.certify(7);
+    // The cut advances only to an owner-reported synced end and the floor.
+    tracker.report(0, 9, 10);
     assert_eq!(evaluate(&mut tracker, now, 7, &[9]).0, 7);
     // A stale report cannot lower the owner's synced end or the cut.
     tracker.report(0, 2, 5);
-    assert_eq!(evaluate(&mut tracker, now, 9, &[9]).0, 7);
+    assert_eq!(evaluate(&mut tracker, now, 7, &[9]).0, 7);
 }
 
 #[test]
@@ -535,12 +536,12 @@ fn cut_advances_within_the_lag_after_the_lagging_peer_catches_up() {
 /// The inbox is pre-filled past several drain passes (owners + 8 messages
 /// each). A loop that received one message beyond the bound would drop the
 /// message at position `drain + 1` of the first pass and `2 * (drain + 1)` of
-/// the second; this layout puts a report (the only report of its owner) and a
-/// certification exactly there. Every report pins its own owner at the same
-/// floor, and certifications ask only for 1, so a lost report leaves the cut
-/// at 1 and a lost certification fails its reply.
+/// the second. This layout puts owner 3's only report (which lifts its synced
+/// end and zeroes its mark) exactly there, and owner 0's final report (which
+/// lifts the last pin) at `2 * (drain + 1)`. A lost report of either owner
+/// leaves the cut pinned below `FLOOR`.
 #[test]
-fn saturated_inbox_handles_every_report_and_certification() {
+fn saturated_inbox_handles_every_report() {
     const OWNERS: usize = 4;
     const FLOOR: u64 = 50;
     let directory = tempdir::TempDir::new("durable-cut-inbox").unwrap();
@@ -557,6 +558,7 @@ fn saturated_inbox_handles_every_report_and_certification() {
         publisher: None,
         persisted_events: Mutex::new(None),
         park_samples: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
+        owner_nudges: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
         failure: Mutex::new(None),
     };
     for owner in shared.owners.iter() {
@@ -564,35 +566,32 @@ fn saturated_inbox_handles_every_report_and_certification() {
     }
     let drain = OWNERS + 8;
     let (messages, inbox) = mpsc::sync_channel(64);
-    let mut replies = Vec::new();
-    let mut certify = |messages: &mpsc::SyncSender<Message>| {
-        let (reply, result) = mpsc::sync_channel(1);
-        messages.send(Message::Certify { next: 1, reply }).unwrap();
-        replies.push(result);
-    };
-    // Positions 1..=drain: certifications; drain + 1: owner 0's report.
-    for _ in 0..drain {
-        certify(&messages);
-    }
-    for owner in 0..OWNERS {
+    let report = |messages: &mpsc::SyncSender<Message>, owner, synced_next, incarnation| {
         messages
             .send(Message::Report {
                 owner,
-                synced_next: FLOOR,
+                synced_next,
                 appended_end: 100,
-                // The last owner reports an incarnation other than its epoch mark.
-                incarnation: if owner + 1 == OWNERS {
-                    OTHER_INCARNATION
-                } else {
-                    INCARNATION
-                },
+                incarnation,
             })
             .unwrap();
+    };
+    // Positions 1..=drain: filler reports keep owners 1 and 2 synced and pin
+    // owners 0 and 3 at 0.
+    for index in 0..drain {
+        match index % 2 {
+            0 => report(&messages, 1, FLOOR, INCARNATION),
+            _ => report(&messages, 2, FLOOR, INCARNATION),
+        }
     }
-    // Certifications through position 2 * (drain + 1), then Stop.
-    for _ in drain + 1 + OWNERS..=2 * (drain + 1) {
-        certify(&messages);
+    // Position drain + 1: owner 3's only report, with another incarnation.
+    report(&messages, OWNERS - 1, FLOOR, OTHER_INCARNATION);
+    // Fill through position 2 * (drain + 1) - 1, then owner 0's final report
+    // at 2 * (drain + 1) lifts the last pin. Stop follows.
+    for _ in drain + 2..2 * (drain + 1) {
+        report(&messages, 1, FLOOR, INCARNATION);
     }
+    report(&messages, 0, FLOOR, INCARNATION);
     messages.send(Message::Stop).unwrap();
     // A lost Stop then ends the actor by disconnect instead of a hang.
     drop(messages);
@@ -608,14 +607,6 @@ fn saturated_inbox_handles_every_report_and_certification() {
         directory.path(),
         Duration::from_millis(1),
         &CutSources::new(1, crate::distributed::durability::DurabilityTier::Native),
-    );
-    let certified = replies.len() as u64;
-    for result in replies {
-        result.try_recv().unwrap().unwrap();
-    }
-    assert_eq!(
-        shared.counters.certifications.load(Ordering::Relaxed),
-        certified
     );
     assert_eq!(
         shared.counters.persisted_next.load(Ordering::Relaxed),

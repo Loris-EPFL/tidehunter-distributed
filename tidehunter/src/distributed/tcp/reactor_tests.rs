@@ -9,7 +9,7 @@ pub(in crate::distributed::tcp) struct Running {
     tls: TlsFiles,
     pub(in crate::distributed::tcp) node: Arc<StorageNode>,
     endpoint: String,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<ServeShutdown>,
     worker: Option<thread::JoinHandle<()>>,
     // Fields drop in declaration order. The directory must outlive `node`:
     // the WAL mapper thread of the node can still create the next WAL file.
@@ -23,7 +23,6 @@ impl Running {
         Self::with_limits(
             transport,
             policy,
-            default_device_reads(),
             TcpLimits {
                 io_timeout: Duration::from_secs(3),
                 max_frame_bytes: 2 * 1024 * 1024,
@@ -34,15 +33,13 @@ impl Running {
     pub(in crate::distributed::tcp) fn with_limits(
         transport: Transport,
         policy: WalMemberReadPolicy,
-        device_reads: usize,
         limits: TcpLimits,
     ) -> Self {
-        Self::with_config(transport, policy, device_reads, limits, |_| {})
+        Self::with_config(transport, policy, limits, |_| {})
     }
     fn with_config(
         transport: Transport,
         policy: WalMemberReadPolicy,
-        device_reads: usize,
         limits: TcpLimits,
         configure: impl FnOnce(&mut NodeConfig),
     ) -> Self {
@@ -62,12 +59,11 @@ impl Running {
         };
         let mut config = config(&temp.path().join("node"));
         config.wal_member_read_policy = policy;
-        config.max_device_reads_per_status = device_reads;
         configure(&mut config);
         let node = StorageNode::open(config.clone(), metrics()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(ServeShutdown::new().unwrap());
         let server = node.clone();
         let stop = shutdown.clone();
         let server_tls = tls.clone();
@@ -99,7 +95,7 @@ impl Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.stop();
         if let Some(worker) = self.worker.take() {
             let result = worker.join();
             assert!(
@@ -142,46 +138,11 @@ fn correlated_lifecycle_control_expires_at_its_separate_deadline_under_stall() {
 }
 
 #[test]
-fn correlated_position_proof_keeps_data_deadline_under_stall() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
-    let mut client = server.client();
-    client.timeout = Duration::from_secs(5);
-    client.fence_to(1).unwrap();
-    let inventory = server.node.inventory.lock();
-    let deadline = Instant::now() + client.timeout;
-    assert!(deadline <= Instant::now() + Duration::from_secs(5));
-    assert!(
-        client
-            .submit_position(
-                &Request::CheckpointPosition {
-                    authority_epoch: 1,
-                    epoch: 1,
-                    through: 0,
-                },
-                deadline,
-            )
-            .unwrap()
-    );
-    client
-        .progress_correlated_at(deadline - Duration::from_nanos(1))
-        .unwrap();
-    let result = client.progress_correlated_at(deadline + Duration::from_nanos(1));
-    drop(inventory);
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("remote operation deadline expired")
-    );
-}
-
-#[test]
 fn owner_session_deadlines_extend_fence() {
     let io_timeout = Duration::from_millis(300);
     let server = Running::with_limits(
         Transport::TcpTrusted,
         WalMemberReadPolicy::Positional,
-        default_device_reads(),
         TcpLimits {
             io_timeout,
             ..TcpLimits::default()
@@ -307,7 +268,6 @@ fn adaptive_idle_controls_and_shutdown(transport: Transport) {
     let server = Running::with_limits(
         transport,
         WalMemberReadPolicy::Positional,
-        default_device_reads(),
         TcpLimits {
             polling: PollingPolicy::Adaptive,
             ..TcpLimits::default()
@@ -347,12 +307,7 @@ fn established_connection_survives_idle_timeout(transport: Transport) {
         max_frame_bytes: 2 * 1024 * 1024,
         ..TcpLimits::default()
     };
-    let server = Running::with_limits(
-        transport,
-        WalMemberReadPolicy::Positional,
-        default_device_reads(),
-        limits,
-    );
+    let server = Running::with_limits(transport, WalMemberReadPolicy::Positional, limits);
     // Fencing persists the fixture. Do that before opening the timed session:
     // this regression tests idle reuse, not an fsync deadline under
     // contention from other tests on the same disk.
@@ -759,29 +714,6 @@ fn correlated_deadline_error_names_the_fence_request() {
     let error = result.unwrap_err().to_string();
     assert!(
         error.contains("remote operation deadline expired (fence)"),
-        "the deadline error names the request: {error}"
-    );
-}
-
-/// The position slot names its request in a spent deadline too.
-#[test]
-fn position_deadline_error_names_the_checkpoint_request() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
-    let mut client = server.client();
-    client.timeout = Duration::from_secs(5);
-    let request = Request::CheckpointPosition {
-        authority_epoch: 1,
-        epoch: 1,
-        through: 0,
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    assert!(client.submit_position(&request, deadline).unwrap());
-    let inventory = server.node.inventory.lock();
-    let result = client.progress_correlated_at(deadline + Duration::from_nanos(1));
-    drop(inventory);
-    let error = result.unwrap_err().to_string();
-    assert!(
-        error.contains("remote operation deadline expired (checkpoint_position)"),
         "the deadline error names the request: {error}"
     );
 }
