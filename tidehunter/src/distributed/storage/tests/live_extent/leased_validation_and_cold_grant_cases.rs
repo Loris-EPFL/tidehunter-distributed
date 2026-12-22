@@ -301,7 +301,7 @@ fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
         let before = cold_frontiers(&log);
         assert!(before.1 < reference.batch_address.offset + u64::from(reference.batch_address.len));
         // Holding both unrelated gates proves the cold read does not join
-        // adoption or durable metadata installation, even for Synchronous.
+        // adoption or durable metadata installation.
         let round = log
             .state
             .lock()
@@ -465,5 +465,145 @@ fn cold_grant_uses_existing_owner_coverage_and_native_never_syncs() {
         assert_eq!((cold_frontiers(&log), syncs()), before);
         assert_eq!(log.receipt_count(), 0);
         drop(lease);
+    }
+}
+
+#[test]
+fn cold_grant_failure_cuts_discard_authority_and_pins() {
+    for point in [
+        LivePausePoint::ColdReadBeforePin,
+        LivePausePoint::ColdReadAfterPin,
+    ] {
+        for sealing in [false, true] {
+            let (_temp, config, log) = fixture();
+            let log = Arc::new(log);
+            let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+            let (reference, _) = cold_record(&config, &extent, 0);
+            let before = cold_frontiers(&log);
+            let (entered, resume) = log.pause_live(point);
+            let reader = log.clone();
+            let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            if sealing {
+                log.state.lock().lifecycle = Lifecycle::Sealing;
+            } else {
+                log.poison_writer();
+            }
+            resume.send(()).unwrap();
+            assert!(read.join().unwrap().is_err());
+            assert_eq!(log.live_read_pins.load(Ordering::Acquire), 0);
+            assert_eq!(cold_frontiers(&log), before);
+            log.state.lock().lifecycle = Lifecycle::Running;
+        }
+    }
+}
+
+#[test]
+fn cold_grant_rechecks_promotion_and_retains_pin_through_retirement() {
+    let (_temp, config, log) = fixture();
+    let log = Arc::new(log);
+    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let next = log
+        .prelease_live_extent(authority(&config), first.token)
+        .unwrap()
+        .0;
+    let (_, bytes) = cold_record(&config, &first, 0);
+    skip(&first, first.start + bytes.len() as u64);
+    let (reference, _) = cold_record(&config, &next, 1);
+    let (entered, resume) = log.pause_live(LivePausePoint::ColdReadBeforePin);
+    let reader = log.clone();
+    let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    log.adopt_live_extent(
+        authority(&config),
+        first.token,
+        first.start + bytes.len() as u64,
+        true,
+    )
+    .unwrap();
+    log.adopt_live_extent(authority(&config), next.token, next.start + 4096, false)
+        .unwrap();
+    resume.send(()).unwrap();
+    let lease = read.join().unwrap().unwrap();
+    log.evict_authority_cache();
+    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
+    assert!(log.retire_wal_files(&[0]).is_err());
+    let mut bytes = vec![0; lease.len as usize];
+    lease
+        ._plan
+        .member
+        .file
+        .read_exact_at(&mut bytes, lease.offset)
+        .unwrap();
+    assert_eq!(
+        CompleteBatch::decode_record(&shape(), &reference, bytes.into()).unwrap(),
+        batch(&config, 1).mutations()[0]
+    );
+    drop(lease);
+    log.retire_wal_files(&[0]).unwrap();
+    assert!(log.resolve_live_record(&reference).is_err());
+}
+
+#[test]
+fn cold_grant_reloads_normal_authority_after_healthy_extent_close() {
+    for point in [
+        LivePausePoint::ColdReadBeforePin,
+        LivePausePoint::ColdReadAfterPin,
+    ] {
+        let (_temp, config, log) = fixture();
+        let log = Arc::new(log);
+        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let (reference, frame) = cold_record(&config, &extent, 0);
+        skip(&extent, extent.start + frame.len() as u64);
+        let (entered, resume) = log.pause_live(point);
+        let reader = log.clone();
+        let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        log.adopt_live_extent(
+            authority(&config),
+            extent.token,
+            extent.start + frame.len() as u64,
+            true,
+        )
+        .unwrap();
+        let next = log.lease_live_extent(authority(&config)).unwrap().0;
+        assert_ne!(next.token, extent.token);
+        resume.send(()).unwrap();
+        let lease = read.join().unwrap().unwrap();
+        assert_eq!(log.live_read_pins.load(Ordering::Acquire), 1);
+        let mut bytes = vec![0; lease.len as usize];
+        lease
+            ._plan
+            .member
+            .file
+            .read_exact_at(&mut bytes, lease.offset)
+            .unwrap();
+        assert_eq!(
+            CompleteBatch::decode_record(&shape(), &reference, bytes.into()).unwrap(),
+            batch(&config, 0).mutations()[0],
+        );
+        drop(lease);
+        assert_eq!(log.live_read_pins.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
+fn cold_grant_rejects_completed_seal_instead_of_reloading_authority() {
+    for point in [
+        LivePausePoint::ColdReadBeforePin,
+        LivePausePoint::ColdReadAfterPin,
+    ] {
+        let (_temp, config, log) = fixture();
+        let log = Arc::new(log);
+        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let (reference, _) = cold_record(&config, &extent, 0);
+        let (entered, resume) = log.pause_live(point);
+        let reader = log.clone();
+        let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
+        resume.send(()).unwrap();
+        assert!(matches!(read.join().unwrap(), Err(StorageError::Sealed)));
+        assert_eq!(log.live_read_pins.load(Ordering::Acquire), 0);
     }
 }

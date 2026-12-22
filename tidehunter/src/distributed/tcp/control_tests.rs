@@ -500,6 +500,21 @@ fn native_tier_controls_flush_the_appended_frontier_first() {
 }
 
 #[test]
+fn durability_cannot_change_after_the_first_stream_frontier() {
+    let temp = tempdir::TempDir::new("control-durability-fixed").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config, metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    let log = node.inventory.lock().active(1).unwrap();
+    // The first lease (or append) attaches the stream frontier and syncer.
+    node.control.shared.frontier_for(&log).unwrap();
+    let mut changed = DurabilityConfig::default();
+    changed.max_pending_completions += 1;
+    assert!(node.set_durability(changed).is_err());
+    assert_eq!(node.durability(), DurabilityConfig::default());
+}
+
+#[test]
 fn position_root_does_not_replace_read_barriers() {
     use crate::distributed::storage::PartitionLog;
     use crate::distributed::types::RequestAuthority;

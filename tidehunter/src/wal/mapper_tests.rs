@@ -70,6 +70,22 @@ fn wait_for_full_lookahead(wal: &Wal) -> Arc<WalMaps> {
     }
 }
 
+/// An owner WAL maps its writer fragment and lookahead but never pre-faults.
+#[cfg(feature = "experimental-distributed")]
+#[test]
+fn an_owner_never_prefaults_its_maps() {
+    const FRAG: u64 = 64 * 1024;
+    let dir = tempdir::TempDir::new("wal-owner-unpopulated").expect("temp dir");
+    let wal = Wal::open_owner(dir.path(), layout(FRAG), Metrics::new(), false)
+        .expect("open the owner WAL");
+    let writer = wal.writer_after(None).expect("first owner writer");
+    let maps = wait_for_full_lookahead(&wal);
+    for (id, map) in &maps.maps {
+        assert!(!map.populated, "owner map {id:?} must not be pre-faulted");
+    }
+    drop(writer);
+}
+
 /// The single-host WAL keeps the writer's map and its lookahead resident.
 #[test]
 fn a_single_host_wal_populates_its_writer_and_lookahead_maps() {

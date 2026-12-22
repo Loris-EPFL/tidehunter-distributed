@@ -448,6 +448,29 @@ fn live_root_catch_up_crash_cuts_recover_every_synced_frame() {
     }
 }
 
+#[test]
+fn syncer_installs_live_root_on_fragment_crossing() {
+    let temp = tempdir::TempDir::new("live-root-crossing").unwrap();
+    let mut config = live_multi_frame_config();
+    config.fragment_bytes = 8192;
+    let path = temp.path().join("stream");
+    let log = live_log_for(&path, &config);
+    append_live_fixture(&log, &config, 0);
+    log.sync_for_frontier().unwrap();
+    assert_eq!(log.stats().live_frontier_installs, 0);
+    let deferred = log.durable_progress();
+    assert_eq!((deferred.synced, deferred.synced_end), (None, 0));
+    append_live_fixture(&log, &config, 1);
+    log.sync_for_frontier().unwrap();
+    assert_eq!(log.stats().live_frontier_installs, 1);
+    assert_eq!(live_root_end(&path), 8192);
+    let rooted = log.durable_progress();
+    assert_eq!(
+        (rooted.synced, rooted.synced_end, rooted.generation),
+        (Some(version(&config, 1)), 8192, 1)
+    );
+}
+
 /// An abrupt crash after one synced live append, then the owner operations of
 /// a recovery open on the recovered sealed log: per-receipt persistence
 /// barriers, flush, the fence/retire root catch-up and durable-progress status.
