@@ -1353,6 +1353,8 @@ pub(super) struct LeasedWriter {
     /// covers a second break while the marker is being resent.
     #[cfg(test)]
     fail_marker_rewrite_once: bool,
+    #[cfg(test)]
+    fail_declare_once: bool,
     /// Set by the read-only resume probe when its entry lease check refused, so
     /// the step log can name the bound that applied. Cleared at the start of
     /// every probe step. Read by the step log; it changes no decision.
@@ -3791,11 +3793,9 @@ impl super::Client {
             .sum()
     }
 
-    /// The §5.5 seal predicate. A composed, fully ready stage seals when the
-    /// next member does not fit, when nothing is in flight (the latency
-    /// floor), or when the device has room below the adaptive `K_target`. A
-    /// non-zero `max_wait_us` also seals at that deadline; zero never adds a
-    /// timer, so the default path keeps today's latency.
+    /// Whether a packed frame must wait instead of sealing now: its end falls
+    /// inside a page write already in flight, or the page-write window is
+    /// full. Both wait for a page completion; no timer is involved.
     pub(crate) fn leased_packed_seal_withheld(&mut self, frame_len: usize) -> bool {
         let withheld =
             if !self.frame_packing.is_pack() || self.live_leased.packed.inflight.is_empty() {
@@ -3828,6 +3828,11 @@ impl super::Client {
         withheld
     }
 
+    /// The §5.5 seal predicate. A composed, fully ready stage seals when the
+    /// next member does not fit, when nothing is in flight (the latency
+    /// floor), or when the device has room below the adaptive `K_target`. A
+    /// non-zero `max_wait_us` also seals at that deadline; zero never adds a
+    /// timer, so the default path keeps today's latency.
     pub(crate) fn leased_seal_now(
         &self,
         k_target: usize,
@@ -6204,6 +6209,9 @@ impl super::Client {
     }
     pub(crate) fn leased_test_fail_marker_rewrite_once(&mut self) {
         self.live_leased.fail_marker_rewrite_once = true;
+    }
+    pub(crate) fn leased_test_fail_declare_once(&mut self) {
+        self.live_leased.fail_declare_once = true;
     }
     pub(crate) fn leased_test_next_flight_id(&self) -> u64 {
         self.live_leased.next_flight_id

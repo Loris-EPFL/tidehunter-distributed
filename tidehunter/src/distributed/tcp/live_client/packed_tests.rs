@@ -2258,3 +2258,71 @@ fn pack_replay_writes_each_page_once_with_the_newest_snapshot() {
         "B is lost after the replay wrote the older page snapshot"
     );
 }
+
+/// The open page written by a resume is now the newest retained snapshot. If
+/// that resume fails before the owner adopts it, the second attempt replays
+/// the rewritten page instead of overwriting its newer bytes with the older
+/// retained page.
+#[test]
+fn pack_resume_retains_the_open_page_for_a_second_attempt() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    client.leased_test_resume(true);
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 60_000;
+    let mut released = Vec::new();
+    assert!(matches!(
+        submit_packed(&mut client, &fixture, 0, true),
+        LeasedSubmit::Submitted(_)
+    ));
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the first page write acknowledges its frame");
+    assert_eq!(
+        client.leased_test_retained().0,
+        1,
+        "A's page is the older retained snapshot"
+    );
+    assert!(matches!(
+        submit_packed(&mut client, &fixture, 1, false),
+        LeasedSubmit::Submitted(_)
+    ));
+    let packed = &client.live_leased.packed;
+    assert!(
+        packed.written_end < packed.appended_end(),
+        "B is still in the open page"
+    );
+    assert_eq!(
+        crate::distributed::group::packed::page_ceil(packed.written_end),
+        crate::distributed::group::packed::page_ceil(packed.appended_end()),
+        "A and B share one packed page"
+    );
+    client.leased_test_fail_declare_once();
+    client.leased_test_fail_submit(libc::ENODEV);
+    assert!(matches!(
+        submit_packed(&mut client, &fixture, 2, true),
+        LeasedSubmit::Submitted(_)
+    ));
+    let before = client.live_counters().expect("live counters").counts();
+    assert_eq!(
+        before.resume_attempts, 2,
+        "the injected post-data failure retried the resume once"
+    );
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the resumed page releases every buffered frame");
+    assert_eq!(released.len(), 3, "A, B and C release once each");
+    scan_released_frames(&client, &fixture, 3);
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the resumed page");
+    assert_eq!(
+        client.leased_test_retained(),
+        (0, 0),
+        "adoption prunes the rewritten snapshot as usual"
+    );
+}

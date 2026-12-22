@@ -1553,6 +1553,16 @@ impl Client {
             payload: RetainedBytes::Packed { start, bytes },
         };
         self.rewrite_frame(&frame, deadline)?;
+        // Keep the rewritten open page as the newest retained snapshot. A
+        // later attempt then replays this image, not an older retained page.
+        if self.resume_writes {
+            let retained_len = frame.payload.byte_len();
+            self.live_leased.retained_bytes = self
+                .live_leased
+                .retained_bytes
+                .saturating_add(retained_len);
+            self.live_leased.retained.push_back(frame);
+        }
         // Every byte up to the reservation front is on disk again, so the
         // contiguous frontier is that front and no interval waits above it.
         self.live_leased.packed.written_end = appended;
@@ -1680,6 +1690,13 @@ impl Client {
         complete: bool,
         deadline: Instant,
     ) -> Result<(), TcpError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.live_leased.fail_declare_once) {
+            return Err(TcpError::with_kind(
+                io::ErrorKind::ConnectionAborted,
+                "injected post-data resume failure",
+            ));
+        }
         for target in [PendingTarget::Closing, PendingTarget::Current] {
             // A skip still needs the budget: the settlement below runs on the
             // proof this step would have refreshed.
