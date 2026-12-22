@@ -30,16 +30,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kv-comparison'))
 import cloud_campaign
 
 def _label(transport, target, tier):
-    if transport not in ('tcp', 'rdma') or target not in ('kernel', 'spdk') or tier not in ('native', 'synchronous'):
+    if transport not in ('tcp', 'rdma') or target not in ('kernel', 'spdk'):
         raise ValueError('invalid live qualification selection')
     return 'live-' + transport + ('-spdk' if target == 'spdk' else '') + '-' + tier
 
 def _owner_receipt(receipt, launch, tier):
     try:
         cloud_campaign.validate_owner_receipt(receipt, launch)
-        if (tier not in ('native', 'synchronous') or launch['durability']['tier'] != tier
-                or receipt['durability'] != launch['durability']
-                or set(receipt['durability']) != {'tier', 'max_unsynced_age_ms', 'max_pending_completions'}
+        if (set(receipt['durability']) != {'max_unsynced_age_ms', 'max_pending_completions'}
                 or type(receipt['pid']) is not int or receipt['pid'] <= 0
                 or type(receipt['started_unix_ns']) is not int or receipt['started_unix_ns'] <= 0):
             raise ValueError('owner tier or process identity mismatch')
@@ -303,7 +301,7 @@ def admit(proof, transport, owner_fabric, coordinator_fabric, owner_control, coo
             or not isinstance(proof, dict) or proof.get('schema_version') != (2 if owner_host else 1)
             or proof.get('kind') != 'live_nvmeof_qualification'
             or proof.get('expected_route') != transport or proof.get('scope') != scope
-            or proof.get('durability_tier') != tier
+            or 'durability_tier' in proof
             or proof.get('target_implementation', 'kernel') != target):
         raise ValueError('live qualification receipt missing or mismatched')
     if owner_launch.get('listen') != owner_control + ':9400':
@@ -748,7 +746,7 @@ def _run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, 
     if not own_is_owner:
         preparation = {'guest_root': str(root), 'addresses': [owner_control + ':9400'], 'transport': {'kind': 'tcp'},
             'owner_wal_geometry': 'research',
-            'durability_tier': tier, 'max_batches_per_partition': 16384, 'max_admitted_batches': 16384,
+            'max_batches_per_partition': 16384, 'max_admitted_batches': 16384,
             'coordinator_cache_bytes': 4 * 1024**2,
             'owner_wal_member_read': 'async', 'polling': 'adaptive',
             'live_nvmeof': {'transport': transport, 'addresses': [owner_fabric], 'service': 4420, 'port_id': 1000,
@@ -796,8 +794,7 @@ def _run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, 
         put('run', {})
         barrier('owner-before')
         command = {'remote_config': remote, 'coordinator_path': str(root / 'database'),
-                   'namespace': list(uuid.uuid4().bytes), 'expected_route': transport, 'value_bytes': 1024,
-                   'durability_tier': tier}
+                   'namespace': list(uuid.uuid4().bytes), 'expected_route': transport, 'value_bytes': 1024}
         if archive_binary:
             command['target_implementation'] = target_kind
         input_file = root / 'qualification-input.json'
@@ -864,9 +861,10 @@ def _run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, 
                          'executable': str(package / 'runtime/spdk/bin/nvmf_tgt')}
     if (target or {}).get('spdk') != expected_spdk:
         raise ValueError('owner live target implementation differs from qualification selection')
-    if (not isinstance(launch.get('durability'), dict) or launch['durability'].get('tier') != tier
+    if (not isinstance(launch.get('durability'), dict)
+            or set(launch['durability']) != {'max_unsynced_age_ms', 'max_pending_completions'}
             or not isinstance(launch.get('launch_nonce'), str) or not launch['launch_nonce']):
-        raise ValueError('owner launch tier or nonce mismatch')
+        raise ValueError('owner launch durability or nonce mismatch')
     for name, encoded in capsule['tls'].items():
         if not re.fullmatch(r'[A-Za-z0-9_.-]+', name) or not isinstance(encoded, str) or len(encoded) > 90000:
             raise ValueError('invalid owner TLS capsule member')

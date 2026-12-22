@@ -7,6 +7,7 @@ pub mod tidehunter;
 use crate::batch::FrameLimits;
 use crate::occupancy::OccupancySnapshot;
 use minibytes::Bytes;
+use std::time::Duration;
 
 pub trait Storage: Sync + Send + 'static {
     fn insert(&self, k: Bytes, v: Bytes);
@@ -63,6 +64,14 @@ pub trait Storage: Sync + Send + 'static {
     /// in-process backends' Drop-based shutdown.
     fn close(&mut self) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Save the index at the end of one benchmark phase. Native runs
+    /// `force_rebuild_control_region`; distributed saves its index on the
+    /// clean close that `close` performs, so the default reports no extra
+    /// save.
+    fn save_index_at_phase_end(&self) -> Result<Option<Duration>, String> {
+        Ok(None)
     }
 
     /// First operation failure latched by a backend that cannot return a

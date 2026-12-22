@@ -165,39 +165,5 @@ class StopOrder(unittest.TestCase):
                         remote.calls.index('kill -TERM -42'))
 
 
-class Stage3RefusesOnCleanupFailure(unittest.TestCase):
-    def test_start_does_not_launch_when_the_gate_fails(self):
-        import stage3_campaign
-
-        class Remote:
-            def __init__(self):
-                self.calls = []
-
-            def shell(self, host, command, *, stdin=None, check=True):
-                self.calls.append(command)
-                return 0, b'', b''
-
-            def exists(self, host, path):
-                return False
-
-        remote = Remote()
-        preparations = {'native': dict(index=0, manifest={'hosts': [
-            dict(host='H1', partition=0, commands=[['owner']],
-                 ready_files=['/guest/ready'], stop_files=['/guest/stop'])]})}
-        owners = stage3_campaign.Owners(
-            remote, preparations, root=Path('/campaign'), guest_root=Path('/guest'))
-        failed = dict(host='H1', root='/sys/kernel/config/nvmet', prefix=PREFIX,
-                      before=[], removed=[], remains=[], unavailable=False,
-                      complete=False, exit_code=1, error='failed')
-        with mock.patch.object(stage3_campaign.Owners, 'install',
-                               return_value=preparations['native']), \
-                mock.patch.object(stage3_campaign.owner_lifecycle, 'cleanup_hosts',
-                                  return_value=[failed]):
-            with self.assertRaisesRegex(ValueError, 'cleanup failed'):
-                owners.start('native')
-        self.assertFalse(any('setsid' in command for command in remote.calls))
-        self.assertEqual(owners.cleanups, [failed])
-
-
 if __name__ == '__main__':
     unittest.main()

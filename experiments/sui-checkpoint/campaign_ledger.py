@@ -78,29 +78,18 @@ def _cell(cell_id, stage, tier, *, requires=(), run=(), fragment_mib=None,
 def _manual_sui_cells():
     rows = [
         # ---- stage 1: correctness -------------------------------------------
-        # The admission cell runs on both tiers: the synchronous one is the
-        # first FUA write on this image. It replays the full fixture: a short
-        # run exits at its bound before the last scrape can observe it, and
-        # its final metrics would predate the replayed checkpoints.
         _cell('S1-0-native', 'stage1', 'native', requires=('admission',)),
-        _cell('S1-0-synchronous', 'stage1', 'synchronous', requires=('admission',)),
         _cell('S1-1-native', 'stage1', 'native', requires=('lifecycle',),
-              run=(('--lifecycle-checks',), ('--tail-checkpoints', '64'))),
-        _cell('S1-1-synchronous', 'stage1', 'synchronous', requires=('lifecycle',),
               run=(('--lifecycle-checks',), ('--tail-checkpoints', '64'))),
         _cell('S1-7-cache0-native', 'stage1', 'native', requires=('cache',),
               run=(('--value-cache-size', '0'),)),
         _cell('S1-7-cache128-native', 'stage1', 'native', requires=('cache',),
               run=(('--default-value-cache-size', '128'),)),
         _cell('S1-7-cache1000-native', 'stage1', 'native', requires=('cache',)),
-        _cell('S1-7-cache1000-synchronous', 'stage1', 'synchronous',
-              requires=('cache',)),
         _cell('S1-7-blob1024-native', 'stage1', 'native', requires=('cache',),
               run=(('--index-blob-cache-mib', '1024'),
                    ('--index-blob-cache-min-bytes', '0'))),
         _cell('S1-8-native', 'stage1', 'native', requires=('lifecycle',),
-              run=(('--lifecycle-checks',), ('--tail-checkpoints', '64'))),
-        _cell('S1-8-synchronous', 'stage1', 'synchronous', requires=('lifecycle',),
               run=(('--lifecycle-checks',), ('--tail-checkpoints', '64'))),
         # ---- stage 2: mechanism and replay ----------------------------------
         _cell('M1-c1-native', 'stage2', 'native', requires=('write_batches',),
@@ -113,8 +102,6 @@ def _manual_sui_cells():
               run=(('--driver-concurrency', '8'),)),
         _cell('M1-c16-native', 'stage2', 'native', requires=('write_batches',),
               run=(('--driver-concurrency', '16'),)),
-        _cell('M1-c4-synchronous', 'stage2', 'synchronous',
-              requires=('write_batches',), run=(('--driver-concurrency', '4'),)),
         _cell('M1-paced-c4-native', 'stage2', 'native', requires=('write_batches',),
               run=(('--driver-concurrency', '4'), ('--pacing-ms', '245'))),
         _cell('M2-cache1000-native', 'stage2', 'native', requires=('value_cache',)),
@@ -122,20 +109,11 @@ def _manual_sui_cells():
               run=(('--default-value-cache-size', '128'),)),
         _cell('M2-cache0-native', 'stage2', 'native', requires=('value_cache',),
               run=(('--value-cache-size', '0'),)),
-        _cell('M2-cache1000-synchronous', 'stage2', 'synchronous',
-              requires=('value_cache',)),
         _cell('M3-native', 'stage2', 'native', fragment_mib=64,
               max_maps=3, max_index_maps=3,
               run=(('--max-dirty-keys', '16'), ('--max-maps', '3'),
                    ('--max-index-maps', '3'))),
-        _cell('M3-synchronous', 'stage2', 'synchronous', fragment_mib=64,
-              max_maps=3, max_index_maps=3,
-              run=(('--max-dirty-keys', '16'), ('--max-maps', '3'),
-                   ('--max-index-maps', '3'))),
         _cell('M4-native', 'stage2', 'native', fragment_mib=64,
-              run=(('--index-blob-cache-mib', '1024'),
-                   ('--index-blob-cache-min-bytes', '0'))),
-        _cell('M4-synchronous', 'stage2', 'synchronous', fragment_mib=64,
               run=(('--index-blob-cache-mib', '1024'),
                    ('--index-blob-cache-min-bytes', '0'))),
         _cell('M5-hold', 'stage2', 'native', requires=('hold',), hold_seconds=1800,
@@ -153,15 +131,10 @@ def _manual_sui_cells():
     # endpoints first answered (4.4 s) and leaves 30.2 s of replay behind the
     # point for the injector's 2-7 s preflight and its verification.
     for point in ('mid-frame', 'after-adoption'):
-        for tier in ('native', 'synchronous'):
-            rows.append(_cell(f'S1-4-{point}-{tier}', 'stage1', tier,
-                              run=(('--pacing-ms', '34'),)))
-            rows.append(_cell(f'M7-{point}-{tier}', 'stage2', tier,
-                              run=(('--pacing-ms', '34'),)))
-    rows.append(_cell('S1-4-during-flush-synchronous', 'stage1', 'synchronous',
-                      run=(('--pacing-ms', '34'),)))
-    rows.append(_cell('M7-during-flush-synchronous', 'stage2', 'synchronous',
-                      run=(('--pacing-ms', '34'),)))
+        rows.append(_cell(f'S1-4-{point}-native', 'stage1', 'native',
+                          run=(('--pacing-ms', '34'),)))
+        rows.append(_cell(f'M7-{point}-native', 'stage2', 'native',
+                          run=(('--pacing-ms', '34'),)))
     return tuple(rows)
 
 

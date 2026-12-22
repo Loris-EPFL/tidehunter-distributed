@@ -60,7 +60,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # Frame shape: exact encoded bytes before block rounding and the user
     # payload bytes of released frames (padding and amplification evidence).
     "leased_frame_encoded_bytes", "leased_payload_bytes",
-    "adoption_sync_exchanges", "fua_writes", "leased_failed_writes", "leased_short_writes",
+    "adoption_sync_exchanges", "leased_failed_writes", "leased_short_writes",
     "leased_timed_out_writes", "leased_full_writes", "failed_write_ops", "short_write_ops",
     "short_write_bytes", "adoption_history_full_settles",
     # Run 13: owner lease and adoption profiles, lease-ahead counts. The `_ns` totals use
@@ -73,13 +73,10 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # Opt-in hand-off spins: worker inbox and caller ack, hit and skip.
     "leased_inbox_spin_hits", "leased_inbox_spin_skips",
     "leased_ack_spin_hits", "leased_ack_spin_skips",
-    "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
-    "leased_flush_bytes",
     "leased_page_bytes", "leased_pages", "leased_packed_overlapped_writes",
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
     "leased_copy_lane_jobs", "leased_copy_inline",
-    "read_lane_pin_failures", "lane_poll_unsupported_grants",
     # Read-path io_uring enter calls (submit, wait or a polled reap); the
     # monotonic syscall count that shows the merged inline submit+wait.
     "read_enters",
@@ -163,7 +160,7 @@ LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline", "grant_resolve",
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
 LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
                     "max_leased_seal_members",
-                    "max_leased_slots_in_flight", "max_leased_flush_covered_frames",
+                    "max_leased_slots_in_flight",
                     # Deepest per-slot dependent mailbox observed at a gate
                     # registration (parallel publication).
                     "max_parallel_dependents",
@@ -187,11 +184,15 @@ ARCHIVE_LIVE_NVME_FIELDS = ("reserve_exchanges", "complete_exchanges", "payload_
                             "inline_fallback_lock_busy", "inline_fallback_not_frontier",
                             "publication_combine_hits", "publication_combine_gives_up",
                             "native_ack_waits_avoided", "floor_wait_ns", "floor_wait_samples",
-                            "floor_wait_parks", "wait_readable_ns", "wait_readable_samples")
+                            "floor_wait_parks", "wait_readable_ns", "wait_readable_samples",
+                            "fua_writes", "leased_flushes", "leased_flush_ns",
+                            "leased_flush_samples", "leased_flush_covered_frames",
+                            "leased_flush_bytes", "read_lane_pin_failures",
+                            "lane_poll_unsupported_grants")
 ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
                             "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace",
                             "leased_put_readable_own", "leased_put_readable_prefix")
-ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth",)
+ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth", "max_leased_flush_covered_frames")
 ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | {
     stage + suffix for stage in ARCHIVE_LIVE_NVME_STAGES for suffix in ("_ns", "_samples")}
 
@@ -1166,16 +1167,13 @@ LIVE_NVME_WRITE_COUNTERS = {
     "grant_hits", "grant_misses", "grant_evictions", "copy_bytes_avoided",
     "lease_exchanges", "leased_frames", "leased_bytes",
     "leased_skip_markers", "extents_leased", "adoption_async_exchanges", "adoption_sync_exchanges",
-    "fua_writes", "leased_failed_writes", "leased_short_writes", "leased_timed_out_writes",
+    "leased_failed_writes", "leased_short_writes", "leased_timed_out_writes",
     "leased_full_writes", "failed_write_ops", "short_write_ops", "short_write_bytes",
     "adoption_history_full_settles", "leased_eventfd_unavailable",
     "leased_worker_waits", "leased_worker_wait_timeouts", "leased_worker_wait_polls",
     "leased_worker_spin_hits", "leased_worker_spin_skips",
-    "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
-    "leased_flush_bytes",
     "leased_page_bytes", "leased_pages",
     "leased_copy_lane_jobs", "leased_copy_inline",
-    "read_lane_pin_failures", "lane_poll_unsupported_grants",
     "read_enters",
     "adopt_close_scan_bytes", "extent_preleases", "extent_switch_waits",
     *LIVE_NVME_WRITE_SHARED_CLOCKS, *LIVE_NVME_WRITE_SHARED_SAMPLES,
@@ -1583,50 +1581,13 @@ def read_diagnostic_metrics(evidence, labels):
         for population in coverage_populations:
             result += sample("kv_case_read_diagnostic_operations", coverage[population], local | {"population": population})
     for partition, observations, group_counters in groups:
-        # A run that carries an error record keeps its per-owner populations: the counters
-        # do not depend on the removed coordinator resolution sampler.
-        population_eligible = eligible or (
-            evidence["phase_attempted"] and evidence["runtime_enabled"]
-            and profile is not None and evidence["error"] is not None)
-        if population_eligible:
-            for field in ("read_profile_completed", "read_profile_errors",
-                          "read_profile_failed_owner_profile_retained", "read_profile_failed_owner_profile_unavailable",
-                          "read_profile_failed_owner_profile_not_applicable"):
-                if field in group_counters:
-                    result += sample("kv_case_read_diagnostic_operations", group_counters[field],
-                                     local | {"partition": partition, "population": field})
         if not eligible:
             continue
-        transport_fields = ("cq_timed_calls", "tx_all_slots_pending_polls", "rx_no_posted_slots_polls",
-                            "rx_unread_slots_polls", "send_post_would_block", "receive_post_would_block")
-        denominator = group_counters.get("read_profile_transport_cq_timed_calls")
-        if denominator is not None and count(denominator) > 0:
-            for suffix in transport_fields:
-                field = "read_profile_transport_" + suffix
-                if field in group_counters:
-                    result += sample("kv_case_read_transport_observations", group_counters[field],
-                                     local | {"partition": partition, "counter": suffix})
-        if group_counters.get("read_profile_transport_progress_available") == 1:
-            for suffix in ("sweeps", "frame_gate_stalls", "retirement_stalls", "cq_polls",
-                           "cq_empty_polls", "cq_completions", "send_size_le_4k", "send_size_le_16k",
-                           "send_size_le_64k", "send_size_gt_64k", "send_post_eagain",
-                           "send_post_retries", "cq_idle_waits"):
-                field = "read_profile_transport_" + suffix
-                if field in group_counters:
-                    result += sample("kv_case_read_transport_observations", group_counters[field],
-                                     local | {"partition": partition, "counter": suffix})
         if selected:
             # Wave-2 read bookkeeping counters. They stay cumulative after the
             # finite profile sample, so they are exported with the same gate as
             # the admission counters they extend.
-            for suffix in ("admission_retry_credit", "admission_retry_flight", "admission_retry_lane",
-                           "admission_retry_paused",
-                           "live_lane_full", "live_lane_depth_max", "live_lane_pending_max",
-                           "admission_parks", "batch_pages", "batch_waves",
-                           "admission_retry_owner_bytes", "decode_pool_batches",
-                           "decode_inline_batches", "decode_pool_queue_wait_ns",
-                           "live_inline_max_per_lane", "live_inline_reap_handoffs",
-                           "live_inline_reap_contentions"):
+            for suffix in ("admission_parks", "batch_pages"):
                 field = "read_profile_" + suffix
                 if field in group_counters:
                     result += sample("kv_case_read_diagnostic_stage_count", group_counters[field],
@@ -1642,11 +1603,6 @@ def read_diagnostic_metrics(evidence, labels):
                 result += sample("kv_case_read_diagnostic_stage_seconds", value["max_ns"] / 1e9,
                                  dimensions | {"stage": stage, "statistic": "max"})
             result += sample("kv_case_read_diagnostic_stage_count", value["count"], dimensions | {"counter": stage})
-            for field, counter_value in sorted(group_counters.items()):
-                if (field.endswith(("_errors", "_partial", "_deferred"))
-                        and field.startswith("read_profile_" + stage + "_")):
-                    result += sample("kv_case_read_diagnostic_stage_count", counter_value,
-                                     dimensions | {"counter": field})
     resolution = profile.get("coordinator_resolution") if profile is not None else None
     if resolution is not None:
         populations = ("selected", "point", "bulk", "errors", "logical_members",

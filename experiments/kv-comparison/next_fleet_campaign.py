@@ -152,7 +152,6 @@ W2_JOB = {
     "num_verify_threads": 16,
     "num_parallel_ingest": 14,
     "sample_interval_seconds": 60,
-    "memory_gauge_interval_secs": 0,
     "memory_reserve_gib": 8,
     "expected_objects": 772600000,
     "sui_tool_sha256": W2_SUI_TOOL_SHA256,
@@ -169,15 +168,10 @@ W2N_JOB.update({
 })
 
 
-def _read_lanes_allowance():
-    """The allowance covering either 16 lanes (poll 0) or 8 lanes with a poll."""
-    return max(
-        read_allowance.coordinator_read_allowance_bytes(
-            owners=5, read_lanes=16, coordinator_cpus=16, requests=32,
-            poll_queues=0, cache_bytes=0),
-        read_allowance.coordinator_read_allowance_bytes(
-            owners=5, read_lanes=8, coordinator_cpus=16, requests=32,
-            poll_queues=1, cache_bytes=0))
+def _read_allowance():
+    """The allowance covering the direct ring pool for five owners."""
+    return read_allowance.coordinator_read_allowance_bytes(
+        owners=5, cache_bytes=0, max_pending_reads=256, pending_read_bytes=64 * 1024**2)
 
 
 def _part_a_workloads(cluster, value_size):
@@ -253,12 +247,6 @@ def _part_b_workloads(cluster):
         workload["name"] = f"sweep-read-batch-k16-c{callers}"
         workloads.append(workload)
     if cluster:
-        for callers in (64, 128):
-            for lanes in (8, 16):
-                workload = paper_campaign._parallel_workload("read", callers)
-                workload["name"] = f"sweep-read-c{callers}-lanes{lanes}"
-                workload["read_lanes"] = lanes
-                workloads.append(workload)
         for mode, poll, polled_writes in (
                 ("interrupt", 0, False), ("polled", 1, False)):
             workload = paper_campaign._parallel_workload("read", 1)
@@ -318,7 +306,7 @@ def _device_jobs(fleet):
             batch_limits=(dict(device_tier.DEVICE_BATCH_LIMITS)
                           if not fleet["native"] else None))
         if not fleet["native"]:
-            job["coordinator_read_memory_allowance_bytes"] = _read_lanes_allowance()
+            job["coordinator_read_memory_allowance_bytes"] = _read_allowance()
         jobs.append(job)
     return jobs
 
@@ -494,6 +482,7 @@ def cloud_spec(selection):
         spec["fleet_memory_mib"] = device_tier.DIST_FLEET_MEMORY_MIB
     else:
         spec["fleet_memory_mib"] = device_tier.NATIVE_FLEET_MEMORY_MIB
+    spec["client_memory_mib"] = device_tier.CLIENT_FLEET_MEMORY_MIB
     if fleet["native"]:
         spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
         spec["native_twin"] = {"native_wal_geometry": cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY}

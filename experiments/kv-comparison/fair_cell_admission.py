@@ -132,7 +132,6 @@ def main():
             "coordinator_read_cache_bytes": job["coordinator_cache_bytes"],
             "external_remote_config": json.loads(
                 (output / "remote.json").read_text()),
-            "durability_tier": cloud_campaign.durability_tier(job),
             "transport": cloud_campaign.CONTROL_TRANSPORTS[
                 cloud_campaign.owner_control_backend(job)],
             "external_owner_durability_receipts": [

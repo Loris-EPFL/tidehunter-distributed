@@ -109,7 +109,7 @@ class Placement(unittest.TestCase):
         self.assertEqual(document, {'root': '/run/live', 'databases': {}})
         env = plan.validator_env('native', '/run/config.json')
         self.assertEqual(env['SUI_SHARDED_WAL_CONFIG'], '/run/config.json')
-        self.assertEqual(env['TH_SYNC_WRITES'], 'false')
+        self.assertNotIn('TH_SYNC_WRITES', env)
         self.assertEqual(plan.remote_namespaces('native'), [])
 
     def test_mixed_names_the_two_unbounded_namespaces(self):
@@ -333,41 +333,6 @@ class OneValidatorVariant(unittest.TestCase):
                         sui_node=Path(tmp) / 'sui-node', sui=Path(tmp) / 'sui',
                         stress=Path(tmp) / 'stress', committee=committee)
 
-
-class ContractModes(unittest.TestCase):
-    def test_native_defaults_and_opt_in_arm_are_recorded(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            native = mixed_plan(root)
-            self.assertEqual(native['contract']['visibility'], 'native')
-            self.assertEqual(native['contract']['recovery'], 'native')
-            opted = plan.build_plan(
-                'mixed', workdir=str(root), bin_dir=str(root),
-                sui_node=root / 'sui-node', sui=root / 'sui',
-                stress=root / 'stress', storage_node=root / 'storage-node',
-                targets=(100,), seconds=1, mix='transfer',
-                epoch_ms=3_600_000, visibility='global_prefix',
-                recovery='committed_witness')
-            self.assertEqual(opted['contract']['visibility'], 'global_prefix')
-            self.assertEqual(opted['contract']['recovery'], 'committed_witness')
-            with self.assertRaises(ValueError):
-                plan.build_plan(
-                    'native', workdir=str(root), bin_dir=str(root),
-                    sui_node=root / 'sui-node', sui=root / 'sui',
-                    stress=root / 'stress', visibility='owner_prefix')
-            with self.assertRaisesRegex(ValueError, 'no remote database'):
-                plan.build_plan(
-                    'native', workdir=str(root), bin_dir=str(root),
-                    sui_node=root / 'sui-node', sui=root / 'sui',
-                    stress=root / 'stress', visibility='global_prefix')
-            native = plan.build_plan(
-                'native', workdir=str(root), bin_dir=str(root),
-                sui_node=root / 'sui-node', sui=root / 'sui',
-                stress=root / 'stress')
-            self.assertIsNone(native['contract']['visibility'],
-                              'the native arm has no coordinator contract')
-            self.assertIsNone(native['contract']['recovery'])
 
 
 if __name__ == '__main__':

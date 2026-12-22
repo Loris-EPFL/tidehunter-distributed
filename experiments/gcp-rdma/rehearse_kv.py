@@ -111,7 +111,7 @@ BUCKET = "reh-kv-matrix"
 PROJECT = "rehearsal"
 FAMILIES = ("point-mixed", "read-concurrent", "write-concurrent", "read-many32",
             "write-batch32", "offered", "zipf-read", "cold-os-large")
-TIERS = ("synchronous", "native")
+TIERS = ("native",)
 CASE_ID = re.compile(r"[A-Za-z0-9_-]{1,160}")
 # The local route keeps the five-owner fleet, but a cell may address one or two
 # logical owners inside it. The reviewed fleet path still admits only exact
@@ -312,34 +312,6 @@ def family_sort_key(job):
     return (size, rate, str(job.get("case_id", "")))
 
 
-def one_tier_clone(job, tier):
-    clone = copy.deepcopy(job)
-    clone["durability_tier"] = tier
-    suffix = "-" + tier
-    base = str(clone.get("case_id", clone.get("profile", "cell")))
-    if not base.endswith(suffix):
-        base += suffix
-    clone["case_id"] = base
-    return clone
-
-
-def with_both_tiers(jobs):
-    """Return each job plus a clone for the other tier, without duplicates."""
-    result, seen = [], set()
-    for job in jobs:
-        tier = job.get("durability_tier", "native")
-        if tier not in TIERS:
-            raise RehearsalError("invalid durability tier: " + str(tier))
-        for value in (job, one_tier_clone(job, "native" if tier == "synchronous" else "synchronous")):
-            key = (family_of(value), value["durability_tier"], value.get("profile"),
-                   value.get("value_size"), value.get("offered_ops_per_second"), value["case_id"])
-            if key in seen:
-                continue
-            seen.add(key)
-            result.append(value)
-    return result
-
-
 def _choose_cells(jobs):
     chosen = {}
     for job in jobs:
@@ -347,36 +319,23 @@ def _choose_cells(jobs):
         if family is None or job.get("backend") not in (
                 "tidehunter_nvme_tcp", "tidehunter_nvme_rdma"):
             continue
-        key = (family, job["durability_tier"])
+        key = family
         if key not in chosen or family_sort_key(job) < family_sort_key(chosen[key]):
             chosen[key] = job
     return chosen
 
 
 def select_cells(jobs):
-    """One cell per family and durability tier, deterministic and bounded.
-
-    A two-tier matrix is used as it is. A one-tier matrix gets a clone for the
-    other tier, so the rehearsal always covers both tiers.
-    """
+    """One cell per family, deterministic and bounded."""
     chosen = _choose_cells(jobs)
-    missing = {(family, tier) for family in FAMILIES for tier in TIERS
-               if (family, tier) not in chosen}
+    missing = [family for family in FAMILIES if family not in chosen]
     if missing:
-        chosen = _choose_cells(with_both_tiers(jobs))
-        missing = {(family, tier) for family in FAMILIES for tier in TIERS
-                   if (family, tier) not in chosen}
-    if missing:
-        raise RehearsalError("matrix lacks a cell for "
-                             + ", ".join(f"{a}/{b}" for a, b in sorted(missing)))
-    return [chosen[(family, tier)] for family in FAMILIES for tier in TIERS]
+        raise RehearsalError("matrix lacks a cell for " + ", ".join(missing))
+    return [chosen[family] for family in FAMILIES]
 
 
 def rehearsal_case_id(job, tag):
-    tier = job["durability_tier"]
     base = str(job["case_id"])
-    if not base.endswith("-" + tier):
-        base += "-" + tier
     value = f"reh-{sanitize_tag(tag)}-{base}"
     value = re.sub(r"[^A-Za-z0-9_-]", "-", value)[:160].strip("-")
     if not CASE_ID.fullmatch(value):
@@ -2231,8 +2190,7 @@ def catalogue_spec(args):
                 "case_deadline_seconds": 300, "hard_deadline_seconds": 14400,
                 "export_reserve_seconds": 300,
                 "mode": "standard-with-live-nvmeof",
-                "native_durability_cohort": False,
-                "durability_tier": "synchronous"}
+                "native_durability_cohort": False}
     if not isinstance(spec, dict):
         raise RehearsalError("the matrix spec must be a JSON object")
     return spec
@@ -2333,31 +2291,7 @@ def load_cells(args, tag):
 
 
 def apply_contract_arm(cells, args):
-    """Apply an explicit visibility/recovery arm to the chosen cells only.
-
-    The default native arm writes nothing, so the 16-cell structure, ids and
-    digests are unchanged. A non-default arm gets a suffix so its case id can
-    never collide with the native cell's evidence.
-    """
-    visibility = args.visibility
-    recovery = args.recovery
-    if visibility not in ('native', 'global_prefix'):
-        raise RehearsalError("invalid visibility: " + str(visibility))
-    if recovery not in ('native', 'committed_witness'):
-        raise RehearsalError("invalid recovery: " + str(recovery))
-    if visibility == 'native' and recovery == 'native':
-        return cells
-    suffix = ("-vis-" + visibility if visibility != 'native' else "") + (
-        "-rec-" + recovery if recovery != 'native' else "")
-    for cell in cells:
-        if visibility != 'native':
-            cell["visibility"] = visibility
-        if recovery != 'native':
-            cell["recovery"] = recovery
-        if not cell["case_id"].endswith(suffix):
-            cell["case_id"] = (cell["case_id"] + suffix)[:160].strip("-")
-        if not CASE_ID.fullmatch(cell["case_id"]):
-            raise RehearsalError("cannot derive a bounded contract-arm case id")
+    """The main line has one recovery contract; no arm is applied."""
     return cells
 
 
@@ -2632,8 +2566,7 @@ def checklist(args, scope, cells):
     print(f"  image root     {scope.image_root}", flush=True)
     print(f"  cells          {len(cells)}", flush=True)
     for cell in cells:
-        print(f"    {cell['case_id']} ({cell.get('value_size')} B, "
-              f"{cell['durability_tier']})", flush=True)
+        print(f"    {cell['case_id']} ({cell.get('value_size')} B)", flush=True)
 
 
 def native_rehearsal_jobs(spec, cells):
@@ -2769,12 +2702,6 @@ def main(argv=None):
     parser.add_argument("--image", default="tidehunter-rehearsal:latest")
     parser.add_argument("--cells", default=None,
                         help="comma-separated derived case ids; default is all selected cells")
-    parser.add_argument("--visibility", choices=("native", "global_prefix"),
-                        default="native",
-                        help="coordinator live-visibility arm of the chosen cells")
-    parser.add_argument("--recovery", choices=("native", "committed_witness"),
-                        default="native",
-                        help="coordinator recovery contract arm of the chosen cells")
     parser.add_argument("--native-cells", default=None,
                         help="comma-separated native twin case ids; runs on this host "
                              "with no containers, root, RDMA or SPDK")
@@ -2787,8 +2714,6 @@ def main(argv=None):
                         help="keep containers and fixture for inspection")
     args = parser.parse_args(argv)
     if args.native_cells is not None:
-        if args.visibility != "native" or args.recovery != "native":
-            raise SystemExit("the native twin has no remote database; a contract arm needs the mixed fleet")
         return run_native_rehearsal(args)
     if not 1024 <= args.max_keys <= 8192:
         raise SystemExit("--max-keys must be 1024..8192")

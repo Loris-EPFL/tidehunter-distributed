@@ -111,7 +111,7 @@ def jobs(p13_jobs, clone):
     return matrix
 
 
-def overhead_counts(evidence, elapsed_ns, tier):
+def overhead_counts(evidence, elapsed_ns):
     """Use the full successful measurement population, not whole case wall time."""
     if type(elapsed_ns) is not int or elapsed_ns <= 0:
         raise ValueError("Q0 measurement window must be positive")
@@ -121,7 +121,7 @@ def overhead_counts(evidence, elapsed_ns, tier):
     owners = (start["owner_storage"], end["owner_storage"])
     cuts = (start["durable_cut"], end["durable_cut"])
     if (any(row.get("available") is not True for row in owners)
-            or any(row.get("enabled") is not (tier == "native") for row in cuts)
+            or any(row.get("enabled") is not True for row in cuts)
             or cuts[0].get("epoch") != cuts[1].get("epoch")):
         raise ValueError("Q0 owner or durable-cut counter population unavailable or changed")
 
@@ -137,9 +137,9 @@ def overhead_counts(evidence, elapsed_ns, tier):
     }}
 
 
-def qualify_overhead(read_interval, window, tier):
+def qualify_overhead(read_interval, window):
     """An unavailable diagnostic invalidates this measurement, not the fleet."""
     try:
-        return overhead_counts(read_interval["observed"], window["elapsed_ns"], tier)
+        return overhead_counts(read_interval["observed"], window["elapsed_ns"])
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         return {"available": False, "reason": f"{type(exc).__name__}: {exc}"}

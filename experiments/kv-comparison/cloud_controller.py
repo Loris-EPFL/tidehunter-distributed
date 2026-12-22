@@ -1469,12 +1469,13 @@ def owner_durability_receipt(launch):
         raise SafetyError("owner durability receipt differs from its launch") from exc
 
 
-def confirm_owner_durability(proof, tier, index, nonce):
+def confirm_owner_durability(proof, index, nonce):
     receipt = proof.get("durability_receipt")
     durability = receipt.get("durability") if isinstance(receipt, dict) else None
-    if (not isinstance(durability, dict) or durability.get("tier") != tier
+    if (not isinstance(durability, dict)
+            or set(durability) != {"max_unsynced_age_ms", "max_pending_completions"}
             or receipt.get("partition") != index or receipt.get("launch_nonce") != nonce):
-        raise SafetyError(f"owner {index} did not confirm durability tier {tier} for its launch")
+        raise SafetyError(f"owner {index} did not confirm its durability receipt for launch")
     return receipt
 
 
@@ -2737,7 +2738,7 @@ def live_host_identity(host_nqn):
     return list(identity.bytes)
 
 
-def admit_prepared_live_client(live_client, prep, tier):
+def admit_prepared_live_client(live_client, prep):
     if not isinstance(live_client, dict):
         raise SafetyError("prepared live client is missing")
     host_nqn = live_client.get("host_nqn")
@@ -2756,15 +2757,11 @@ def admit_prepared_live_client(live_client, prep, tier):
                             "host_id": live_host_identity(identity.get("host_nqn"))}:
                 raise SafetyError("live owner UUID differs from its NQN")
         expected["owner_identities"] = identities
-    expected.update(host_nqn=host_nqn, host_id=host_id, leased_durability=tier,
-                    inline_reads=prep["inline_reads"], queue_geometry=prep["queue_geometry"])
+    expected.update(host_nqn=host_nqn, host_id=host_id,
+                    queue_geometry=prep["queue_geometry"])
     if "export_mode" in prep:
         expected["export_mode"] = "per_owner"
     for key, default in (("lease_ahead", True), ("polled_writes", False), ("leased_write_window", None)):
-        if key in live_client or key in prep:
-            expected[key] = prep.get(key, default)
-    for key, default in (("leased_sync", "group_flush"),
-                         ("leased_flush_min_frame_bytes", 65536)):
         if key in live_client or key in prep:
             expected[key] = prep.get(key, default)
     if "write_mode" in prep:  # Only an admitted archive binary requests this key.
@@ -2816,7 +2813,6 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
                   "max_encoded_bytes": max(3 * 1024**2, encoded + 4096)}
     if limits is not None:
         prep["batch_limits"] = copy.deepcopy(limits)
-    prep["durability_tier"] = cloud_campaign.durability_tier(job)
     # The frame layout travels in the prepared document too. Only the pack arm
     # writes a key: absent is the block layout, and a prepare binary predating
     # the key still parses a default input.
@@ -2825,15 +2821,6 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
         raise ValueError("frame_packing must be off or pack")
     if packing != "off":
         prep["frame_packing"] = packing
-    # Coordinator recovery contract travels in the prepared document, so the
-    # engine opens exactly the arm the plan names. Only an opt-in arm writes a
-    # key: absent is the native default, and an archive prepare binary
-    # predating the key must still parse a native prepare input.
-    recovery = cloud_campaign.recovery_contract(job) or cloud_campaign.DEFAULT_RECOVERY
-    if binary_seal is not None and recovery != cloud_campaign.DEFAULT_RECOVERY:
-        raise SafetyError("a sealed archive binary cannot carry a non-default recovery arm")
-    if recovery != cloud_campaign.DEFAULT_RECOVERY:
-        prep["recovery"] = recovery
     if job.get("case_kind") == "mainnet_replay":
         prep.update(replay_node_db_id=0,
                     batch_limits={"max_operations": 519, "max_encoded_bytes": 500000})
@@ -2843,16 +2830,12 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
     if job.get("nvmeof_route") == "live":
         live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
         prep["live_nvmeof"] = live_nvme_preparation(config, case, live_transport)
-        prep["live_nvmeof"].update(inline_reads=job.get("live_inline_reads", True),
-                                   lease_ahead=job.get("live_lease_ahead", True),
+        prep["live_nvmeof"].update(lease_ahead=job.get("live_lease_ahead", True),
                                    polled_writes=job.get("live_polled_writes", False),
                                    leased_write_window=job.get("live_leased_write_window"),
                                    queue_geometry={"io_queues": job.get("live_io_queues", 4),
                                                    "queue_size": job.get("live_io_queue_size", 128),
                                                    "poll_queues": job.get("live_poll_queues", 0)})
-        for key in ("leased_sync", "leased_flush_min_frame_bytes"):
-            if "live_" + key in job:
-                prep["live_nvmeof"][key] = job["live_" + key]
         if binary_seal is not None:
             owner_memory = (owner_process_budget(config, job, 0)[1] if job.get("owner_topology")
                             else config["fleet"]["server_memory_mib"])
@@ -2866,17 +2849,6 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
             prep["max_index_bytes"] = 512 * 1024**2  # required by Exact-era archive binaries
             prep["live_nvmeof"] = archive_live_preparation(prep["live_nvmeof"])
             prep["live_nvmeof"].update(write_mode="leased", export_mode="per_owner")
-    if "live_pin_read_lanes" in job:
-        prep["pin_read_lanes"] = job["live_pin_read_lanes"]
-    if "read_lanes" in job:
-        prep["read_lanes"] = job["read_lanes"]
-    if job.get("perf_family") and prep.get("read_lanes") is None:
-        # A perf cell runs on the reviewed six-host layout. Name its automatic
-        # count in the prepared document so the engine validates the same
-        # count on any host; the RunConfig keeps the arm automatic.
-        prep["read_lanes"] = cloud_campaign.resolved_read_lanes(
-            None, cloud_campaign.PERF_COORDINATOR_VCPUS,
-            len(owner_hosts))
     if "coordinator_read_memory_allowance_bytes" in job:
         memory = job["coordinator_read_memory_allowance_bytes"]
         if (job.get("selection") in cloud_campaign.NVMEOF_PATH_SELECTIONS
@@ -2884,33 +2856,23 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
             raise SafetyError("coordinator_read_memory_allowance_bytes must be an integer in 512 MiB..16 GiB")
         prep["coordinator_read_memory_allowance_bytes"] = memory
     if prep.get("live_nvmeof") is not None and binary_seal is None:
-        # The engine charges every lane its full grant cache: lanes x owners x
-        # grants x rings x max_inflight_bytes, plus the cache and the pending
-        # window. Derive that budget from the coordinator host, never the
-        # preparing host. A declared value below it, or a charge above the host
-        # cap, fails the plan instead of over-committing.
-        live = prep["live_nvmeof"]
+        # The engine charges the bounded direct-read ring pool, one owner-wide
+        # grant table and one owner-wide live-pin set per owner, plus the cache
+        # and the pending window. Derive that budget from the prepared document,
+        # never the preparing host. A declared value below it, or a charge above
+        # the host cap, fails the plan instead of over-committing.
         fleet = config["fleet"]
-        # A fleet that names no client CPU count budgets the automatic worst
-        # case: half the CPUs that resolve to MAX_AUTO_READ_LANES, per owner.
-        cpus = fleet.get("client_cpus")
-        if job.get("perf_family"):
-            # The perf campaign's coordinator is the reviewed machine.
-            cpus = cloud_campaign.PERF_COORDINATOR_VCPUS
-        elif type(cpus) is not int or cpus < 1:
-            cpus = cloud_campaign.MAX_AUTO_READ_LANES * 2
         derived = cloud_campaign.coordinator_read_allowance_bytes(
-            owners=len(owner_hosts), read_lanes=prep.get("read_lanes"),
-            coordinator_cpus=cpus,
-            requests=live.get("max_inflight_requests",
-                              cloud_campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS),
-            poll_queues=(live.get("queue_geometry") or {}).get("poll_queues", 0),
+            owners=len(owner_hosts),
+            max_pending_reads=prep.get("max_pending_reads", 256),
+            read_grants_per_owner=prep.get("read_grants_per_owner", 32),
+            pending_read_bytes=prep.get("max_pending_read_bytes", 64 * 1024**2),
             cache_bytes=prep["coordinator_cache_bytes"])
         declared = prep.get("coordinator_read_memory_allowance_bytes")
         if declared is not None and declared < derived:
             raise SafetyError(
-                f"coordinator_read_memory_allowance_bytes {declared} is below the lane "
-                f"charge {derived}")
+                f"coordinator_read_memory_allowance_bytes {declared} is below the read "
+                f"memory charge {derived}")
         allowance = derived if declared is None else declared
         memory_mib = fleet.get("client_memory_mib")
         if type(memory_mib) is int and memory_mib > 0:
@@ -5675,7 +5637,6 @@ class Controller:
         storage_batches = planned_write_batches_per_partition(
             dict(job, owner_count=job.get("owner_count", owner_count)))
         executable, binary_seal = resolve_case_binary(self.config, job)
-        tier = cloud_campaign.durability_tier(job)
         live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
         prep = external_prepare_input(self.config, job, guest_root,
                                       storage_batches=storage_batches, binary_seal=binary_seal)
@@ -5707,20 +5668,13 @@ class Controller:
         remote = json.loads((prepared / "remote.json").read_text())
         if (remote.get("storage", {}).get("fragment_bytes"), remote.get("storage", {}).get("wal_file_bytes")) != geometry:
             raise SafetyError("prepared coordinator WAL geometry differs from the planned case")
-        if remote.get("recovery", "native") != cloud_campaign.recovery_contract(job):
-            raise SafetyError("prepared coordinator recovery differs from the planned case")
         if remote.get("frame_packing", "off") != job.get("frame_packing", "off"):
             raise SafetyError("prepared coordinator frame packing differs from the planned case")
         if job.get("nvmeof_route") == "live":
-            host_nqn = admit_prepared_live_client(remote.get("live_nvme"), prep["live_nvmeof"], tier)
+            host_nqn = admit_prepared_live_client(remote.get("live_nvme"), prep["live_nvmeof"])
             owner_identities = remote["live_nvme"].get("owner_identities", {})
         elif remote.get("live_nvme") is not None:
             raise SafetyError("unexpected live client in non-live campaign case")
-        if "read_lanes" in job:
-            remote["read_lanes"] = job["read_lanes"]
-        if "live_pin_read_lanes" in job:
-            if remote.get("pin_read_lanes") != job["live_pin_read_lanes"]:
-                raise SafetyError("prepared coordinator read pinning differs from planned case")
         # The typed remote config references guest_root on the coordinator too.
         # Stage just its client identity there without rebasing engine serde.
         for field in ("ca", "cert", "key"):
@@ -5780,7 +5734,7 @@ class Controller:
             dump(directory / "server-proofs" / f"start-{index}.json", proof)
             if proof.get("case_binary") != binary_seal:
                 raise SafetyError("owner reported a different executable seal")
-            receipts[index] = confirm_owner_durability(proof, tier, index, nonces[index])
+            receipts[index] = confirm_owner_durability(proof, index, nonces[index])
         with ThreadPoolExecutor(max_workers=5) as pool:
             futures = [pool.submit(start, index) for index in range(owner_count)]
             for future in futures:
@@ -5794,7 +5748,6 @@ class Controller:
                 "key_count": max(1048576, job["keys"]), "max_batches_per_partition": prep["max_batches_per_partition"],
                 "coordinator_read_cache_bytes": job["coordinator_cache_bytes"],
                 "external_remote_config": remote,
-                "durability_tier": tier,
                 # The prepared-case document a paper stress client reads carries
                 # the same control transport the owners were prepared with; the
                 # research path revalidates this row in make_run_config.
@@ -5982,7 +5935,7 @@ class Controller:
         with ThreadPoolExecutor(max_workers=5) as pool:
             return list(pool.map(execute, sorted(self.active_tide[2]) if self.active_tide else range(len(self.config["fleet"]["nodes"]))))
 
-    def refresh_owner_receipts(self, options, rows, tier):
+    def refresh_owner_receipts(self, options, rows):
         """After an owner restart, replace each receipt copy with the new process's own receipt.
 
         A fresh receipt names the same owner and launch but a later start by a different process
@@ -5996,7 +5949,9 @@ class Controller:
             previous = json.loads(Path(path).read_text())
             receipt = row.get("durability_receipt")
             if (not cloud_campaign.owner_receipt_is_fresh(previous, receipt)
-                    or receipt["durability"]["tier"] != tier or receipt["partition"] != index):
+                    or not isinstance(receipt.get("durability"), dict)
+                    or set(receipt["durability"]) != {"max_unsynced_age_ms", "max_pending_completions"}
+                    or receipt["partition"] != index):
                 raise SafetyError(f"owner {index} did not publish a fresh receipt after restart")
             fresh.append((path, receipt))
         for path, receipt in fresh:
@@ -6049,13 +6004,10 @@ class Controller:
                          "tcp" if candidate["backend"] == "tidehunter_tcp"
                          or candidate["backend"] in cloud_campaign.NVME_BACKENDS
                          else candidate["backend"])
-            recovery = (cloud_campaign.recovery_contract(candidate)
-                        or cloud_campaign.DEFAULT_RECOVERY)
-            return (source, transport, cloud_campaign.durability_tier(candidate),
-                    recovery, candidate.get("owner_polling", "adaptive"))
+            return (source, transport, candidate.get("owner_polling", "adaptive"))
 
         identity = shared_identity(job)
-        transport, polling = identity[1], identity[4]
+        transport, polling = identity[1], identity[2]
         if polling not in ("adaptive", "busy"):
             raise ValueError("owner_polling must be adaptive or busy")
         if self.shared_tide is not None and self.shared_tide["identity"] != identity:
@@ -6064,12 +6016,7 @@ class Controller:
             self.stop_tide()
             self.shared_tide = None
         if self.shared_tide is None:
-            name = "-".join(identity[:3])
-            # Only an opt-in arm changes the directory name; a default dataset
-            # keeps the name an earlier campaign produced.
-            recovery = identity[3]
-            if recovery != cloud_campaign.DEFAULT_RECOVERY:
-                name += "-rec-" + recovery
+            name = "-".join((identity[0], transport, "native"))
             if job.get("selection") == "fabric_ab_compact":
                 name += "-" + polling + "-" + job["case_id"]
             block = guarded(self.root / "datasets" / name, self.root)
@@ -6080,18 +6027,11 @@ class Controller:
                 and shared_identity(candidate) == identity
                 and candidate["case_id"] != job["case_id"]
             ]
-            # Match RemoteDatabaseConfig::MAX_AUTO_READ_LANES. Missing/None
-            # stays automatic on each reader, but owners reserve for its cap.
-            read_lanes = max(cloud_campaign.MAX_AUTO_READ_LANES
-                             if candidate.get("read_lanes") is None
-                             else candidate["read_lanes"] for candidate in group)
             dump(block / "preparation-sizing.json", {
-                "read_lanes": read_lanes,
                 "job_ids": [candidate["case_id"] for candidate in group],
             })
-            preparation_job = dict(job, read_lanes=read_lanes)
             options = record_phase_span(
-                spans, "backend_deploy", self.prepare_tide, preparation_job, block)
+                spans, "backend_deploy", self.prepare_tide, job, block)
             prep_config = cloud_campaign.make_run_config(job, block, options, self.config["source_revision"],
                                                         min(600, int(self.remaining())))
             if job.get("case_kind") == "hybrid_put":
@@ -6138,20 +6078,14 @@ class Controller:
                 restarted = self.owner_batch("nvme_owner_restart", case, timeout=120,
                                              runtime_seconds=int(self.remaining()))
                 dump(block / "owner-restarted.json", restarted)
-                self.refresh_owner_receipts(options, restarted, cloud_campaign.durability_tier(job))
+                self.refresh_owner_receipts(options, restarted)
                 self.tide_cleanup_forbidden = False
             self.shared_tide = {"identity": identity, "job": job, "block": block,
                                 "options": options, "prepared": prepared, "ready": ready, "mirror_roots": mirrors}
         options = copy.deepcopy(self.shared_tide["options"])
         options["evidence"] = str(directory / "read-evidence")
-        if "read_lanes" in job:
-            options["external_remote_config"]["read_lanes"] = job["read_lanes"]
-        else:
-            options["external_remote_config"].pop("read_lanes", None)
-        if "live_pin_read_lanes" in job:
-            options["external_remote_config"]["pin_read_lanes"] = job["live_pin_read_lanes"]
-        else:
-            options["external_remote_config"].pop("pin_read_lanes", None)
+        options["external_remote_config"].pop("read_lanes", None)
+        options["external_remote_config"].pop("pin_read_lanes", None)
         return options
 
     def connect_nvme(self, job, directory):
@@ -7969,7 +7903,7 @@ class Controller:
                         + "; ".join(window_qualification["reasons"])]))
             if q0_ab and manifest["status"] == "completed":
                 overhead = q0_campaign.qualify_overhead(
-                    read_interval, phase_windows.get("measurement"), job["durability_tier"])
+                    read_interval, phase_windows.get("measurement"))
                 receipt["q0_overhead"] = overhead
                 if overhead.get("available") is False:
                     qualification_error = "; ".join(filter(None, [
@@ -8969,15 +8903,6 @@ def verify_counter_evidence(job, evidence, owner_count=None):
         actual = evidence.get("effective_configuration", {}).get("coordinator", {}).get("read_memory_allowance_bytes")
         if actual != job["coordinator_read_memory_allowance_bytes"]:
             raise SafetyError("actual coordinator read allowance differs from declared cohort")
-    if job.get("perf_family"):
-        # A perf arm states its lane count in the plan, automatic or fixed. The
-        # engine resolves the automatic arm on the coordinator, so its recorded
-        # count is the only proof that the plan and the run agree.
-        planned = cloud_campaign.perf_planned_knobs(job)["read_lanes_resolved"]
-        actual = (evidence.get("effective_configuration", {})
-                  .get("client", {}).get("read_lanes"))
-        if type(actual) is not int or actual != planned:
-            raise SafetyError("actual client read lanes differ from the planned lane count")
     # Frozen job metadata may still describe the retired owner read settings.
     # Only archived evidence carries that population.
     if "owner_read_configuration" in evidence or job.get("selection") == cloud_campaign.Q0_SELECTION:

@@ -57,17 +57,6 @@ class NativeProfileContract(unittest.TestCase):
                 run.validate_native_profiles({'live/checkpoints': sampled | changed}, 8)
 
 
-class DurabilityTierContract(unittest.TestCase):
-    def test_external_config_must_state_the_selected_tier(self):
-        config = {'databases': {'db': {'live_nvme': {'leased_durability': 'native'}}}}
-        self.assertIsNone(run.external_durability_error(config, 'native'))
-        self.assertIn("states 'native'", run.external_durability_error(config, 'synchronous'))
-        config['databases']['db']['live_nvme'] = {}
-        self.assertIsNone(run.external_durability_error(config, 'synchronous'))
-        with self.assertRaises(ValueError):
-            run.external_durability_error(config, 'eventual')
-
-
 class DeploymentContract(unittest.TestCase):
     def test_each_namespace_gets_the_requested_physical_nodes(self):
         for owners in (2, 5):
@@ -181,68 +170,6 @@ class DeploymentContract(unittest.TestCase):
                         coordinator_cache=0, shard_cache=0, write_profile_limit=limit)
                 self.assertFalse(root.exists())
 
-    def test_registered_reads_cannot_bypass_encrypted_transport_policy(self):
-        resident = dict(source_bytes=8192, source_regions=4, destination_bytes=8192,
-                        destination_slots=2, max_read_bytes=4096, max_handles=4,
-                        require_device_read=False)
-        for transport in ('tcp', 'fabric-tcp', 'efa', 'efa-direct'):
-            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp) / 'deployment'
-                hardware = transport in deployment.HARDWARE_TRANSPORTS
-                with self.assertRaises(ValueError):
-                    deployment.prepare(root, {'db': {}}, Path(tmp) / 'remote',
-                        shape_yamls={'db': 'key_spaces: []\n'},
-                        hosts=['10.0.0.' + str(i) for i in range(1, 6)] if hardware else ['127.0.0.1'] * 5,
-                        port=24000, transport=transport, coordinator_cache=0, shard_cache=0,
-                        guest_root=Path('/owned') if hardware else None, resident_reads=resident)
-                self.assertFalse(root.exists())
-
-    def test_registered_destination_budgets_include_every_namespace(self):
-        for destination_bytes, destination_slots in ((128 * deployment.MIB, 64),
-                                                     (64 * deployment.MIB, 4096)):
-            with self.subTest(bytes=destination_bytes, slots=destination_slots), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp) / 'deployment'
-                schema = {f'db-{i}': {} for i in range(3)}
-                resident = dict(source_bytes=8192, source_regions=4,
-                    destination_bytes=destination_bytes, destination_slots=destination_slots,
-                    max_read_bytes=4096, max_handles=4, require_device_read=False)
-                with self.assertRaises(ValueError):
-                    deployment.prepare(root, schema, Path(tmp) / 'remote',
-                        shape_yamls={name: 'key_spaces: []\n' for name in schema},
-                        hosts=['127.0.0.1'] * 5, port=24000, transport='fabric-tcp-native',
-                        coordinator_cache=0, shard_cache=0, resident_reads=resident)
-                self.assertFalse(root.exists())
-
-    def test_registered_read_limit_must_fit_each_destination_not_just_total_bytes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / 'deployment'
-            resident = dict(source_bytes=8192, source_regions=4, destination_bytes=8192,
-                            destination_slots=2, max_read_bytes=4097, max_handles=4,
-                            require_device_read=False)
-            with self.assertRaises(ValueError):
-                deployment.prepare(root, {'db': {}}, Path(tmp) / 'remote',
-                    shape_yamls={'db': 'key_spaces: []\n'}, hosts=['127.0.0.1'] * 5,
-                    port=24000, transport='fabric-tcp-native', coordinator_cache=0,
-                    shard_cache=0, resident_reads=resident)
-            self.assertFalse(root.exists())
-
-    def test_cache_only_reads_do_not_require_invented_rpc_samples(self):
-        databases = {'db': dict(tls={'transport': 'tcp'}, endpoints=[{}])}
-        stats = dict(read_rpcs=0, read_profile_selected=0, read_profile_completed=0,
-                     read_profile_errors=0,
-                     write_profile_expected_connections=1, write_profile_captured_connections=0,
-                     write_profile_sampled_requests=0, write_profile_available=0)
-        run.validate_profiles({'db': stats}, databases, 4096, 0)
-        with self.assertRaisesRegex(ValueError, 'zero read-RPC population'):
-            run.validate_profiles({'db': stats | {'read_profile_selected': 1}}, databases, 4096, 0)
-        databases['db']['tls']['transport'] = 'fabric-tcp'
-        rpc_stats = stats | dict(read_rpcs=1, read_profile_selected=1,
-                                 read_profile_completed=1)
-        run.validate_profiles({'db': rpc_stats}, databases, 4096, 0)
-        with self.assertRaisesRegex(ValueError, 'bounded read profile'):
-            run.validate_profiles({'db': rpc_stats | {'read_profile_completed': 0}},
-                                  databases, 4096, 0)
-
     def test_write_profiles_reject_partial_errors_and_clean_population_contamination(self):
         databases = {'db': dict(tls={'transport': 'tcp'}, endpoints=[{}] * 5)}
         stats = dict(write_profile_expected_connections=5, write_profile_captured_connections=5,
@@ -250,15 +177,15 @@ class DeploymentContract(unittest.TestCase):
                      write_profile_storage_append_calls=640, write_profile_storage_persist_calls=640,
                      write_profile_storage_file_persist_calls=640,
                      write_profile_storage_append_errors=0, write_profile_storage_persist_errors=0)
-        run.validate_profiles({'db': stats}, databases, 0, 128)
+        run.validate_profiles({'db': stats}, databases, 128)
         for change in (dict(write_profile_captured_connections=4, write_profile_available=0),
                        dict(write_profile_sampled_requests=641),
                        dict(write_profile_storage_append_errors=1),
                        dict(write_profile_storage_file_persist_calls=0)):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'write profile'):
-                run.validate_profiles({'db': stats | change}, databases, 0, 128)
+                run.validate_profiles({'db': stats | change}, databases, 128)
         with self.assertRaisesRegex(ValueError, 'clean population'):
-            run.validate_profiles({'db': stats}, databases, 0, 0)
+            run.validate_profiles({'db': stats}, databases, 0)
 
     def test_database_timings_survive_without_checkpoint_labels(self):
         total = 'rocksdb_write_batch_commit_latency_seconds_sum{db_name="epoch"}'
@@ -608,7 +535,7 @@ class CheckpointSourceBoundaries(unittest.TestCase):
 
 class RunnerKnobs(unittest.TestCase):
     def environment(self, **changes):
-        values = dict(tier='native', fragment_mib=8, driver_concurrency=4, pacing_ms=0,
+        values = dict(fragment_mib=8, driver_concurrency=4, pacing_ms=0,
                       value_cache_size=None, default_value_cache_size=1000,
                       max_dirty_keys=1024, snapshot_written_bytes=8 << 30, max_maps=3,
                       max_index_maps=3,
@@ -630,10 +557,9 @@ class RunnerKnobs(unittest.TestCase):
         self.assertEqual(env['SUI_CHECKPOINT_EXECUTION_MAX_CONCURRENCY'], '4')
         self.assertNotIn('TH_VALUE_CACHE_SIZE', env)
         self.assertNotIn('SUI_CHECKPOINT_EXECUTION_PACING_MS', env)
-        self.assertEqual(env['TH_SYNC_WRITES'], 'false')
+        self.assertNotIn('TH_SYNC_WRITES', env)
         self.assertEqual(env['TH_DEFAULT_MUTEX_COUNT'], '1',
                          'the frozen layout replaces an inherited fork default')
-        self.assertEqual(self.environment(tier='synchronous')['TH_SYNC_WRITES'], 'true')
         self.assertEqual(env['TH_SNAPSHOT_WRITTEN_BYTES'], str(8 << 30))
         self.assertNotIn('TH_INDEX_BLOB_CACHE_MIN_BYTES', env,
                          'the floor row stays at the engine 64 MiB default when unset')
@@ -647,7 +573,7 @@ class RunnerKnobs(unittest.TestCase):
 
     def test_unknown_inherited_th_knob_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'TH_UNDOCUMENTED'):
-            run.runtime_environment({'TH_UNDOCUMENTED': '1'}, tier='native',
+            run.runtime_environment({'TH_UNDOCUMENTED': '1'},
                 fragment_mib=8, driver_concurrency=4, pacing_ms=0, value_cache_size=None,
                 default_value_cache_size=1000, max_dirty_keys=1024,
                 snapshot_written_bytes=8 << 30, max_maps=3, max_index_maps=3,
@@ -828,6 +754,10 @@ class LifecycleChecks(unittest.TestCase):
                   namespaces=frozenset({'live/checkpoints'})):
         output = Path(tmp) / 'out'
         output.mkdir()
+        for namespace in namespaces:
+            record_dir = Path(tmp) / 'remote' / namespace
+            record_dir.mkdir(parents=True, exist_ok=True)
+            (record_dir / 'durable-cut.v1').write_bytes(durable_cut_frame(True))
         (output / 'remote-final.prom').write_text(
             '\n'.join(db_op('checkpoint', 3551)) + '\n' if before is None else before)
         metrics = '\n'.join(db_op('checkpoint', 0)) + '\n' if after is None else after
@@ -842,19 +772,8 @@ class LifecycleChecks(unittest.TestCase):
                 remote_root=Path(tmp) / 'remote', namespaces=set(namespaces),
                 address='rpc', metrics_address='metrics', producer_address='producer',
                 tip=1775, digest='D', bound=1776, extra={}, schemas={},
-                native_root=Path(tmp), config_path=Path(tmp), env={}, tier=tier,
+                native_root=Path(tmp), config_path=Path(tmp), env={},
                 audit_before=dict(databases={}, rocksdb={}))
-
-    def test_a_synchronous_reopen_has_no_durable_cut_record(self):
-        # durable_cut.rs tracks Native-tier writes only; synchronous writes none.
-        with tempfile.TemporaryDirectory() as tmp:
-            result = self.lifecycle(tmp, 'synchronous')
-        self.assertFalse(result['durable_cut']['tracked'])
-        self.assertEqual(result['durable_cut']['namespaces'],
-                         {'live/checkpoints': dict(tracked=False, record=None)})
-        with tempfile.TemporaryDirectory() as tmp, \
-                self.assertRaisesRegex(ValueError, 'durable-cut record not found'):
-            self.lifecycle(tmp, 'native')
 
     AUDITED = frozenset({'live/checkpoints', 'live/store/epoch_0',
                          'live/store/perpetual'})
@@ -1012,7 +931,7 @@ class LifecycleChecks(unittest.TestCase):
         self.assertIsNone(run.index_blob_cache_floor_error((1 << 30) - 1, 1024))
 
     def test_index_blob_cache_is_an_explicit_off_by_default_knob(self):
-        environment = dict(tier='native', fragment_mib=8, driver_concurrency=4,
+        environment = dict(fragment_mib=8, driver_concurrency=4,
                            pacing_ms=0, value_cache_size=None,
                            default_value_cache_size=1000, max_dirty_keys=1024,
                            snapshot_written_bytes=8 << 30, max_maps=3,
@@ -2087,7 +2006,7 @@ class EngineDefaults(unittest.TestCase):
     """No cell pins a fork default unless its reviewed row declares it (F9)."""
 
     def environment(self, **changes):
-        values = dict(tier='native', fragment_mib=1024, driver_concurrency=4,
+        values = dict(fragment_mib=1024, driver_concurrency=4,
                       pacing_ms=0, value_cache_size=None,
                       default_value_cache_size=1000, max_dirty_keys=1024,
                       snapshot_written_bytes=8 << 30, max_maps=None,
@@ -2163,7 +2082,7 @@ class ReviewedCellAdmission(unittest.TestCase):
     """A reviewed cell id fixes the knobs the cell may carry (F8, F25)."""
 
     def namespace(self, cell_id, **overrides):
-        values = dict(cell_id=cell_id, durability_tier='native', fragment_mib=1024,
+        values = dict(cell_id=cell_id, fragment_mib=1024,
                       coordinator_cache_mib=0, max_maps=None, max_index_maps=None,
                       hold_seconds=0, checkpoints=None, lifecycle_checks=False,
                       tail_checkpoints=64, value_cache_size=None,
@@ -2176,7 +2095,6 @@ class ReviewedCellAdmission(unittest.TestCase):
     def test_each_reviewed_row_admits_its_own_knobs(self):
         rows = {
             'S1-0-native': dict(),
-            'S1-0-synchronous': dict(),
             'S1-1-native': dict(lifecycle_checks=True),
             'S1-7-cache0-native': dict(value_cache_size=0),
             'S1-7-blob1024-native': dict(index_blob_cache_mib=1024,
@@ -2185,15 +2103,11 @@ class ReviewedCellAdmission(unittest.TestCase):
             'M2-cache128-native': dict(default_value_cache_size=128),
             'M3-native': dict(fragment_mib=64, max_maps=3, max_index_maps=3,
                               max_dirty_keys=16),
-            'M4-synchronous': dict(fragment_mib=64, index_blob_cache_mib=1024,
-                                   index_blob_cache_min_bytes=0),
             'M5-hold': dict(hold_seconds=1800),
         }
         for cell_id, knobs in rows.items():
             with self.subTest(cell=cell_id):
-                tier = 'synchronous' if cell_id.endswith('-synchronous') else 'native'
-                row = run.cell_admission(self.namespace(cell_id, durability_tier=tier,
-                                                        **knobs))
+                row = run.cell_admission(self.namespace(cell_id, **knobs))
                 self.assertEqual(row['id'], cell_id)
         self.assertIsNone(run.cell_admission(self.namespace(None)))
 
@@ -2212,12 +2126,6 @@ class ReviewedCellAdmission(unittest.TestCase):
             with self.subTest(cell=cell_id, knob=needle):
                 with self.assertRaisesRegex(ValueError, needle):
                     run.cell_admission(self.namespace(cell_id, **knobs))
-
-    def test_a_wrong_tier_is_refused(self):
-        with self.assertRaisesRegex(ValueError, 'is a native cell, not synchronous'):
-            run.cell_admission(self.namespace('S1-1-native',
-                                              durability_tier='synchronous'))
-
 
 class HoldWindow(unittest.TestCase):
     """M5: the certified node stays resident while its disk is sampled (F6)."""

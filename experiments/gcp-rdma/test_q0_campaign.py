@@ -186,14 +186,14 @@ class SelectionTests(unittest.TestCase):
                               'durable_cut': {'enabled': True, 'epoch': 1, 'nudges': 2}},
                     'end': {'owner_storage': {'available': True, 'live_frontier_installs': 37},
                             'durable_cut': {'enabled': True, 'epoch': 1, 'nudges': 8}}}
-        self.assertEqual(q0.overhead_counts(evidence, 2_000_000_000, 'native')['counts'],
+        self.assertEqual(q0.overhead_counts(evidence, 2_000_000_000)['counts'],
                          {'live_frontier_installs': 30, 'durable_cut_nudges': 6})
         for field, value, failure in (('nudges', 1, 'decreased'), ('epoch', 2, 'population'),
                                       ('enabled', False, 'population')):
             altered = copy.deepcopy(evidence)
             altered['end']['durable_cut'][field] = value
             with self.assertRaisesRegex(ValueError, failure):
-                q0.overhead_counts(altered, 2_000_000_000, 'native')
+                q0.overhead_counts(altered, 2_000_000_000)
 
 
 class DispatchTests(unittest.TestCase):
@@ -254,16 +254,13 @@ class DispatchTests(unittest.TestCase):
         nqn = 'nqn.2014-08.org.nvmexpress:uuid:01234567-89ab-4def-8123-456789abcdef'
         keys = ('max_inflight_requests', 'max_inflight_bytes', 'connect_timeout_ms',
                 'io_timeout_ms', 'inline_reads', 'queue_geometry', 'export_mode',
-                'lease_ahead', 'polled_writes', 'leased_write_window', 'write_mode',
-                'leased_sync', 'leased_flush_min_frame_bytes')
+                'lease_ahead', 'polled_writes', 'leased_write_window', 'write_mode')
         prepared = {key: live[key] for key in keys if key in live}
-        prepared.update(host_nqn=nqn, host_id=controller.live_host_identity(nqn),
-                        leased_durability=job['durability_tier'])
-        self.assertEqual(controller.admit_prepared_live_client(
-            prepared, live, job['durability_tier']), nqn)
+        prepared.update(host_nqn=nqn, host_id=controller.live_host_identity(nqn))
+        self.assertEqual(controller.admit_prepared_live_client(prepared, live), nqn)
         with self.assertRaises(controller.SafetyError):
             controller.admit_prepared_live_client(
-                prepared | {'write_mode': 'reserved'}, live, job['durability_tier'])
+                prepared | {'write_mode': 'reserved'}, live)
 
     def test_archive_counter_schema_remains_admissible(self):
         job = self.jobs[q0.F1]

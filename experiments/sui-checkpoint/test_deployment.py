@@ -22,15 +22,15 @@ CONFIG_FIELDS = {'root', 'databases'}
 DATABASE_FIELDS = {'storage', 'endpoints', 'tls', 'timeout', 'max_admitted_batches',
                    'max_pending_batches', 'max_pending_bytes', 'pipelined_writes',
                    'write_profile_limit', 'read_cache_bytes', 'read_memory_allowance_bytes',
-                   'read_lanes', 'max_pending_reads', 'max_pending_read_bytes', 'live_nvme'}
+                   'max_pending_reads', 'max_pending_read_bytes', 'live_nvme'}
 STORAGE_FIELDS = {'partitions', 'batch_limits', 'group_limits', 'fragment_bytes',
                   'wal_file_bytes', 'max_batches_per_partition',
                   'max_reference_metadata_bytes'}
 LIVE_FIELDS = {'host_nqn', 'host_id', 'owner_identities', 'max_inflight_requests',
                'max_inflight_bytes', 'connect_timeout_ms', 'io_timeout_ms',
-               'leased_durability', 'inline_reads', 'queue_geometry'}
+               'queue_geometry'}
 LAUNCH_FIELDS = {'partition', 'host', 'tls', 'limits', 'listen', 'ready_file', 'stop_file',
-                 'launch_nonce', 'durability'}
+                 'launch_nonce'}
 HOST_FIELDS = {'root', 'max_databases', 'live_target_pool', 'wal_member_read_policy',
                'wal_prewrite', 'durability'}
 POOL_FIELDS = {'address', 'transport', 'public_port_base', 'public_service_base',
@@ -38,7 +38,11 @@ POOL_FIELDS = {'address', 'transport', 'public_port_base', 'public_service_base'
 CAMPAIGN_NAMESPACES = ('live/checkpoints', 'live/store/epoch_0', 'live/store/perpetual')
 # Removed from RemoteDatabaseConfig one or more schema generations ago.
 REMOVED = {'preparation_workers', 'scan_prefetch_pages', 'max_index_bytes',
-           'history_persistence', 'max_epochs', 'drop_first_append_response'}
+           'history_persistence', 'max_epochs', 'drop_first_append_response',
+           'durability_tier', 'leased_durability', 'leased_sync',
+           'leased_flush_min_frame_bytes', 'recovery', 'visibility',
+           'parallel_publication', 'publication_defer_finalize',
+           'publication_combine_budget_us'}
 
 
 class GeneratedDocumentsAreCurrent(unittest.TestCase):
@@ -52,7 +56,7 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
             self.fail(f'build kv-research (or set KV_RESEARCH_BIN); {path} is missing')
         return path
 
-    def assert_documents(self, directory, config, nodes, *, transport, owners, tier, wal):
+    def assert_documents(self, directory, config, nodes, *, transport, owners, wal):
         config = json.loads((directory / 'config.json').read_text())
         self.assertEqual(set(config), CONFIG_FIELDS)
         canonical = deployment.canonical_transport(transport)
@@ -62,15 +66,22 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
             self.assertNotIn('database', database['storage'])
             self.assertEqual(set(database['live_nvme']), LIVE_FIELDS, namespace)
             self.assertEqual(database['tls']['transport'], canonical)
-            self.assertEqual(database['live_nvme']['leased_durability'], tier)
             self.assertEqual(sorted(database['live_nvme']['owner_identities']),
                              [str(partition) for partition in range(owners)])
             for value in database['live_nvme']['owner_identities'].values():
                 self.assertEqual(set(value), {'host_nqn', 'host_id'})
                 self.assertTrue(value['host_nqn'].startswith('nqn.'))
             self.assertFalse(REMOVED & set(database))
-            self.assertEqual(database['storage']['fragment_bytes'],
-                             (128 if wal == 'engine_default' else 16) * deployment.MIB)
+            self.assertEqual(database['storage']['fragment_bytes'], {
+                'harness': 16 * deployment.MIB,
+                'engine_default': 128 * deployment.MIB,
+                'paper': deployment.PAPER_FRAGMENT_BYTES,
+            }[wal])
+            self.assertEqual(database['storage']['wal_file_bytes'], {
+                'harness': 256 * deployment.MIB,
+                'engine_default': 10240 * deployment.MIB,
+                'paper': deployment.PAPER_WAL_FILE_BYTES,
+            }[wal])
             expected_live = 'rdma' if canonical['kind'] == 'ofi' and \
                 canonical['fabric']['backend'] == 'verbs' else 'tcp'
             for node in (row for row in nodes if row['namespace'] == namespace):
@@ -84,7 +95,9 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
                 self.assertEqual(host['live_target_pool']['transport'], expected_live)
                 self.assertEqual(host['live_target_pool']['address'], node['host'])
                 self.assertEqual(host['wal_member_read_policy'], 'async')
-                self.assertEqual(launch['durability'], {'tier': tier})
+                self.assertEqual(host['durability'], {
+                    'max_unsynced_age_ms': None,
+                    'max_pending_completions': deployment.OWNER_MAX_PENDING_COMPLETIONS})
                 self.assertEqual(launch['tls']['transport'], canonical)
                 self.assertEqual(node['owner_identity'],
                                  database['live_nvme']['owner_identities'][str(node['partition'])])
@@ -130,13 +143,14 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
 
     def test_every_generated_document_parses_as_the_current_schema(self):
         binary = self.binary()
-        cases = [('tcp', 2, 'harness', 'native'),
-                 ('tcp-trusted', 2, 'engine_default', 'synchronous'),
-                 ('efa', 2, 'harness', 'native'),
-                 ('efa-native', 5, 'engine_default', 'synchronous'),
-                 ('fabric-tcp-native', 2, 'harness', 'native')]
-        for transport, owners, wal, tier in cases:
-            with self.subTest(transport=transport, owners=owners, wal=wal, tier=tier):
+        cases = [('tcp', 2, 'harness'),
+                 ('tcp', 2, 'paper'),
+                 ('tcp-trusted', 2, 'engine_default'),
+                 ('efa', 2, 'harness'),
+                 ('efa-native', 5, 'engine_default'),
+                 ('fabric-tcp-native', 2, 'harness')]
+        for transport, owners, wal in cases:
+            with self.subTest(transport=transport, owners=owners, wal=wal):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     schema = {name: {'key_spaces': []} for name in CAMPAIGN_NAMESPACES}
@@ -149,9 +163,9 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
                         hosts=hosts, owners=owners, port=24000, transport=transport,
                         coordinator_cache=8 * deployment.MIB, shard_cache=0,
                         guest_root=root / 'guest' if hardware and not software else None,
-                        owner_tier=tier, owner_wal=wal)
+                        owner_wal=wal)
                     self.assert_documents(root / 'deployment', config, nodes,
-                                          transport=transport, owners=owners, tier=tier, wal=wal)
+                                          transport=transport, owners=owners, wal=wal)
                     self.assert_pools(config, nodes)
                     self.validate_with_engine(binary, root / 'deployment', config, nodes)
 
@@ -288,48 +302,32 @@ class MemoryGaugeIntervalIsExplicit(unittest.TestCase):
                                  memory_gauge_interval_secs=value)
 
 
-class ContractModesAreRecorded(unittest.TestCase):
-    """The coordinator contract keys are opt-in and always reported."""
+class RemovedModesAreAbsent(unittest.TestCase):
+    """Generated documents must not carry removed mode keys."""
 
-    def prepare(self, root, **kwargs):
-        return deployment.prepare(
-            root / 'deployment', {'db': {}}, root / 'remote',
-            shape_yamls={'db': 'key_spaces: []\n'}, hosts=['127.0.0.1'], owners=1,
-            port=24000, transport='tcp-trusted',
-            coordinator_cache=8 * deployment.MIB, **kwargs)
-
-    def test_native_default_writes_no_keys_and_reports_native(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            config, _ = self.prepare(Path(tmp), visibility='native', recovery='native')
-            database = config['databases']['db']
-            self.assertNotIn('visibility', database)
-            self.assertNotIn('recovery', database)
-            self.assertEqual(deployment.contract_modes(config), ('native', 'native'))
-            # A document written before the keys existed is also native.
-            self.assertEqual(deployment.contract_modes({'databases': {'db': {}}}),
-                             ('native', 'native'))
-
-    def test_opt_in_arms_reach_every_database(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            config, _ = self.prepare(Path(tmp), visibility='global_prefix',
-                                     recovery='committed_witness')
-            database = config['databases']['db']
-            self.assertEqual(database['visibility'], 'global_prefix')
-            self.assertEqual(database['recovery'], 'committed_witness')
-            self.assertEqual(deployment.contract_modes(config),
-                             ('global_prefix', 'committed_witness'))
-
-    def test_unknown_or_mixed_modes_are_refused(self):
+    def test_generated_documents_have_no_removed_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with self.assertRaisesRegex(ValueError, 'visibility must be'):
-                self.prepare(root / 'a', visibility='owner_prefix')
-            with self.assertRaisesRegex(ValueError, 'recovery must be'):
-                self.prepare(root / 'b', recovery='witness')
-            with self.assertRaisesRegex(ValueError, 'different contract modes'):
-                deployment.contract_modes({'databases': {
-                    'a': {'visibility': 'native'},
-                    'b': {'visibility': 'global_prefix'}}})
+            config, nodes = deployment.prepare(
+                root / 'deployment', {'db': {}}, root / 'remote',
+                shape_yamls={'db': 'key_spaces: []\n'}, hosts=['127.0.0.1'], owners=1,
+                port=24000, transport='tcp-trusted',
+                coordinator_cache=8 * deployment.MIB)
+            documents = [config, *[yaml.safe_load(Path(node['launch']).read_text())
+                                   for node in nodes]]
+            def walk(value):
+                if isinstance(value, dict):
+                    self.assertFalse(REMOVED & set(value))
+                    if isinstance(value.get('durability'), dict):
+                        self.assertEqual(set(value['durability']),
+                                         {'max_unsynced_age_ms', 'max_pending_completions'})
+                    for item in value.values():
+                        walk(item)
+                elif isinstance(value, list):
+                    for item in value:
+                        walk(item)
+            for document in documents:
+                walk(document)
 
 
 if __name__ == '__main__':

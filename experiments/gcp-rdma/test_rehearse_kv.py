@@ -25,7 +25,7 @@ def job(number, profile, size, tier, *, backend="tidehunter_nvme_rdma",
         cohort="primary_rf1", rate=None):
     value = {"case_id": f"{number:04d}-{backend}-{size}-{profile}-{cohort}-r0",
              "backend": backend, "profile": profile, "value_size": size,
-             "durability_tier": tier, "cohort": cohort, "keys": 4096}
+             "cohort": cohort, "keys": 4096}
     if rate is not None:
         value["offered_ops_per_second"] = rate
     return value
@@ -50,13 +50,13 @@ def matrix():
 
 
 class SelectionTests(unittest.TestCase):
-    def test_one_cell_for_every_family_and_tier(self):
+    def test_one_cell_for_every_family(self):
         cells = rehearse_kv.select_cells(matrix())
-        self.assertEqual(len(cells), 16)
-        self.assertTrue(all("visibility" not in cell and "recovery" not in cell
-                            for cell in cells), "the native arm must stay key-free")
+        self.assertEqual(len(cells), 8)
+        self.assertTrue(all("recovery" not in cell and "durability_tier" not in cell
+                            for cell in cells))
 
-    def test_a_contract_arm_suffixes_the_chosen_cells(self):
+    def test_a_contract_arm_does_not_change_the_cells(self):
         live = {"schema_version": 1, "seed": 1775, "repeats": 1,
                 "value_sizes": [64, 256, 1024, 8192, 65536],
                 "backends": ["tidehunter_nvme_rdma"], "keys": 4096,
@@ -67,33 +67,28 @@ class SelectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             args = mock.Mock(spec=None, jobs=None, max_keys=4096, cells=None,
                              binary=Path(sys.executable), libs=Path(sys.executable).parent,
-                             work=Path(root), tag="t1",
-                             visibility="global_prefix", recovery="committed_witness")
+                             work=Path(root), tag="t1")
             with mock.patch.object(rehearse_kv, "catalogue_spec", return_value=live), \
                     mock.patch.object(rehearse_kv, "catalogue_jobs", return_value=matrix()):
                 _, cells = rehearse_kv.load_cells(args, "t1")
-        suffix = "-vis-global_prefix-rec-committed_witness"
         for cell in cells:
-            self.assertEqual(cell["visibility"], "global_prefix")
-            self.assertEqual(cell["recovery"], "committed_witness")
-            self.assertTrue(cell["case_id"].endswith(suffix), cell["case_id"])
+            self.assertNotIn("recovery", cell)
+            self.assertNotIn("durability_tier", cell)
             self.assertLessEqual(len(cell["case_id"]), 160)
-        seen = {(rehearse_kv.family_of(cell), cell["durability_tier"]) for cell in cells}
-        self.assertEqual(seen, {(family, tier) for family in rehearse_kv.FAMILIES
-                               for tier in rehearse_kv.TIERS})
+        seen = {rehearse_kv.family_of(cell) for cell in cells}
+        self.assertEqual(seen, set(rehearse_kv.FAMILIES))
 
     def test_selection_is_deterministic_and_smallest(self):
         first = rehearse_kv.select_cells(matrix())
         second = rehearse_kv.select_cells(list(reversed(matrix())))
         self.assertEqual([cell["case_id"] for cell in first],
                          [cell["case_id"] for cell in second])
-        synchronous = {rehearse_kv.family_of(cell): cell for cell in first
-                       if cell["durability_tier"] == "synchronous"}
+        chosen = {rehearse_kv.family_of(cell): cell for cell in first}
         for family in ("point-mixed", "read-concurrent", "write-concurrent",
                        "read-many32", "write-batch32"):
-            self.assertEqual(synchronous[family]["value_size"], 64)
-        self.assertEqual(synchronous["offered"]["offered_ops_per_second"], 1000)
-        self.assertEqual(synchronous["cold-os-large"]["cohort"], "cold_os_cache")
+            self.assertEqual(chosen[family]["value_size"], 64)
+        self.assertEqual(chosen["offered"]["offered_ops_per_second"], 1000)
+        self.assertEqual(chosen["cold-os-large"]["cohort"], "cold_os_cache")
 
     def test_other_backends_and_diagnostics_are_ignored(self):
         jobs = matrix()
@@ -101,7 +96,7 @@ class SelectionTests(unittest.TestCase):
         jobs.append(job(998, "coordinator-cache", 256, "synchronous",
                         cohort="coordinator_cache_configured"))
         cells = rehearse_kv.select_cells(jobs)
-        self.assertEqual(len(cells), 16)
+        self.assertEqual(len(cells), 8)
         self.assertTrue(all(cell["backend"].startswith("tidehunter_nvme_") for cell in cells))
         self.assertNotIn("coordinator-cache", {cell["profile"] for cell in cells})
 
@@ -1428,15 +1423,14 @@ class SpecOrderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             args = mock.Mock(spec=None, jobs=None, max_keys=4096, cells=None,
                              binary=Path(sys.executable), libs=Path(sys.executable).parent,
-                             work=Path(root), tag="t1",
-                             visibility="native", recovery="native")
+                             work=Path(root), tag="t1")
             with mock.patch.object(rehearse_kv, "catalogue_spec", return_value=live), \
                     mock.patch.object(rehearse_kv, "catalogue_jobs",
                                       return_value=matrix()) as build:
                 spec, cells = rehearse_kv.load_cells(args, "t1")
         self.assertEqual(build.call_args[0][0]["backends"], ["tidehunter_nvme_rdma"])
         self.assertEqual(spec["backends"], ["tidehunter_nvme_tcp"])
-        self.assertEqual(len(cells), 16)
+        self.assertEqual(len(cells), 8)
 
 
 class CoordinatorMemoryTests(unittest.TestCase):
@@ -1578,7 +1572,7 @@ class NativeTwinRehearsalTest(unittest.TestCase):
             args = mock.Mock(spec=None, jobs=None, max_keys=4096, cells=None,
                              binary=Path(sys.executable), libs=Path(sys.executable).parent,
                              work=Path(root), tag="t1",
-                             visibility="native", recovery="native")
+                             recovery="native")
             with mock.patch.object(rehearse_kv, "catalogue_spec",
                                    return_value=manual_campaign.native_twin_spec()):
                 with self.assertRaisesRegex(rehearse_kv.RehearsalError, "local_dry_run.py"):

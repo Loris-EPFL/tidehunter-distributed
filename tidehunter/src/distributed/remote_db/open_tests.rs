@@ -9,6 +9,7 @@
 use super::pipeline_tests::Fixture;
 use super::tests::{checkpoint_put, fail_stop_without_checkpoint};
 use super::*;
+use std::fs;
 
 /// A cut above every version of every epoch: the lookup answers "what is
 /// indexed now", including a batch the publication cut has not covered yet.
@@ -514,4 +515,87 @@ fn clean_restart_replays_only_the_tail_and_creates_no_export() {
         "native, flushed before the close",
     );
     clean_restart(Fixture::new().synchronous(), false, false, "synchronous");
+}
+
+#[test]
+fn open_records_resolved_settings_and_owner_served_settings() {
+    let fixture = Fixture::new();
+    let authority = fixture.temp.path().join("authority");
+    let path = authority.join(EFFECTIVE_SETTINGS_FILE);
+    let db = fixture.open();
+    let document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("effective settings written at open"))
+            .expect("effective settings are JSON");
+    assert_eq!(document["schema_version"], 1);
+    assert_eq!(
+        document["remote_database_config"]["storage"]["fragment_bytes"],
+        fixture.config.storage.fragment_bytes
+    );
+    assert_eq!(
+        document["remote_database_config"]["storage"]["wal_file_bytes"],
+        fixture.config.storage.wal_file_bytes
+    );
+    assert_eq!(
+        document["remote_database_config"]["index"],
+        document["hybrid_index_config"]
+    );
+    assert!(
+        document["key_shape_yaml"]
+            .as_str()
+            .is_some_and(|yaml| yaml.contains("key_spaces")),
+        "the resolved key shape is recorded"
+    );
+    let owners = document["owners"].as_array().expect("owner rows");
+    assert_eq!(owners.len(), fixture.config.endpoints.len());
+    for (partition, owner) in owners.iter().enumerate() {
+        assert_eq!(owner["partition"].as_u64(), Some(partition as u64));
+        assert_eq!(
+            owner["shape_yaml"], document["key_shape_yaml"],
+            "owner {partition} served a different shape YAML"
+        );
+        assert_eq!(
+            owner["fragment_bytes"],
+            fixture.config.storage.fragment_bytes
+        );
+        assert_eq!(
+            owner["wal_file_bytes"],
+            fixture.config.storage.wal_file_bytes
+        );
+        assert_eq!(
+            owner["batch_limits"],
+            serde_json::to_value(fixture.config.storage.batch_limits).unwrap()
+        );
+        assert_eq!(
+            owner["group_limits"],
+            serde_json::to_value(fixture.config.storage.group_limits).unwrap()
+        );
+        assert_eq!(
+            owner["max_frame_bytes"].as_u64(),
+            Some(fixture.limits.max_frame_bytes as u64)
+        );
+        assert_eq!(
+            owner["max_reads"].as_u64(),
+            Some(fixture.limits.max_reads as u64)
+        );
+        assert!(
+            owner.get("durability_tier").is_none(),
+            "removed durability_tier must not be written in owner evidence"
+        );
+    }
+    let leftovers: Vec<_> = fs::read_dir(&authority)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    db.shutdown().expect("clean shutdown");
+    drop(db);
+
+    let db = fixture.open();
+    let reopened: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("settings replaced on reopen"))
+            .expect("reopened settings are JSON");
+    assert_eq!(reopened["schema_version"], 1);
+    db.shutdown().expect("clean reopen shutdown");
 }

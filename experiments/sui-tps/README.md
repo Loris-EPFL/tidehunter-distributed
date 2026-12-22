@@ -22,15 +22,9 @@ silently adding replication. Per-epoch stores
 (`store/epoch_N`), the committee store, the consensus store, the JSON-RPC index
 and the RPC store stay native and colocated with their coordinator.
 
-The remote stores' coordinator documents default to the single-host contract:
-`visibility: native` (a write is visible when its own batch is inserted, no
-cross-owner prefix wait) and `recovery: native` (recovery replays every
-CRC-valid owner WAL frame). `--visibility global_prefix` and
-`--recovery committed_witness` are opt-in arms; only a non-default arm writes
-the key into `config.json`, so a native run stays byte-identical. The chosen
-modes are recorded in `plan.json` (`contract`) and passed to
-`deployment.prepare`; the run refuses a prepared document whose modes differ
-from the plan.
+The remote stores' coordinator documents use the single main-line recovery
+contract: native CRC-prefix recovery. No recovery or durability tier key is
+written into `config.json`.
 
 ## Files
 
