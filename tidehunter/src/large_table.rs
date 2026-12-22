@@ -2107,6 +2107,44 @@ impl<P: IndexPosition> LargeTable<P> {
         }
     }
 
+    /// Drops cells in the range for the hybrid, discarding each cell's
+    /// finished (`COMMITTED`/`REVERTED`) pending updates under the same row
+    /// lock as the clear. Native `drop_cells_in_range` keeps its upstream
+    /// `clear()` behavior; this hook only exists for the hybrid.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn drop_cells_in_range_hybrid(
+        &self,
+        context: &KsContext,
+        from_cell: &CellId,
+        to_cell: &CellId,
+    ) {
+        self.fp.fp_drop_cells_before_lock();
+        let mut current_cell = Some(from_cell.clone());
+
+        while let Some(cell) = current_cell.as_ref() {
+            let mut row = self.lock_cell_waiting_for_flush(context, cell);
+            if let Some(entry) = row.try_entry_mut(cell) {
+                let discarded = entry.pending_data.discard_finished();
+                if discarded > 0 {
+                    entry.context.pending_table_len.add(-(discarded as i64));
+                }
+            }
+            row.remove_entry(cell);
+
+            if cell == to_cell {
+                break;
+            }
+
+            current_cell = self.next_cell(context, cell, false);
+
+            if let Some(ref next) = current_cell
+                && next > to_cell
+            {
+                break;
+            }
+        }
+    }
+
     /// Drops all cells in the specified range for the given key space.
     ///
     /// This method removes all entries from cells between `from_cell` and `to_cell` (inclusive).

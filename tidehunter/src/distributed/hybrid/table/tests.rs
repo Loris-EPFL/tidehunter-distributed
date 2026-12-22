@@ -31,6 +31,7 @@ mod boundary;
 mod index_blob_cache;
 mod layout;
 mod parallel_insert;
+mod parallel_insert_drop;
 mod parallel_insert_promotion;
 mod pending_promotion;
 mod resident;

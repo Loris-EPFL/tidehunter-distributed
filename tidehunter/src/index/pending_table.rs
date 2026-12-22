@@ -221,6 +221,30 @@ impl<V: Copy> PendingTable<V> {
         self.len == 0
     }
 
+    /// Discards every COMMITTED and REVERTED update, retaining PENDING ones.
+    ///
+    /// A dropped cell must forget batches that would otherwise resurrect when a
+    /// later promotion applied them, but a batch that is still PENDING must
+    /// survive: native `drop_cells_in_range` can run between another batch's
+    /// `apply_pending_batch` and its `Transaction::commit`, and dropping that
+    /// batch's staged rows would let the commit succeed with its rows gone.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn discard_finished(&mut self) -> usize {
+        let mut removed = 0;
+        self.data.retain(|_, updates| {
+            updates.retain(|update| {
+                if update.transaction_status.state() == CommitState::Pending {
+                    return true;
+                }
+                removed += 1;
+                false
+            });
+            !updates.is_empty()
+        });
+        self.len = self.len.checked_sub(removed).expect("len overflow");
+        self.shrink_if_sparse();
+        removed
+    }
 }
 
 impl Transaction {

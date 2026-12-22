@@ -1618,7 +1618,7 @@ impl TableInner {
     ) -> Result<(), LocalDbError> {
         self.check_background_health()?;
         let context = self.contexts.ks_context(ks);
-        self.table.drop_cells_in_range(context, &from, &to);
+        self.table.drop_cells_in_range_hybrid(context, &from, &to);
         Ok(())
     }
 
