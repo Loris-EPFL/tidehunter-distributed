@@ -251,7 +251,7 @@ impl WriteCore {
     /// durable cut this returns at once; open attaches it before it returns.
     ///
     /// The wait is active, not passive: it asks every owner to sync now
-    /// ([`DurableCut::wait_through`]), because an idle native tier would
+    /// ([`DurableCut::wait_through`]), because an idle owner would
     /// otherwise sync only when the cut lag reached `lag_ms`/`lag_bytes`. It
     /// targets the copy's own version, so later writes cannot extend it.
     ///
