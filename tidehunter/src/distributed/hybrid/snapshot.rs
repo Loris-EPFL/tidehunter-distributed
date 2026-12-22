@@ -306,11 +306,10 @@ pub(crate) fn rebuild_control_region(
     // durable; the processed frontier was captured before these syncs, so every
     // write below it has finished.
     // The unlatched frontier is safe here without `wait_processed_through`:
-    // every blob this region references is below the latched cell frontiers,
-    // and `cut = min(snapshot.replay_from)` puts any in-flight write below the
-    // unlatched frontier but above a cell frontier into the replay tail. The
-    // unlatched value only widens which index files are synced; it never
-    // advances the region cut past an unapplied write.
+    // tracker.rs guarantees every position below it is already applied to the
+    // index, so no write below it is unfinished. `sync_files_through` records
+    // that completeness in `synced_below`, so later calls skip those files;
+    // this is a stronger completion bound than the latch, not a wider scan.
     let index_complete_below = layout.locate_file(index_writer.unlatched_last_processed().as_u64());
     if let Some(max_live_file) = max_live_file {
         index_wal.sync_files_through(max_live_file, index_complete_below)?;

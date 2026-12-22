@@ -3611,11 +3611,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 self.context.pending_table_len.add(-(removed as i64));
             }
             for committed_change in committed {
-                let frontier = committed_change.value.frontier();
-                let bound =
-                    P::Cut::from_byte_position(self.context.last_processed_wal_position().as_u64())
-                        .unwrap_or(frontier);
-                self.apply_committed_change(committed_change, |cut| cut.byte_position(), bound);
+                self.apply_committed_change(
+                    committed_change,
+                    |cut| cut.byte_position(),
+                    <P::Cut as IndexCut>::NONE,
+                );
             }
             return;
         }
@@ -3645,11 +3645,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 self.context.pending_table_len.add(-(removed as i64));
             }
             for committed_change in committed {
-                let frontier = committed_change.value.frontier();
-                let bound =
-                    P::Cut::from_byte_position(self.context.last_processed_wal_position().as_u64())
-                        .unwrap_or(frontier);
-                self.apply_committed_change(committed_change, |cut| cut.byte_position(), bound);
+                self.apply_committed_change(
+                    committed_change,
+                    |cut| cut.byte_position(),
+                    <P::Cut as IndexCut>::NONE,
+                );
             }
             return;
         }
@@ -3675,11 +3675,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             self.context.pending_table_len.add(-(removed as i64));
         }
         for committed_change in committed {
-            let frontier = committed_change.value.frontier();
-            let bound =
-                P::Cut::from_byte_position(self.context.last_processed_wal_position().as_u64())
-                    .unwrap_or(frontier);
-            self.apply_committed_change(committed_change, |cut| cut.byte_position(), bound);
+            self.apply_committed_change(
+                committed_change,
+                |cut| cut.byte_position(),
+                <P::Cut as IndexCut>::NONE,
+            );
         }
     }
 
