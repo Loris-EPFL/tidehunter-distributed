@@ -540,6 +540,7 @@ impl Hash for TaggedVersionPosition {
 impl IndexPosition for VersionPosition {
     type Cut = BatchVersion;
     type Tagged = TaggedVersionPosition;
+    type Rows<V> = crate::lock_metrics::EvidenceShardedMutex<V>;
 
     const LENGTH: usize = 28;
     /// The hybrid loader frontier can fall (a held latch caps it below an

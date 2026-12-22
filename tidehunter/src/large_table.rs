@@ -15,13 +15,12 @@ use crate::lookup::RandomRead;
 use crate::metrics::Metrics;
 use crate::primitives::arc_cow::ArcCow;
 use crate::primitives::range_from_excluding::next_key_in_tree;
-use crate::primitives::sharded_mutex::{ShardLockGuard, ShardedMutex};
 use crate::replay_buffer::{CellReplayBuffer, ReplayBuffer};
 use crate::runtime;
 use crate::wal::WalRandomRead;
 use crate::wal::layout::WalLayout;
 use crate::wal::position::{
-    IndexCut, IndexPosition, LastProcessed, ReplayCoveredFilter, WalFileId, WalPosition,
+    IndexCut, IndexPosition, LastProcessed, ReplayCoveredFilter, RowMutex, WalFileId, WalPosition,
 };
 use crate::wal::tracker::{SharedLastProcessed, WalGuard};
 use fastbloom::BloomFilter;
@@ -212,7 +211,7 @@ enum LargeTableEntryState {
 
 struct KsTable<P: IndexPosition = WalPosition> {
     context: KsContext,
-    rows: ShardedMutex<Row<P>>,
+    rows: <P as IndexPosition>::Rows<Row<P>>,
     /// For PrefixedUniform keyspaces, tracks all cells to enable O(log n) iteration.
     /// For other keyspace types, this is empty.
     /// This might contain cell that was already deleted from the large table.
@@ -230,6 +229,9 @@ struct Row<P: IndexPosition = WalPosition> {
     context: KsContext,
     entries: Entries<P>,
 }
+
+type RowGuard<'a, P> =
+    <<P as IndexPosition>::Rows<Row<P>> as RowMutex<Row<P>>>::Guard<'a>;
 
 /// Captured under the row mutex by `LargeTable::prepare_walk` so the
 /// merge loop in `execute_walk` can run without holding the lock. The
@@ -741,7 +743,8 @@ impl<P: IndexPosition> LargeTable<P> {
                         }
                     });
 
-                    let rows = ShardedMutex::from_parallel_iterator(rows);
+                    let rows =
+                        <P::Rows<Row<P>> as RowMutex<Row<P>>>::from_parallel_iterator(rows);
                     metrics
                         .large_table_init_mcs
                         .with_label_values(&[ks.name()])
@@ -1485,14 +1488,14 @@ impl<P: IndexPosition> LargeTable<P> {
         mutex
     }
 
-    fn row(&self, context: &KsContext, k: &[u8]) -> (ShardLockGuard<'_, Row<P>>, CellId) {
+    fn row(&self, context: &KsContext, k: &[u8]) -> (RowGuard<'_, P>, CellId) {
         let cell = context.ks_config.cell_id(k);
         let mutex = context.ks_config.mutex_for_cell(&cell);
         let row = self.row_by_mutex(context, mutex);
         (row, cell)
     }
 
-    fn row_by_mutex(&self, context: &KsContext, mutex: usize) -> ShardLockGuard<'_, Row<P>> {
+    fn row_by_mutex(&self, context: &KsContext, mutex: usize) -> RowGuard<'_, P> {
         let ks_table = self.ks_rows(&context.ks_config);
         ks_table.lock(mutex, &context.large_table_contention)
     }
@@ -1507,7 +1510,7 @@ impl<P: IndexPosition> LargeTable<P> {
         &self,
         context: &KsContext,
         cell: &CellId,
-    ) -> ShardLockGuard<'_, Row<P>> {
+    ) -> RowGuard<'_, P> {
         self.lock_cell_waiting_for_flush_with(context, cell, || ())
             .1
     }
@@ -1522,7 +1525,7 @@ impl<P: IndexPosition> LargeTable<P> {
         &self,
         context: &KsContext,
         cell: &CellId,
-    ) -> (RwLockReadGuard<'_, ()>, ShardLockGuard<'_, Row<P>>) {
+    ) -> (RwLockReadGuard<'_, ()>, RowGuard<'_, P>) {
         self.lock_cell_waiting_for_flush_with(context, cell, || self.relocation_flushes.read())
     }
 
@@ -1533,7 +1536,7 @@ impl<P: IndexPosition> LargeTable<P> {
         context: &KsContext,
         cell: &CellId,
         before_lock: impl Fn() -> G,
-    ) -> (G, ShardLockGuard<'_, Row<P>>) {
+    ) -> (G, RowGuard<'_, P>) {
         let mutex = context.ks_config.mutex_for_cell(cell);
         let ks_table = self.ks_rows(&context.ks_config);
 
@@ -1774,7 +1777,7 @@ impl<P: IndexPosition> LargeTable<P> {
             .map_err(CellUpdateError::Loader)
     }
 
-    fn ks_rows(&self, ks: &KeySpaceDesc) -> &ShardedMutex<Row<P>> {
+    fn ks_rows(&self, ks: &KeySpaceDesc) -> &<P as IndexPosition>::Rows<Row<P>> {
         &self
             .table
             .get(ks.id().as_usize())

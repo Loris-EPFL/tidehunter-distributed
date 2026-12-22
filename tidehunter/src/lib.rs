@@ -28,6 +28,7 @@ pub mod key_shape;
 #[doc(hidden)] // Used by tools/tideconsole for control region inspection
 pub mod large_table;
 mod lock;
+#[cfg(feature = "experimental-distributed")]
 pub(crate) mod lock_metrics;
 pub mod lookup;
 mod math;

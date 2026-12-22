@@ -8,8 +8,12 @@
 //! `pub mod large_table`), and a `pub(crate)` bound on a public type is a
 //! `private_bounds` error under `-D warnings`. They are not supported API.
 
+use crate::metrics::MetricHistogram;
 use bytes::{Buf, BufMut, BytesMut};
+use parking_lot::{Mutex, MutexGuard};
+use rayon::iter::ParallelIterator;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::ops::{Deref, DerefMut};
 
 pub trait HasOffset {
     fn offset(&self) -> u64;
@@ -394,12 +398,79 @@ pub trait IndexCut:
 /// `IndexWalPosition`, 16 B). Keeping it an associated type rather than a
 /// `{pos, kind}` wrapper preserves the native in-memory layout, which the
 /// codegen and bench gates pin.
+/// The row-mutex implementation a position type's tables use. Native
+/// `WalPosition` uses the plain upstream `ShardedMutex`; a version-carrying
+/// position uses the evidence-instrumented equivalent.
+#[doc(hidden)]
+pub trait RowMutex<V>: Sized {
+    type Guard<'a>: Deref<Target = V> + DerefMut
+    where
+        Self: 'a,
+        V: 'a;
+
+    fn from_parallel_iterator(v: impl ParallelIterator<Item = V>) -> Self
+    where
+        V: Send;
+
+    fn lock<'a>(&'a self, n: usize, metric: &MetricHistogram) -> Self::Guard<'a>;
+
+    fn mutexes(&self) -> &[Mutex<V>];
+}
+
+impl<V> RowMutex<V> for crate::primitives::sharded_mutex::ShardedMutex<V> {
+    type Guard<'a>
+        = MutexGuard<'a, V>
+    where
+        Self: 'a,
+        V: 'a;
+
+    fn from_parallel_iterator(v: impl ParallelIterator<Item = V>) -> Self
+    where
+        V: Send,
+    {
+        crate::primitives::sharded_mutex::ShardedMutex::from_parallel_iterator(v)
+    }
+
+    fn lock<'a>(&'a self, n: usize, metric: &MetricHistogram) -> Self::Guard<'a> {
+        crate::primitives::sharded_mutex::ShardedMutex::lock(self, n, metric)
+    }
+
+    fn mutexes(&self) -> &[Mutex<V>] {
+        crate::primitives::sharded_mutex::ShardedMutex::mutexes(self)
+    }
+}
+
+#[cfg(feature = "experimental-distributed")]
+impl<V> RowMutex<V> for crate::lock_metrics::EvidenceShardedMutex<V> {
+    type Guard<'a>
+        = crate::lock_metrics::EvidenceShardGuard<'a, V>
+    where
+        Self: 'a,
+        V: 'a;
+
+    fn from_parallel_iterator(v: impl ParallelIterator<Item = V>) -> Self
+    where
+        V: Send,
+    {
+        crate::lock_metrics::EvidenceShardedMutex::from_parallel_iterator(v)
+    }
+
+    fn lock<'a>(&'a self, n: usize, metric: &MetricHistogram) -> Self::Guard<'a> {
+        crate::lock_metrics::EvidenceShardedMutex::lock(self, n, metric)
+    }
+
+    fn mutexes(&self) -> &[Mutex<V>] {
+        crate::lock_metrics::EvidenceShardedMutex::mutexes(self)
+    }
+}
+
 #[doc(hidden)]
 pub trait IndexPosition:
     Copy + Eq + Ord + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static
 {
     type Cut: IndexCut;
     type Tagged: Copy + Eq + Ord + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static;
+    type Rows<V>: RowMutex<V>;
 
     /// Bytes this position contributes to one flat/blob row.
     const LENGTH: usize;
@@ -657,6 +728,7 @@ impl IndexCut for LastProcessed {
 impl IndexPosition for WalPosition {
     type Cut = LastProcessed;
     type Tagged = super::super::index::index_table::TaggedWalPosition;
+    type Rows<V> = crate::primitives::sharded_mutex::ShardedMutex<V>;
 
     const LENGTH: usize = WalPosition::LENGTH;
     const INVALID: Self = WalPosition::INVALID;

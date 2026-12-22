@@ -47,6 +47,7 @@ pub(crate) struct TestPosition(pub(crate) WalPosition);
 impl IndexPosition for TestPosition {
     type Cut = TestCut;
     type Tagged = TaggedWalPosition;
+    type Rows<V> = crate::primitives::sharded_mutex::ShardedMutex<V>;
 
     const LENGTH: usize = WalPosition::LENGTH;
     const INVALID: Self = Self(WalPosition::INVALID);
@@ -242,6 +243,7 @@ impl std::hash::Hash for LogicalTagged {
 impl IndexPosition for LogicalPosition {
     type Cut = TestCut;
     type Tagged = LogicalTagged;
+    type Rows<V> = crate::primitives::sharded_mutex::ShardedMutex<V>;
 
     // [ordinal: u64][address | kind << 30: u32], the native flat row size.
     const LENGTH: usize = 12;
