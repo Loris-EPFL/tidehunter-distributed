@@ -296,6 +296,31 @@ fn a_drop_cells_clear_defers_the_store_until_its_floor_is_durable() {
 }
 
 #[test]
+fn a_forced_store_defers_when_a_checkpoint_latch_holds_head_below_promotion() {
+    let fixture = Fixture::eager("hybrid-snapshot-forced-head-defer");
+    fixture.put(4);
+    fixture.advance(5);
+    let first =
+        rebuild_control_region(&fixture.table, false, None, &[]).expect("initial cadence pass");
+    assert!(first.stored, "the initial cut must store a region");
+    assert_eq!(fixture.table.stored_cut(), version(5));
+
+    fixture.cuts.set_published(version(8));
+    fixture.cuts.set_applied(version(8));
+    fixture.cuts.set_durable(version(8));
+    let latch = fixture.cuts.pin_cut(version(6));
+    let deferred = rebuild_control_region(&fixture.table, true, Some(version(8)), &[])
+        .expect("a lower held latch must defer the forced pass, not fail it");
+    assert!(
+        !deferred.stored,
+        "the forced pass cannot store past the held head: {deferred:?}"
+    );
+    assert_eq!(deferred.cut, version(5));
+    assert_eq!(deferred.promotion_cut, version(8));
+    drop(latch);
+}
+
+#[test]
 fn a_forced_store_defers_a_captured_drop_floor_and_keeps_the_old_region() {
     let mut fixture = Fixture::eager("hybrid-snapshot-drop-cells-forced");
     fixture.put(4);
