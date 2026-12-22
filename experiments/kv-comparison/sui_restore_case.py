@@ -92,14 +92,18 @@ def _write_json(path, value):
 
 def _unused_store_errors(namespace, receipt, owner_hosts):
     """Why the owners of a declared unused store do not prove it was unused."""
-    rows = [row for host in (receipt.get("teardown") or {}).get("owners", [])
-            for row in host.get("unused", []) if row["namespace"] == namespace]
-    errors = []
-    if len(rows) != owner_hosts:
-        errors.append(f"{namespace}: {len(rows)} of {owner_hosts} owners report their use")
+    hosts = (receipt.get("teardown") or {}).get("owners", [])
+    unread = f"{namespace}: use evidence could not be read"
+    errors = [f"{unread} from host {host.get('host_index')}: "
+              f"{host.get('error', 'no owner report')}"
+              for host in hosts if "unused" not in host]
+    rows = [row for host in hosts for row in host.get("unused", [])
+            if row["namespace"] == namespace]
+    if not errors and len(rows) != owner_hosts:
+        errors.append(f"{unread}: {len(rows)} of {owner_hosts} owners reported")
     for row in rows:
         if row.get("error"):
-            errors.append(f"{namespace} {row['role']}: {row['error']}")
+            errors.append(f"{unread} from {row['role']}: {row['error']}")
         elif row["control_requests"] or row["dropped_events"] or row["changed_files"]:
             errors.append(
                 f"{namespace} {row['role']}: declared unused, got "
@@ -753,7 +757,7 @@ def _unused_owner_use(entry):
             changed_files=sorted(name for name in before.keys() | after.keys()
                                  if before.get(name) != after.get(name)))
     except (OSError, ValueError, KeyError) as error:
-        row["error"] = "use evidence unavailable: " + type(error).__name__ + ": " + str(error)[:256]
+        row["error"] = type(error).__name__ + ": " + str(error)[:256]
     return row
 
 

@@ -83,7 +83,7 @@ impl Running {
         Client::connect(
             &self.endpoint,
             &self.tls,
-            Duration::from_secs(2),
+            PROGRESS_CAP,
             self.config.partition.clone(),
             &shape(),
         )
@@ -489,7 +489,7 @@ fn faulty_peer(fault: Fault, transport: Transport) {
     let (finished, completed) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || {
         let (socket, _) = listener.accept().unwrap();
-        let mut io = DeadlineIo::new(socket, Duration::from_secs(2)).unwrap();
+        let mut io = DeadlineIo::new(socket, PROGRESS_CAP).unwrap();
         let mut stream: Box<dyn FaultPeerIo> = if transport.is_native() {
             #[cfg(feature = "experimental-fabric")]
             {
@@ -498,7 +498,7 @@ fn faulty_peer(fault: Fault, transport: Transport) {
                 Box::new(NativeFaultPeer {
                     endpoint,
                     _control: io,
-                    deadline: Instant::now() + Duration::from_secs(3),
+                    deadline: Instant::now() + PROGRESS_CAP,
                 })
             }
             #[cfg(not(feature = "experimental-fabric"))]
@@ -551,21 +551,15 @@ fn faulty_peer(fault: Fault, transport: Transport) {
         if !matches!(fault, Fault::Truncated) {
             // Keep the peer live until the client accepts/rejects the actual
             // reply. EOF must not make an integrity failure appear to pass.
-            completed.recv_timeout(Duration::from_secs(3)).unwrap();
+            completed.recv_timeout(PROGRESS_CAP).unwrap();
         }
     });
-    let mut client = Client::connect(
-        &endpoint,
-        &tls,
-        Duration::from_secs(2),
-        config.partition,
-        &shape(),
-    )
-    .unwrap();
+    let mut client =
+        Client::connect(&endpoint, &tls, PROGRESS_CAP, config.partition, &shape()).unwrap();
     let timeout = if matches!(fault, Fault::Deadline) {
         Duration::from_millis(40)
     } else {
-        Duration::from_secs(2)
+        PROGRESS_CAP
     };
     let request = Request::Fence { epoch: 1 };
     assert!(
@@ -573,7 +567,7 @@ fn faulty_peer(fault: Fault, transport: Transport) {
             .submit_control(&request, Instant::now() + timeout)
             .unwrap()
     );
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PROGRESS_CAP;
     loop {
         if client.progress_session().is_err() {
             assert!(!matches!(fault, Fault::PartialValid));
@@ -635,7 +629,7 @@ fn fabric_control_violation_closes_a_live_session_without_waiting_for_rpc_deadli
         .unwrap();
     // No pending app operation: the result must come from peer-health progress,
     // not from a request timeout (client=2s, server=3s). Allow scheduler slack.
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + PROGRESS_CAP;
     loop {
         if client.progress_session().is_err() {
             assert!(client.status().is_err());

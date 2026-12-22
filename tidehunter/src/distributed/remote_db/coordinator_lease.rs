@@ -274,9 +274,10 @@ impl CoordinatorLease {
         #[cfg(test)] send_hook: Option<SendHook>,
     ) -> Result<Self, LocalDbError> {
         let base = Instant::now();
-        let mut wakes = Vec::with_capacity(targets.len());
-        let mut grants = Vec::with_capacity(targets.len());
-        for target in &targets {
+        let mut targets = targets;
+        // Ask every owner at once. A failure returns the error of the first
+        // failed owner in endpoint order, as a serial sweep would.
+        let grants = super::endpoint_map(&mut targets, |_, target| {
             let wake = Arc::new(WakeFd::for_progress("coordinator lease stop wake").map_err(
                 |error| {
                     LocalDbError::new(format!(
@@ -300,18 +301,12 @@ impl CoordinatorLease {
                         target.partition
                     ))
                 })?;
-            wakes.push(wake);
-            grants.push((client, granted, sent));
-        }
-        debug_assert_eq!(
-            grants.len(),
-            targets.len(),
-            "every target of the first grant sweep has one session"
-        );
-        let validity: Vec<Arc<LeaseValidity>> = targets
+            Ok((wake, client, granted, sent))
+        })?;
+        let wakes: Vec<Arc<WakeFd>> = grants.iter().map(|(wake, ..)| wake.clone()).collect();
+        let validity: Vec<Arc<LeaseValidity>> = grants
             .iter()
-            .zip(&grants)
-            .map(|(_, (_, granted, sent))| {
+            .map(|(_, _, granted, sent)| {
                 let stamp = Arc::new(LeaseValidity::new(base));
                 stamp.store_grant(*sent, *granted);
                 stamp
@@ -320,7 +315,7 @@ impl CoordinatorLease {
         let stop = Arc::new(Stop::default());
         let closing = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::with_capacity(targets.len());
-        for (index, (target, (client, granted, _sent))) in
+        for (index, (target, (_, client, granted, _))) in
             targets.into_iter().zip(grants).enumerate()
         {
             let validity = validity[index].clone();

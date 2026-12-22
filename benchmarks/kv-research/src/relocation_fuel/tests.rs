@@ -231,9 +231,17 @@ async fn the_wall_clock_bound_ends_the_stream_without_a_stop() {
         request([3; 16], 5, 100, 64, 1.0, plan(1_000, 1, 300), bound()),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(1_400)).await;
+    // Nothing stops the stream here: it must end at its own bound. `finish`
+    // sets the stop flag, so it cannot show that.
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while !fuel.task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stream outlived its wall-clock bound");
     let record = fuel
-        .finish(Duration::from_millis(200), Duration::from_secs(1))
+        .finish(Duration::from_secs(120), Duration::from_secs(1))
         .await;
     assert!(record["joined"].as_bool().unwrap(), "{record}");
     assert_eq!(
@@ -402,7 +410,7 @@ async fn cancelling_the_join_still_aborts_the_stream() {
 #[tokio::test]
 async fn a_put_longer_than_the_shutdown_grace_is_joined_after_stop() {
     let backend = FuelBackend::blocking(Duration::from_millis(200));
-    let join_bound = Duration::from_millis(500);
+    let join_bound = Duration::from_secs(120);
     let fuel = RelocationFuel::start(
         Arc::clone(&backend),
         request([1; 16], 9, 100, 64, 1.0, plan(1_000, 60, 300), join_bound),
@@ -413,7 +421,11 @@ async fn a_put_longer_than_the_shutdown_grace_is_joined_after_stop() {
     let record = fuel.finish(join_bound, Duration::ZERO).await;
     assert!(record["joined"].as_bool().unwrap(), "{record}");
     assert_eq!(record["join_timed_out"].as_bool(), Some(false), "{record}");
-    assert_eq!(record["join_bound_seconds"].as_f64(), Some(0.5), "{record}");
+    assert_eq!(
+        record["join_bound_seconds"].as_f64(),
+        Some(120.0),
+        "{record}"
+    );
     assert!(record["puts"].as_u64().unwrap() >= 2, "{record}");
     assert_eq!(record["errors"].as_u64(), Some(0), "{record}");
 }

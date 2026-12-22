@@ -1490,6 +1490,7 @@ impl<P: IndexPosition> LargeTable<P> {
                 // Phase 3: re-acquire lock — write back promoted table only if the entry was
                 // not modified while we were outside the lock, then update metrics.
                 if !promoted.is_empty() {
+                    self.fp.fp_promote_flat_before_write_back();
                     let mut row = mutex.lock();
                     for (cell, arc, promoted_table) in promoted {
                         let Some(entry) = row.try_entry_mut(&cell) else {
@@ -5004,6 +5005,9 @@ pub(crate) struct LargeTableFailPointsInner {
     /// Hit by a pending-promotion thread on wakeup, before it takes any row
     /// lock, so a test can keep a committed batch pending.
     pub fp_promote_dirty_pending: crate::failpoints::FailPoint,
+    /// Hit by `promote_flat_job` between compacting a cell outside the row
+    /// lock and writing it back.
+    pub fp_promote_flat_before_write_back: crate::failpoints::FailPoint,
     /// Hit by the snapshot walk after it releases each row's lock, so a test
     /// can park the walk between two rows.
     pub fp_snapshot_after_row: crate::failpoints::FailPoint,
@@ -5041,6 +5045,8 @@ impl LargeTableFailPoints {
     pub fn fp_waiting_for_flush(&self) {}
 
     pub fn fp_promote_dirty_pending(&self) {}
+
+    pub fn fp_promote_flat_before_write_back(&self) {}
 
     pub fn fp_snapshot_after_row(&self) {}
 
@@ -5082,6 +5088,10 @@ impl LargeTableFailPoints {
 
     pub fn fp_promote_dirty_pending(&self) {
         self.0.read().fp_promote_dirty_pending.fp();
+    }
+
+    pub fn fp_promote_flat_before_write_back(&self) {
+        self.0.read().fp_promote_flat_before_write_back.fp();
     }
 
     pub fn fp_snapshot_after_row(&self) {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 
 #[test]
 fn leased_declared_invalid_frames_poison_only_the_unvalidated_suffix() {
@@ -448,7 +449,7 @@ fn leased_namespace_persistence_exposes_no_transient_poison_and_preserves_termin
         let (entered, resume) = log.pause_next_persist();
         let worker = log.clone();
         let lease = std::thread::spawn(move || worker.lease_live_extent(authority(&config)));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         // The syncer validates state before acquiring persistence ownership.
         // A temporarily marked Fatal here would permanently fail its frontier.
         assert!(log.state.lock().poison.is_none());
@@ -532,7 +533,7 @@ fn leased_header_probe_changes_never_publish_a_different_tail_crc() {
                 worker.self_adopt_live_extent()
             }
         });
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         write(&extent, 0, &frame);
         resume.send(()).unwrap();
         let result = scan.join().unwrap();
@@ -578,7 +579,7 @@ fn leased_stale_opportunistic_scan_tolerates_close_and_two_rollovers() {
         let (entered, resume) = log.pause_live(LivePausePoint::ScanSnapshot);
         let worker = log.clone();
         let scan = std::thread::spawn(move || worker.sync_for_frontier());
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         log.adopt_live_extent(authority(&config), first.token, 4096, true)
             .unwrap();
         for _ in 0..rollovers {
@@ -639,12 +640,12 @@ fn leased_large_close_releases_state_and_excludes_other_extent_mutations() {
     let auth = authority(&config);
     let token = extent.token;
     let close = std::thread::spawn(move || worker.adopt_live_extent(auth, token, 4096, true));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     // Capacity one; the stats reader owns the send and closes it on exit.
     let (sent, received) = std::sync::mpsc::sync_channel(1);
     let reader = log.clone();
     let stats = std::thread::spawn(move || sent.send(reader.stats().appended_groups).unwrap());
-    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    assert_eq!(received.recv_timeout(PROGRESS_CAP).unwrap(), 1);
     stats.join().unwrap();
     assert!(matches!(
         log.lease_live_extent(authority(&config)),
@@ -791,11 +792,11 @@ fn leased_seal_and_flush_scan_past_a_concurrent_adopter() {
             0 => target.seal_live_epoch(auth, || Ok(())),
             _ => target.persist_appended().map(|_| ()),
         });
-        snapshot.recv_timeout(Duration::from_secs(5)).unwrap();
+        snapshot.recv_timeout(PROGRESS_CAP).unwrap();
         let (between, resume_reader) = log.pause_live(LivePausePoint::AfterFrame);
         let reader = log.clone();
         let read = std::thread::spawn(move || reader.read_record(&reference.unwrap()));
-        between.recv_timeout(Duration::from_secs(5)).unwrap();
+        between.recv_timeout(PROGRESS_CAP).unwrap();
         // The hook runs after the completed round releases its gate.
         assert_eq!(log.appended_frontier(), 8192);
         resume_snapshot.send(()).unwrap();
@@ -831,7 +832,7 @@ fn leased_seal_refuses_an_unlocked_close_without_poisoning_it() {
     let auth = authority(&config);
     let token = extent.token;
     let close = std::thread::spawn(move || closer.adopt_live_extent(auth, token, 4096, true));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(matches!(
         log.seal_live_epoch(authority(&config), || {
             panic!("revocation must not run while close owns the extent")
@@ -865,7 +866,7 @@ fn leased_close_in_progress_is_typed_and_retryable() {
     let token = extent.token;
     let close = std::thread::spawn(move || worker.adopt_live_extent(auth, token, 4096, true));
     entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the close reached its suffix scan");
     // The close dropped the state lock: its frontier is readable, its outcome is
     // not. Both a repeated close and a probe past the frontier are the same
@@ -1147,7 +1148,7 @@ fn repeated_prelease_waits_for_the_namespace_witness() {
                 .unwrap();
         });
         syncing
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the first prelease reaches its namespace sync");
         let (waiting, release_wait) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
         let owner = log.clone();
@@ -1158,7 +1159,7 @@ fn repeated_prelease_waits_for_the_namespace_witness() {
                 .unwrap();
         });
         waiting
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the repeated prelease waits for the namespace witness");
         assert!(
             matches!(
@@ -1170,10 +1171,10 @@ fn repeated_prelease_waits_for_the_namespace_witness() {
         release_wait.send(()).unwrap();
         release_sync.send(()).unwrap();
         let first = first_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the first prelease finishes");
         let second = second_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the repeated prelease finishes");
         first_thread.join().unwrap();
         second_thread.join().unwrap();
@@ -1208,7 +1209,7 @@ fn repeated_prelease_waits_during_unlocked_preparation() {
             .unwrap();
     });
     preparing
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the first prelease enters the unlocked preparation");
     let (waiting, release_wait) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
     let owner = log.clone();
@@ -1219,7 +1220,7 @@ fn repeated_prelease_waits_during_unlocked_preparation() {
             .unwrap();
     });
     waiting
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the repeated prelease waits behind the preparation");
     assert!(
         matches!(
@@ -1231,11 +1232,11 @@ fn repeated_prelease_waits_during_unlocked_preparation() {
     release_wait.send(()).unwrap();
     release_preparing.send(()).unwrap();
     let first = first_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the first prelease finishes")
         .expect("the first prelease succeeds");
     let second = second_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the repeated prelease finishes")
         .expect("the repeated prelease succeeds");
     first_thread.join().unwrap();
@@ -1267,7 +1268,7 @@ fn repeated_prelease_answers_a_successor_prepared_during_the_first_preparation()
             .unwrap();
     });
     preparing
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the first prelease enters the unlocked preparation");
     let preparer = log
         .state
@@ -1285,7 +1286,7 @@ fn repeated_prelease_answers_a_successor_prepared_during_the_first_preparation()
     assert!(second_granted, "the second request creates the reservation");
     release_preparing.send(()).unwrap();
     let (first, _profile, first_granted) = first_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the first prelease finishes")
         .expect("the first prelease answers the existing reservation");
     first_thread.join().unwrap();

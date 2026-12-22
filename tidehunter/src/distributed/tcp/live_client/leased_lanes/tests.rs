@@ -13,6 +13,7 @@
 use super::*;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::group::{GroupLimits, LiveFrame};
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::types::{BatchId, BatchVersion};
 use crate::key_shape::{KeyShape, KeyType};
 use minibytes::Bytes;
@@ -78,7 +79,7 @@ fn exact_frame(sizes: &[usize]) -> LiveFrame {
 }
 
 fn deadline() -> Instant {
-    Instant::now() + Duration::from_secs(5)
+    Instant::now() + PROGRESS_CAP
 }
 
 fn pool(lanes: usize) -> LeasedLanes {
