@@ -14,9 +14,8 @@ are sequential across owners, not globally atomic. Counter deltas and gauges
 are separate; unavailability and resets are explicit rather than zero-filled.
 Logical WAL reads do not prove physical NVMe I/O. See
 [measurement read evidence](../README.md#measurement-read-evidence).
-The Prometheus `write_out_of_prefix_published_batches` and
-`write_dependency_wait_batches` counts diagnose publication activity; they are
-not latency percentiles.
+The Prometheus `write_out_of_prefix_published_batches` count diagnoses
+publication activity; it is not a latency percentile.
 
 When supplied, `requested_nvmeof_route` distinguishes the planned `live` and
 `sealed_read` populations on exported series. It is a request label, not proof

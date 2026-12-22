@@ -31,7 +31,6 @@ fn a_covered_caller_takes_no_lock_on_the_publish_path() {
     );
     let gates = core.floor.gate_acquisitions();
     let checks = core.floor.checks();
-    let deps = core.pending_dependencies();
     core.wait_published_before(written.sequence + 1).unwrap();
     assert_eq!(
         core.floor.gate_acquisitions(),
@@ -41,11 +40,6 @@ fn a_covered_caller_takes_no_lock_on_the_publish_path() {
     assert!(
         core.floor.checks() > checks,
         "a covered caller must read the watermark"
-    );
-    assert_eq!(
-        core.pending_dependencies(),
-        deps,
-        "a covered caller touched the dependency registry"
     );
     db.shutdown().unwrap();
 }

@@ -55,11 +55,10 @@ fn a_batch_beyond_a_hole_is_acknowledged_and_readable() {
     db.shutdown().unwrap();
 }
 
-/// The dependency registry keeps same-key order: the later version on another
-/// owner cannot insert while its predecessor is unpublished, so a live read
-/// (which resolves the inserted index) never sees the newer value first.
+/// A later write of a key applies while an earlier one is held: a live read
+/// sees the newer version at once and keeps it after the older one applies.
 #[test]
-fn a_same_key_write_does_not_become_visible_before_its_predecessor() {
+fn a_newer_same_key_write_is_visible_while_the_older_is_held_and_stays() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -67,38 +66,21 @@ fn a_same_key_write_does_not_become_visible_before_its_predecessor() {
     core.test_hooks.lock().before_publish = Some(hook);
     let first = spawn_write(&core, fixture.operation(0, 1), vec![put(7, 1)]);
     handed.recv_timeout(WAIT).unwrap();
-    // Same key, a different owner: allocation records the earlier writer as
-    // a predecessor, and publication refuses the insert until it resolves.
     let second = spawn_write(&core, fixture.operation(1, 2), vec![put(7, 2)]);
-    wait_for("the dependent batch was handed to the actor", || {
-        core.sequencer.resolution(1) == Some(Resolution::Durable)
-    });
     assert_eq!(
-        value(&mut db, 7),
-        None,
-        "neither version is visible while the predecessor is unpublished"
+        second.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 1)
     );
+    assert_eq!(value(&mut db, 7), Some(vec![2; 32]), "the newer write");
     resume.send(()).unwrap();
     assert_eq!(
         first.recv_timeout(WAIT).unwrap().unwrap(),
         version(&core, 0)
     );
-    assert_eq!(
-        second.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 1)
-    );
-    assert_eq!(
-        value(&mut db, 7),
-        Some(vec![2; 32]),
-        "the later version is the one visible after both publish"
-    );
-    // Monotonic: once the newer version is visible, later reads keep it.
+    core.wait_settled().unwrap();
+    // Monotonic: the older version applied late never wins.
     for _ in 0..3 {
-        assert_eq!(
-            value(&mut db, 7),
-            Some(vec![2; 32]),
-            "a live read must not regress to an older version"
-        );
+        assert_eq!(value(&mut db, 7), Some(vec![2; 32]));
     }
     drop(core);
     db.shutdown().unwrap();

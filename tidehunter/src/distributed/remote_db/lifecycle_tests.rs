@@ -191,12 +191,11 @@ fn skewed_submit_window_spills_one_partition_without_lifetime_rejection() {
 fn publication_failure_fences_and_recovers_dispatched_successor_group() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    // Every batch writes key 1, so each generation depends on the previous
-    // one. The predecessor on owner 1 stays held, so the owner-0 groups become
-    // durable and park before the failing publication can run. Publication
-    // runs on the owner-0 worker after its receipt: without this order, that
-    // worker can harvest the first group's reply and fail-stop before it has
-    // sent the successor group at all.
+    // The predecessor on owner 1 stays held and the first owner-0 generation
+    // is held back, so both owner-0 groups become durable before the failing
+    // publication runs. Publication runs on the owner-0 worker after its
+    // receipt: without the hold, that worker can harvest the first group's
+    // reply and fail-stop before it has sent the successor group at all.
     let predecessor_connection = std::sync::Arc::clone(&db.core.clients[1].client);
     let held_predecessor = predecessor_connection.lock();
     let mut identities = Vec::new();
@@ -213,9 +212,10 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
     // A native publication callback error for the first owner-0 generation:
     // its already dispatched, durable successor group outlives it. Recovery
     // must reconcile that storage outcome rather than discard it.
-    db.core.test_hooks.lock().fail_publication = Some(identities[1].2.sequence);
+    let failing = identities[1].2.sequence;
+    db.core.test_hooks.lock().hold_publication = Some(failing);
     drop(held);
-    // Liveness guard only: both owner-0 groups are durable and parked.
+    // Liveness guard only: both owner-0 groups are durable.
     let deadline = Instant::now() + Duration::from_secs(30);
     for (_, _, version) in &identities[1..] {
         while !db.core.publication_settled(version.sequence) {
@@ -225,6 +225,12 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
         }
     }
     drop(held_predecessor);
+    {
+        let mut hooks = db.core.test_hooks.lock();
+        hooks.fail_publication = Some(failing);
+        hooks.hold_publication = None;
+    }
+    assert!(db.core.publisher.redispatch(&db.core, failing).is_err());
     assert!(db.drain().is_err());
     assert!(db.core.ensure_healthy().is_err());
     assert!(db.ensure_healthy().is_err());

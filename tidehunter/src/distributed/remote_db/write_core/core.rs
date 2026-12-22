@@ -8,7 +8,6 @@ use super::super::{
     ShutdownStats, StaticInventory, StreamPosition, WriteProfileSnapshot, WriteTimeline,
     concurrent, failure_context, record_first_failure,
 };
-use super::dependencies::DependencyRegistry;
 use super::floor::{FloorWait, PublishedFloor};
 use super::inflight::InFlight;
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
@@ -266,11 +265,6 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub panic_after_claim: Option<u64>,
     /// Test-only: pause after a caller won its claim and before it inserts.
     pub pause_after_claim: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
-    /// Test-only: return an injected error while a caller dispatches this
-    /// dependent sequence. The caller's own Published outcome must still win.
-    pub fail_dependent_dispatch: Option<u64>,
-    /// Test-only: panic while a caller dispatches this dependent sequence.
-    pub panic_dependent_dispatch: Option<u64>,
     /// Test-only: fail cache warm after this sequence installed Published.
     pub fail_warm_published: Option<u64>,
     /// Test-only: panic after the Published CAS and before outcome install.
@@ -295,10 +289,6 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// the cold-consumer wakes still fire — this proves slot reuse never
     /// deadlocks on a sleeping tracker.
     pub suppress_backlog_wakes: bool,
-    /// Highest `(pops, published, stalled pops)` one publication pass reached. The work bound
-    /// is expressed in dependency edges, so a test asserts pops stay inside it.
-    #[cfg(test)]
-    pub publication_pops: (usize, usize, usize),
     /// One-shot: the next caller's resolution deadline is already expired, so a
     /// held resolution times that caller out on an observed event instead of
     /// after a real delay.
@@ -417,7 +407,6 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub test_hooks: Mutex<TestHooks>,
     owner_controls: Vec<(u32, ControlHandle)>,
     pub(super) sequencer: Sequencer,
-    pub(super) dependencies: DependencyRegistry,
     /// Operation id → the one generation that owns it between allocation and
     /// publication. Sharded; taken before the key shards.
     pub(super) in_flight: InFlight,
@@ -433,7 +422,7 @@ impl WriteCore {
         let parallelism = crate::parallelism::available();
         let admission = concurrent::Admission::for_open(&open);
         let hash = RandomState::new();
-        let in_flight = InFlight::new(parallelism, hash.clone());
+        let in_flight = InFlight::new(parallelism, hash);
         // The actor re-stores this on every advance; a reopen starts from the
         // recovered frontier (an empty epoch 0 before any publication).
         let published_next = open.publisher.published_next;
@@ -506,7 +495,6 @@ impl WriteCore {
             #[cfg(test)]
             test_hooks: Mutex::new(TestHooks::default()),
             sequencer: Sequencer::new(capacity),
-            dependencies: DependencyRegistry::new(parallelism, hash),
             in_flight,
             receipts,
             publisher,
@@ -613,47 +601,32 @@ impl WriteCore {
 
     /// Resident completed/in-flight write bookkeeping, excluding allocator
     /// overhead and the separately reported index. The retry window's size is
-    /// published by the actor; the in-flight and key shards are locked one at a
-    /// time.
+    /// published by the actor; the in-flight shards are locked one at a time.
     pub(in crate::distributed::remote_db) fn metadata_history_bytes(&self) -> usize {
-        self.publisher.shared.resident_bytes()
-            + self.in_flight.resident_bytes()
-            + self.dependencies.resident_bytes()
+        self.publisher.shared.resident_bytes() + self.in_flight.resident_bytes()
     }
 
     /// Static upper bound of [`Self::metadata_history_bytes`] under the fixed
     /// WAL-replay retry window (`WAL_REPLAY_WINDOW_BATCHES` receipts), from
     /// configuration and entry sizes only. Live entries: the retry window is
     /// bounded by its cap; one in-flight entry exists per unresolved admitted
-    /// generation, so at most `max_admitted_batches`; dependency keys belong to
-    /// admitted batches. A std `HashMap` holding at most `n` live entries never
-    /// keeps more than `4 * (n + 1) + 8` slots (it grows only when over half
-    /// full, and the registry shrinks a shard above four slots per entry), so the
-    /// shard sums add at most 12 slots per shard. A `VecDeque` at most doubles
-    /// past its peak length or its initial capacity.
+    /// generation, so at most `max_admitted_batches`. A std `HashMap` holding
+    /// at most `n` live entries never keeps more than `4 * (n + 1) + 8` slots
+    /// (it grows only when over half full), so the shard sums add at most 12
+    /// slots per shard. A `VecDeque` at most doubles past its peak length or
+    /// its initial capacity.
     #[cfg(test)]
     pub(in crate::distributed::remote_db) fn metadata_history_bound(&self) -> usize {
         let admitted = self.config.max_admitted_batches;
-        // Spilled key storage of one batch is below its encoded size; a
-        // spilled buffer at most doubles past its length.
-        let dependencies =
-            (4 * admitted * self.config.storage.batch_limits.max_operations as usize
-                + 12 * self.dependencies.shard_count())
-                * DependencyRegistry::entry_bytes()
-                + 2 * admitted * self.config.storage.batch_limits.max_encoded_bytes;
         let in_flight =
             (4 * admitted + 12 * self.in_flight.shard_count()) * InFlight::entry_bytes();
-        ReceiptWindow::resident_bound() + in_flight + dependencies
+        ReceiptWindow::resident_bound() + in_flight
     }
 
-    /// Metrics variant: contention on an in-flight shard or on any key shard
-    /// makes the value unavailable; sampling never blocks a writer.
+    /// Metrics variant: contention on an in-flight shard makes the value
+    /// unavailable; sampling never blocks a writer.
     pub(in crate::distributed::remote_db) fn try_metadata_history_bytes(&self) -> Option<usize> {
-        Some(
-            self.publisher.shared.resident_bytes()
-                + self.in_flight.try_resident_bytes()?
-                + self.dependencies.try_resident_bytes()?,
-        )
+        Some(self.publisher.shared.resident_bytes() + self.in_flight.try_resident_bytes()?)
     }
 
     pub(super) fn release_sequence(&self, sequence: u64) -> Result<(), LocalDbError> {
@@ -959,15 +932,6 @@ impl WriteCore {
         self.sequencer.next() - self.sequencer.reuse_next()
     }
 
-    pub(in crate::distributed::remote_db) fn pending_dependencies(&self) -> usize {
-        self.dependencies.len()
-    }
-
-    /// Total bucket capacity across every key shard.
-    pub(in crate::distributed::remote_db) fn dependency_capacity(&self) -> usize {
-        self.dependencies.capacity()
-    }
-
     /// How long a stop waits for harvesters, handoffs and the publication
     /// drain.
     pub(super) fn stop_timeout(&self) -> std::time::Duration {
@@ -1004,70 +968,17 @@ impl WriteCore {
             .or_else(|| data.pending.as_ref().map(|pending| pending.encoded_len))
     }
 
-    /// Highest pop, publication and stall counts one publication pass
-    /// reached, so a test can check the dependency-edge stall bound instead of
-    /// inferring it.
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn note_publication_pops(
-        &self,
-        pops: usize,
-        published: usize,
-        stalled: usize,
-    ) {
-        let mut hooks = self.test_hooks.lock();
-        hooks.publication_pops.0 = hooks.publication_pops.0.max(pops);
-        hooks.publication_pops.1 = hooks.publication_pops.1.max(published);
-        hooks.publication_pops.2 = hooks.publication_pops.2.max(stalled);
-    }
-
-    /// Recorded pop, publication and stall high-water marks (see
-    /// [`Self::note_publication_pops`]).
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn publication_pops(&self) -> (usize, usize, usize) {
-        self.test_hooks.lock().publication_pops
-    }
-
-    /// True once the owner worker has fully processed this generation under
-    /// writer→publisher: PUBLISHED, or DURABLE and parked behind an unresolved
-    /// predecessor. Dependents park on their predecessor's slot
-    /// (each predecessor guard is a leaf lock, taken one at a time).
+    /// True once a worker has done all it does for this generation: it is
+    /// PUBLISHED, or DURABLE and handed to its waiting caller, held behind a
+    /// `DropCells` range, or held by `hold_publication`.
     pub(in crate::distributed::remote_db) fn publication_settled(&self, sequence: u64) -> bool {
         if self.sequencer.resolved(sequence) {
             return true;
         }
-        if self.sequencer.resolution(sequence) != Some(Resolution::Durable) {
-            return false;
-        }
-        let predecessors = self
-            .sequencer
-            .slot(sequence)
-            .data
-            .lock()
-            .predecessors
-            .to_vec();
-        predecessors.iter().any(|&predecessor| {
-            !self.sequencer.resolved(predecessor)
-                && self
-                    .sequencer
-                    .slot(predecessor)
-                    .data
-                    .lock()
-                    .dependents
-                    .contains(&sequence)
-        })
-    }
-
-    /// The dependents registered on `sequence`, or `None` when it has none.
-    pub(in crate::distributed::remote_db) fn dependents_of(
-        &self,
-        sequence: u64,
-    ) -> Option<Vec<u64>> {
-        let dependents = self.sequencer.slot(sequence).data.lock().dependents.clone();
-        if dependents.is_empty() {
-            None
-        } else {
-            Some(dependents)
-        }
+        self.sequencer.resolution(sequence) == Some(Resolution::Durable)
+            && (self.sequencer.slot(sequence).data.lock().handoff
+                || self.range.holds(sequence)
+                || self.test_hooks.lock().hold_publication == Some(sequence))
     }
 
     /// Wait until every allocated generation has returned its slot and every

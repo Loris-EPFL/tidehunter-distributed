@@ -2,7 +2,6 @@ use super::super::{
     CompleteBatch, DependencyKey, LocalDbError, Mutation, WriteTimelineSample, WriteTimelineStage,
     WriteWait, elapsed,
 };
-use super::Dependency;
 use super::core::WriteCore;
 use super::inflight::InFlightEntry;
 use super::owner_queue::OwnerQueue;
@@ -47,8 +46,6 @@ struct Planned<'a> {
     bytes: usize,
     /// Inputs of the window this plan answers: itself and its duplicates.
     inputs: usize,
-    /// Inline for the scalar write: one key, no heap allocation on admission.
-    keys: SmallVec<[Dependency; 2]>,
     /// A receipt already in the retry window: the window answers with the
     /// original version and no owner byte is appended.
     retry: Option<RecentReceipt>,
@@ -489,20 +486,9 @@ impl WriteCore {
                 .ok_or_else(|| LocalDbError::new("write names an unregistered owner"))?;
             let routing = UnboundNativePublicationRouting::prepare(&self.shape, &validated)
                 .map_err(LocalDbError::component)?;
-            let dependency_bytes = routing
-                .keys()
-                .try_fold(0usize, |bytes, (_, reduced_key)| {
-                    bytes.checked_add(if reduced_key.len() > 32 {
-                        reduced_key.len().checked_mul(2)?
-                    } else {
-                        0
-                    })
-                })
-                .ok_or_else(|| LocalDbError::new("dependency key reservation overflow"))?;
             // Two complete-batch metadata vectors (slot and owner, each with
-            // the member CRCs), one routing vector, key/registry bucket slack,
-            // and bounded predecessor storage. Values have only the caller input
-            // and one canonical encoding.
+            // the member CRCs) and one routing vector. Values have only the
+            // caller input and one canonical encoding.
             let credit = validated
                 .encoded_len()
                 .checked_mul(2)
@@ -512,18 +498,11 @@ impl WriteCore {
                     n.checked_add(mutations.len().checked_mul(
                         2 * (std::mem::size_of::<Mutation>()
                             + std::mem::size_of::<crate::distributed::types::RecordDescriptor>()
-                            + std::mem::size_of::<u32>())
-                            + 4 * std::mem::size_of::<(DependencyKey, u64)>()
-                            + 2 * std::mem::size_of::<u64>(),
+                            + std::mem::size_of::<u32>()),
                     )?)
                 })
-                .and_then(|n| n.checked_add(dependency_bytes))
                 .and_then(|n| n.checked_add(2048))
                 .ok_or_else(|| LocalDbError::new("write admission byte overflow"))?;
-            let keys = routing
-                .keys()
-                .map(|(keyspace, reduced_key)| (keyspace, DependencyKey::from_slice(reduced_key)))
-                .collect();
             let plan_index = plans.len();
             if let Some(ids) = &mut duplicate_inputs {
                 ids.insert(*operation, (plan_index, input_index));
@@ -536,7 +515,6 @@ impl WriteCore {
                 owner,
                 bytes: credit,
                 inputs: 1,
-                keys,
                 retry: None,
                 in_flight: None,
                 allocation: None,
@@ -800,9 +778,6 @@ impl WriteCore {
                     })?;
                 }
             }
-            let shards = self
-                .dependencies
-                .shard_indices(plans.iter().flat_map(|plan| plan.keys.iter()));
             let mut owners: SmallVec<[(usize, &OwnerQueue); 2]> = plans
                 .iter()
                 .filter(|plan| !plan.is_owned())
@@ -812,7 +787,7 @@ impl WriteCore {
                 owners.push((0, self.clients[0].queue.as_ref()));
             }
             // Option D: the owner-ordering stage is the caller's own allocation
-            // in the key → owner-order critical section.
+            // in the in-flight → owner-order critical section.
             if let Some(sample) = sample {
                 self.write_timeline
                     .event(sample, WriteTimelineStage::OwnerEnqueueStarted);
@@ -822,7 +797,7 @@ impl WriteCore {
             // A fresh DropCells allocation holds the range gate outside its
             // short allocate transaction and installs the barrier before it
             // releases, so no higher sequence can publish ahead of it. Order:
-            // range gate → key shards → owner order → slot; it never takes
+            // range gate → in-flight shards → owner order → slot; it never takes
             // Admission while holding the gate, and the publication actor takes
             // the gate alone, never while it holds an index, owner or slot lock.
             let mut range_allocation = drop_cells.then(|| self.range.allocate());
@@ -834,8 +809,7 @@ impl WriteCore {
             let allocated = self
                 .in_flight
                 .with_operations(&owned_operations, |in_flight| {
-                    self.dependencies.with_shards(shards, |keys| {
-                        OwnerQueue::with_owners(&owners, |owners| {
+                    OwnerQueue::with_owners(&owners, |owners| {
                             if let Err(error) = self.ensure_writable() {
                                 return Ok(AllocationResult::Closed(error));
                             }
@@ -912,13 +886,6 @@ impl WriteCore {
                                 queued.owned.push(sequence);
                                 let slot = self.sequencer.slot(sequence);
                                 let mut data = slot.data.lock();
-                                keys.register(
-                                    &plan.keys,
-                                    sequence,
-                                    &mut data.predecessors,
-                                    |prior| self.sequencer.resolved(prior),
-                                );
-                                data.keys.extend(plan.keys.drain(..));
                                 in_flight.insert(
                                     plan.operation,
                                     InFlightEntry {
@@ -951,7 +918,6 @@ impl WriteCore {
                                 }
                             }
                             Ok(AllocationResult::Allocated)
-                        })
                     })
                 });
             drop(range_allocation);

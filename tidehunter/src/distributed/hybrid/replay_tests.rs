@@ -1073,6 +1073,75 @@ fn the_cut_skip_follows_the_version_b_filter_and_the_relocated_check() {
     assert_eq!(outcome.merged, 4);
 }
 
+/// A batch that deletes `key`.
+fn delete_batch(sequence: u64, key: [u8; 4]) -> CompleteBatch {
+    let shape = shape();
+    let keyspace = shape.iter_ks().next().expect("one keyspace").id();
+    CompleteBatch::new(
+        &shape,
+        BatchId {
+            database: [7; 16],
+            operation: [sequence as u8; 16],
+        },
+        version(sequence),
+        vec![Mutation::Delete {
+            keyspace,
+            key: key.to_vec().into(),
+        }],
+        limits(),
+    )
+    .expect("valid delete batch")
+    .into_canonical_owned()
+}
+
+/// [`published_put`] for a delete.
+fn published_delete(
+    table: &HybridTable,
+    shape: &KeyShape,
+    sequence: u64,
+    key: [u8; 4],
+    partition: u32,
+    offset: u64,
+) {
+    let keyspace = shape.iter_ks().next().expect("one keyspace").id();
+    let position = VersionPosition::member(
+        version(sequence),
+        partition,
+        PhysicalValueAddress {
+            partition,
+            segment_generation: 1,
+            offset,
+            len: 64,
+        },
+        0,
+        RecordDescriptor {
+            operation_index: 0,
+            offset: 8,
+            len: 24,
+            keyspace: 0,
+            kind: RecordKind::Delete,
+            key_len: 4,
+            value_offset: 14,
+            value_len: 0,
+            checksum: MemberChecksum(0),
+        },
+        crc32fast::hash(b"value"),
+    )
+    .expect("valid published position");
+    table
+        .insert_published(
+            &[super::table::PublishedMutation {
+                keyspace,
+                key: &key,
+                kind: RecordKind::Delete,
+                position,
+                value: None,
+            }],
+            64,
+        )
+        .expect("publish");
+}
+
 /// One put of `key` at `sequence` published into `table`, whose value frame is
 /// at `offset` of stream `partition`.
 fn published_put(
@@ -1172,9 +1241,9 @@ fn indexed(table: &HybridTable, key: [u8; 4]) -> Option<VersionPosition> {
 }
 
 /// Two writes of one key, on two owners, applied newer first or older first,
-/// then a crash. Recovery reads the owner logs in version order: the newer wins
-/// whichever owner holds it and whatever the stored cut covered, except when a
-/// lost frame ends the durable prefix below it.
+/// then a crash. The newer is a put or a delete. Recovery reads the owner logs
+/// in version order: the newer wins whichever owner holds it and whatever the
+/// stored cut covered, except when a lost frame ends the durable prefix below it.
 #[test]
 fn replay_orders_same_key_writes_of_two_owners_by_version() {
     #[derive(Clone, Copy, Debug)]
@@ -1190,14 +1259,16 @@ fn replay_orders_same_key_writes_of_two_owners_by_version() {
         /// Only the newer's frame is lost: the older survives.
         NewerLost,
     }
-    for older_stream in [0u32, 1] {
+    for (older_stream, newer_is_delete) in [(0u32, false), (0, true), (1, false), (1, true)] {
         for crash in [
             Crash::CutBetween,
             Crash::OlderHeld,
             Crash::OlderLost,
             Crash::NewerLost,
         ] {
-            let case = format!("older on stream {older_stream}, {crash:?}");
+            let case = format!(
+                "older on stream {older_stream}, newer is delete {newer_is_delete}, {crash:?}"
+            );
             let newer_stream = 1 - older_stream;
             let shape = Arc::new(shape());
             let dir = tempdir::TempDir::new("hybrid-replay-same-key").expect("scratch directory");
@@ -1217,7 +1288,11 @@ fn replay_orders_same_key_writes_of_two_owners_by_version() {
             };
             published_put(&table, &shape, 1, KEY, 0, 0);
             advance(2);
-            published_put(&table, &shape, 3, KEY, newer_stream, 256);
+            if newer_is_delete {
+                published_delete(&table, &shape, 3, KEY, newer_stream, 256);
+            } else {
+                published_put(&table, &shape, 3, KEY, newer_stream, 256);
+            }
             if !matches!(crash, Crash::OlderHeld) {
                 published_put(&table, &shape, 2, KEY, older_stream, 128);
                 advance(4);
@@ -1248,7 +1323,12 @@ fn replay_orders_same_key_writes_of_two_owners_by_version() {
                     frames.push((batch(2, &[(KEY, b"older")]), 128));
                 }
                 if stream == newer_stream && !matches!(crash, Crash::NewerLost) {
-                    frames.push((batch(3, &[(KEY, b"newer")]), 256));
+                    let newer = if newer_is_delete {
+                        delete_batch(3, KEY)
+                    } else {
+                        batch(3, &[(KEY, b"newer")])
+                    };
+                    frames.push((newer, 256));
                 }
                 frames
             };
@@ -1274,9 +1354,11 @@ fn replay_orders_same_key_writes_of_two_owners_by_version() {
             .expect("replay");
 
             let expected = match crash {
-                Crash::CutBetween | Crash::OlderHeld => (version(3), newer_stream),
-                Crash::OlderLost => (version(1), 0),
-                Crash::NewerLost => (version(2), older_stream),
+                Crash::CutBetween | Crash::OlderHeld => {
+                    (!newer_is_delete).then_some((version(3), newer_stream))
+                }
+                Crash::OlderLost => Some((version(1), 0)),
+                Crash::NewerLost => Some((version(2), older_stream)),
             };
             let position = indexed(&table, KEY).expect("K is indexed");
             assert_eq!(

@@ -1467,7 +1467,6 @@ impl RecoveryStats {
 }
 
 // Own only reduced key bytes: a dependency must not pin an old value's batch.
-type DependencyKey = SmallVec<[u8; 32]>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenInterruption {
@@ -1587,8 +1586,6 @@ pub struct AuthorityWriteStats {
     pub durable_receipt_publication_waiting_peak: u64,
     /// Batches published while an earlier admission remained unresolved.
     pub out_of_prefix_published_batches: u64,
-    /// Durable batches observed waiting for a native-index predecessor, once each.
-    pub dependency_wait_batches: u64,
     /// Publication-view admission: live reservations examined and grown, and the
     /// time the exclusive index guard was held (sum and maximum per admission).
     pub admission_view_scanned: u64,
