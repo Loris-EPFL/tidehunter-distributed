@@ -2281,10 +2281,8 @@ def fleet_cells(selection, drops=()):
         import device_ra_campaign
         return device_ra_campaign.fleet_cells(selection)
     if profile_name in ("next-fleet", "sui-restore"):
-        if drops:
-            raise ValueError("the next-fleet profile has no drop order")
         import next_fleet_campaign
-        return next_fleet_campaign.fleet_cells(selection)
+        return next_fleet_campaign.cells_for(selection, drops)
     if drops:
         raise ValueError("fair profile has no drop order: " + selection)
     jobs = [job for job in matrix(profile_name) if job["selection"] == selection]
@@ -2325,6 +2323,19 @@ def _pack_drop_index():
     return {job["case_id"]: _canonical(job) for job in cells}
 
 
+def _repeat_of_reviewed(job):
+    """The reviewed next-fleet cell restricted to this job's rows, or None."""
+    import next_fleet_campaign
+    names = [row["name"] for row in job.get("paper", {}).get("workloads", ())]
+    for cell in next_fleet_campaign.fleet_cells(job["selection"]):
+        if cell["value_size"] == job.get("value_size"):
+            try:
+                return _canonical(next_fleet_campaign.restrict(cell, names))
+            except ValueError:
+                return None
+    return None
+
+
 def admit_reviewed_case(job):
     """Admit one job against the reviewed cells of its fair fleet."""
     if not is_fair_selection(job.get("selection")):
@@ -2332,7 +2343,10 @@ def admit_reviewed_case(job):
     profile_name = selection_profile(job["selection"])
     index = (_pack_drop_index() if profile_name == "parallel-pack"
              else _reviewed_index(profile_name))
-    if index.get(job["case_id"]) != _canonical(job):
+    reviewed = index.get(job["case_id"])
+    if reviewed is None and profile_name == "next-fleet":
+        reviewed = _repeat_of_reviewed(job)
+    if reviewed != _canonical(job):
         raise ValueError("fair cell differs from the reviewed fair fleet")
     return job.get("owner_count", PROFILES[profile_name]["owners"][0])
 
@@ -2752,8 +2766,8 @@ def fair_budget_document(value=None, *, selection=None):
     """The fair campaign cap as a budget document (`campaign` block).
 
     A reviewed selection may carry its own cap and stop under
-    `selection_caps`; the five approved next-fleet windows carry their own
-    USD 1250 cap and stop while other fair selections keep the USD 900 base.
+    `selection_caps`; the next-fleet windows carry their own cap and stop while
+    other fair selections keep the base.
     """
     import gcp_budget
     document = gcp_budget.load() if value is None else value
@@ -2867,7 +2881,14 @@ def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_us
     # A forced-drop emission plans with the drops its spec records; plan()
     # refuses a drop name it does not review, so this cannot widen admission.
     forced = tuple(spec.get("drops") or ())
-    windows = [window for window in plan(profile, forced_drops=forced)["windows"]
+    if profile in ("next-fleet", "sui-restore"):
+        # A next-fleet repeat drops the rows it does not run again.
+        import next_fleet_campaign
+        planned_windows = next_fleet_campaign.plan(
+            rows={spec["selection"]: forced} if forced else None)
+    else:
+        planned_windows = plan(profile, forced_drops=forced)
+    windows = [window for window in planned_windows["windows"]
                if window.get("launchable") and window["spec"] == spec]
     # A profile can split one matrix into windows that share a spec but not a
     # skip set; the exact plan skip set identifies the intended window.
