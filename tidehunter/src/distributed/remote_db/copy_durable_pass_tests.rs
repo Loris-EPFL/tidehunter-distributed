@@ -943,8 +943,10 @@ fn restore_in_place(image: &std::path::Path, live: &std::path::Path) {
 }
 
 /// The data loss of a power cut: every byte of the epoch's WAL files above
-/// `synced` was never made durable and reads back as zeros.
-fn lose_everything_above(root: &std::path::Path, epoch: u64, synced: u64) {
+/// `synced` was never made durable and reads back as zeros. Returns how many
+/// nonzero bytes that removed.
+fn lose_everything_above(root: &std::path::Path, epoch: u64, synced: u64) -> u64 {
+    let mut lost = 0;
     let mut index = synced / FILE;
     let mut from = synced % FILE;
     loop {
@@ -953,11 +955,15 @@ fn lose_everything_above(root: &std::path::Path, epoch: u64, synced: u64) {
             break;
         };
         let len = file.metadata().unwrap().len();
-        std::os::unix::fs::FileExt::write_all_at(&file, &vec![0; (len - from) as usize], from)
-            .unwrap();
+        if len > from {
+            lost += nonzero_image_bytes(root, epoch, index * FILE + from, index * FILE + len);
+            std::os::unix::fs::FileExt::write_all_at(&file, &vec![0; (len - from) as usize], from)
+                .unwrap();
+        }
         index += 1;
         from = 0;
     }
+    lost
 }
 
 /// Count nonzero bytes in the copied owner image over the specified WAL range.
@@ -1218,10 +1224,16 @@ fn put_on(db: &Db, node: usize, sequence: u64, value: u8) {
 }
 
 /// A power cut of the owner of endpoint `lost`: images of every owner and the
-/// coordinator are taken while the database runs, the lost owner's image drops
-/// every byte it did not make durable, and all restart from the images.
-fn crash_losing_unsynced_tail(fixture: &mut Fixture, db: Arc<Db>, lost: usize) -> Arc<Db> {
-    let epoch = db.remote_for_test().write_core().epoch;
+/// coordinator are taken, the lost owner's image drops every byte it did not
+/// make durable, and all restart from the images. `finish` runs after the
+/// images: it releases any parked sync and closes the database. Returns the
+/// reopened database and the nonzero bytes the owner lost.
+fn crash_losing_unsynced_tail(
+    fixture: &mut Fixture,
+    epoch: u64,
+    lost: usize,
+    finish: impl FnOnce(),
+) -> (Arc<Db>, u64) {
     let image = tempdir::TempDir::new("copy-durable-pass-power-cut").unwrap();
     let owner_images: Vec<_> = (0..fixture.nodes.len())
         .map(|node| {
@@ -1232,69 +1244,297 @@ fn crash_losing_unsynced_tail(fixture: &mut Fixture, db: Arc<Db>, lost: usize) -
         .collect();
     let coordinator_image = image.path().join("coordinator");
     copy_dir(&fixture.authority(), &coordinator_image);
+    // What a power cut keeps: everything the installed root certifies and
+    // everything the live frontier fsynced.
     let log = fixture.nodes[lost].log_for_test(epoch);
-    log.self_adopt_live_extent()
-        .expect("adopt the written frames");
     let durable = log
         .durable_progress()
         .synced_end
         .max(log.position_root_for_test().2)
         .max(log.frontier().unwrap().synced());
-    let appended = log.frontier().unwrap().appended();
     drop(log);
-    assert!(
-        durable < appended,
-        "premise: owner {lost} holds unsynced bytes ({durable} to {appended})"
-    );
-    lose_everything_above(&owner_images[lost], epoch, durable);
-    db.wait_for_background_threads_to_finish().unwrap();
+    let lost_bytes = lose_everything_above(&owner_images[lost], epoch, durable);
+    finish();
     fixture.stop_owners();
     for (node, owner_image) in owner_images.iter().enumerate() {
         restore_in_place(owner_image, fixture.owner_database_root(node));
     }
     restore_in_place(&coordinator_image, &fixture.authority());
     fixture.restart_owners().unwrap();
-    open(fixture)
+    (open(fixture), lost_bytes)
 }
+
+fn close(db: Arc<Db>) -> impl FnOnce() {
+    move || db.wait_for_background_threads_to_finish().unwrap()
+}
+
+/// Two owners whose stores flush every dirty cell, so no dirty cell holds a
+/// replay front back and each front names its owner's first batch at or above
+/// the cut.
+fn eager_two_owner_fixture() -> Fixture {
+    let mut fixture = fixture_with_owners(2, shape(), 128 * KIB as usize, 256 * KIB as usize);
+    fixture.config.index.snapshot_unload_threshold = 0;
+    fixture
+}
+
+fn serving_epoch(db: &Db) -> u64 {
+    db.remote_for_test().write_core().epoch
+}
+
+fn flush_durable(db: &Db) {
+    db.remote_for_test()
+        .write_core()
+        .flush_durable()
+        .expect("certify the data set");
+}
+
+fn flush_index(db: &Db) {
+    db.remote_for_test()
+        .write_core()
+        .flush_index()
+        .expect("store a region");
+}
+
+fn value_of(db: &Db, sequence: u64) -> Option<Vec<u8>> {
+    db.get(db.ks("a"), &key(sequence))
+        .expect("read after the power cut")
+        .map(|value| value.to_vec())
+}
+
+const CUT_KEY: u64 = 500;
+const KEPT_KEY: u64 = 501;
 
 /// A region stored while owner 1 holds a published, unsynced overwrite must not
 /// name a replay position above owner 1's durable end: after a power cut that
 /// drops the overwrite, the database opens and reads the durable value. Native
-/// syncs the value WAL before it stores the region.
+/// syncs the value WAL before it stores the region. The unsynced tail crosses a
+/// WAL file boundary, and a second cut follows the reopen.
 ///
 /// Negative control (base): the stored front of owner 1 names the lost batch
 /// and the open fails with "sealed WAL ends below the required position".
 #[test]
 fn a_region_stored_over_an_unsynced_write_opens_after_a_power_cut() {
-    const KEY: u64 = 500;
-    let mut fixture = fixture_with_owners(2, shape(), 128 * KIB as usize, 256 * KIB as usize);
-    // Every store flushes every dirty cell, so no dirty cell holds the replay
-    // front back.
-    fixture.config.index.snapshot_unload_threshold = 0;
-    let db = open(&fixture);
-    put_on(&db, 1, KEY, 0xa1);
-    put_on(&db, 0, KEY + 1, 0x01);
-    db.remote_for_test()
-        .write_core()
-        .flush_durable()
-        .expect("certify the data set");
-    put_on(&db, 1, KEY, 0xb2);
-    db.remote_for_test()
-        .write_core()
-        .flush_index()
-        .expect("store a region over the unsynced overwrite");
+    let mut fixture = eager_two_owner_fixture();
+    let mut db = open(&fixture);
+    put_on(&db, 0, KEPT_KEY, 0x01);
+    for (value, unsynced_writes) in [(0xa1, 140), (0xa2, 1)] {
+        put_on(&db, 1, CUT_KEY, value);
+        flush_durable(&db);
+        for _ in 0..unsynced_writes {
+            put_on(&db, 1, CUT_KEY, 0xb2);
+        }
+        flush_index(&db);
+        let epoch = serving_epoch(&db);
+        let (reopened, lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
+        db = reopened;
+        assert!(lost > 0, "premise: the power cut drops unsynced writes");
+        eprintln!("lost {lost} bytes after {unsynced_writes} unsynced writes");
+        assert!(
+            unsynced_writes == 1 || lost > FILE,
+            "premise: the lost tail ({lost} bytes) crosses a WAL file"
+        );
+        assert_eq!(value_of(&db, CUT_KEY), Some(vec![value; VALUE]));
+        assert_eq!(value_of(&db, KEPT_KEY), Some(vec![0x01; VALUE]));
+    }
+    db.wait_for_background_threads_to_finish().unwrap();
+}
 
-    let db = crash_losing_unsynced_tail(&mut fixture, db, 1);
-    let ks = db.ks("a");
-    assert_eq!(
-        db.get(ks, &key(KEY)).unwrap().as_deref(),
-        Some(vec![0xa1; VALUE].as_slice()),
-        "the durable value is read after the cut"
+/// An owner with no durable report yet: its whole stream is unsynced, so its
+/// front is the start of the stream.
+#[test]
+fn a_region_stored_before_an_owner_reports_durable_bytes_opens_after_a_power_cut() {
+    let mut fixture = eager_two_owner_fixture();
+    let db = open(&fixture);
+    put_on(&db, 0, KEPT_KEY, 0x01);
+    flush_durable(&db);
+    put_on(&db, 1, CUT_KEY, 0xb2);
+    flush_index(&db);
+    let epoch = serving_epoch(&db);
+    let (db, lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
+    assert!(lost > 0, "premise: owner 1 synced nothing");
+    assert_eq!(value_of(&db, CUT_KEY), None);
+    assert_eq!(value_of(&db, KEPT_KEY), Some(vec![0x01; VALUE]));
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// A pass reads the durable ends when it takes the fronts, under its pass lock.
+/// A pass that waited must not store a lower front than a pass that ran first
+/// and retired files below it, so it may not use an end read before it waited.
+/// Here the pass parks after it chose its head, owner 1 syncs a later batch,
+/// and the stored front must lie above the end owner 1 had before the pass.
+///
+/// Negative control (base): the ends are read before the pass, and the stored
+/// front is the old end.
+#[test]
+fn a_parked_pass_stores_the_durable_end_it_reads_after_the_park() {
+    let fixture = eager_two_owner_fixture();
+    let db = open(&fixture);
+    put_on(&db, 1, CUT_KEY, 0xa1);
+    flush_durable(&db);
+    let epoch = serving_epoch(&db);
+    let synced = || {
+        fixture.nodes[1]
+            .log_for_test(epoch)
+            .durable_progress()
+            .synced_end
+    };
+    let before = synced();
+    put_on(&db, 1, CUT_KEY, 0xb2);
+    let (entered, resume) = db.remote_for_test().hybrid_table().pause_next_pass();
+    std::thread::scope(|scope| {
+        let resume = resume;
+        let pass = scope.spawn(|| flush_index(&db));
+        entered.recv_timeout(WAIT).expect("the pass parked");
+        flush_durable(&db);
+        resume.send(()).expect("resume the pass");
+        pass.join().expect("store thread");
+    });
+    let partition = db.remote_for_test().write_core().config.endpoints[1].partition;
+    let front = db
+        .remote_for_test()
+        .hybrid_table()
+        .stored_fronts()
+        .into_iter()
+        .find(|front| front.partition == partition && front.generation == epoch)
+        .expect("a stored front of owner 1");
+    assert!(
+        front.replay_from > before,
+        "stored front {} is at or below the end {before} read before the pass",
+        front.replay_from
     );
-    assert_eq!(
-        db.get(ks, &key(KEY + 1)).unwrap().as_deref(),
-        Some(vec![0x01; VALUE].as_slice())
+    assert!(front.replay_from <= synced(), "{front:?}");
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// The forced store of a relocation pass re-writes the region after it flushed
+/// every dirty cell; it must keep its fronts within the durable ends too.
+///
+/// Negative control (base): the open fails after the power cut.
+#[test]
+fn a_forced_relocation_store_over_an_unsynced_write_opens_after_a_power_cut() {
+    let mut fixture = fixture_with_owners(2, shape(), 128 * KIB as usize, 256 * KIB as usize);
+    let db = open(&fixture);
+    let epoch = serving_epoch(&db);
+    put_on(&db, 0, KEPT_KEY, 0x01);
+    for sequence in 0..200 {
+        put_on(&db, 0, PAD_BASE + sequence % 20, 1);
+    }
+    stop_marker(&db);
+    flush_durable(&db);
+    // A stored region at the head: the pass's ordinary store is a no-op, so
+    // its covering store is the forced one.
+    flush_index(&db);
+    let (entered, paused) = std::sync::mpsc::sync_channel(1);
+    let (release, resume) = std::sync::mpsc::sync_channel(1);
+    db.remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .relocation_copy_pause = Some((entered, resume));
+    std::thread::scope(|scope| {
+        let release = release;
+        let relocation = scope.spawn(|| pass(&db));
+        paused.recv_timeout(WAIT).expect("the pass parked");
+        put_on(&db, 1, CUT_KEY, 0xb2);
+        release.send(()).expect("resume the pass");
+        let receipt = relocation.join().expect("relocation thread");
+        assert!(receipt.stored_target.is_some(), "{receipt:?}");
+    });
+    assert!(
+        !owner_wal_exists(&fixture, 0, epoch, 0),
+        "premise: the pass retired the first file"
     );
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
+    assert_eq!(value_of(&db, KEPT_KEY), Some(vec![0x01; VALUE]));
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// A store that holds a range drop waits until the drop is durable and then
+/// stores. While it waits, owner 1 syncs one write and takes another that it
+/// has not synced when the store runs.
+///
+/// Negative control (base): the open fails after the power cut.
+#[test]
+fn a_deferred_drop_store_over_an_unsynced_write_opens_after_a_power_cut() {
+    let mut fixture = eager_two_owner_fixture();
+    let db = open(&fixture);
+    let epoch = serving_epoch(&db);
+    put_on(&db, 1, KEPT_KEY, 0x01);
+    flush_durable(&db);
+    let owner_log = |node: usize| fixture.nodes[node].log_for_test(epoch);
+    let dropping = owner_log(0);
+    let synced = await_owner_synced(&dropping);
+    dropping
+        .persist_live_root()
+        .expect("the live root catches up before the park");
+    // Park the sync that would make the drop durable, so the store waits.
+    let (entered, resume) = dropping.pause_persist_covering(synced.saturating_add(1));
+    drop(dropping);
+    db.remote_for_test()
+        .drop_cells(
+            operation_on(&db, 0),
+            db.ks("a"),
+            crate::cell::CellId::Integer(0),
+            crate::cell::CellId::Integer(0),
+        )
+        .expect("range drop on owner 0");
+    std::thread::scope(|scope| {
+        let resume = resume;
+        let store = scope.spawn(|| flush_index(&db));
+        entered
+            .recv_timeout(WAIT)
+            .expect("the store's wait nudged owner 0 into its sync");
+        // Owner 1 syncs this write for the store's wait, then takes one more.
+        put_on(&db, 1, CUT_KEY, 0xa1);
+        await_owner_synced(&owner_log(1));
+        put_on(&db, 1, CUT_KEY, 0xb2);
+        resume.send(()).expect("release the parked sync");
+        store.join().expect("store thread");
+    });
+    let (db, lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
+    assert!(
+        lost > 0,
+        "premise: the later write is unsynced at the store"
+    );
+    assert_eq!(value_of(&db, KEPT_KEY), None, "the stored drop holds");
+    assert_eq!(value_of(&db, CUT_KEY), Some(vec![0xa1; VALUE]));
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// The shutdown store over an unsynced write. Closing the database stores the
+/// region and then seals the owners' logs, which syncs them; the power cut
+/// falls between the two.
+///
+/// Negative control (base): the open fails after the power cut.
+#[test]
+fn a_shutdown_store_over_an_unsynced_write_opens_after_a_power_cut() {
+    let mut fixture = eager_two_owner_fixture();
+    let db = open(&fixture);
+    let epoch = serving_epoch(&db);
+    put_on(&db, 1, CUT_KEY, 0xa1);
+    flush_durable(&db);
+    let owner = fixture.nodes[1].log_for_test(epoch);
+    let synced = await_owner_synced(&owner);
+    owner
+        .persist_live_root()
+        .expect("the live root catches up before the park");
+    // Park the first sync that would cover the overwrite: the seal's.
+    let (entered, resume) = owner.pause_persist_covering(synced.saturating_add(1));
+    drop(owner);
+    put_on(&db, 1, CUT_KEY, 0xb2);
+    let shutdown = std::thread::spawn(move || db.wait_for_background_threads_to_finish());
+    entered
+        .recv_timeout(WAIT)
+        .expect("the shutdown reached the owner's sync");
+    let (db, lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, move || {
+        resume.send(()).expect("release the parked sync");
+        shutdown
+            .join()
+            .expect("shutdown thread")
+            .expect("shutdown after the release");
+    });
+    assert!(lost > 0, "premise: the overwrite is unsynced at the store");
+    assert_eq!(value_of(&db, CUT_KEY), Some(vec![0xa1; VALUE]));
     db.wait_for_background_threads_to_finish().unwrap();
 }
 

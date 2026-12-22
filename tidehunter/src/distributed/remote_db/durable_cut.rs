@@ -1164,12 +1164,9 @@ impl DurableCut {
     }
 
     /// The last synced byte end `owner` reported for its serving stream; zero
-    /// before the first report.
-    pub(super) fn synced_end(&self, owner: usize) -> u64 {
-        self.shared
-            .owners
-            .get(owner)
-            .map_or(0, |state| state.synced_end.load(Ordering::Acquire))
+    /// before the first report. It only rises.
+    pub(super) fn synced_end(&self, owner: usize) -> Option<&AtomicU64> {
+        self.shared.owners.get(owner).map(|state| &state.synced_end)
     }
 
     pub(super) fn stats(&self) -> DurableCutStats {
