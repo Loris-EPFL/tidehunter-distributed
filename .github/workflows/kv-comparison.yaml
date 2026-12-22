@@ -220,7 +220,9 @@ jobs:
           echo "LIBRARY_PATH=$RUNNER_TEMP/kv-results/fdb-client/lib" >> "$GITHUB_ENV"
       - name: Admission and accounting behavior tests
         run: |
-          python3 -m unittest discover -s experiments/kv-comparison -p 'test_*.py'
+          # The Harness job of Rust Tests runs the Python directories whole.
+          # Only the native FDB client class needs this job's prepared client.
+          python3 -m unittest discover -s experiments/kv-comparison -p 'test_cloud_package.py'
           python3 -B -m unittest discover -s .github/scripts -p 'test_replay_ci.py'
           python3 -B -m unittest discover -s .github/scripts -p 'test_kernel_layout.py'
       # `adapter-tests` runs the feature-gated crate tests. They are not in this
@@ -233,8 +235,6 @@ jobs:
         # test-utils admits the rootless leased ordinary-file fixture that the
         # `hybrid` manifest ID needs (Linux only; additive for every other adapter).
         run: cargo build --locked -p kv-research --features tikv,cassandra,foundationdb,valkey-tcp,garnet,kvrocks,test-utils
-      - name: Check monitoring freshness and metric semantics
-        run: python3 -m unittest discover -s experiments/kv-comparison/observability -p 'test_*.py'
       - name: Validate sparse-series Prometheus query semantics
         timeout-minutes: 3
         run: |

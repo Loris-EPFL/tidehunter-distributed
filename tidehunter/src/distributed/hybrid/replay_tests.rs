@@ -1171,6 +1171,123 @@ fn indexed(table: &HybridTable, key: [u8; 4]) -> Option<VersionPosition> {
     table.get(keyspace, &key, version(10)).expect("lookup")
 }
 
+/// Two writes of one key, on two owners, applied newer first or older first,
+/// then a crash. Recovery reads the owner logs in version order: the newer wins
+/// whichever owner holds it and whatever the stored cut covered, except when a
+/// lost frame ends the durable prefix below it.
+#[test]
+fn replay_orders_same_key_writes_of_two_owners_by_version() {
+    #[derive(Clone, Copy, Debug)]
+    enum Crash {
+        /// Both applied; the store's cut (3) lies between them, so the older is
+        /// in the blob and the newer only in memory.
+        CutBetween,
+        /// The older is still held at the store (cut 2), the newer applied.
+        OlderHeld,
+        /// The older's frame never became durable, so neither write survives:
+        /// recovery stops below it.
+        OlderLost,
+        /// Only the newer's frame is lost: the older survives.
+        NewerLost,
+    }
+    for older_stream in [0u32, 1] {
+        for crash in [
+            Crash::CutBetween,
+            Crash::OlderHeld,
+            Crash::OlderLost,
+            Crash::NewerLost,
+        ] {
+            let case = format!("older on stream {older_stream}, {crash:?}");
+            let newer_stream = 1 - older_stream;
+            let shape = Arc::new(shape());
+            let dir = tempdir::TempDir::new("hybrid-replay-same-key").expect("scratch directory");
+            let cuts = super::loader::CutSources::new(1);
+            let table = HybridTable::open(
+                dir.path(),
+                shape.clone(),
+                &super::config::HybridIndexConfig::default(),
+                cuts.clone(),
+                crate::metrics::Metrics::new(),
+                &[0, 1],
+            )
+            .expect("open table");
+            let advance = |applied: u64| {
+                cuts.set_published(version(applied));
+                cuts.set_applied(version(applied));
+            };
+            published_put(&table, &shape, 1, KEY, 0, 0);
+            advance(2);
+            published_put(&table, &shape, 3, KEY, newer_stream, 256);
+            if !matches!(crash, Crash::OlderHeld) {
+                published_put(&table, &shape, 2, KEY, older_stream, 128);
+                advance(4);
+            }
+            // The durable prefix at the crash; everything at or above it that
+            // is not covered by the blobs comes from replay.
+            let (durable, store_cut) = match crash {
+                Crash::CutBetween => (3, 3),
+                Crash::OlderHeld => (4, 2),
+                Crash::OlderLost => (2, 2),
+                Crash::NewerLost => (3, 3),
+            };
+            cuts.set_durable(version(durable));
+            let stored = table
+                .snapshot_for_relocation(version(store_cut))
+                .expect("store");
+            assert!(stored.stored, "{case}: {stored:?}");
+            assert_eq!(stored.cut, version(store_cut), "{case}");
+            drop(table);
+            let table = reopen(&dir, &cuts);
+
+            let frames = |stream: u32| {
+                let mut frames = Vec::new();
+                if stream == 0 {
+                    frames.push((batch(1, &[(KEY, b"base")]), 0));
+                }
+                if stream == older_stream && !matches!(crash, Crash::OlderLost) {
+                    frames.push((batch(2, &[(KEY, b"older")]), 128));
+                }
+                if stream == newer_stream && !matches!(crash, Crash::NewerLost) {
+                    frames.push((batch(3, &[(KEY, b"newer")]), 256));
+                }
+                frames
+            };
+            let pages =
+                ScriptedPages::new()
+                    .page(0, 1, 0, frames(0), None)
+                    .page(1, 1, 0, frames(1), None);
+            let fronts = [front(0, 1, 0), front(1, 1, 0)];
+            let acknowledged = match crash {
+                Crash::OlderLost => 2,
+                Crash::NewerLost => 3,
+                Crash::CutBetween | Crash::OlderHeld => 4,
+            };
+            replay_pages(
+                &table,
+                pages,
+                below(acknowledged),
+                &fronts,
+                &live_of(&fronts),
+                8,
+                64,
+            )
+            .expect("replay");
+
+            let expected = match crash {
+                Crash::CutBetween | Crash::OlderHeld => (version(3), newer_stream),
+                Crash::OlderLost => (version(1), 0),
+                Crash::NewerLost => (version(2), older_stream),
+            };
+            let position = indexed(&table, KEY).expect("K is indexed");
+            assert_eq!(
+                (position.batch(), position.location_id()),
+                expected,
+                "{case}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_stream_floor_below_the_cut_cannot_hide_a_newer_blob_entry() {
     // The shape of the seed-49185 loss. K is written at v1 on stream 0 and

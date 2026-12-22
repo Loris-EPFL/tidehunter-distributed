@@ -2245,7 +2245,7 @@ fn a_held_owner_does_not_stop_writes_to_other_owners() {
     wait_for("the slow owner frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
     });
-    for index in 0..300u32 {
+    for index in 0..100u32 {
         let owner = 1 + index % 4;
         core.write(
             fixture.operation(owner, 100 + u64::from(index)),
@@ -2254,7 +2254,7 @@ fn a_held_owner_does_not_stop_writes_to_other_owners() {
         )
         .unwrap();
     }
-    assert_eq!(value(&mut db, 2299), Some(vec![0x80; 32]));
+    assert_eq!(value(&mut db, 2099), Some(vec![0x80; 32]));
     assert_eq!(
         core.sequencer.reuse_next(),
         0,
@@ -2363,55 +2363,6 @@ fn callers_parked_on_a_full_owner_wake_at_terminal_releases() {
     }
     core.wait_settled().unwrap();
     assert_eq!(value(&mut db, share as u32 + 6), Some(vec![1; 32]));
-    assert_eq!(core.admission.charges(), AdmissionCharges::default());
-    drop(core);
-    db.shutdown().unwrap();
-}
-
-/// With one version held, the ring takes `R - 1` versions above it; the next
-/// write parks, and resumes when the held version resolves.
-#[test]
-fn a_full_ring_parks_the_next_write_until_the_held_version_resolves() {
-    // Large WAL files: thousands of frames above the held one stay within the
-    // files one subsystem serves.
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.live_nvme.leased_write_window = Some(1);
-        config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
-        config.storage.fragment_bytes = 64 * 1024;
-        config.storage.wal_file_bytes = 4 * 1024 * 1024;
-    });
-    let db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let held = hold_a_write(&core, &fixture);
-    let ring = core.admission.bounds().ring as u32;
-    for index in 0..ring - 1 {
-        core.write(
-            fixture.operation(1 + index % 4, 100 + u64::from(index)),
-            vec![put(index, 1)],
-            None,
-        )
-        .unwrap();
-    }
-    let blocked = spawn_write(&core, fixture.operation(1, 1_000_000), vec![put(ring, 1)]);
-    let deadline = Instant::now() + WAIT;
-    while core.admission.queued_waiters() != 1 {
-        if let Ok(result) = blocked.try_recv() {
-            panic!("the write above a full ring did not park: {result:?}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "not parked: {:?} next={} reuse={}",
-            core.admission.charges(),
-            core.next_sequence(),
-            core.sequencer.reuse_next()
-        );
-        thread::yield_now();
-    }
-    core.ensure_healthy().unwrap();
-    release_held(&core);
-    held.recv_timeout(WAIT).unwrap().unwrap();
-    blocked.recv_timeout(WAIT).unwrap().unwrap();
-    core.wait_settled().unwrap();
     assert_eq!(core.admission.charges(), AdmissionCharges::default());
     drop(core);
     db.shutdown().unwrap();

@@ -4,7 +4,7 @@ use super::core::PendingExtent;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
-use crate::lock_metrics::{LockClass, ProbedMutex};
+use crate::lock_metrics::{CacheLine, LockClass, ProbedMutex};
 use parking_lot::Condvar;
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -128,11 +128,12 @@ pub(super) struct Slot {
 /// Admission covers reserved as well as allocated generations. Only a resolved,
 /// caller-released AND resolver-finalized generation can return its slot credit.
 /// `reuse_next` is exclusive: the first sequence not yet retired, including 0.
-#[repr(align(64))]
 pub(super) struct Sequencer {
-    next: AtomicU64,
+    /// Written by every allocating caller.
+    next: CacheLine<AtomicU64>,
     slots: Box<[Slot]>,
-    reuse_next: AtomicU64,
+    /// Written by the retiring resolvers.
+    reuse_next: CacheLine<AtomicU64>,
 }
 
 impl Sequencer {
@@ -144,7 +145,7 @@ impl Sequencer {
         assert!(capacity != 0, "validated nonzero pending capacity");
         assert!(next < u64::MAX >> SHIFT, "valid initial sequence",);
         Self {
-            next: AtomicU64::new(next),
+            next: CacheLine(AtomicU64::new(next)),
             slots: (0..capacity)
                 .map(|_| Slot {
                     state: AtomicU64::new(0),
@@ -177,7 +178,7 @@ impl Sequencer {
                     done: Condvar::new(),
                 })
                 .collect(),
-            reuse_next: AtomicU64::new(next),
+            reuse_next: CacheLine(AtomicU64::new(next)),
         }
     }
 

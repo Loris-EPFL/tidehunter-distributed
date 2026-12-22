@@ -239,7 +239,7 @@ class Provisioning(unittest.TestCase):
             for namespace, database in config['databases'].items():
                 self.assertEqual(len(database['endpoints']), 2)
                 self.assertNotIn('leased_durability', database['live_nvme'])
-                self.assertEqual(database['read_lanes'], 2)
+                self.assertNotIn('read_lanes', database)
             self.assertEqual(len(nodes), 4)
             controls = [node['launch'] for node in nodes]
             self.assertEqual(len(controls), len(set(controls)))

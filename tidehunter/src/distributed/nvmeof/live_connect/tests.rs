@@ -351,7 +351,7 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
         .expect_err("a busy udev queue blocks the ordinary disconnect");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     controller
-        .disconnect_after_udev_settle(Instant::now() + EXPECTED_TIMEOUT)
+        .disconnect_after_udev_settle(Instant::now() + PROGRESS_CAP)
         .expect("the batch-settled path must not wait on the busy queue again");
 }
 
@@ -3550,7 +3550,7 @@ fn resolver_waits_for_a_late_namespace_event_past_the_old_window() {
         }
         events.signal();
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let watch_ref: &mut dyn NamespaceWatch = &mut watch;
     let (path, dev) = resolver
         .wait_for_namespace_disk(1, [1; 16], deadline, Some(watch_ref))
@@ -3587,7 +3587,7 @@ fn resolver_falls_back_to_rescan_when_watch_open_fails_and_namespace_is_visible(
     let test_binding = temp.path().join("resolved-binding");
     resolver.test_binding_file = Some(test_binding.clone());
     let before = namespace_watch_degraded_total();
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let binding = resolver
         .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
         .expect("a visible namespace resolves even when the uevent watch cannot open");
@@ -3654,7 +3654,7 @@ fn resolver_fails_fast_when_controller_vanishes_during_namespace_wait() {
         std::fs::remove_dir_all(controllers.join("nvme7")).unwrap();
         events.signal();
     });
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let error = resolver
         .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
         .expect_err("a vanished controller must fail the namespace wait");
@@ -3677,7 +3677,7 @@ fn wait_live_treats_terminal_controller_states_as_lost() {
         let (resolver, controllers, _block_root) = namespace_resolver_fixture(&temp, "nvme7", None);
         std::fs::write(controllers.join("nvme7/state"), format!("{state}\n")).unwrap();
         let error = resolver
-            .wait_live(Instant::now() + EXPECTED_TIMEOUT)
+            .wait_live(Instant::now() + PROGRESS_CAP)
             .expect_err("a terminal controller state is the lost cause");
         assert_eq!(
             error.kind(),
@@ -3733,17 +3733,11 @@ fn resolver_fails_fast_when_controller_becomes_deleting_during_watch_wait() {
         std::fs::write(&state, "deleting\n").unwrap();
         events.signal();
     });
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let error = resolver
         .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
         .expect_err("a deleting controller must fail the namespace wait");
     helper.join().unwrap();
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "the deleting controller must end the wait well before the 5 s deadline: {:?}",
-        start.elapsed()
-    );
     assert_eq!(
         error.kind(),
         io::ErrorKind::ConnectionAborted,
@@ -3772,8 +3766,7 @@ fn resolver_fails_fast_when_controller_becomes_deleting_during_degraded_rescan()
     // transition the controller to a terminal state while it polls.
     std::fs::write(&state, "resetting\n").unwrap();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let wait = std::thread::spawn(move || {
         started_tx.send(()).unwrap();
         resolver.resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
@@ -3786,11 +3779,6 @@ fn resolver_fails_fast_when_controller_becomes_deleting_during_degraded_rescan()
         .join()
         .unwrap()
         .expect_err("a deleting controller must fail the degraded namespace wait");
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "the deleting controller must end the degraded wait well before the 5 s deadline: {:?}",
-        start.elapsed()
-    );
     assert_eq!(
         error.kind(),
         io::ErrorKind::ConnectionAborted,

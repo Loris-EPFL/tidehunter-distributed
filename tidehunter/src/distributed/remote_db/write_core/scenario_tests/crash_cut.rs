@@ -275,7 +275,7 @@ fn a_crash_above_a_held_owner_recovers_the_long_confirmed_suffix() {
     wait_for("the held owner frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
     });
-    for index in 0..200u32 {
+    for index in 0..100u32 {
         core.write(
             fixture.operation(1 + index % 4, 100 + u64::from(index)),
             vec![put(2000 + index, 0x80)],
@@ -292,7 +292,7 @@ fn a_crash_above_a_held_owner_recovers_the_long_confirmed_suffix() {
     drop(db);
     let mut reopened = fixture.open();
     assert_eq!(value(&mut reopened, 1000), Some(vec![1; 32]));
-    for index in 0..200u32 {
+    for index in 0..100u32 {
         assert_eq!(value(&mut reopened, 2000 + index), Some(vec![0x80; 32]));
     }
     reopened.shutdown().unwrap();

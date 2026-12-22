@@ -196,6 +196,16 @@ impl NativePublicationRouting {
         if !self.matches(batch, receipt) {
             return Err(NativePublicationError::ReceiptMismatch);
         }
+        // Every flush and promotion cut is at most the applied prefix, so a
+        // version at or above it is above everything its cells have flushed or
+        // promoted. The prefix cannot pass this version before this publication
+        // returns. Recovery replays in version order and does not come here.
+        debug_assert!(
+            self.version >= table.cuts().applied(),
+            "published version {:?} is below the applied prefix {:?}",
+            self.version,
+            table.cuts().applied(),
+        );
         if let Some((keyspace, first, last)) = batch.drop_cells() {
             return table
                 .drop_cells(keyspace, first.clone(), last.clone(), self.version)
