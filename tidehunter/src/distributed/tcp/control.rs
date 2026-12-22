@@ -560,6 +560,8 @@ impl Shared {
             .iter()
             .map(|slot| slot.log.clone())
             .collect();
+        // Adopt before asking for a sync: request_sync only wakes the syncer when
+        // appended_end > synced_end, so idle live bytes must be adopted first.
         for log in &logs {
             log.self_adopt_live_extent().map_err(TcpError::component)?;
         }
