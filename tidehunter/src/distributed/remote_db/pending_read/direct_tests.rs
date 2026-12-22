@@ -928,7 +928,7 @@ fn direct_byte_budget_splits_a_page_and_preserves_order() {
         let offset = address.offset % wal_file_bytes;
         let start = offset / block * block;
         let end = offset + u64::from(address.len);
-        let aligned_end = (end + block - 1) / block * block;
+        let aligned_end = end.div_ceil(block) * block;
         let plan = usize::try_from(aligned_end - start).expect("plan length") + 4095;
         512 + super::member_charge(address).expect("member charge") + plan
     };
