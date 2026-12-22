@@ -2,7 +2,7 @@
 //! its re-point keeps the newer position; the pass installs no stale copy.
 
 use super::copy_durable_pass_tests::{
-    COPY_WAIT, KIB, VALUE, WAIT, fill, fixture_with_batch_bytes, newest_cut, open, shape,
+    KIB, VALUE, WAIT, fill, fixture_with_batch_bytes, newest_cut, open, shape,
 };
 use super::*;
 use crate::distributed::sui::Db;
@@ -37,10 +37,6 @@ fn a_rewrite_between_the_copy_and_the_re_point_keeps_the_newer_position() {
     let db = open(&fixture);
     let ks = fill(&db);
     let core = db.remote_for_test().write_core();
-    // The park below must not race the pass's own copy wait: that wait ends at
-    // `COPY_WAIT`, below the test's `WAIT`, so a pass that never reaches the
-    // park fails at the park wait instead of hiding behind a 120 s bound.
-    core.test_hooks.lock().copy_durable_timeout = Some(COPY_WAIT);
     let (entered, paused) = mpsc::sync_channel(1);
     let (release, resume) = mpsc::sync_channel(1);
     core.test_hooks.lock().relocation_copy_pause = Some((entered, resume));

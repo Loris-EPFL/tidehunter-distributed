@@ -1127,6 +1127,11 @@ impl ConcurrentRemoteDatabase {
         self.database.core.ensure_healthy()
     }
 
+    #[cfg(test)]
+    pub(super) fn database_for_test(&self) -> Arc<RemoteDatabase> {
+        Arc::clone(&self.database)
+    }
+
     /// The shared write core, for maintenance passes in sibling modules.
     pub(super) fn write_core(&self) -> &Arc<super::write_core::core::WriteCore> {
         &self.database.core
@@ -1362,10 +1367,10 @@ impl ConcurrentRemoteDatabase {
         self.write_core().stream_pressure()
     }
 
-    /// Relocation passes deferred because their copies were not durable in
-    /// time; exported as the `relocation_copy_deferrals` gauge.
-    pub(crate) fn relocation_copy_deferrals(&self) -> u64 {
-        self.write_core().copy_deferrals.load(Ordering::Relaxed)
+    /// Files below an adopted start that the last retirement left; exported as
+    /// the `relocation_files_left` gauge.
+    pub(crate) fn relocation_files_left(&self) -> u64 {
+        self.write_core().retirement_left.load(Ordering::Relaxed)
     }
 
     /// Exports the retirement gauge through the caller's sink: the streams a

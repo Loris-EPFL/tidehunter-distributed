@@ -1062,17 +1062,28 @@ impl DurableCut {
         timeout: Duration,
         renudge: Duration,
     ) -> Result<(), LocalDbError> {
-        self.wait_through_unless(next, timeout, renudge, &AtomicBool::new(false))
+        self.wait(next, Some(timeout), renudge, || Ok(()))
     }
 
-    /// [`Self::wait_through`] that also ends, with an error, once `cancel` is
-    /// set and [`Self::wake_waiters`] ran.
+    /// [`Self::wait_through`] without a time bound: it ends when the cut covers
+    /// `next`, when an owner fails, or with the error of `stop`. `stop` is read
+    /// on each wake: every `renudge` at the latest, and at once after
+    /// [`Self::wake_waiters`]. It runs under the wait lock.
     pub(super) fn wait_through_unless(
         &self,
         next: u64,
-        timeout: Duration,
         renudge: Duration,
-        cancel: &AtomicBool,
+        stop: impl Fn() -> Result<(), LocalDbError>,
+    ) -> Result<(), LocalDbError> {
+        self.wait(next, None, renudge, stop)
+    }
+
+    fn wait(
+        &self,
+        next: u64,
+        timeout: Option<Duration>,
+        renudge: Duration,
+        stop: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<(), LocalDbError> {
         let shared = &self.shared;
         // Parallel publication: the consistent cut advances only on tracker
@@ -1082,7 +1093,7 @@ impl DurableCut {
         // the nudge park is this waiter's slice, so a missed or coalesced-
         // away wake can never strand the wait until the timeout.
         let _cold = ColdWaiterGuard::option(shared.publisher.as_deref());
-        let deadline = Instant::now() + timeout;
+        let deadline = timeout.map(|timeout| (Instant::now() + timeout, timeout));
         let mut guard = shared.advanced.lock();
         let mut nudge_at = Instant::now();
         loop {
@@ -1097,13 +1108,11 @@ impl DurableCut {
                 Shared::bump(&shared.counters.certifications);
                 return Ok(());
             }
-            // Relaxed: the canceller sets the flag and then takes `advanced`,
-            // held here until the park, to notify.
-            if cancel.load(Ordering::Relaxed) {
-                return Err(LocalDbError::new("durable cut wait cancelled"));
-            }
+            stop()?;
             let now = Instant::now();
-            if now >= deadline {
+            if let Some((end, timeout)) = deadline
+                && now >= end
+            {
                 return Err(LocalDbError::with_kind(
                     std::io::ErrorKind::TimedOut,
                     format!("durable cut did not cover sequence {next} within {timeout:?}"),
@@ -1138,12 +1147,12 @@ impl DurableCut {
                 }
                 nudge_at = now + renudge;
             }
-            let wake = deadline.min(nudge_at);
+            let wake = deadline.map_or(nudge_at, |(end, _)| end.min(nudge_at));
             let _ = shared.advanced_cv.wait_until(&mut guard, wake);
         }
     }
 
-    /// Wakes every waiter so it re-reads its cancel flag.
+    /// Wakes every waiter so it re-reads its stop condition.
     pub(super) fn wake_waiters(&self) {
         let _advanced = self.shared.advanced.lock();
         self.shared.advanced_cv.notify_all();

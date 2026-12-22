@@ -119,6 +119,10 @@ pub(crate) fn spawn_snapshot_thread(
     thread::Builder::new()
         .name("hybrid-snapshot".to_owned())
         .spawn(move || {
+            // Files an earlier run left below its adopted starts.
+            if let Some(db) = db.upgrade() {
+                db.retire_left_files();
+            }
             let mut last_root = Instant::now();
             loop {
                 for _ in 0..config.polls_per_check {
@@ -130,6 +134,9 @@ pub(crate) fn spawn_snapshot_thread(
                 let Some(db) = db.upgrade() else {
                     return;
                 };
+                // Native's gc takes what a run left on a later call. An idle
+                // database stores no region, so every check retries it.
+                db.retire_left_files();
                 let current = db.owner_stream_tail_bytes();
                 let timed = last_root.elapsed() >= config.interval;
                 // Native keeps the timed root on under relocation and turns
