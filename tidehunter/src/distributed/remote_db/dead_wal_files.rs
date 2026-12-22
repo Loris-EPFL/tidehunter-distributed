@@ -73,12 +73,12 @@ struct Snapshot {
     /// Contiguous durable end per stream, from the publisher positions. It
     /// bounds the per-owner span budget, never a victim's coverage.
     durable_end: BTreeMap<(u32, u64), u64>,
-    /// Persisted `CutRecord.live.next` of the serving generation.
+    /// In-memory durable cut of the serving generation.
     ///
     /// `None` means one of exactly two states, never "unknown": Version B is
     /// disabled at the native tier, where every acknowledged write is already
     /// durable by the tier's own contract, so the B term is redundant; or the
-    /// record belongs to another generation, which defers the pass entirely.
+    /// cut belongs to another generation, which defers the pass entirely.
     /// A future config that disables Version B at the native tier must keep
     /// that invariant or make this `None` impossible for a serving stream.
     persisted_cut_next: Option<u64>,

@@ -418,17 +418,27 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
         recovery.checkpoint_loaded,
         "{label}: the clean close stored a control region"
     );
-    let expected_cut = track_cut.then_some(RecoveredCut {
-        epoch,
-        next: u64::from(KEYS),
-    });
+    if track_cut {
+        assert_eq!(
+            recovery.recovered_epochs,
+            [RecoveredCut {
+                epoch,
+                recovered_end: u64::from(KEYS),
+                last_persisted_cut: None,
+                recovered_below_last: false,
+                reason: RecoveryReason::None,
+            }],
+            "{label}: the recovered epoch ends after the replayed prefix: {recovery:?}"
+        );
+    } else {
+        assert!(
+            recovery.recovered_epochs.is_empty(),
+            "{label}: an untracked epoch writes no recovery report: {recovery:?}"
+        );
+    }
     assert_eq!(
-        recovery.recovered_cut, expected_cut,
-        "{label}: the tracked cut certified every batch before the close, and an untracked synchronous epoch has no cut to extend: {recovery:?}"
-    );
-    assert_eq!(
-        recovery.cut_extended_batches, 0,
-        "{label}: the reopen extended the persisted cut over no batch: {recovery:?}"
+        recovery.cut_discarded_batches, 0,
+        "{label}: the reopen discarded no batch: {recovery:?}"
     );
     assert_eq!(
         recovery.tail_batches,

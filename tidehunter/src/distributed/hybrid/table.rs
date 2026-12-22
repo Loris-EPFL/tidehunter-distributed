@@ -187,6 +187,9 @@ pub(crate) struct TableInner {
     /// The exclusive published floor stored with the region. Replay adds value
     /// bytes only for batches at or above it; `NONE` without a region.
     opened_published_floor: BatchVersion,
+    /// The `stored_head` of the loaded region (`{0, 0}` without one), retained
+    /// for the open-time stored-index check after recovery.
+    opened_stored_head: BatchVersion,
     /// Whether the open found a stored control region (native: a snapshot to
     /// load), and how long reading and validating it took. Recovery
     /// diagnostics only (`RecoveryStats::checkpoint_loaded/_load_ns`).
@@ -464,6 +467,11 @@ impl HybridTable {
             .map_or(<BatchVersion as IndexCut>::NONE, |region| {
                 region.published_floor
             });
+        let opened_stored_head = region
+            .as_ref()
+            .map_or(<BatchVersion as IndexCut>::NONE, |region| {
+                region.stored_head
+            });
         let stored_cell_bytes = region
             .as_ref()
             .map(|region| region.cell_bytes.clone())
@@ -487,6 +495,7 @@ impl HybridTable {
             opened_fronts,
             opened_cut,
             opened_published_floor,
+            opened_stored_head,
             region_loaded: region.is_some(),
             region_load_ns,
             pass: Mutex::new(()),
@@ -1028,6 +1037,11 @@ impl TableInner {
     /// The exclusive published floor stored with the opened region.
     pub(crate) fn opened_published_floor(&self) -> BatchVersion {
         self.opened_published_floor
+    }
+
+    /// The `stored_head` of the region loaded at open (`{0, 0}` without one).
+    pub(crate) fn opened_stored_head(&self) -> BatchVersion {
+        self.opened_stored_head
     }
 
     /// A stored control region was loaded at open.

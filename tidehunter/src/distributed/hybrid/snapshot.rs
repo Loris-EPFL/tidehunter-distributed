@@ -291,8 +291,9 @@ pub(crate) fn rebuild_control_region(
     let snapshot = large_table.relocate_and_snapshot(loader, &relocate_files);
     // Read the DropCells floor after the snapshot captured every cell under its
     // row lock. A clear the capture saw released that row lock after raising
-    // the floor (Release), so this Acquire read cannot miss it.
-    let stored_head = head.max(table.drop_cells_floor());
+    // the floor (Release), so this Acquire read cannot miss it. Never lower
+    // the stored head of the previous region.
+    let stored_head = head.max(table.drop_cells_floor()).max(region.stored_head());
 
     // Sparse GC: a file is reclaimable iff no position in the snapshot names it
     // and it sits below both safety bounds — a file written during this pass
@@ -487,6 +488,7 @@ pub(crate) fn rebuild_control_region(
         table.locations().stored(),
         byte_counter,
         published_floor,
+        stored_head,
     );
     // Fail closed: a region over the stream or cell bound is never written
     // (and never truncated), so the previous region stays authoritative.
