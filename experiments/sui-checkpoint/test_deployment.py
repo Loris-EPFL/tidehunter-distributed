@@ -42,7 +42,7 @@ REMOVED = {'preparation_workers', 'scan_prefetch_pages', 'max_index_bytes',
            'durability_tier', 'leased_durability', 'leased_sync',
            'leased_flush_min_frame_bytes', 'recovery', 'visibility',
            'parallel_publication', 'publication_defer_finalize',
-           'publication_combine_budget_us'}
+           'publication_combine_budget_us', 'read_lanes', 'pin_read_lanes'}
 
 
 class GeneratedDocumentsAreCurrent(unittest.TestCase):
