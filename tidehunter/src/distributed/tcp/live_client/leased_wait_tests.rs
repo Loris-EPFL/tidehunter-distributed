@@ -255,8 +255,9 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
         None,
         "the wake handler did not drain the eventfd once"
     );
-    // New work is entered while frame 1 is still unreleased. Release is
-    // prefix-ordered, so observe the enter before releasing frame 1.
+    // New work is entered while frame 1 is still unreleased. A release can
+    // complete either frame first, so observe the enter before releasing
+    // frame 1 and compare the drained frames as a set.
     assert!(
         matches!(
             client
@@ -287,13 +288,11 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
             .expect("the pair's wait is not an error");
         client
             .progress_leased_flights(&mut released, None)
-            .expect("the pair drains in prefix order");
+            .expect("the pair drains");
     }
-    assert_eq!(
-        released.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        vec![1, 2],
-        "the released prefix differs"
-    );
+    let mut ids = released.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2], "the released frames differ");
     client.clear_worker_wake();
 }
 
@@ -831,12 +830,10 @@ fn leased_wait_submits_a_pending_sqe_before_the_spin() {
     let mut released = Vec::new();
     client
         .drain_leased_flights(&mut released, None)
-        .expect("both frames drain in reservation order");
-    assert_eq!(
-        released.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        vec![1, 2],
-        "the released prefix differs"
-    );
+        .expect("both frames drain");
+    let mut ids = released.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2], "the released frames differ");
     client.clear_worker_wake();
 }
 
