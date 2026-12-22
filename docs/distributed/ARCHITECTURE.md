@@ -55,16 +55,13 @@ single-node run strides one WAL; the hybrid run shares one stripe, a total byte
 count rounded down to whole owner WAL files and at least one file, across its
 owner streams in `(fencing generation, partition)` order. It never compares
 offsets of different streams. Each stripe stores its covering snapshot, adopts
-its callback starts and retires its files before the next stripe copies. Copy
-batches route to an owner by batch id, so one owner can hold up to one stripe
-of relocated survivor bytes plus the unused ends of the owner WAL fragments
-those copy frames occupy (a frame that does not fit moves to the next
-fragment), before that retirement. If retirement leaves any file below an
-adopted start on an owner (Busy, a pin, an unsealed or a moved file), the pass
-ends after that stripe. A pass with any adopted start above zero runs
-retirement before its first copy and copies nothing when a file remains, so
-repeated passes do not add stripes. A crash between stripes keeps the
-completed stripes stored and retired. `commit_pool_size` sizes the native
+its callback starts and retires its files before the next stripe copies. As
+native's gc, retirement deletes what it can and the run goes on: a file it
+cannot delete yet (Busy, a pin, a seal in progress, an unstable inventory page)
+is taken by a later retirement (the next stripe, the next pass, the snapshot
+cadence every 60 s, close and open). Until then it stays on disk beside the
+copies. A crash between stripes keeps the completed stripes stored and retired.
+`commit_pool_size` sizes the native
 value-batch commit pool, while the hybrid's value-commit parallelism is one
 worker per owner, so the coordinator sets it to 0 in `to_native_config`.
 
@@ -436,9 +433,11 @@ Gauges of the capacity path (exported by `sui.rs`, with `snapshot_latch_deferral
 
 - `retained_streams`: the number of owner streams in the table (section 7).
   `retained_stream_pressure`: 0 or 1. It is 1 from 75 % of the 4096-stream bound.
-- `relocation_copy_deferrals`: passes that applied nothing because the owners
-  had not made the copies durable in time. The relocator runs the pass again.
-  It is a count, not a database failure.
+- `relocation_files_left`: files below an adopted start that the last
+  retirement could not delete (a pin, a seal in progress, an unstable page).
+  The next retirement takes them: a relocation stripe, the snapshot cadence,
+  close or open. A relocation pass waits for its durable copies without a time
+  bound; a shutdown or a failed owner ends it.
 - `retirement_busy_replies`: retirement requests the owner answered `Busy`
   because another lifecycle operation held the gate. The coordinator retries.
 - `deferred_retirements` (`PartitionStats` in `storage.rs`, summed over owners
@@ -553,9 +552,9 @@ Accepted weakenings against the Exact index (owner decision, 2026-11-20):
 
 - The member CRC-32 replaces the reference digests as the value integrity check.
 - Iterators are live; there is no retained view of an older cut for a scan.
-- A retry of a batch that left the retry window applies again. If the owner that
-  takes it still holds the id in its own last 4096 batches, adoption refuses the
-  frame and the database fail-stops.
+- A retry of a batch that left the retry window applies again, as a new batch
+  under a new version, also on an owner that still holds the first one. An owner
+  keeps both receipts; a lookup by operation id names the newer.
 - After a restart, the retry window is empty until new batches fill it.
 
 ## 11. Test surfaces

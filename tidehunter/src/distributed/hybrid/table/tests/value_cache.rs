@@ -469,6 +469,31 @@ fn a_cached_member_does_not_keep_its_batch_buffer() {
         4 + 4 + 3,
         "the cache charges the key, the full key and the value it holds",
     );
+
+    // A single-member batch inserts without a pending entry.
+    let held = Arc::new(());
+    let buffer = Bytes::from_owner(BatchBuffer {
+        bytes: vec![9; 64 * 1024],
+        _held: held.clone(),
+    });
+    let value = buffer.slice(..3);
+    fixture
+        .table
+        .insert_published(
+            &[PublishedMutation {
+                keyspace: ks,
+                key: &[3; 4],
+                kind: RecordKind::Put,
+                position: position(6, 3_000),
+                value: Some(&value),
+            }],
+            64,
+        )
+        .expect("publish");
+    fixture.table.advance_applied(version(7));
+    drop((value, buffer));
+    assert_eq!(Arc::strong_count(&held), 1, "the batch buffer is freed");
+    assert_eq!(fixture.value_now(3).as_deref(), Some(&[9u8; 3][..]));
 }
 
 /// A live hit answers from the value cache without reading the index; a cut

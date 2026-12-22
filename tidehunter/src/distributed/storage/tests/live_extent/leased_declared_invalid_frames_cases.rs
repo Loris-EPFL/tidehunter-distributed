@@ -3,19 +3,18 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 
 #[test]
 fn leased_declared_invalid_frames_poison_only_the_unvalidated_suffix() {
-    for defect in ["middle", "crc", "epoch", "database", "identity", "version"] {
+    for defect in ["middle", "crc", "epoch", "database", "version"] {
         let (_temp, config, log) = fixture();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
         write(&extent, 0, &frame);
         let mut item = batch(&config, 1);
-        if ["epoch", "database", "identity", "version"].contains(&defect) {
+        if ["epoch", "database", "version"].contains(&defect) {
             let mut id = item.id();
             let mut version = item.version();
             match defect {
                 "epoch" => version.epoch += 1,
                 "database" => id.database = [99; 16],
-                "identity" => id = batch(&config, 0).id(),
                 "version" => version = batch(&config, 0).version(),
                 _ => unreachable!(),
             }

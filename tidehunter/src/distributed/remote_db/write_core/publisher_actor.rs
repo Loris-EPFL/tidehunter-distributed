@@ -1112,6 +1112,8 @@ impl PublisherHandle {
         let head_published =
             || core.sequencer.resolution(self.shared.floor.value()) == Some(Resolution::Published);
         let cold_waiter = || self.shared.cold_waiters.load(Ordering::Acquire) > 0;
+        // The second wake reads `park_state` before the head: seeing the park
+        // (SeqCst) makes the floor read after it the one the tracker parked on.
         if !suppress_wakes
             // Relaxed: the backlog only picks when to wake; a stale `crossed`
             // wakes early, a newer one means the tracker is already passing.

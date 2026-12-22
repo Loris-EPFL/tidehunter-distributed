@@ -1313,10 +1313,7 @@ impl Db {
             let pressure = remote.db.stream_pressure();
             set("retained_streams", pressure.streams as u64);
             set("retained_stream_pressure", u64::from(pressure.is_soft()));
-            set(
-                "relocation_copy_deferrals",
-                remote.db.relocation_copy_deferrals(),
-            );
+            set("relocation_files_left", remote.db.relocation_files_left());
             remote.db.visit_retirement_gauges(&mut set);
             set(
                 "retirement_busy_replies",
@@ -1538,10 +1535,7 @@ impl Db {
             let pressure = remote.db.stream_pressure();
             set("retained_streams", pressure.streams as u64);
             set("retained_stream_pressure", u64::from(pressure.is_soft()));
-            set(
-                "relocation_copy_deferrals",
-                remote.db.relocation_copy_deferrals(),
-            );
+            set("relocation_files_left", remote.db.relocation_files_left());
             remote.db.visit_retirement_gauges(&mut set);
             set(
                 "retirement_busy_replies",
@@ -2243,6 +2237,7 @@ impl Db {
             })?;
         let receipt = RelocationReceipt {
             deferred: report.deferred,
+            files_left: report.files_left,
             scan_cut: report.scan_cut,
             stored_target: report.stored_target,
             stored_forced: report.stored_forced,

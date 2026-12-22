@@ -44,9 +44,6 @@ pub struct LocalDbError {
     message: String,
     kind: io::ErrorKind,
     pub uncertain_version: Option<BatchVersion>,
-    /// Set only by [`LocalDbError::copies_not_durable`]: a typed marker, so a
-    /// caller never classifies the deferral by its kind or message prefix.
-    copies_not_durable: bool,
     /// Set only by [`LocalDbError::mark_exact_era_manifest`]: a typed marker, so a
     /// caller never classifies the refused manifest by its message prefix.
     exact_era_manifest: bool,
@@ -71,7 +68,6 @@ impl LocalDbError {
             message: message.into(),
             kind,
             uncertain_version: None,
-            copies_not_durable: false,
             exact_era_manifest: false,
             cut_failed: false,
             defers_relocation: false,
@@ -133,24 +129,6 @@ impl LocalDbError {
         self.message.starts_with("value evicted during read:")
     }
 
-    /// A relocation pass copied survivors but the durable cut did not cover the
-    /// copies in time, so the pass applied nothing. Not a failure of the
-    /// database: the copies stay unreferenced and the next pass retries.
-    pub(crate) fn copies_not_durable(next: u64, cause: impl fmt::Display) -> Self {
-        Self {
-            copies_not_durable: true,
-            ..Self::with_kind(
-                io::ErrorKind::TimedOut,
-                format!("relocation copies not durable through sequence {next}: {cause}"),
-            )
-        }
-    }
-
-    /// True for [`Self::copies_not_durable`].
-    pub(crate) fn is_copies_not_durable(&self) -> bool {
-        self.copies_not_durable
-    }
-
     /// The durable cut cannot cover the wait because an owner reported a
     /// terminal failure (its writer is poisoned or its control workers
     /// stopped). This is fail-stop, not the retryable timeout deferral.
@@ -171,7 +149,6 @@ impl LocalDbError {
             message: format!("outcome requires recovery for {version:?}: {error}"),
             kind: io::ErrorKind::Other,
             uncertain_version: Some(version),
-            copies_not_durable: false,
             exact_era_manifest: false,
             cut_failed: false,
             defers_relocation: false,

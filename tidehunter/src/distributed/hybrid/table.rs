@@ -1252,14 +1252,12 @@ impl TableInner {
     /// overlay below the flush frontier, the same hazard a request-time frontier
     /// has), so the durable-copy wait of `flush_relocated` also runs under it.
     ///
-    /// **Bound on the latch hold.** That wait (`WriteCore::await_copies_durable`)
-    /// is at most `8 * durable_cut.lag_ms + config.timeout`, capped at 120 s
-    /// (`COPY_DURABLE_LAG_MULTIPLE`, `COPY_DURABLE_WAIT_CAP`), per chunk; on
-    /// expiry the pass ends with the typed `copies_not_durable` deferral and the
-    /// latch drops with it. While it is held `last_processed` cannot pass `q`,
-    /// so no snapshot store moves the stored cut beyond `q`: a stalled owner
-    /// delays index promotion and the retirement witness that follows the
-    /// stored cut by at most that bound per chunk.
+    /// **The latch hold.** That wait (`WriteCore::await_copies_durable`) has no
+    /// time bound, as native's value WAL sync: it ends when the owners made the
+    /// copies durable, when one fails, or at shutdown. While the latch is held
+    /// `last_processed` cannot pass `q`, so no snapshot store moves the stored
+    /// cut beyond `q`: a slow owner delays index promotion and the retirement
+    /// witness that follows the stored cut.
     pub(crate) fn relocation_view(
         &self,
         ks: KeySpace,
@@ -1550,7 +1548,7 @@ impl TableInner {
                         .ks_config
                         .value_cache_size()
                         .is_some()
-                        .then(|| (key, value.clone())),
+                        .then(|| (key, cached_value(value))),
                 },
                 (RecordKind::Put, None) => {
                     return Err(LocalDbError::new("published put carries no resident value"));
@@ -1677,14 +1675,20 @@ impl TableInner {
         let key = Bytes::copy_from_slice(mutation.key);
         let reduced = context.ks_config.reduced_key_bytes(key.clone());
         match (mutation.kind, mutation.value) {
-            (RecordKind::Put, Some(value)) => self.table.insert(
-                context,
-                reduced,
-                key,
-                mutation.position,
-                value,
-                self.loader.as_ref(),
-            ),
+            (RecordKind::Put, Some(value)) => {
+                let cached = context
+                    .ks_config
+                    .value_cache_size()
+                    .map(|_| cached_value(value));
+                self.table.insert(
+                    context,
+                    reduced,
+                    key,
+                    mutation.position,
+                    cached.as_ref().unwrap_or(value),
+                    self.loader.as_ref(),
+                )
+            }
             (RecordKind::Put, None) => {
                 Err(LocalDbError::new("published put carries no resident value"))
             }
@@ -1801,6 +1805,15 @@ fn drop_index_rows_and_cached_values(
     }
     *changed = true;
     keys
+}
+
+/// The copy of `value` a value cache keeps. A published value is a slice of its
+/// encoded batch, so caching the slice would keep the whole batch resident while
+/// the cache charges the value alone. `Bytes::into_owned` copies when the slice
+/// owns more than 128 bytes beyond the value, so an entry retains at most its
+/// charge plus 128 bytes. Callers copy before they take a row lock.
+fn cached_value(value: &Bytes) -> Bytes {
+    value.clone().into_owned()
 }
 
 /// An all-empty snapshot container for a directory without a control region.

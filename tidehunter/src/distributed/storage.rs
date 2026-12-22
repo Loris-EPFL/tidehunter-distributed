@@ -2555,14 +2555,9 @@ impl PartitionLog {
     ) -> Result<LiveFrameStep, StorageError> {
         let ValidatedLiveFrame { group, crc } = validated;
         for batch in group.batches() {
-            if !matches!(
-                self.references.lookup_conflict(
-                    batch.id(),
-                    batch.version(),
-                    &mut LookupWork::default(),
-                )?,
-                ConflictLookup::Free
-            ) {
+            // A version names one batch. An operation id can return with a new
+            // version: a retry after the coordinator forgot the first one.
+            if self.references.lookup_version(batch.version())?.is_some() {
                 return Err(StorageError::IncompleteLiveFrame);
             }
         }
