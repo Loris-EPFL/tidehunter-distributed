@@ -1446,6 +1446,57 @@ fn a_deferred_drop_store_over_an_unsynced_write_opens_after_a_power_cut() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
+/// A range drop made while the pass stores a stripe is the last write. The
+/// store waits for that drop and not for a later version, so the pass
+/// completes on an idle database.
+///
+/// Negative control (mutation run): wait for one version above the drop floor
+/// and the pass never ends.
+#[test]
+fn a_pass_completes_after_a_drop_captured_by_its_store() {
+    let fixture = eager_two_owner_fixture();
+    let db = open(&fixture);
+    put_on(&db, 0, KEPT_KEY, 0x01);
+    for sequence in 0..200 {
+        put_on(&db, 0, PAD_BASE + sequence % 20, 1);
+    }
+    stop_marker(&db);
+    flush_durable(&db);
+    let (entered, parked) = db.remote_for_test().hybrid_table().pause_next_pass();
+    let cancel = AtomicBool::new(false);
+    let (done, finished) = std::sync::mpsc::sync_channel(1);
+    let receipt = std::thread::scope(|scope| {
+        let parked = parked;
+        scope.spawn(|| done.send(db.remote_for_test().relocation_pass(false, &cancel)));
+        entered.recv_timeout(WAIT).expect("the pass's store parked");
+        let dropped = db
+            .remote_for_test()
+            .drop_cells(
+                operation_on(&db, 0),
+                db.ks("a"),
+                crate::cell::CellId::Integer(0),
+                crate::cell::CellId::Integer(0),
+            )
+            .expect("range drop during the store");
+        let stats = db.remote_for_test().write_core().durable_cut_stats();
+        assert!(
+            stats.persisted_next <= dropped.sequence,
+            "premise: the drop is not durable at the store: {dropped:?}, {stats:?}"
+        );
+        parked.send(()).expect("resume the store");
+        let receipt = finished.recv_timeout(WAIT);
+        // Ends a wait that would never end, so the scope can join.
+        cancel.store(true, Ordering::Relaxed);
+        db.remote_for_test().wake_relocation_waits();
+        receipt
+            .expect("the pass waits for a version that no write has")
+            .expect("relocation pass")
+    });
+    assert!(!receipt.deferred, "{receipt:?}");
+    assert!(receipt.stored_target.is_some(), "{receipt:?}");
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
 /// The shutdown store over an unsynced write. Closing the database stores the
 /// region and then seals the owners' logs, which syncs them; the power cut
 /// falls between the two.
