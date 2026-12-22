@@ -108,6 +108,12 @@ Mechanism.
 * **Stats.** `RemoteDatabase::durable_cut_stats()`: `enabled`, `persisted_next` (the in-memory exclusive cut), `reports`, `nudges`, `persists`, `persist_failures`, `poll_failures`, `certifications` (completed `wait_through` barriers). `RecoveryStats`: `cut_discarded_batches`, `recovered_epochs`, `recovered_below_persisted_total`, `epochs_stopped_by_older_total`.
 * **Shutdown.** The service stops after the shutdown checkpoint. Stop signals each poller's stop eventfd. A parked poll then ends immediately without a failed-poll reconnect. The poller closes its session and is joined. Owner shutdown signals the listener's shutdown eventfd before it joins the sessions.
 
+**No downgrade.** An older binary that opens a database this one wrote truncates
+it the same way. A fresh write may sit on an owner its operation id does not
+hash to (protocol 46). An older owner reads that frame as invalid, so its
+restart drops it and every later frame above the synced root, confirmed writes
+included.
+
 ## Owner-stream recovery contract
 
 Main-line recovery is native Tidehunter's rule (paper §3.1). Recovery replays
