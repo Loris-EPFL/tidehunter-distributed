@@ -305,8 +305,9 @@ fn a_native_tier_pass_syncs_its_copies_before_it_re_points() {
 /// hour-long lag. A write is acknowledged at the owner's page cache without
 /// nudging the cut, so the poller stays parked; a copy wait for that write must
 /// reach the cut through a park exit and sync, never through a quarter lag (15
-/// minutes at this fixture's lag). Negative control: without the poller wake
-/// the wait ends at `COPY_WAIT` with `copies_not_durable`.
+/// minutes at this fixture's lag). Negative control: with the poller wake
+/// removed, the fixture's own `fill` wait times out after 60 s at
+/// `durable cut did not cover sequence ...` before reaching this test's wait.
 #[test]
 fn a_nudge_wakes_an_idle_poller_out_of_its_lag_park() {
     let fixture = fixture();
