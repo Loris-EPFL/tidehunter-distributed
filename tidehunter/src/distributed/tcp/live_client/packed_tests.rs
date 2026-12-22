@@ -1546,7 +1546,6 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
     );
 }
 
-/// Submit one arbitrary batch into the packed writer without draining it.
 /// A retained page write is rebuilt from its frames. Every image equals, byte
 /// for byte, what the write put in the owner file: the frames up to its end,
 /// including the tail of an earlier frame in its first page, and zeros after
@@ -1615,6 +1614,7 @@ fn retained_page_writes_rebuild_the_written_bytes() {
     }
 }
 
+/// Submit one arbitrary batch into the packed writer without draining it.
 fn submit_packed_batch(
     client: &mut Client,
     batch: crate::distributed::codec::CompleteBatch,
