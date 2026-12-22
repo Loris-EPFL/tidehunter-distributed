@@ -558,6 +558,7 @@ fn saturated_inbox_handles_every_report() {
         publisher: None,
         persisted_events: Mutex::new(None),
         park_samples: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
+        owner_nudges: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
         failure: Mutex::new(None),
     };
     for owner in shared.owners.iter() {
