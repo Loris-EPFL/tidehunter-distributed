@@ -213,10 +213,9 @@ pub(crate) struct TableInner {
     >,
     cuts: CutSources,
     allocation: Arc<AllocationView>,
-    /// Batches currently inside `insert_published` (Relaxed evidence peak).
+    /// Batches inside `insert_published` that entered while a write profile
+    /// was armed; the peak goes to `publication_counters` (Relaxed evidence).
     native_commits_in_flight: AtomicU64,
-    /// Lifetime maximum of `native_commits_in_flight` (Relaxed gauge peak).
-    max_native_commits_in_flight: AtomicU64,
     /// The live NVMe-oF counters of the owning database, attached once the
     /// write core exists. Evidence only (the commit-overlap gauge); an
     /// unattached table (unit tests, a refused producer) counts nothing.
@@ -518,7 +517,6 @@ impl HybridTable {
             cuts,
             allocation,
             native_commits_in_flight: AtomicU64::new(0),
-            max_native_commits_in_flight: AtomicU64::new(0),
             publication_counters: OnceLock::new(),
             health,
             streams: OnceLock::new(),
@@ -813,24 +811,20 @@ impl TableInner {
         let _ = self.publication_counters.set(counters);
     }
 
-    /// Test/evidence accessor: the lifetime maximum number of batches inside
-    /// `insert_published` at once.
-    #[cfg(test)]
-    pub(crate) fn max_concurrent_commits(&self) -> u64 {
-        self.max_native_commits_in_flight.load(Ordering::Relaxed)
-    }
-
-    fn begin_commit(&self) -> InFlightCommit<'_> {
+    /// Counts this batch in the commit-overlap gauge while a write profile is
+    /// armed. Outside a profile a commit writes no shared counter.
+    fn begin_commit(&self) -> Option<InFlightCommit<'_>> {
+        let counters = self
+            .publication_counters
+            .get()
+            .filter(|counters| counters.write_stages_armed())?;
+        // Relaxed: the overlap gauge is evidence only, not a visibility edge.
         let current = self
             .native_commits_in_flight
             .fetch_add(1, Ordering::Relaxed)
             + 1;
-        self.max_native_commits_in_flight
-            .fetch_max(current, Ordering::Relaxed);
-        if let Some(counters) = self.publication_counters.get() {
-            counters.record_native_commits_in_flight(current);
-        }
-        InFlightCommit { table: self }
+        counters.record_native_commits_in_flight(current);
+        Some(InFlightCommit { table: self })
     }
 
     /// The index lookup behind [`Self::get_value`].

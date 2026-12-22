@@ -152,6 +152,11 @@ impl WriteStageGate {
         // Relaxed: arming happens at a quiescent benchmark boundary.
         self.puts.store(limit, Ordering::Relaxed);
     }
+    /// Whether an armed profile still has sample budget.
+    fn armed(&self) -> bool {
+        // Relaxed: evidence gate, no data is published through it.
+        self.puts.load(Ordering::Relaxed) != 0
+    }
     /// Consume one put; `false` once the budget is spent.
     fn take(&self) -> bool {
         self.puts.load(Ordering::Relaxed) != 0
@@ -462,7 +467,8 @@ counter_fields!(
     // Deepest per-slot dependent mailbox observed at a gate registration
     // (parallel publication), peak.
     max_parallel_dependents,
-    // Most batches inside `insert_published` at once (Relaxed gauge peak).
+    // Most batches inside `insert_published` at once while a write profile was
+    // armed (Relaxed gauge peak); zero in a run that armed none.
     max_native_commits_in_flight;
     hist:
     // Shape of released leased frames, one increment per frame (no allocation,
@@ -1137,6 +1143,11 @@ impl LiveNvmeCounters {
         self.control_adoption_waits.fetch_add(1, Ordering::Relaxed);
         self.control_adoption_wait_ns
             .fetch_add(waited_ns, Ordering::Relaxed);
+    }
+
+    /// Whether the write stage budget of an armed profile is not yet spent.
+    pub(crate) fn write_stages_armed(&self) -> bool {
+        self.write_stages.armed()
     }
 
     /// One batch entered the index-apply window with `count` batches in it.
