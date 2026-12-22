@@ -3912,10 +3912,6 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         ) else {
             return Ok(());
         };
-        // Drop the command-completion reference before clear_after_flush: with
-        // only `self.data` left, ArcCow::make_mut mutates in place instead of
-        // cloning the whole cell table.
-        drop(original_index);
         self.commit_flushed_cut(last_processed, flushed_at);
         if self.context.ks_config.unloading_disabled() && self.state.is_loaded() {
             // An unloading-disabled cell is never evicted, so its reads stay on
@@ -5964,4 +5960,4 @@ mod flush_cut_tests;
 mod cell_update_tests;
 
 #[cfg(all(test, feature = "experimental-distributed"))]
-mod flush_in_place_tests;
+mod flush_stamp_tests;

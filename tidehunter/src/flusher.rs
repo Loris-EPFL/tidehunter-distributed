@@ -320,31 +320,6 @@ impl<P: IndexPosition, H: FlusherHost<P>> IndexFlusherThread<P, H> {
     }
 }
 
-/// Complete one queued flush: perform its work, release the command's shared
-/// dirty `Arc`, and only then publish the result to the cell.
-pub(crate) fn complete_command<P: IndexPosition, H: FlusherHost<P>>(
-    db: &H,
-    command: IndexFlushCommand<P>,
-) {
-    let ks_context = db.ks_context(command.ks);
-    let is_relocation = matches!(&command.flush_kind, FlushKind::ForceRelocate { .. });
-    let outcome = handle_command(db, &command, ks_context, RelocationFlush::None);
-    let IndexFlushCommand {
-        ks,
-        cell,
-        flush_kind,
-    } = command;
-    drop(flush_kind);
-    if let Some((original_index, new_levels)) = outcome {
-        db.before_flush_completion();
-        if is_relocation {
-            db.update_relocated_index(ks, cell, new_levels);
-        } else {
-            db.update_flushed_index(ks, cell, original_index, new_levels);
-        }
-    }
-}
-
 /// The flush work, as a free function: it needs only the [`Loader`] contract
 /// (blob positions are the index WAL's, never value positions `P`), so the
 /// coordinator's host can run the same code as native `Db`.
