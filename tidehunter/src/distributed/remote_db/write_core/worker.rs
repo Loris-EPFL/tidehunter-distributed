@@ -587,8 +587,8 @@ impl ClientWorker {
                                         // The frame's caller handles live in its
                                         // slot from here until the release walk
                                         // exports them with its receipts.
-                                        if let Err((members, error)) =
-                                            client.attach_leased_members(id, members)
+                                        if let Err(error) =
+                                            client.attach_leased_members(id, &mut members)
                                         {
                                             let message = error.to_string();
                                             for (version, _, reply) in members {
@@ -828,7 +828,7 @@ impl ClientWorker {
                         worker_queue.unpark();
                         continue;
                     }
-                    if let Some((epoch, batches, members)) = deferred.take() {
+                    if let Some((epoch, batches, mut members)) = deferred.take() {
                         let sampled = members
                             .iter()
                             .any(|(_, _, completion)| completion.sampled());
@@ -853,9 +853,7 @@ impl ClientWorker {
                                     profile_requests += 1;
                                     write_profile.lock().sampled_requests += 1;
                                 }
-                                if let Err((members, error)) =
-                                    client.attach_leased_members(id, members)
-                                {
+                                if let Err(error) = client.attach_leased_members(id, &mut members) {
                                     let message = error.to_string();
                                     for (version, _, reply) in members {
                                         let _ = reply

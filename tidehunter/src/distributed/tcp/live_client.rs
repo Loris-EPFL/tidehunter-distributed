@@ -3763,21 +3763,17 @@ impl super::Client {
     pub(crate) fn attach_leased_members(
         &mut self,
         id: u64,
-        members: LeasedMembers,
-    ) -> Result<(), (LeasedMembers, super::TcpError)> {
+        members: &mut LeasedMembers,
+    ) -> Result<(), super::TcpError> {
         let Some(slot) = self.live_leased.slots.iter_mut().find(|slot| slot.id == id) else {
-            return Err((
-                members,
-                super::TcpError::new("submitted frame has no leased slot"),
-            ));
+            return Err(super::TcpError::new("submitted frame has no leased slot"));
         };
         if slot.frame_len == 0 || !slot.members.is_empty() {
-            return Err((
-                members,
-                super::TcpError::new("leased slot cannot take caller groups"),
+            return Err(super::TcpError::new(
+                "leased slot cannot take caller groups",
             ));
         }
-        slot.members = members;
+        slot.members = std::mem::take(members);
         Ok(())
     }
 

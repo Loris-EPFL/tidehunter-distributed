@@ -55,7 +55,7 @@ fn model(wait: Wait, with_entry: bool) {
         })
     });
     let controls = thread::spawn(move || {
-        sender.send(()).expect("the worker holds the receiver");
+        assert!(sender.send(()).is_ok(), "the worker holds the receiver");
         worker.unpark();
         drop(sender);
         worker.unpark();
@@ -88,9 +88,9 @@ fn model(wait: Wait, with_entry: bool) {
     }
     assert!(seen_control, "the control arrived before the close");
     if let Some(ready) = ready {
-        ready.join().expect("ready producer");
+        assert!(ready.join().is_ok(), "ready producer panicked");
     }
-    controls.join().expect("control producer");
+    assert!(controls.join().is_ok(), "control producer panicked");
 }
 
 #[test]
