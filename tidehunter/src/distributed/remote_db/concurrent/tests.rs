@@ -1194,7 +1194,9 @@ fn authority_split_counters_cover_single_and_multiple_batch_windows() {
 
 #[test]
 fn submit_many_window_keeps_admission_order() {
-    let fixture = scalar_window_fixture();
+    let mut fixture = scalar_window_fixture();
+    // One owner's share holds the whole window of one owner.
+    fixture.config.max_pending_batches = 80;
     let original = fixture.open();
     let window: Vec<_> = (0..16)
         .map(|index| {

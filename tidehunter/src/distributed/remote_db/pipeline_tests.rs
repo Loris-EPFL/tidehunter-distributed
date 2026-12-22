@@ -870,9 +870,10 @@ fn full_groups_dispatch_before_drain_on_five_nodes_and_recover_exact_state() {
         );
     }
     assert_eq!(before.3, 0);
-    // Callers returned their request/byte credit at submit; each allocated
-    // generation keeps its slot and partition charges until published.
-    assert_eq!((before.4.requests, before.4.bytes), (0, 0));
+    // Each allocated generation keeps its request, bytes, slot and partition
+    // charges until published.
+    assert_eq!(before.4.requests, 32);
+    assert!(before.4.bytes > 0);
     assert_eq!(before.4.slots, 32);
     assert_eq!(before.4.partition_batches, 32);
     // Owner populations are 7,7,6,6,6; max_batches=2 yields exactly

@@ -668,7 +668,9 @@ impl WriteCore {
     /// outcome before any drain could return. Workers do that after dropping
     /// writer → publisher, so after the published prefix covers `next` this
     /// also waits, per slot, until each generation below `next` has its
-    /// outcome (installed after its read-cache fill) or has been reused.
+    /// outcome or has been reused. The outcome is installed before the
+    /// publication tail (dependency removal, retry receipt, cache warm), which
+    /// this does not wait for.
     fn wait_published_inner(&self, next: u64) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         let deadline = std::time::Instant::now() + self.config.timeout;

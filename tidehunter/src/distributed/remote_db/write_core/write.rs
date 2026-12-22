@@ -660,6 +660,14 @@ impl WriteCore {
                 .checked_add(plans[alias].bytes)
                 .ok_or_else(|| LocalDbError::new("write admission byte overflow"))?;
         }
+        let total = segments
+            .iter()
+            .try_fold(0usize, |total, segment| total.checked_add(segment.bytes));
+        // A window larger than the whole budget is refused before any
+        // segment allocates.
+        if segments.len() > 1 && total.is_none_or(|total| total > self.config.max_pending_bytes) {
+            return Err(LocalDbError::new("write exceeds admission byte budget"));
+        }
         Ok(segments)
     }
 

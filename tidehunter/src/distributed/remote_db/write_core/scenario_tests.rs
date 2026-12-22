@@ -18,6 +18,7 @@ use crate::distributed::codec::Mutation;
 use crate::distributed::remote_db::RemoteDatabase;
 use crate::distributed::remote_db::concurrent::AdmissionCharges;
 use crate::distributed::remote_db::pipeline_tests::Fixture;
+use crate::distributed::remote_db::pipeline_tests::wait_publication_tails;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchId, BatchVersion};
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
@@ -192,9 +193,14 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
     }
     let stale_receipt = core.durable_receipt(2).unwrap();
     assert_eq!(core.sequencer.reuse_next(), 0);
+    // Sequences 0, 2 and 3 return their requests after their publication.
+    wait_for("only sequence 1 is unfinished", || {
+        core.admission.charges().partition_batches == 1
+    });
     let charges = core.admission.charges();
     assert_eq!((charges.slots, charges.requests), (CAPACITY as usize, 1));
-    // Request and byte credits are free; the slot dimension alone rejects.
+    // Only sequence 1 holds a request and bytes; the slot dimension alone
+    // rejects.
     let overflow = fixture.operation(0, 100);
     assert_capacity_rejected(&core, overflow, 100);
     assert_eq!(core.sequencer.generation(0), Some(0));
@@ -221,14 +227,15 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
     assert!(core.is_published(version(&core, 0)));
     assert_eq!(core.admission.charges().slots, CAPACITY as usize);
     // The reused generation publishes on its own worker and briefly still
-    // holds its request, byte and checkpoint charges. Wait for that release:
+    // holds its charges. Wait for that release, after which only sequence 1's
+    // remain:
     // the rejection check compares every admission dimension, so a publication
     // still in flight would change them under it.
     wait_for(
         "the reused generation publishes and returns its charges",
         || {
             let charges = core.admission.charges();
-            charges.requests == 0 && charges.bytes == 0 && charges.partition_batches == 1
+            charges.requests == 1 && charges.partition_batches == 1
         },
     );
     // The released-but-unresolved generation still pins its slot.
@@ -380,12 +387,13 @@ fn caller_timeout_then_late_resolution_reuses_only_after_both() {
         error.message().contains("not resolved before deadline"),
         "{error}"
     );
-    // A caller timeout is not fail-stop. It released its caller credit, but
-    // the unresolved generation keeps its slot and its in-flight ownership.
+    // A caller timeout is not fail-stop. The unresolved generation keeps its
+    // request, bytes, slot and in-flight ownership until its terminal state.
     core.ensure_healthy().unwrap();
     assert_eq!(core.sequencer.resolution(0), Some(Resolution::Ready));
     let charges = core.admission.charges();
-    assert_eq!((charges.requests, charges.bytes, charges.slots), (0, 0, 1));
+    assert_eq!((charges.requests, charges.slots), (1, 1));
+    assert!(charges.bytes > 0, "{charges:?}");
     assert_eq!(core.in_flight.len(), 1);
     for seed in 1..CAPACITY {
         assert_eq!(
@@ -534,6 +542,7 @@ fn retry_of_an_unpublished_id_returns_its_version_without_allocating() {
     assert_eq!(core.next_sequence(), 1, "a refused retry allocates nothing");
     resume_publish.send(()).unwrap();
     core.wait_settled().unwrap();
+    wait_publication_tails(&core, 1);
     assert_eq!(core.next_sequence(), 1);
     assert_eq!(core.in_flight.len(), 0);
     assert_eq!(
@@ -1808,9 +1817,7 @@ fn captured_terminal_charge_survives_slot_reuse() {
         .submit(fixture.operation(1, 2), vec![put(2, 2)])
         .unwrap();
     // The held token is one of the two unfinished batches of this window.
-    wait_for("sequence 1 returns its charge", || {
-        core.admission.charges().partition_batches == 1
-    });
+    wait_publication_tails(&core, 1);
     let two = core
         .submit(fixture.operation(2, 3), vec![put(3, 3)])
         .unwrap();
@@ -2121,9 +2128,12 @@ fn a_held_owner_does_not_stop_writes_to_other_owners() {
 /// A window above one owner's share runs as consecutive segments.
 #[test]
 fn a_window_above_one_owners_share_is_admitted_in_segments() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |_| {});
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.max_pending_batches = 128;
+    });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
+    assert!(core.admission.bounds().share < 128);
     let inputs: Vec<_> = (0..128u32)
         .map(|key| (fixture.operation(0, u64::from(key)), vec![put(key, 1)]))
         .collect();
@@ -2218,7 +2228,14 @@ fn callers_parked_on_a_full_owner_wake_at_terminal_releases() {
 /// write parks, and resumes when the held version resolves.
 #[test]
 fn a_full_ring_parks_the_next_write_until_the_held_version_resolves() {
-    let fixture = hold_owner_fixture();
+    // Large WAL files: thousands of frames above the held one stay within the
+    // files one subsystem serves.
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.live_nvme.leased_write_window = Some(1);
+        config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
+        config.storage.fragment_bytes = 64 * 1024;
+        config.storage.wal_file_bytes = 4 * 1024 * 1024;
+    });
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     let held = hold_a_write(&core, &fixture);
@@ -2232,9 +2249,20 @@ fn a_full_ring_parks_the_next_write_until_the_held_version_resolves() {
         .unwrap();
     }
     let blocked = spawn_write(&core, fixture.operation(1, 1_000_000), vec![put(ring, 1)]);
-    wait_for("the next write parks on the full ring", || {
-        core.admission.queued_waiters() == 1
-    });
+    let deadline = Instant::now() + WAIT;
+    while core.admission.queued_waiters() != 1 {
+        if let Ok(result) = blocked.try_recv() {
+            panic!("the write above a full ring did not park: {result:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not parked: {:?} next={} reuse={}",
+            core.admission.charges(),
+            core.next_sequence(),
+            core.sequencer.reuse_next()
+        );
+        thread::yield_now();
+    }
     core.ensure_healthy().unwrap();
     release_held(&core);
     held.recv_timeout(WAIT).unwrap().unwrap();
