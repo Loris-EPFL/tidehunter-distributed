@@ -2705,11 +2705,10 @@ impl RemoteDatabase {
                     durable_cut::PollTarget {
                         partition: endpoint.partition,
                         // The owner requires a Status handshake on every new
-                        // session, and Status flushes the owner's logs. The
-                        // first session therefore opens in `start`, before
-                        // this epoch can append; a reconnect after a failed
-                        // poll costs one extra owner sync. The lane waits on
-                        // readiness and the poller's stop wake.
+                        // session. Status reports the in-memory inventory and
+                        // does not flush the owner's logs. The first session
+                        // opens in `start`, before this epoch can append; the
+                        // lane waits on readiness and the poller's stop wake.
                         connect: Box::new(move |stop| {
                             Client::connect_progress_shared(
                                 &address,

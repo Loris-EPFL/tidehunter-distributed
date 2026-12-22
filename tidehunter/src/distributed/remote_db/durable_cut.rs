@@ -30,8 +30,9 @@
 //! Threads: one poller per owner (`value-wal-durable-{partition}`) on its own
 //! plain connection, and one actor (`value-wal-durable-cut`). The actor owns the
 //! tracker and is the only writer of the record while the database serves.
-//! Explicit flush certifies its covered prefix through the actor, so a flush
-//! returns only after the record covers it.
+//! The cut advances only from owner-reported synced ends; no caller certifies a
+//! prefix. An explicit flush waits through this tracker, so it returns only
+//! after the record covers the prefix captured at flush entry.
 
 use super::super::durability::DurableCutConfig;
 use super::super::storage::{
@@ -438,7 +439,8 @@ pub(super) struct Tracker {
     lag: Duration,
     lag_bytes: u64,
     owners: Vec<Progress>,
-    /// Highest cut known valid: computed or certified. Never decreases.
+    /// Highest cut known valid, computed from the published floor and owner
+    /// synced reports. Never decreases.
     target: u64,
     samples: VecDeque<Sample>,
     /// Summed appended ends when the cut last covered the published floor.
@@ -464,11 +466,6 @@ impl Tracker {
             progress.synced_next = progress.synced_next.max(synced_next);
             progress.appended_end = progress.appended_end.max(appended_end);
         }
-    }
-
-    /// Explicit flush: every batch below `next` is synced or aborted.
-    pub(super) fn certify(&mut self, next: u64) {
-        self.target = self.target.max(next);
     }
 
     /// Recompute the cut from the published floor and the receipted ends.
@@ -561,7 +558,8 @@ struct Counters {
     persist_failures: AtomicU64,
     poll_failures: AtomicU64,
     certifications: AtomicU64,
-    /// Syncs requested by `wait_through` callers (relocation copies).
+    /// Syncs requested by `wait_through` callers (explicit flushes and
+    /// relocation copies).
     targeted_syncs: AtomicU64,
 }
 
@@ -611,6 +609,9 @@ struct Shared {
     /// Test hook: one count per completed owner-poller park, in endpoint order.
     #[cfg(test)]
     park_samples: Box<[AtomicU64]>,
+    /// Test hook: how many nudge requests `wait_through` issued per owner.
+    #[cfg(test)]
+    owner_nudges: Box<[AtomicU64]>,
 }
 
 impl Shared {
@@ -664,8 +665,11 @@ pub struct DurableCutStats {
     pub persists: u64,
     pub persist_failures: u64,
     pub poll_failures: u64,
+    /// Successful [`DurableCut::wait_through`] waits (explicit flushes and
+    /// relocation copy barriers) that observed the cut covering their target.
     pub certifications: u64,
-    /// Targeted syncs requested by relocation copies (`wait_through`).
+    /// Targeted syncs requested by `wait_through` callers (explicit flushes
+    /// and relocation copies).
     pub targeted_syncs: u64,
 }
 
@@ -676,19 +680,14 @@ enum Message {
         appended_end: u64,
         incarnation: [u8; 16],
     },
-    /// Reply capacity 1; the requester waits for it.
-    Certify {
-        next: u64,
-        reply: mpsc::SyncSender<Result<(), LocalDbError>>,
-    },
     Stop,
 }
 
 struct Running {
     /// Owner: the actor (sole receiver). Capacity: owners + 8. Senders: one
-    /// report per poller turn and one certification per flush caller. Full
-    /// queue: senders wait (blocking `send`); none of them holds a lock. Stop:
-    /// sent after every poller joined; the actor exits on it or on disconnect.
+    /// report per poller turn. Full queue: senders wait (blocking `send`); a
+    /// poller holds no lock while it sends. Stop: sent after every poller
+    /// joined; the actor exits on it or on disconnect.
     messages: mpsc::SyncSender<Message>,
     /// One stop wake and handle per poller. The wake interrupts a parked
     /// progress wait; it is never drained. A nudge reuses the poller's control
@@ -700,7 +699,7 @@ struct Running {
 /// Coordinator side of the durable cut for one serving epoch.
 pub(in crate::distributed::remote_db) struct DurableCut {
     shared: Arc<Shared>,
-    // Cold: taken by certify (per flush) and stop only.
+    // Cold: taken by stop only.
     running: Mutex<Option<Running>>,
 }
 
@@ -728,9 +727,8 @@ impl DurableCut {
         cuts: CutSources,
         publisher: Option<Arc<PublisherShared>>,
     ) -> Result<Self, LocalDbError> {
-        // Open every first session now, before open returns: the owner's Status
-        // handshake flushes its logs, and here they hold nothing of this epoch,
-        // so no handshake syncs a write ahead of the cut's nudge.
+        // Open every first session now, before open returns: the owner has no
+        // write of this epoch yet, so the first session cannot cover one.
         let mut targets = targets
             .into_iter()
             .map(|target| match WakeFd::for_progress("poller stop wake") {
@@ -768,6 +766,8 @@ impl DurableCut {
             persisted_events: Mutex::new(None),
             #[cfg(test)]
             park_samples: (0..owners).map(|_| AtomicU64::new(0)).collect(),
+            #[cfg(test)]
+            owner_nudges: (0..owners).map(|_| AtomicU64::new(0)).collect(),
         });
         let (messages, inbox) = mpsc::sync_channel(owners + 8);
         let wait = Duration::from_millis(config.lag_ms);
@@ -848,24 +848,6 @@ impl DurableCut {
         self.shared.published.fetch_max(next, Ordering::Release);
     }
 
-    /// Explicit flush: every batch below `next` is synced or aborted. Returns
-    /// after the record covers `next`.
-    pub(super) fn certify(&self, next: u64) -> Result<(), LocalDbError> {
-        let messages = self
-            .running
-            .lock()
-            .as_ref()
-            .map(|running| running.messages.clone())
-            .ok_or_else(|| LocalDbError::new("durable cut stopped"))?;
-        let (reply, result) = mpsc::sync_channel(1);
-        messages
-            .send(Message::Certify { next, reply })
-            .map_err(|_| LocalDbError::new("durable cut actor stopped"))?;
-        result
-            .recv()
-            .map_err(|_| LocalDbError::new("durable cut actor stopped"))?
-    }
-
     /// Active, bounded wait for the persisted cut to cover `next`: every batch
     /// of this epoch below it is synced on its owner (or aborted) and the record
     /// names it. Used by relocation before it re-points the index at a copy: an
@@ -878,12 +860,10 @@ impl DurableCut {
     /// `renudge` (a failed poll re-arms itself, but a poll that raced the first
     /// request could have consumed it before the copy was receipted).
     ///
-    /// The persisted cut is stored, and this wait woken, before the actor
-    /// advances the table's durable cut (`CutSet::set_durable`). The table's
-    /// durable cut can therefore lag the return of this call; the re-point
-    /// safety rests on the persisted record, which this wait observes. Tests
-    /// that need the table's cut wait for the persist event, which the actor
-    /// sends after the advance.
+    /// The actor advances the table's durable cut (`CutSet::set_durable`)
+    /// after the record is persisted and before it publishes `consistent` and
+    /// wakes this wait, so a caller that observes the wait returned also
+    /// observes the advanced table cut.
     ///
     /// # Errors
     /// [`LocalDbError::durable_cut_failed`] when an owner reported a terminal
@@ -914,16 +894,28 @@ impl DurableCut {
             }
             // Acquire pairs with the actor's Release store of the persisted cut.
             if shared.consistent.load(Ordering::Acquire) >= next {
+                Shared::bump(&shared.counters.certifications);
                 return Ok(());
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(LocalDbError::new(format!(
-                    "durable cut did not cover sequence {next} within {timeout:?}"
-                )));
+                return Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::TimedOut,
+                    format!("durable cut did not cover sequence {next} within {timeout:?}"),
+                ));
             }
             if now >= nudge_at {
                 for (owner, state) in shared.owners.iter().enumerate() {
+                    // An owner whose reported receipts are already synced has
+                    // nothing to persist for this barrier. Do not issue it a
+                    // round trip or a sync request.
+                    let receipted = state.receipted.load(Ordering::Acquire);
+                    let synced = state.synced.load(Ordering::Acquire);
+                    if receipted <= synced {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    Shared::bump(&shared.owner_nudges[owner]);
                     // AcqRel pairs with the poller's swap. Counted only when the
                     // flag was clear, as the actor counts its own nudges.
                     if !state.nudge.swap(true, Ordering::AcqRel) {
@@ -963,6 +955,15 @@ impl DurableCut {
             .park_samples
             .get(owner)
             .map_or(0, |samples| samples.load(Ordering::Relaxed))
+    }
+
+    /// Test hook: how many nudge requests `wait_through` issued to `owner`.
+    #[cfg(test)]
+    pub(super) fn owner_nudges(&self, owner: usize) -> u64 {
+        self.shared
+            .owner_nudges
+            .get(owner)
+            .map_or(0, |nudges| nudges.load(Ordering::Relaxed))
     }
 
     pub(super) fn stats(&self) -> DurableCutStats {
@@ -1021,10 +1022,11 @@ impl Drop for DurableCut {
 /// wakes the park at once through the same control wake as the stop, so an idle
 /// owner never delays a `wait_through` caller by its lag. The stop wake (second
 /// part of `stop`) ends a parked poll at once; that exit takes no failed-poll
-/// path and certifies nothing. A route that cannot wait without spinning
+/// path and advances nothing. A route that cannot wait without spinning
 /// (`TcpError::is_wait_unavailable`) ends this poller: reconnecting would repeat
-/// the owner's Status sync without fixing the route, and the cut of this owner
-/// then stays at its last report, so certification reports it.
+/// the owner's Status without fixing the route, and the cut of this owner then
+/// stays at its last report, so a `wait_through` caller reports the missing
+/// coverage.
 fn poll_owner(
     owner: usize,
     target: &PollTarget,
@@ -1170,7 +1172,6 @@ fn run_actor(
 ) {
     let drain = shared.owners.len() + 8;
     let mut persisted = 0u64;
-    let mut replies = Vec::new();
     let mut nudge = Vec::with_capacity(shared.owners.len());
     let mut receipted = vec![0u64; shared.owners.len()];
     let mut stopping = false;
@@ -1201,11 +1202,6 @@ fn run_actor(
                         }
                         mark.synced_next = mark.synced_next.max(synced_next);
                     }
-                }
-                Some(Message::Certify { next, reply }) => {
-                    Shared::bump(&shared.counters.certifications);
-                    tracker.certify(next);
-                    replies.push((next, reply));
                 }
                 Some(Message::Stop) => stopping = true,
                 None => {}
@@ -1239,7 +1235,6 @@ fn run_actor(
             // Wake an idle poller at once; a full wake queue already holds one.
             shared.wake_poller(owner);
         }
-        let mut failure = None;
         if target > persisted {
             record.live = Some(EpochCut {
                 epoch: shared.epoch,
@@ -1252,6 +1247,17 @@ fn run_actor(
                         .counters
                         .persisted_next
                         .store(persisted, Ordering::Relaxed);
+                    // The index loader's durable front (A25), fed only from the
+                    // persisted prefix and never from the tracker's live target:
+                    // a native-tier persist still in flight must not let a
+                    // snapshot name a batch the record does not carry. The
+                    // record is already on disk and names `persisted`, so a
+                    // caller woken below also observes this front advanced.
+                    // Cold path, one monotone advance per persist.
+                    cuts.set_durable(BatchVersion {
+                        epoch: shared.epoch,
+                        sequence: persisted,
+                    });
                     // Version B's frontier for the index loader, published only
                     // once the record names it: a crash-cut that truncates the
                     // record must also lower this cut, or the index would flush
@@ -1265,41 +1271,18 @@ fn run_actor(
                     // the lock either saw it or is parked when this notify runs.
                     drop(shared.advanced.lock());
                     shared.advanced_cv.notify_all();
-                    // The index loader's durable front (A25), fed only from the
-                    // persisted prefix and never from the tracker's live target:
-                    // a native-tier persist still in flight must not let a
-                    // snapshot name a batch the record does not carry. Cold path,
-                    // one monotone advance per persist.
-                    cuts.set_durable(BatchVersion {
-                        epoch: shared.epoch,
-                        sequence: persisted,
-                    });
                     Shared::bump(&shared.counters.persists);
                     #[cfg(test)]
                     if let Some(events) = shared.persisted_events.lock().as_ref() {
                         let _ = events.try_send(persisted);
                     }
                 }
-                Err(error) => {
+                Err(_) => {
                     // The record lags; recovery stays conservative. Retried at
                     // the next evaluation.
                     Shared::bump(&shared.counters.persist_failures);
-                    failure = Some(error);
                 }
             }
-        }
-        for (next, reply) in replies.drain(..) {
-            let result = if next <= persisted {
-                Ok(())
-            } else {
-                Err(LocalDbError::new(format!(
-                    "durable cut not persisted through sequence {next}: {}",
-                    failure
-                        .as_ref()
-                        .map_or("unknown failure", |error| error.message())
-                )))
-            };
-            let _ = reply.try_send(result);
         }
         if stopping {
             return;

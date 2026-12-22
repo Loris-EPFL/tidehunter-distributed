@@ -124,22 +124,24 @@ impl WriteCore {
         )
     }
 
+    /// Explicit durability barrier for the prefix captured at entry: every
+    /// batch below `next` is published and, on the Native tier, synced on its
+    /// owner and covered by the persisted durable cut before this returns.
+    ///
+    /// Concurrent writers take sequences at or above `next`, so they do not
+    /// extend this flush. A terminal owner failure returns
+    /// [`LocalDbError::durable_cut_failed`]; a wedged owner returns a
+    /// `TimedOut` error after `config.timeout`. On the Synchronous tier (no
+    /// durable cut) each owner already synced every acknowledged batch before
+    /// its acknowledgement, so the published prefix is durable on return.
     pub(in crate::distributed::remote_db) fn flush_durable(&self) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         let next = self.sequencer.next();
         self.wait_published_before(next)?;
-        let mut owners: Vec<_> = self
-            .clients
-            .iter()
-            .map(|worker| worker.control_handle())
-            .collect();
-        super::super::endpoint_map(&mut owners, |_, owner| {
-            owner.control(|client| client.status().map(|_| ()))
-        })?;
-        // Every sequence below `next` is now published and synced, or aborted:
-        // the explicit flush survives recovery only once the record says so.
         if let Some(cut) = self.durable_cut.get() {
-            cut.certify(next)?;
+            let renudge = Duration::from_millis(self.config.durable_cut.lag_ms)
+                .min(DURABLE_PROGRESS_MAX_WAIT);
+            cut.wait_through(next, self.config.timeout, renudge)?;
         }
         self.ensure_healthy()
     }
@@ -224,6 +226,14 @@ impl WriteCore {
         self.durable_cut
             .get()
             .map_or_else(super::super::DurableCutStats::default, |cut| cut.stats())
+    }
+
+    /// Test hook: how many nudge requests `wait_through` issued to `owner`.
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn durable_cut_owner_nudges(&self, owner: usize) -> u64 {
+        self.durable_cut
+            .get()
+            .map_or(0, |cut| cut.owner_nudges(owner))
     }
 
     pub(in crate::distributed::remote_db) fn database_stats(&self) -> LocalDbStats {
