@@ -365,7 +365,7 @@ impl NodeInventory {
     }
 
     #[cfg(test)]
-    pub(super) fn inventory_revision(&self) -> u64 {
+    pub(in crate::distributed::tcp) fn inventory_revision(&self) -> u64 {
         self.revision
     }
 

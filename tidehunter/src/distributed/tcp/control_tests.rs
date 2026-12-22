@@ -318,6 +318,51 @@ fn a_live_pin_release_takes_no_owner_flush_barrier() {
     );
 }
 
+/// Diagnostics report in-memory counters and snapshots, so a wedged owner
+/// flush barrier must not delay or fail them. The syncer parks in a paused
+/// persist; the diagnostics then reply without enqueueing a barrier.
+#[test]
+fn diagnostics_reply_while_the_owner_flush_barrier_is_blocked() {
+    let temp = tempdir::TempDir::new("diagnostics-blocked-flush").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    let log = node.stream_log_for_test(1);
+    let (persist_entered, persist_resume) = log.pause_next_persist();
+    log.append_complete_batch(
+        crate::distributed::types::RequestAuthority { epoch: 1 },
+        &batch(&config, 1, 0),
+    )
+    .unwrap();
+    log.frontier().unwrap().request_sync().unwrap();
+    persist_entered
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the syncer parked in the pending persist");
+    node.control
+        .set_flush_barrier_cap_for_test(Duration::from_millis(200));
+    let (completed, completions) = mpsc::sync_channel(8);
+    let barriers = node.flush_barriers_sent();
+    for (id, request) in [
+        (1, Request::Stats),
+        (2, Request::StatsDetailed),
+        (3, Request::PartitionStats),
+    ] {
+        assert!(command(&node, id, request, 1, &completed).is_ok());
+        let response = receive(&completions, id).response;
+        assert!(
+            response.is_ok(),
+            "diagnostic {id} failed while the flusher was blocked"
+        );
+        assert_eq!(
+            node.flush_barriers_sent(),
+            barriers,
+            "diagnostic {id} enqueued an owner flush barrier"
+        );
+    }
+    persist_resume.send(()).unwrap();
+    drop(node);
+}
+
 /// A live pin release overlaps stream work. As an exclusive control it waited
 /// for `active_appends == 0`, so an idle read lane's release at the queue front
 /// blocked every later request behind a parked stream operation; that is the

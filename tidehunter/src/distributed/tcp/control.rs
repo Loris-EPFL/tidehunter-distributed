@@ -1691,7 +1691,9 @@ fn run(shared: &Shared) {
         // Status reports the in-memory inventory and session snapshot; health
         // is a snapshot either way. An owner-wide flush would only couple the
         // status reply to the flusher's health: a wedged syncer turned every
-        // status into a 20 s exclusive-control FIFO blockage.
+        // status into a 20 s exclusive-control FIFO blockage. Diagnostics
+        // (Status, Stats, StatsDetailed, PartitionStats, LiveTargetStats) read
+        // counters or snapshots and must not join the barrier either.
         let read_owned_barrier = match &request {
             Request::CheckpointPosition { .. }
             | Request::ResolveLiveRecords { .. }
@@ -1700,7 +1702,11 @@ fn run(shared: &Shared) {
             | Request::LiveArchiveMapPage { .. }
             | Request::LiveArchiveRetirementStatus { .. }
             | Request::ReleaseLiveEpochPin { .. }
-            | Request::Status { .. } => true,
+            | Request::Status { .. }
+            | Request::Stats
+            | Request::StatsDetailed
+            | Request::PartitionStats
+            | Request::LiveTargetStats => true,
             request => is_maintenance_request(request),
         };
         let (barrier_ok, barrier_wait_ns, barrier_expired) = if read_owned_barrier {
