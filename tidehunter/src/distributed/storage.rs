@@ -570,6 +570,9 @@ pub struct PartitionStats {
     /// Scoped cold-grant fdatasyncs of a pinned WAL inode; they never advance
     /// the durable prefix, so they can repeat until a barrier does.
     pub cold_grant_syncs: u64,
+    /// Retirement finish passes deferred because the allocator had not passed
+    /// a victim. Exported from the owner's file maintenance counters.
+    pub deferred_retirements: u64,
     /// Currently charged resident/cache/read-CQ descriptor records, not disk total.
     pub registered_records: usize,
     pub reference_metadata_bytes: usize,

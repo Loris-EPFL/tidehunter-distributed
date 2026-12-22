@@ -166,7 +166,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// tag 0 stay reserved and are never reused. The protocol step has no live
 /// caller after the hybrid index; a peer that sends the retired tag gets an
 /// error and a new request kind never takes its place.
-const PROTOCOL: u32 = 42;
+/// 43 exports the owner's `deferred_retirements` in the `PartitionStats`
+/// partition payload (response tag 12; payload change in place).
+const PROTOCOL: u32 = 43;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -1921,7 +1923,7 @@ impl StorageNode {
 
     #[cfg(test)]
     fn handle(&self, request: Request, limits: TcpLimits) -> Result<Response, TcpError> {
-        self.control_context.handle_profiled(request, limits, None)
+        self.control_context.handle_profiled(request, limits)
     }
 }
 
