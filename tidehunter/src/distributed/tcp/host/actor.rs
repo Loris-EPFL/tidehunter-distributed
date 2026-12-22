@@ -150,10 +150,7 @@ impl ActorHandle {
         })
     }
 
-    fn submit<T>(
-        &self,
-        make: impl FnOnce(ReplySender<T>) -> Job,
-    ) -> Result<Reply<T>, TcpError> {
+    fn submit<T>(&self, make: impl FnOnce(ReplySender<T>) -> Job) -> Result<Reply<T>, TcpError> {
         let wake = Arc::new(WakeFd::for_progress("host lifecycle reply")?);
         let (sender, receiver) = mpsc::sync_channel(1);
         let reply = ReplySender {

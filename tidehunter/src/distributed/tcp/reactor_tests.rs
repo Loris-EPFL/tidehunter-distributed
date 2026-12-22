@@ -717,4 +717,3 @@ fn correlated_deadline_error_names_the_fence_request() {
         "the deadline error names the request: {error}"
     );
 }
-

@@ -295,14 +295,16 @@ impl WaitSet {
             };
         }
         if ready == 0 {
-            return Ok(if self
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                Woke::Deadline
-            } else {
-                Woke::Spurious
-            });
+            return Ok(
+                if self
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    Woke::Deadline
+                } else {
+                    Woke::Spurious
+                },
+            );
         }
         let mut woke = Woke::Spurious;
         for (descriptor, role) in fds.iter().zip(self.roles) {

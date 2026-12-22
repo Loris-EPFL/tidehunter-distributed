@@ -1862,9 +1862,7 @@ impl StorageNode {
             limits,
             shutdown,
             Arc::new(move |session_id, session, verifier, shutdown| {
-                reactor::serve_session(
-                    &node, session_id, session, limits, shutdown, verifier, None,
-                )
+                reactor::serve_session(&node, session_id, session, limits, shutdown, verifier, None)
             }),
         )
     }

@@ -739,25 +739,27 @@ fn idle_socket_wait_wakes_on_data_without_consuming_it() {
         peer.write_all(b"wake").unwrap();
     });
     start.send(()).unwrap();
-    assert!(pair
-        .session
-        .wait_idle(None, &shutdown, &close, None)
-        .unwrap());
+    assert!(
+        pair.session
+            .wait_idle(None, &shutdown, &close, None)
+            .unwrap()
+    );
     sender.join().unwrap();
     let mut bytes = [0; 4];
     let available = pair.session.sock.socket.peek(&mut bytes).unwrap();
     assert_ne!(available, 0);
     assert_eq!(&bytes[..available], &b"wake"[..available]);
     // Readiness is level-triggered, not an edge that can be lost before parking.
-    assert!(pair
-        .session
-        .wait_idle(
-            Some(Instant::now() + Duration::from_secs(2)),
-            &shutdown,
-            &close,
-            None
-        )
-        .unwrap());
+    assert!(
+        pair.session
+            .wait_idle(
+                Some(Instant::now() + Duration::from_secs(2)),
+                &shutdown,
+                &close,
+                None
+            )
+            .unwrap()
+    );
 }
 
 #[test]
@@ -766,10 +768,11 @@ fn idle_socket_wait_observes_peer_close() {
     let shutdown = ServeShutdown::new().unwrap();
     let close = WakeFd::for_progress("idle close wake").unwrap();
     pair._control_peer.shutdown(Shutdown::Both).unwrap();
-    assert!(pair
-        .session
-        .wait_idle(None, &shutdown, &close, None)
-        .unwrap());
+    assert!(
+        pair.session
+            .wait_idle(None, &shutdown, &close, None)
+            .unwrap()
+    );
     assert_eq!(pair.session.sock.socket.peek(&mut [0]).unwrap(), 0);
 }
 
