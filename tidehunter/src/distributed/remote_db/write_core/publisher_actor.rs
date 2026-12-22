@@ -620,6 +620,23 @@ impl PublisherHandle {
         core: &WriteCore,
         ctx: HarvestContext,
     ) -> PublishOutcome {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.publish_one_inner(core, ctx)
+        }));
+        match result {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let error = LocalDbError::new(
+                    "publication callback panicked; unresolved write outcomes require recovery",
+                );
+                core.begin_failure(&error);
+                core.finish_failure();
+                PublishOutcome::Discarded
+            }
+        }
+    }
+
+    fn publish_one_inner(&self, core: &WriteCore, ctx: HarvestContext) -> PublishOutcome {
         // RAII in-flight count: inc before any claim, dec on every exit
         // path (early returns and errors included), so `drain_and_stop`'s
         // bounded quiescence wait never observes zero mid-publish.
@@ -852,6 +869,13 @@ impl PublisherHandle {
         #[cfg(test)]
         if core.test_hooks.lock().fail_publication == Some(sequence) {
             return Err(LocalDbError::new("injected publication callback failure"));
+        }
+        #[cfg(test)]
+        {
+            let panic_here = core.test_hooks.lock().panic_publication == Some(sequence);
+            if panic_here {
+                panic!("injected publication callback panic");
+            }
         }
         // (5) Insert. `DurableBatch` is `Copy`, so `durable` stays usable.
         routing
