@@ -111,7 +111,7 @@ jobs:
       - name: Archive the failed case
         if: failure() || cancelled()
         # Upload rejects the colons in the case's NQN directory names.
-        run: tar -C /dev/shm -czf logs/case.tar.gz sweeps
+        run: tar -C /dev/shm --sparse -czf logs/case.tar.gz sweeps
       - name: Keep the seed, log and failed case of a failure
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -164,7 +164,7 @@ jobs:
       - name: Archive the failed case
         if: failure() || cancelled()
         # Upload rejects the colons in the case's NQN directory names.
-        run: tar -C /dev/shm -czf logs/case.tar.gz sweeps
+        run: tar -C /dev/shm --sparse -czf logs/case.tar.gz sweeps
       - name: Keep the seed, log and failed case of a failure
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
