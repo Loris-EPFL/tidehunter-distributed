@@ -90,7 +90,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
 #[cfg(test)]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
@@ -273,6 +273,13 @@ pub(crate) struct TableInner {
     /// this staged member index (0-based), before `Transaction::commit`.
     #[cfg(test)]
     fail_insert_member: AtomicU64,
+    /// Test-only: panic `insert_published` after staging the group containing
+    /// this staged member index (0-based), before `Transaction::commit`.
+    #[cfg(test)]
+    panic_insert_member: AtomicU64,
+    /// Test-only: number of shard-group tasks executed through `commit_pool`.
+    #[cfg(test)]
+    commit_pool_tasks: AtomicUsize,
 }
 
 /// RAII decrement of [`TableInner::native_commits_in_flight`].
@@ -511,6 +518,10 @@ impl HybridTable {
             insert_member_pause: Mutex::new(None),
             #[cfg(test)]
             fail_insert_member: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            panic_insert_member: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            commit_pool_tasks: AtomicUsize::new(0),
         });
         inner.seed_cell_bytes(&stored_cell_bytes, stored_byte_counter);
         // The threads hold only a `Weak`; dropping the handles detaches them and
@@ -701,14 +712,14 @@ impl TableInner {
     }
 
     #[cfg(test)]
-    fn after_staged_group(&self, group: usize, range: (usize, usize)) -> Result<(), LocalDbError> {
-        let fail_at = self.fail_insert_member.load(Ordering::Relaxed);
-        if fail_at >= range.0 as u64 && fail_at < range.1 as u64 {
-            self.fail_insert_member.store(u64::MAX, Ordering::Relaxed);
-            return Err(LocalDbError::new("injected insert member failure"));
-        }
-        self.run_insert_member_pause(group);
-        Ok(())
+    pub(crate) fn panic_insert_at_member(&self, member: usize) {
+        self.panic_insert_member
+            .store(member as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_pool_task_count(&self) -> usize {
+        self.commit_pool_tasks.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -961,6 +972,10 @@ impl TableInner {
     /// Drains this promotion shard's hybrid queue and promotes every
     /// `(keyspace, mutex)` whose flag is still set. The queue lock is released
     /// before any row lock is taken.
+    ///
+    /// A promotion error is fatal: the worker calls `BackgroundHealth::record_error`,
+    /// so `check_background_health` refuses every later mutation and snapshot. The
+    /// database has stopped and a requeue is not needed.
     fn promote_dirty_queue(&self, shard_idx: usize, num_shards: usize) -> Result<(), LocalDbError> {
         self.table.fp.fp_promote_dirty_pending();
         debug_assert_eq!(num_shards, self.pending_queues.len());
@@ -1575,7 +1590,7 @@ impl TableInner {
             touched.push((keyspace, mutex));
             start = end;
         }
-        let apply_range = |(start, end): (usize, usize)| {
+        let apply_range = |(start, end): (usize, usize)| -> Result<(), LocalDbError> {
             let keyspace = staged[start].keyspace;
             let mutex = staged[start].mutex;
             let ops: SmallVec<[(CellId, &PendingBatchOp, VersionPosition); 16]> = staged
@@ -1586,24 +1601,60 @@ impl TableInner {
             let context = self.contexts.ks_context(keyspace);
             self.table
                 .apply_pending_batch(context, mutex, &ops, &transaction);
+            #[cfg(test)]
+            {
+                let fail_at = self.fail_insert_member.load(Ordering::Relaxed);
+                if fail_at >= start as u64 && fail_at < end as u64 {
+                    self.fail_insert_member.store(u64::MAX, Ordering::Relaxed);
+                    return Err(LocalDbError::new("injected insert member failure"));
+                }
+                let panic_at = self.panic_insert_member.load(Ordering::Relaxed);
+                if panic_at >= start as u64 && panic_at < end as u64 {
+                    self.panic_insert_member.store(u64::MAX, Ordering::Relaxed);
+                    panic!("injected insert member panic");
+                }
+            }
+            Ok(())
         };
         if let Some(pool) = &self.commit_pool {
             use rayon::prelude::*;
+            #[cfg(test)]
+            let failed = AtomicBool::new(false);
             pool.install(|| {
                 ranges
                     .par_iter()
+                    .enumerate()
                     .with_min_len(1)
-                    .for_each(|&range| apply_range(range));
+                    .for_each(|(group, &range)| {
+                        #[cfg(test)]
+                        {
+                            let _: usize = self.commit_pool_tasks.fetch_add(1, Ordering::Relaxed);
+                            if apply_range(range).is_err() {
+                                failed.store(true, Ordering::Relaxed);
+                            } else {
+                                self.run_insert_member_pause(group);
+                            }
+                        }
+                        #[cfg(not(test))]
+                        {
+                            let _ = group;
+                            let _ = apply_range(range);
+                        }
+                    });
             });
+            #[cfg(test)]
+            if failed.load(Ordering::Relaxed) {
+                return Err(LocalDbError::new("injected insert member failure"));
+            }
         } else {
             #[cfg(not(test))]
             for &range in &ranges {
-                apply_range(range);
+                apply_range(range)?;
             }
             #[cfg(test)]
             for (group, &range) in ranges.iter().enumerate() {
-                apply_range(range);
-                self.after_staged_group(group, range)?;
+                apply_range(range)?;
+                self.run_insert_member_pause(group);
             }
         }
         transaction.commit();

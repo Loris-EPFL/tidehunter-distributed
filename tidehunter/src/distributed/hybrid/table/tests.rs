@@ -33,6 +33,7 @@ mod layout;
 mod parallel_insert;
 mod parallel_insert_drop;
 mod parallel_insert_promotion;
+mod parallel_insert_review;
 mod pending_promotion;
 mod resident;
 mod shard_preload;
