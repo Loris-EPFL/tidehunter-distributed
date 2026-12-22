@@ -49,8 +49,6 @@ PROFILE_STAGES = (
     ("leased_put_submit", "submit"),
     ("leased_put_completion", "frame completion"),
     ("leased_put_ack", "ack wait"),
-    ("leased_put_readable_own", "ack own batch"),
-    ("leased_put_readable_prefix", "ack earlier prefix"),
 )
 
 

@@ -486,17 +486,13 @@ class FocusedMatrixTests(unittest.TestCase):
             "G21N-r0-fefb35e6dd1c47cfbffc", "G21W-r0-a60b30cc439cf0b55118",
             "G21R-r0-1ceaaa5179c79dd670a2"])
         self.assertEqual(jobs[0]["native_durability"], "page_cache")
-        self.assertEqual(jobs[1]["durability_tier"], "synchronous")
         self.assertTrue(jobs[2]["require_media_qualified"])
         self.assertEqual(jobs[2]["value_size"], 65536)
-        self.assertEqual(sum(job["backend"] == "tidehunter_nvme_rdma"
-                             and job["mix"]["put"] == 100
-                             and job["durability_tier"] == "synchronous" for job in jobs), 6)
         sustained = [job for job in jobs if job["measurement_operations"] == 200000]
-        self.assertEqual({campaign.durability_tier(job) for job in sustained}, {"native", "synchronous"})
+        self.assertTrue(sustained)
         for job in sustained:
             config = campaign.make_run_config(job, "/tmp/contracts-case", {}, "test")
-            self.assertEqual(config["backend"]["options"]["durability_tier"], job["durability_tier"])
+            self.assertNotIn("durability_tier", config["backend"]["options"])
         for job in jobs:
             campaign.validate_focused_job(job)
             self.assertEqual(job["repeat"], 0)

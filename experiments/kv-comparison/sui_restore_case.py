@@ -472,9 +472,9 @@ def _prepare_deploy(config, job, workspace, restore_root, schema, shape_yamls):
         deploy_root, schema, restore_root,
         shape_yamls=shape_yamls, hosts=hosts, port=int(job.get("port", 25000)),
         transport=transport, coordinator_cache=0, shard_cache=0,
-        guest_root=deploy_root, owners=len(hosts), owner_tier="native",
+        guest_root=deploy_root, owners=len(hosts),
         owner_wal="harness", live_transport=live_transport,
-        live_addresses=live_hosts, visibility="native", recovery="native",
+        live_addresses=live_hosts,
         memory_gauge_interval_secs=job.get("memory_gauge_interval_secs"))
     return deploy_root, config_doc, nodes
 

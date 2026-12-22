@@ -2139,25 +2139,20 @@ class CloudReports(unittest.TestCase):
             self.assertEqual(output["ok"]["repetition_mode"], "single")
             self.assertEqual(output["ok"]["timing_stddev_scope"], "within_case_population")
 
-    def test_pure_read_rows_are_labelled_tier_independent(self):
+    def test_comparison_csv_has_no_removed_tier_label(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             directory, _ = self.failure_fixture(root)
             row = cloud.summarize_case(directory)
             row["job"]["backend"] = "tidehunter_nvme_rdma"
-            row["job"]["durability_tier"] = "native"
             row["job"]["read_tier_independent"] = True
             row["backend"] = {"acknowledgement": "observed"}
-            self.assertEqual(cloud.reported_durability_tier(row["job"]),
-                             cloud.READ_TIER_INDEPENDENT)
             cloud.write_csv_report(root, [row])
             with (root / "comparison.csv").open() as stream:
                 exported = list(csv.DictReader(stream))
             self.assertTrue(exported)
             for item in exported:
-                self.assertEqual(item["durability_tier"], "read-path-tier-independent")
-            row["job"]["read_tier_independent"] = False
-            self.assertEqual(cloud.reported_durability_tier(row["job"]), "native")
+                self.assertNotIn("durability_tier", item)
 
     def test_csv_retains_actual_acknowledgement_roles_and_configuration(self):
         with tempfile.TemporaryDirectory() as temporary:

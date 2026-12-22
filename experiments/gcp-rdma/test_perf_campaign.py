@@ -351,7 +351,7 @@ class PreparedAdmissionTest(unittest.TestCase):
                  mock.patch.object(controller, 'upload_object'), \
                  mock.patch.object(controller, 'persist_json', return_value={}), \
                  mock.patch.object(controller, 'confirm_owner_durability',
-                                   side_effect=lambda proof, tier, index, nonce: {'partition': index}):
+                                   side_effect=lambda proof, index, nonce: {'partition': index}):
                 options = runtime.prepare_tide(job, directory)
                 checkpoint = runtime.checkpoint_case(job, {'status': 'completed'})
                 report = runtime.export(None)

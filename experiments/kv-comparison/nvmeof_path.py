@@ -71,7 +71,6 @@ OWNER_TRACE_COLUMNS = ('owner_trace_scope', 'owner_trace_captured_events',
                        'owner_trace_covered_seconds', 'owner_trace_observed_events_per_second',
                        'owner_trace_truncated', 'owner_trace_buffer_overruns')
 RESULTS += OWNER_TRACE_COLUMNS
-RESULTS += ('visibility', 'recovery')
 STALL_FIELDS = ('case_id', 'first_sample', 'calls', 'max_api_us', 'label', 'switch_us', 'first_measured_call')
 STAGE_FIELDS = ('case_id', 'stage_pair', 'mean_us', 'p50_us', 'share', 'calls_with_pair', 'cond_mean_us', 'cond_p50_us', 'cond_p99_us')
 
@@ -83,7 +82,8 @@ def load(path):
 def contract(job):
     if job.get('backend') == 'valkey_rdma':
         return 'not applicable'
-    tier = job.get('native_durability' if job.get('backend') == 'native' else 'durability_tier', MISSING)
+    tier = (job.get('native_durability', 'native') if job.get('backend') == 'native'
+            else job.get('durability_tier', 'native'))
     return 'page_cache' if tier in ('native', 'page_cache') else 'durable' if tier in ('synchronous', 'value_wal_barrier') else tier
 
 
@@ -121,8 +121,8 @@ def settings(jobs):
                     dict(native_wal_geometry='native_default', native_shards=1) if native else
                     REMOTE_DEFAULTS | (LIVE_DEFAULTS if live(j) else {}))
         required = (set(defaults) - {'live_lease_ahead', 'live_polled_writes', 'live_leased_write_window'}) | {'backend', 'keys', 'distribution', 'value_size', 'concurrency', 'repeat'}
-        if not valkey:
-            required.add('native_durability' if native else 'durability_tier')
+        if not valkey and native:
+            required.add('native_durability')
         if not floor:
             for member in members:
                 errors.extend(member.get('case_id', '?') + ': ' + k for k in sorted(required - member.keys()))
@@ -401,13 +401,12 @@ def result_row(case, export):
     executed_sync, executed_minimum = executed_leased_settings({'configuration': configuration}) if live(j) and has_execution else (None, None)
     row = dict.fromkeys(RESULTS)
     native = j['backend'] == 'native'
-    # Only a Tidehunter coordinator has visibility and recovery keys; the
-    # executed configuration is authoritative, and an old export is native.
+    # Only a Tidehunter coordinator has a recovery key; the executed
+    # configuration is authoritative, and an old export is native.
     tidehunter = j['backend'] in TRANSPORTS
     row.update(case_id=case['case_id'], group=j['group'], backend=j['backend'], operation=op, value_size=j.get('value_size'), concurrency=j.get('concurrency'), repetition=j.get('repeat'), contract=contract(j), status=case.get('status', 'not_run'),
-               visibility=configuration.get('visibility', 'native') if tidehunter else None,
-               recovery=configuration.get('recovery', 'native') if tidehunter else None,
-               route='native' if native else 'live NVMe-oF' if live(j) else 'owner RPC', tier=j.get('native_durability' if native else 'durability_tier'),
+               route='native' if native else 'live NVMe-oF' if live(j) else 'owner RPC',
+               tier=j.get('native_durability', 'native') if native else 'native',
                media_expected=j.get('media', {}).get('expected'), keys=j.get('keys'), read_lanes=None if native else j.get('read_lanes'),
                io_queues=j.get('live_io_queues'), queue_size=j.get('live_io_queue_size'), poll_queues=j.get('live_poll_queues'), inline_reads=j.get('live_inline_reads'),
                diagnostic='sustained' if j.get('measurement_operations') == 200000 else 'history diagnostics' if j.get('owner_history_diagnostics') else None)

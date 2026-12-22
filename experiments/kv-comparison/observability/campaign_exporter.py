@@ -99,7 +99,8 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # counts in live_metrics.rs.
     "publication_lag_ns", "publication_lag_samples", "actor_busy_ns",
     "actor_busy_samples", "actor_passes", "actor_spin_hits", "actor_parks",
-    "inline_installs", "leased_seal_members", "leased_seal_samples",
+    "inline_installs", "floor_wait_ns", "floor_wait_samples",
+    "floor_wait_parks", "leased_seal_members", "leased_seal_samples",
     "leased_slots_in_flight", "leased_slots_in_flight_samples",
     "adoption_queue_wait_ns",
     "adoption_queue_wait_samples", "adoption_queue_deferrals",
@@ -107,6 +108,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # the number of such requests (monotonic counts in live_metrics.rs).
     "adoption_frontier_frames", "adoption_frontier_samples",
     "control_adoption_waits", "control_adoption_wait_ns",
+    "wait_readable_ns", "wait_readable_samples",
     # Read controller loss: the verified-lost read resumes (monotonic event count).
     "read_controller_resumes",
     # Always-on lock evidence (kv-research `lock_metrics.rs` delta block):

@@ -212,36 +212,11 @@ def check_live_target_pools(pools):
                         '64-port window')
 
 
-VISIBILITY_MODES = ('native', 'global_prefix')
-RECOVERY_CONTRACTS = ('native', 'committed_witness')
-
-
-def contract_modes(config):
-    """Contract modes one prepared coordinator document asks for.
-
-    Absent keys are the engine's native default, so a document written before
-    these keys existed reports native. Every database of one document must name
-    the same two modes.
-    """
-    modes = {(database.get('visibility', 'native'),
-              database.get('recovery', 'native'))
-             for database in (config.get('databases') or {}).values()}
-    if len(modes) > 1:
-        raise ValueError('prepared databases name different contract modes')
-    return modes.pop() if modes else ('native', 'native')
-
-
 def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, coordinator_cache,
             shard_cache=0, guest_root=None, write_profile_limit=0, resident_reads=None,
-            owners=None, owner_transports=None, owner_tier=None, owner_wal='harness',
+            owners=None, owner_transports=None, owner_wal='harness',
             live_nvme=None, live_transport=None, live_geometry=None, live_addresses=None,
-            visibility='native', recovery='native', memory_gauge_interval_secs=None):
-    if owner_tier not in (None, 'native', 'synchronous'):
-        raise ValueError('owner tier must be native or synchronous')
-    if visibility not in VISIBILITY_MODES:
-        raise ValueError('visibility must be native or global_prefix')
-    if recovery not in RECOVERY_CONTRACTS:
-        raise ValueError('recovery must be native or committed_witness')
+            memory_gauge_interval_secs=None):
     if owner_wal not in ('harness', 'engine_default'):
         raise ValueError('owner WAL layout must be harness or engine_default')
     if type(write_profile_limit) is not int or not 0 <= write_profile_limit <= 65536:
@@ -291,7 +266,6 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
     validate_destination_total(resident, len(schema))
     live = live_deployment(live_nvme, live_geometry)
     live_transport = live_transport_for(transport, live_transport)
-    tier = owner_tier or 'native'
     directory.mkdir(mode=0o700)
     if not is_trusted(transport):
         certificates(directory / 'tls', owners)
@@ -348,8 +322,7 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
                 limits=dict(max_frame_bytes=16*MIB, max_connections=16, max_reads=256,
                     recovery_page_batches=128, io_timeout=dict(secs=60, nanos=0), polling='adaptive'),
                 listen=address, ready_file=str(runtime_node / 'ready'),
-                stop_file=str(runtime_node / 'stop'), launch_nonce=uuid.uuid4().hex,
-                durability=dict(tier=tier))
+                stop_file=str(runtime_node / 'stop'), launch_nonce=uuid.uuid4().hex)
             dump(node_dir / 'launch.yaml', launch)
             nodes.append(dict(namespace=namespace, partition=partition, host=host,
                 launch=str(node_dir / 'launch.yaml'), ready=str(runtime_node / 'ready'),
@@ -385,17 +358,10 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
                 owner_identities=owner_identities,
                 max_inflight_requests=COORDINATOR_MAX_INFLIGHT_REQUESTS, max_inflight_bytes=live_bytes,
                 connect_timeout_ms=30000, io_timeout_ms=30000,
-                leased_durability=tier, inline_reads=True,
+                inline_reads=True,
                 queue_geometry=live['queue_geometry']))
         if memory_gauge_interval_secs is not None:
             database['index'] = dict(memory_gauge_interval_secs=memory_gauge_interval_secs)
-        # Only an opt-in arm writes the key: a native run stays byte-identical
-        # to a document prepared before these keys existed, so a frozen binary
-        # from an older source revision still parses it.
-        if visibility != 'native':
-            database['visibility'] = visibility
-        if recovery != 'native':
-            database['recovery'] = recovery
         databases[namespace] = database
     config = dict(root=str(db_root), databases=databases)
     (directory / 'config.json').write_text(json.dumps(config, indent=2)+'\n')

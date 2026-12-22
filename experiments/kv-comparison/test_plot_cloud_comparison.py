@@ -130,23 +130,13 @@ class NativeWriteBoundaries(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "backend implementation contract changed"):
             dataset(items)
 
-    def test_one_backend_cannot_join_two_durability_tiers_and_the_tier_is_exported(self):
+    def test_removed_durability_tier_is_not_a_dataset_contract(self):
         items = [case("tidehunter_tcp", repeat) for repeat in (0, 1)]
         for item in items:
-            item["job"]["durability_tier"] = "synchronous"
+            item["job"]["durability_tier"] = "native"
         data = dataset(items)
-        self.assertEqual(data.durability_tiers, {"tidehunter_tcp": "synchronous"})
-        self.assertEqual(plots.evidence_appendix(data)[0]["durability_tier"], "synchronous")
-        # A second tier for the same backend, even at another size, is refused.
-        other = case("tidehunter_tcp", 2)
-        other["job"].update(durability_tier="native", value_size=256)
-        other["case_id"] = other["job"]["case_id"] = "tidehunter_tcp-read-concurrent-256-r2"
-        with self.assertRaisesRegex(ValueError, "durability tier changes within one dataset"):
-            dataset(items + [other])
-        # A pre-tier case does not silently join a tiered series either.
-        legacy = case("tidehunter_tcp", 2)
-        with self.assertRaisesRegex(ValueError, "implementation contract changed|durability tier changes"):
-            dataset(items + [legacy])
+        self.assertFalse(hasattr(data, "durability_tiers"))
+        self.assertNotIn("durability_tier", plots.evidence_appendix(data)[0])
 
 
 class ExternalAcknowledgementContracts(unittest.TestCase):
@@ -897,32 +887,22 @@ class NvmeTcpEvidenceReporting(unittest.TestCase):
 
 
 class ContractModesInPlotData(unittest.TestCase):
-    def test_the_csv_header_and_default_rows_record_the_modes(self):
+    def test_the_csv_header_omits_removed_contract_columns(self):
         data = dataset([case()])
         figure = {"name": "contract", "planned_repeats": 1,
                   "aggregation": "median", "variation": "none",
                   "panels": [{"id": "p", "series": [{"label": "native", "points": [{
-                      "metric": "api_ns", "visibility": "native", "recovery": "native",
+                      "metric": "api_ns",
                       "observations": [{"value": 1}]}]}]}]}
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
             plots.export_data([figure], plots.coverage(data), output)
             with (output / "plot-data.csv").open(newline="") as stream:
                 reader = csv.DictReader(stream)
-                self.assertIn("visibility", reader.fieldnames)
-                self.assertIn("recovery", reader.fieldnames)
+                self.assertNotIn("recovery", reader.fieldnames)
+                self.assertNotIn("durability_tier", reader.fieldnames)
                 rows = [row for row in reader if row["figure"] == "contract"]
         self.assertTrue(rows, "the fixture must export the contract row")
-        self.assertEqual({row["visibility"] for row in rows}, {"native"},
-                         "an absent mode must read as the native default")
-        self.assertEqual({row["recovery"] for row in rows}, {"native"})
-
-    def test_a_mode_change_within_one_dataset_is_refused(self):
-        backend = "tidehunter_nvme_tcp"
-        first, second = case(backend, 0), case(backend, 1)
-        second["job"]["visibility"] = "global_prefix"
-        with self.assertRaisesRegex(ValueError, "visibility or recovery contract changes"):
-            dataset([first, second])
 
 
 if __name__ == "__main__":

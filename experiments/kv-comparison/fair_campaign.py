@@ -36,9 +36,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gcp-rdma"))
 
 GIB = 1024 ** 3
 
-# Matched contract: the native acknowledgement tier on both backends.
-DURABILITY_TIER = "native"
-
 # Value sizes of the plan: Sui index rows, objects, transactions, checkpoints.
 VALUE_SIZES = (64, 512, 1024, 8192)
 CONCURRENCY = (1, 4, 8, 16)
@@ -693,7 +690,6 @@ def _base(backend, owners):
     return {
         "backend": backend,
         "owner_count": owners,
-        "durability_tier": DURABILITY_TIER,
         "history_persistence": "wal_replay",
         "concurrency": 1,
         "keys": 4096,
@@ -1969,7 +1965,6 @@ def backend_options(job, case_root):
                 "path": str(case_root / "database"),
                 "owners": job["owner_count"],
                 "key_count": job["keys"],
-                "durability_tier": DURABILITY_TIER,
                 "max_batches_per_partition": 300,
                 "local_geometry": {"fragment_bytes": 4 * 1024 * 1024,
                                    "wal_file_bytes": 128 * 1024 * 1024},

@@ -57,25 +57,21 @@ The fixture, export mode, queue geometry and deadlines match `sui_nvmeof_compact
 Admission compares the complete specification, not a KV matrix hash; all existing
 specifications and matrix pins remain unchanged.
 
-Owner WAL prewrite (`NodeConfig.wal_prewrite`) is on by default in the engine.
-For an owner stream it preallocates (`fallocate`) external (live NVMe-oF) WAL
-files early: the first file when the owner creates a stream, later files with
-the lookahead maps. When false, a file is allocated when it is first prepared
-for a lease. No setting writes zeros to a whole file, and a recovered stream is
-never written. The synchronous tier fills each fragment before its grant; the
-native tier never fills. The key is always serialized; an absent key means on,
-and opting out requires an explicit `wal_prewrite: false`. The harness keeps
-historical selections reproducible: the controller writes each owner launch's
-value from the case's `owner_wal_prewrite`, and a case that does not set it gets
-an explicit `wal_prewrite: false` (the legacy behaviour). Cases that set
-`owner_wal_prewrite: true` select early allocation (today the `prewritten` arm
-of `nvmeof_p9_write_engine`; its `file` arm sets `false`); new selections must
-set it explicitly. `validate_launch` rejects a launch without an explicit
-boolean or one that differs from a case that sets the value.
-`local_multiowner_check.py` turns the key on by default (`--no-wal-prewrite`
-opts out; `--wal-prewrite` is still accepted), and
-`local_dry_run.py --wal-prewrite`/`--no-wal-prewrite` overrides a case that does
-not set the value. The CI kernel NVMe/TCP proof runs a gating
+Owner WAL prewrite (`NodeConfig.wal_prewrite`) is on by default in the engine: a
+default owner zero-fills and syncs each new external (live NVMe-oF) WAL file once,
+before its first grant, so live writes never convert ext4 unwritten extents. The
+key is always serialized; an absent key means on, and opting out requires an
+explicit `wal_prewrite: false`. The harness keeps historical selections
+reproducible: the controller writes each owner launch's value from the case's
+`owner_wal_prewrite`, and a case that does not set it gets an explicit
+`wal_prewrite: false` (the legacy behaviour). Only cases that set
+`owner_wal_prewrite: true` prewrite (today the `prewritten` arm of
+`nvmeof_p9_write_engine`; its `file` arm sets `false`); new selections must set
+it explicitly. `validate_launch` rejects a launch without an explicit boolean or
+one that differs from a case that sets the value. `local_multiowner_check.py`
+prewrites by default (`--no-wal-prewrite` opts out; `--wal-prewrite` is still
+accepted), and `local_dry_run.py --wal-prewrite`/`--no-wal-prewrite` overrides a
+case that does not set the value. The CI kernel NVMe/TCP proof runs a gating
 `--no-wal-prewrite` pass, then a gating `--wal-prewrite` pass.
 
 For the NVMe-oF write-engine selections, `nvmeof_path.py` exports the scalar
@@ -132,7 +128,7 @@ contains `remote_rw.md` and `latency_vs_size.csv`, `latency_vs_concurrency.csv`,
 `size_bytes`, `readers`, `writers`, `repetition`, `n`, `mean_us`, `p50_us`,
 `p99_us`, `calls_per_second`, `mean_inflight_calls`, `offered_calls`,
 `unsuccessful_calls`, `floor_contract`, `status`, `error`, `read_lanes`,
-`native_shards`, `durability_tier`, and `native_durability`.
+`native_shards`, and `native_durability`.
 
 The parity gate checks the workload and full grid using the campaign validator;
 it does not emit a ratio for an unmatched pair. Cold cases require a qualified
@@ -2272,61 +2268,31 @@ receipts are under
 `checkpoint-work/valkey-public-reproduction-20261105/qualification-final/`
 in the parent workspace.
 
-## Tidehunter durability tier
+## Tidehunter durability and recovery contract
 
-Every Tidehunter case (`cloud_campaign.TRANSPORTS`) carries `durability_tier`: `native`
-(default, the native Tidehunter contract: ack after the WAL page-cache write; matches only
-native `page_cache`) or `synchronous` (the stricter option: ack after the covering WAL barrier;
-matches native `value_wal_barrier` and Valkey `appendfsync always`). The difference is crash
-loss: after an owner kernel crash or power loss, `native` can lose acknowledged batches above
-the owner's synced frontier, while `synchronous` loses none; both survive an owner or
-coordinator process crash. A job without a tier, and a generated standard matrix whose spec
-has no `durability_tier`, plan `native`. Reviewed specs that were generated with the earlier
-synchronous default (`REVIEWED_SPEC`, `REVIEWED_CONTRACT_SPEC`, `cloud-campaign.json`,
-`cloud-nvmeof-campaign.json`, workflow specs) name `durability_tier: "synchronous"`, so their
-matrices are unchanged; focused selections name their tiers per job. Tiers are never mixed in
-one comparison; the plots treat the tier as part of a backend's implementation contract, so a
-tier change between repeats is rejected.
+Tidehunter has one distributed contract on the main line: native page-cache
+acknowledgement and native CRC-prefix recovery. The `synchronous` tier,
+`global_prefix` visibility, `committed_witness` recovery, serial publication
+keys and their mode fields were removed from the engine. A generated job or
+engine document must not name them.
 
-The controller writes the tier into the prepare input and a fresh `launch_nonce` into each owner
-launch file (omitted tier means native). The owner process applies the tier and publishes a
-receipt to `<ready_file>.durability.json` (temporary file, fsync, rename, directory fsync) before
-the ready file. The receipt names the owner (partition, database, address), its process (pid,
-boot id, start time), the nonce and an explicit tier. `tide_start` returns it; the controller
-requires partition, nonce and tier to match, copies the five receipts to
-`<case>/owner-durability/node-<i>.durability.json` with the same publish rule, and passes them to
-the runner as `external_owner_durability_receipts`. After `nvme_owner_restart` each owner returns
-its new process's receipt, which must be a later start of the same owner and launch; the copies
-are replaced. A missing, foreign or stale receipt fails the case. A shared sealed-dataset owner
-set is replaced when the next case plans another tier.
+The controller writes a fresh `launch_nonce` into each owner launch file. The
+owner publishes a receipt to `<ready_file>.durability.json` (temporary file,
+fsync, rename, directory fsync) before the ready file. The receipt names the
+owner (partition, address), its process (pid, boot id, start time), the nonce
+and the two-field `durability` object (`max_unsynced_age_ms`,
+`max_pending_completions`). `tide_start` returns it; the controller requires
+partition, nonce and the receipt shape to match, copies the owner receipts to
+`<case>/owner-durability/node-<i>.durability.json`, and passes them to the
+runner as `external_owner_durability_receipts`. After `nvme_owner_restart`
+each owner returns its new process's receipt, which must be a later start of
+the same owner and launch; the copies are replaced. A missing, foreign or
+stale receipt fails the case.
 
-Admission treats a missing executed `durability_tier` as native and never infers it from the plan;
-a job that carries a planned tier also needs the manifest's `durability.confirmed_by_backend_receipt`
-to equal it. A job record with no tier predates tiers and is native. The plot dataset refuses a
-backend that changes tier and exports `durability_tier` in `plot-data.csv` and `plots.json`.
-
-
-## Tidehunter recovery contract
-
-A Tidehunter case may name a `recovery` contract (`native` default, or
-`committed_witness`). `native` replays every CRC-valid owner WAL frame, including an
-uncertain write whose reply was lost; `committed_witness` stops recovery at the on-device
-commit record, so an uncertain write is dropped on reopen. The contract is orthogonal to
-the acknowledgement tier and never changes the crash-loss set. Read visibility is the
-native contract only and has no case option.
-
-The planner resolves `recovery` from the job key, then the spec key, else `native`; a
-generated standard matrix copies the spec arm to every Tidehunter job. Reviewed focused,
-M3, perf, q0 and native-twin specs are exact case sets, so they refuse a non-default spec
-arm instead of silently rewriting the reviewed keys. `cloud_campaign.make_run_config`
-writes an explicit non-default key into the run config, the controller writes it into
-`prepare-input.json` and requires the prepared `remote.json`/`external-manifest.json` to
-state the same value, and every run records it in `manifest.json`. An older run without
-the key is native. `plot_cloud_comparison.py` exports `recovery` (and historical
-`visibility` when an old run recorded it) in `plot-data.csv` and `plots.json`,
-`focused_analysis.py` adds `recovery` (and historical `visibility`) to its pairing
-contract and rows, and `nvmeof_path.py` adds them to its result columns for Tidehunter
-rows only.
+Admission requires no planned ownership tier or recovery receipt: the executed
+document must simply omit the removed keys. `plot_cloud_comparison.py`,
+`focused_analysis.py` and `nvmeof_path.py` no longer group or export removed
+mode labels.
 
 ## Compact leased A/B report
 

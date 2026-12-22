@@ -370,13 +370,13 @@ class FairMatrix(unittest.TestCase):
                     job | {"durability_tier": "native"}, case, options, "revision")
         for job in distributed:
             options = {"path": str(case / "database"),
-                       "durability_tier": job["durability_tier"],
                        "transport": {"kind": "tcp"}}
             config = cloud_campaign.make_run_config(job, case, options, "revision")
             backend = config["backend"]
             self.assertEqual(backend["kind"], "tidehunter_tcp")
             node = backend["options"]["databases"][0]["options"]
-            self.assertEqual(node["durability_tier"], job["durability_tier"])
+            self.assertNotIn("durability_tier", node)
+            self.assertNotIn("recovery", node)
             self.assertNotIn("durability", node)
 
     def test_native_replay_remainder_replaces_the_stopped_tail(self):

@@ -51,7 +51,7 @@ MEMBER_CHARGE_FIXED_BYTES = 523
 MEMBER_HEADER_BYTES = 8
 PUT_NATIVE_HEADER_BYTES = 4
 DEVICE_READS_PER_KEY_LIMIT = 1.05
-TIERS = ('native', 'synchronous')
+TIERS = ('native',)
 UNIFORM = 'uniform'
 # 2 x (65,536 + KEY_BYTES(32) + 32) + 96 = 131,296 B: the plan's mainnet batch is
 # 132,462 B and the covering-flush threshold (`leased_flush_min_frame_bytes`)
@@ -198,18 +198,6 @@ def cells():
                        concurrency=4, measurement=32_768, deadline=1_800,
                        relocation=RELOCATION_FUEL)]))
 
-    # M13: 132 KB Synchronous batch. The covering flush is visible as
-    # `leased_flush_covered_frames_total` on the coordinator's live family.
-    rows.append(dict(
-        id='M13-batch132-synchronous', stage='stage2',
-        unit='M13-batch132-synchronous', family='M13', synthetic=True,
-        tier='synchronous',
-        plan=dict(cells='1', batch_bytes=132_462),
-        note=f'put_batch {BATCH_132KB} x {VALUE_132KB} B = {ENCODED_132KB} B encoded; '
-             'concurrency 16 keeps frames overlapping so the group flush can cover them',
-        runs=[_run('measure', mix=_mix(put_batch=100), value=VALUE_132KB,
-                   batch=BATCH_132KB, concurrency=16, measurement=20_000)]))
-
     # S1-2S / S1-3S / S1-6S: write, inject, restart, verify. The verify run is
     # the plan's audit: it reads every key and compares the deterministic
     # payload, and it must open the coordinator as a reopen, not a create.
@@ -220,7 +208,7 @@ def cells():
             rows.append(dict(
                 id=unit, stage='stage1', unit=unit, family='S1-2',
                 synthetic=True, tier=tier,
-                plan=dict(cut=cut, tiers='native, synchronous', cells='4'),
+                plan=dict(cut=cut, tiers='native', cells='2'),
                 note=('kill -9 the coordinator after the snapshot pass stores a control '
                       'region, reopen, full audit' if snapshot else
                       'kill -9 the coordinator at 200 acknowledged writes, reopen, full audit'),
@@ -235,7 +223,7 @@ def cells():
         rows.append(dict(
             id=unit, stage='stage1', unit=unit, family='S1-3',
             synthetic=True, tier=tier,
-            plan=dict(cut='owner', tiers='native, synchronous', cells='2'),
+            plan=dict(cut='owner', tiers='native', cells='1'),
             note='kill -9 one owner, restart it as a new incarnation, reopen, full audit',
             runs=[_run('measure', mix=_mix(put=100), value=4096,
                        concurrency=4, measurement=1_000_000, deadline=600),
@@ -245,7 +233,7 @@ def cells():
             rows.append(dict(
                 id=unit, stage='stage1', unit=unit, family='S1-6',
                 synthetic=True, tier=tier,
-                plan=dict(cut=cut, tiers='native, synchronous', cells='4'),
+                plan=dict(cut=cut, tiers='native', cells='2'),
                 note='kill -9 the owner at the observed retirement cut, restart, full audit',
                 runs=[_run('measure', mix=_mix(put=100), value=8192,
                            concurrency=4, measurement=65_536, deadline=1_200,
@@ -257,7 +245,7 @@ def cells():
                 id=unit, stage='stage1', unit=unit, family='S1-5', case=case,
                 synthetic=True, tier=tier,
                 plan=dict(cases=list(FENCE_CASES),
-                          tiers='native, synchronous', cells='8', also='M8'),
+                          tiers='native', cells='4', also='M8'),
                 note='two coordinators on one owner database; lease lapse, stale '
                      'write, sealed read, fence latency',
                 runs=[_run('measure', mix=_mix(put=100), value=4096,
@@ -328,7 +316,7 @@ def spec(cell, run, context, *, path, evidence):
         owners=OWNERS, key_count=run['keys'],
         external_remote_config=remote,
         external_owner_durability_receipts=list(context['receipts']),
-        durability_tier=cell['tier'], value_cache_size=0,
+        value_cache_size=0,
         coordinator_read_cache_bytes=context['remote']['read_cache_bytes'])
     if any(other.get('relocation') for other in cell['runs']):
         # Every run of a relocation cell declares the second, filtered marker

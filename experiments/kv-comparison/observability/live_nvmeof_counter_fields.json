@@ -46,6 +46,9 @@
         "extents_leased",
         "failed_write_ops",
         "fence_evidence_dropped",
+        "floor_wait_ns",
+        "floor_wait_parks",
+        "floor_wait_samples",
         "fua_writes",
         "grant_evictions",
         "grant_hits",
@@ -238,6 +241,8 @@
         "unknown_writes",
         "validation_ns",
         "validation_samples",
+        "wait_readable_ns",
+        "wait_readable_samples",
         "write_eio_exhausted",
         "write_eio_retries",
         "write_submit_calls"

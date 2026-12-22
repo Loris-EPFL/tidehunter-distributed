@@ -580,7 +580,7 @@ class PerCellCriteria(unittest.TestCase):
                                    checkpoint_count=checkpoint_count)
 
     def test_the_admission_cell_proves_the_rdma_live_path_and_lists_the_rest(self):
-        for cell_id in ('S1-0-native', 'S1-0-synchronous'):
+        for cell_id in ('S1-0-native',):
             with self.subTest(cell=cell_id):
                 checks = self.checks(cell_id, scrape())
                 self.assertEqual(checks['failures'], [])
@@ -602,7 +602,7 @@ class PerCellCriteria(unittest.TestCase):
     def test_a_fixture_target_never_passes_an_admission_cell(self):
         values = scrape()
         values['tidehunter_nvmeof_live_target_fixture_partitions'] = 2
-        checks = self.checks('S1-0-synchronous', values)
+        checks = self.checks('S1-0-native', values)
         self.assertTrue(any('fixture target' in item for item in checks['failures']))
         self.assertEqual(checks['checks']['admission']['rdma_live_path']['state'], 'fail')
 

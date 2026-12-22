@@ -678,8 +678,7 @@ def plan(coordinator, owners):
 
 class SuiLauncher:
     def __init__(self, *, remote, build_root, fixture, output, guest_root, stage_dir,
-                 config_dir, resources, tier='native', owners=2,
-                 visibility='native', recovery='native',
+                 config_dir, resources, owners=2,
                  fragment_mib=None, deadline=900, extra_run=(), transport='efa',
                  live_transport='rdma', coordinator_cache_mib=None, shard_cache_mib=0,
                  schema=None, disk_sample_seconds=10, port=OWNER_CONTROL_PORT,
@@ -695,13 +694,6 @@ class SuiLauncher:
         self.stage_dir = Path(stage_dir).resolve()
         self.config_dir = Path(config_dir).resolve()
         self.resources = Path(resources).resolve()
-        self.tier = tier
-        if visibility not in deployment.VISIBILITY_MODES:
-            raise ValueError('visibility must be native or global_prefix')
-        if recovery not in deployment.RECOVERY_CONTRACTS:
-            raise ValueError('recovery must be native or committed_witness')
-        self.visibility = visibility
-        self.recovery = recovery
         self.owners = owners
         self.fragment_mib = (ledger_module.DEFAULT_FRAGMENT_MIB
                              if fragment_mib is None else fragment_mib)
@@ -746,12 +738,8 @@ class SuiLauncher:
     # ---- admission -----------------------------------------------------
     def admit(self, hosts):
         if self.controller_loss is not None:
-            controller_loss_admission(self.controller_loss.point, self.tier)
-            # The launcher owns the tier decision: only a synchronous replay can
-            # reach a flush edge, and only then is an unobserved point benign.
-            self.controller_loss.not_reached = (
-                self.controller_loss.point == 'during-flush'
-                and self.tier == 'synchronous')
+            controller_loss_admission(self.controller_loss.point, 'native')
+            self.controller_loss.not_reached = False
         if set(self.manifest['binaries']) != BINARY_SET:
             raise ValueError('frozen build lacks the exact campaign executable set')
         source_manifest = self.build_root / 'source-manifest.json'
@@ -797,14 +785,10 @@ class SuiLauncher:
                    '--hosts', ','.join(control), '--live-hosts', ','.join(live),
                    '--owners', str(self.owners),
                    '--port', str(self.port), '--transport', self.transport,
-                   '--durability-tier', self.tier, '--live-transport', self.live_transport,
+                   '--live-transport', self.live_transport,
                    '--coordinator-cache-mib', str(self.coordinator_cache_mib),
                    '--shard-cache-mib', str(self.shard_cache_mib),
                    '--write-profile-limit', str(self.write_profile_limit)]
-        if self.visibility != 'native':
-            command += ['--visibility', self.visibility]
-        if self.recovery != 'native':
-            command += ['--recovery', self.recovery]
         if self.resident_reads is not None:
             command += ['--resident-reads', str(self.resident_reads)]
         subprocess.run(command, check=True, timeout=600)
@@ -812,9 +796,6 @@ class SuiLauncher:
         self.external = json.loads(manifest_path.read_text())
         if self.external.get('owners') != self.owners:
             raise ValueError('prepared owner count differs')
-        if ((self.external.get('visibility', 'native'), self.external.get('recovery', 'native'))
-                != (self.visibility, self.recovery)):
-            raise ValueError('prepared contract modes differ from the launcher request')
 
     def endpoints(self):
         """The owner control and live-target addresses this replay dials."""
@@ -1018,7 +999,7 @@ class SuiLauncher:
                       fixture=build.digest(self.fixture / 'experiment/results.json'),
                       schema=schema_files),
             knobs=dict(transport=self.transport, live_transport=self.live_transport,
-                       tier=self.tier, owners=self.owners,
+                       owners=self.owners,
                        data_device=gcp_runtime.DATA_DEVICE,
                        fragment_mib=self.fragment_mib, run_args=self.extra_run,
                        coordinator_cache_mib=self.coordinator_cache_mib,
@@ -1234,7 +1215,7 @@ class SuiLauncher:
     def not_reached(self, error, *, terminal=False):
         """Record a cell the replay could not produce; it is not a failure."""
         receipt = dict(complete=False, not_reached=True, status='not_reached',
-                       cell_id=self.cell_id, stage=self.stage, tier=self.tier,
+                       cell_id=self.cell_id, stage=self.stage,
                        reason=str(error), terminal=terminal)
         print(json.dumps(receipt))
         return receipt
@@ -1252,7 +1233,7 @@ class SuiLauncher:
             # A cell whose injection point was not reached twice is terminal;
             # rerunning it would spend the fleet on the same observation.
             receipt = dict(complete=False, status='invalid', terminal=True,
-                           skipped=True, cell_id=self.cell_id, tier=self.tier,
+                           skipped=True, cell_id=self.cell_id,
                            attempt=previous['attempts'],
                            reason=previous.get('failure'))
             print(json.dumps(receipt))
@@ -1262,7 +1243,7 @@ class SuiLauncher:
         if (previous and previous['status'] == 'passed'
                 and previous['config_hash'] == identity):
             receipt = dict(complete=True, skipped=True, cell_id=self.cell_id,
-                           tier=self.tier, owners=self.owners,
+                           owners=self.owners,
                            attempt=previous['attempts'])
             print(json.dumps(receipt))
             return receipt
@@ -1315,7 +1296,7 @@ class SuiLauncher:
         """
         command = ['--build', str(self.build_root), '--fixture', str(self.fixture),
                    '--output', str(self.output), '--deadline', str(self.deadline),
-                   '--owners', str(self.owners), '--durability-tier', self.tier,
+                   '--owners', str(self.owners),
                    '--fragment-mib', str(self.fragment_mib),
                    '--coordinator-cache-mib', str(self.coordinator_cache_mib),
                    '--shard-cache-mib', str(self.shard_cache_mib),
@@ -1329,12 +1310,6 @@ class SuiLauncher:
             command += ['--hold-seconds', str(self.hold_seconds)]
         if self.resident_reads is not None:
             command += ['--resident-reads', str(self.resident_reads)]
-        # A frozen run.py predates the mode flags, and its documents already
-        # default to native; only an opt-in arm passes them explicitly.
-        if self.visibility != 'native':
-            command += ['--visibility', self.visibility]
-        if self.recovery != 'native':
-            command += ['--recovery', self.recovery]
         return command + list(self.extra_run)
 
 
@@ -1389,9 +1364,7 @@ class SuiLauncher:
             raise LaunchError(f'run.py failed with exit status {code}')
         if not resources_written:
             raise LaunchError('run.py exited without requesting resource evidence')
-        receipt = dict(complete=True, exit_code=code, tier=self.tier,
-                       visibility=self.visibility, recovery=self.recovery,
-                       owners=self.owners,
+        receipt = dict(complete=True, exit_code=code, owners=self.owners,
                        build_manifest_sha256=build.digest(
                            self.build_root / 'build-manifest.json'))
         if self.controller_loss is not None:
@@ -1440,9 +1413,9 @@ def cell_row_checks(cell, args):
     if args.stage != cell['stage']:
         raise SystemExit(f"{cell['id']} is a {cell['stage']} cell; "
                          f"give --stage {cell['stage']}")
-    if args.durability_tier != cell['tier']:
-        raise SystemExit(f"{cell['id']} is a {cell['tier']} cell, not "
-                         f"{args.durability_tier}")
+    if cell['tier'] != 'native':
+        raise SystemExit(f"{cell['id']} is a removed {cell['tier']} cell; "
+                         'only native durability remains')
     for flag, actual, declared in (
             ('--fragment-mib', args.fragment_mib, cell['fragment_mib']),
             ('--coordinator-cache-mib', args.coordinator_cache_mib,
@@ -1526,14 +1499,6 @@ def main():
                         *deployment.HARDWARE_TRANSPORTS), default='tcp')
     parser.add_argument('--live-transport', choices=deployment.LIVE_TRANSPORTS,
                         default='rdma')
-    parser.add_argument('--durability-tier', choices=('native', 'synchronous'),
-                        default='native')
-    parser.add_argument('--visibility', choices=deployment.VISIBILITY_MODES,
-                        default='native',
-                        help='coordinator live-visibility mode; native is the single-host default')
-    parser.add_argument('--recovery', choices=deployment.RECOVERY_CONTRACTS,
-                        default='native',
-                        help='coordinator recovery contract; native is the default')
     parser.add_argument('--fragment-mib', type=int,
                         default=ledger_module.DEFAULT_FRAGMENT_MIB)
     parser.add_argument('--deadline', type=int, default=900)
@@ -1623,9 +1588,9 @@ def main():
     output = args.output.resolve()
     if args.controller_loss is not None:
         try:
-            controller_loss_admission(args.controller_loss, args.durability_tier)
+            controller_loss_admission(args.controller_loss, 'native')
             args.cell_id = controller_loss_cell_id(
-                args.stage, args.controller_loss, args.durability_tier, args.cell_id)
+                args.stage, args.controller_loss, 'native', args.cell_id)
         except ValueError as error:
             raise SystemExit(str(error)) from None
         if not 1 <= args.controller_loss_owner <= 2:
@@ -1708,8 +1673,7 @@ def main():
             probe_seconds=args.controller_loss_probe_seconds,
             progress_fraction=args.controller_loss_progress_fraction,
             at_checkpoints=args.controller_loss_at_checkpoints,
-            not_reached=(args.controller_loss == 'during-flush'
-                         and args.durability_tier == 'synchronous'))
+            not_reached=False)
     launcher = SuiLauncher(
         remote=remote,
         build_root=args.build, fixture=args.fixture, output=output,
@@ -1717,8 +1681,7 @@ def main():
         stage_dir=args.stage_dir or output.with_name(output.name + '-stages'),
         config_dir=args.external_config_dir or output.with_name(output.name + '-external-config'),
         resources=args.resources or output.with_name(output.name + '-resources.json'),
-        tier=args.durability_tier, owners=2, fragment_mib=args.fragment_mib,
-        visibility=args.visibility, recovery=args.recovery,
+        owners=2, fragment_mib=args.fragment_mib,
         deadline=args.deadline, extra_run=args.run_args,
         transport=args.transport, live_transport=args.live_transport,
         coordinator_cache_mib=args.coordinator_cache_mib,

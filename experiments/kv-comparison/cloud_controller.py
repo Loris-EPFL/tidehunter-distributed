@@ -1469,12 +1469,13 @@ def owner_durability_receipt(launch):
         raise SafetyError("owner durability receipt differs from its launch") from exc
 
 
-def confirm_owner_durability(proof, tier, index, nonce):
+def confirm_owner_durability(proof, index, nonce):
     receipt = proof.get("durability_receipt")
     durability = receipt.get("durability") if isinstance(receipt, dict) else None
-    if (not isinstance(durability, dict) or durability.get("tier") != tier
+    if (not isinstance(durability, dict)
+            or set(durability) != {"max_unsynced_age_ms", "max_pending_completions"}
             or receipt.get("partition") != index or receipt.get("launch_nonce") != nonce):
-        raise SafetyError(f"owner {index} did not confirm durability tier {tier} for its launch")
+        raise SafetyError(f"owner {index} did not confirm its durability receipt for launch")
     return receipt
 
 
@@ -2737,7 +2738,7 @@ def live_host_identity(host_nqn):
     return list(identity.bytes)
 
 
-def admit_prepared_live_client(live_client, prep, tier):
+def admit_prepared_live_client(live_client, prep):
     if not isinstance(live_client, dict):
         raise SafetyError("prepared live client is missing")
     host_nqn = live_client.get("host_nqn")
@@ -2756,15 +2757,11 @@ def admit_prepared_live_client(live_client, prep, tier):
                             "host_id": live_host_identity(identity.get("host_nqn"))}:
                 raise SafetyError("live owner UUID differs from its NQN")
         expected["owner_identities"] = identities
-    expected.update(host_nqn=host_nqn, host_id=host_id, leased_durability=tier,
+    expected.update(host_nqn=host_nqn, host_id=host_id,
                     inline_reads=prep["inline_reads"], queue_geometry=prep["queue_geometry"])
     if "export_mode" in prep:
         expected["export_mode"] = "per_owner"
     for key, default in (("lease_ahead", True), ("polled_writes", False), ("leased_write_window", None)):
-        if key in live_client or key in prep:
-            expected[key] = prep.get(key, default)
-    for key, default in (("leased_sync", "group_flush"),
-                         ("leased_flush_min_frame_bytes", 65536)):
         if key in live_client or key in prep:
             expected[key] = prep.get(key, default)
     if "write_mode" in prep:  # Only an admitted archive binary requests this key.
@@ -2816,7 +2813,6 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
                   "max_encoded_bytes": max(3 * 1024**2, encoded + 4096)}
     if limits is not None:
         prep["batch_limits"] = copy.deepcopy(limits)
-    prep["durability_tier"] = cloud_campaign.durability_tier(job)
     # The frame layout travels in the prepared document too. Only the pack arm
     # writes a key: absent is the block layout, and a prepare binary predating
     # the key still parses a default input.
@@ -2825,15 +2821,6 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
         raise ValueError("frame_packing must be off or pack")
     if packing != "off":
         prep["frame_packing"] = packing
-    # Coordinator recovery contract travels in the prepared document, so the
-    # engine opens exactly the arm the plan names. Only an opt-in arm writes a
-    # key: absent is the native default, and an archive prepare binary
-    # predating the key must still parse a native prepare input.
-    recovery = cloud_campaign.recovery_contract(job) or cloud_campaign.DEFAULT_RECOVERY
-    if binary_seal is not None and recovery != cloud_campaign.DEFAULT_RECOVERY:
-        raise SafetyError("a sealed archive binary cannot carry a non-default recovery arm")
-    if recovery != cloud_campaign.DEFAULT_RECOVERY:
-        prep["recovery"] = recovery
     if job.get("case_kind") == "mainnet_replay":
         prep.update(replay_node_db_id=0,
                     batch_limits={"max_operations": 519, "max_encoded_bytes": 500000})
@@ -2850,9 +2837,6 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
                                    queue_geometry={"io_queues": job.get("live_io_queues", 4),
                                                    "queue_size": job.get("live_io_queue_size", 128),
                                                    "poll_queues": job.get("live_poll_queues", 0)})
-        for key in ("leased_sync", "leased_flush_min_frame_bytes"):
-            if "live_" + key in job:
-                prep["live_nvmeof"][key] = job["live_" + key]
         if binary_seal is not None:
             owner_memory = (owner_process_budget(config, job, 0)[1] if job.get("owner_topology")
                             else config["fleet"]["server_memory_mib"])
@@ -5675,7 +5659,6 @@ class Controller:
         storage_batches = planned_write_batches_per_partition(
             dict(job, owner_count=job.get("owner_count", owner_count)))
         executable, binary_seal = resolve_case_binary(self.config, job)
-        tier = cloud_campaign.durability_tier(job)
         live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
         prep = external_prepare_input(self.config, job, guest_root,
                                       storage_batches=storage_batches, binary_seal=binary_seal)
@@ -5707,12 +5690,10 @@ class Controller:
         remote = json.loads((prepared / "remote.json").read_text())
         if (remote.get("storage", {}).get("fragment_bytes"), remote.get("storage", {}).get("wal_file_bytes")) != geometry:
             raise SafetyError("prepared coordinator WAL geometry differs from the planned case")
-        if remote.get("recovery", "native") != cloud_campaign.recovery_contract(job):
-            raise SafetyError("prepared coordinator recovery differs from the planned case")
         if remote.get("frame_packing", "off") != job.get("frame_packing", "off"):
             raise SafetyError("prepared coordinator frame packing differs from the planned case")
         if job.get("nvmeof_route") == "live":
-            host_nqn = admit_prepared_live_client(remote.get("live_nvme"), prep["live_nvmeof"], tier)
+            host_nqn = admit_prepared_live_client(remote.get("live_nvme"), prep["live_nvmeof"])
             owner_identities = remote["live_nvme"].get("owner_identities", {})
         elif remote.get("live_nvme") is not None:
             raise SafetyError("unexpected live client in non-live campaign case")
@@ -5780,7 +5761,7 @@ class Controller:
             dump(directory / "server-proofs" / f"start-{index}.json", proof)
             if proof.get("case_binary") != binary_seal:
                 raise SafetyError("owner reported a different executable seal")
-            receipts[index] = confirm_owner_durability(proof, tier, index, nonces[index])
+            receipts[index] = confirm_owner_durability(proof, index, nonces[index])
         with ThreadPoolExecutor(max_workers=5) as pool:
             futures = [pool.submit(start, index) for index in range(owner_count)]
             for future in futures:
@@ -5794,7 +5775,6 @@ class Controller:
                 "key_count": max(1048576, job["keys"]), "max_batches_per_partition": prep["max_batches_per_partition"],
                 "coordinator_read_cache_bytes": job["coordinator_cache_bytes"],
                 "external_remote_config": remote,
-                "durability_tier": tier,
                 # The prepared-case document a paper stress client reads carries
                 # the same control transport the owners were prepared with; the
                 # research path revalidates this row in make_run_config.
@@ -5982,7 +5962,7 @@ class Controller:
         with ThreadPoolExecutor(max_workers=5) as pool:
             return list(pool.map(execute, sorted(self.active_tide[2]) if self.active_tide else range(len(self.config["fleet"]["nodes"]))))
 
-    def refresh_owner_receipts(self, options, rows, tier):
+    def refresh_owner_receipts(self, options, rows):
         """After an owner restart, replace each receipt copy with the new process's own receipt.
 
         A fresh receipt names the same owner and launch but a later start by a different process
@@ -5996,7 +5976,9 @@ class Controller:
             previous = json.loads(Path(path).read_text())
             receipt = row.get("durability_receipt")
             if (not cloud_campaign.owner_receipt_is_fresh(previous, receipt)
-                    or receipt["durability"]["tier"] != tier or receipt["partition"] != index):
+                    or not isinstance(receipt.get("durability"), dict)
+                    or set(receipt["durability"]) != {"max_unsynced_age_ms", "max_pending_completions"}
+                    or receipt["partition"] != index):
                 raise SafetyError(f"owner {index} did not publish a fresh receipt after restart")
             fresh.append((path, receipt))
         for path, receipt in fresh:
@@ -6049,13 +6031,10 @@ class Controller:
                          "tcp" if candidate["backend"] == "tidehunter_tcp"
                          or candidate["backend"] in cloud_campaign.NVME_BACKENDS
                          else candidate["backend"])
-            recovery = (cloud_campaign.recovery_contract(candidate)
-                        or cloud_campaign.DEFAULT_RECOVERY)
-            return (source, transport, cloud_campaign.durability_tier(candidate),
-                    recovery, candidate.get("owner_polling", "adaptive"))
+            return (source, transport, candidate.get("owner_polling", "adaptive"))
 
         identity = shared_identity(job)
-        transport, polling = identity[1], identity[4]
+        transport, polling = identity[1], identity[2]
         if polling not in ("adaptive", "busy"):
             raise ValueError("owner_polling must be adaptive or busy")
         if self.shared_tide is not None and self.shared_tide["identity"] != identity:
@@ -6064,12 +6043,7 @@ class Controller:
             self.stop_tide()
             self.shared_tide = None
         if self.shared_tide is None:
-            name = "-".join(identity[:3])
-            # Only an opt-in arm changes the directory name; a default dataset
-            # keeps the name an earlier campaign produced.
-            recovery = identity[3]
-            if recovery != cloud_campaign.DEFAULT_RECOVERY:
-                name += "-rec-" + recovery
+            name = "-".join((identity[0], transport, "native"))
             if job.get("selection") == "fabric_ab_compact":
                 name += "-" + polling + "-" + job["case_id"]
             block = guarded(self.root / "datasets" / name, self.root)
@@ -6138,7 +6112,7 @@ class Controller:
                 restarted = self.owner_batch("nvme_owner_restart", case, timeout=120,
                                              runtime_seconds=int(self.remaining()))
                 dump(block / "owner-restarted.json", restarted)
-                self.refresh_owner_receipts(options, restarted, cloud_campaign.durability_tier(job))
+                self.refresh_owner_receipts(options, restarted)
                 self.tide_cleanup_forbidden = False
             self.shared_tide = {"identity": identity, "job": job, "block": block,
                                 "options": options, "prepared": prepared, "ready": ready, "mirror_roots": mirrors}
@@ -7969,7 +7943,7 @@ class Controller:
                         + "; ".join(window_qualification["reasons"])]))
             if q0_ab and manifest["status"] == "completed":
                 overhead = q0_campaign.qualify_overhead(
-                    read_interval, phase_windows.get("measurement"), job["durability_tier"])
+                    read_interval, phase_windows.get("measurement"))
                 receipt["q0_overhead"] = overhead
                 if overhead.get("available") is False:
                     qualification_error = "; ".join(filter(None, [

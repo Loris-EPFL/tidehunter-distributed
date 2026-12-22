@@ -578,7 +578,7 @@ def _paper_job(selection, group, label, *, backend, value_size, mode,
     if backend == "tidehunter_nvme_rdma":
         job.update(owner_count=owner_count,
                    coordinator_cache_bytes=PAPER_COORDINATOR_CACHE_BYTES,
-                   nvmeof_route="live", durability_tier="native",
+                   nvmeof_route="live",
                    owner_wal_geometry="paper", history_persistence="wal_replay",
                    live_io_queue_size=PAPER_LIVE_QUEUE_SIZE,
                    remote_config_overrides=dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES))
@@ -775,14 +775,6 @@ READ_COUNTER_METRICS = {
     "grant_hits": "tidehunter_nvmeof_live_grant_hits_total",
     "grant_misses": "tidehunter_nvmeof_live_grant_misses_total",
     "grant_evictions": "tidehunter_nvmeof_live_grant_evictions_total",
-    "write_inline_fallback_queue_nonempty":
-        "tidehunter_nvmeof_live_inline_fallback_queue_nonempty_total",
-    "write_inline_fallback_actor_draining":
-        "tidehunter_nvmeof_live_inline_fallback_actor_draining_total",
-    "write_inline_fallback_lock_busy":
-        "tidehunter_nvmeof_live_inline_fallback_lock_busy_total",
-    "write_inline_fallback_not_frontier":
-        "tidehunter_nvmeof_live_inline_fallback_not_frontier_total",
     "lane_inflight_samples":
         "tidehunter_nvmeof_live_lane_inflight_samples_total",
     "lane_inflight_requests_sum":
@@ -942,10 +934,6 @@ def _read_counter_deltas(before, after):
         if field.endswith("_seconds"):
             output[field[:-len("_seconds")] + "_ns"] = int(round(delta * 1e9))
         elif field in ("grant_hits", "grant_misses", "grant_evictions",
-                       "write_inline_fallback_queue_nonempty",
-                       "write_inline_fallback_actor_draining",
-                       "write_inline_fallback_lock_busy",
-                       "write_inline_fallback_not_frontier",
                        "lane_inflight_samples", "lane_inflight_requests_sum",
                        "lane_inflight_operations_sum", "submit_samples",
                        "read_enters", "read_io_samples",
@@ -956,14 +944,6 @@ def _read_counter_deltas(before, after):
             output[field] = int(round(delta))
         else:
             output[field] = delta
-    fallback_fields = (
-        "write_inline_fallback_queue_nonempty",
-        "write_inline_fallback_actor_draining",
-        "write_inline_fallback_lock_busy",
-        "write_inline_fallback_not_frontier")
-    if any(field in output for field in fallback_fields):
-        output["write_inline_fallbacks"] = sum(
-            output.get(field, 0) for field in fallback_fields)
     info = {"decreased": decreased,
             "reason": None if output else "read counter snapshots unavailable"}
     return output, info
@@ -3007,9 +2987,6 @@ PARALLEL_REPORT_COLUMNS = (
     "leased_window_frames_max", "leased_window_samples",
     "frame_packing",
     "grant_hits", "grant_misses", "grant_evictions",
-    "write_inline_fallbacks", "write_inline_fallback_queue_nonempty",
-    "write_inline_fallback_actor_draining", "write_inline_fallback_lock_busy",
-    "write_inline_fallback_not_frontier",
     "lane_cpu_share", "lane_cpu_seconds", "submit_samples", "submit_ns",
     "read_enters", "read_io_samples", "read_io_ns",
     "read_io_inline_samples", "read_io_inline_ns", "copy_bytes_avoided",
@@ -3252,15 +3229,6 @@ def _paper_phase_rows(result, spec, job):
             "grant_hits": phase.get("grant_hits"),
             "grant_misses": phase.get("grant_misses"),
             "grant_evictions": phase.get("grant_evictions"),
-            "write_inline_fallbacks": phase.get("write_inline_fallbacks"),
-            "write_inline_fallback_queue_nonempty":
-                phase.get("write_inline_fallback_queue_nonempty"),
-            "write_inline_fallback_actor_draining":
-                phase.get("write_inline_fallback_actor_draining"),
-            "write_inline_fallback_lock_busy":
-                phase.get("write_inline_fallback_lock_busy"),
-            "write_inline_fallback_not_frontier":
-                phase.get("write_inline_fallback_not_frontier"),
             "lane_cpu_share": phase.get("lane_cpu_share"),
             "lane_cpu_seconds": phase.get("lane_cpu_seconds"),
             "submit_samples": phase.get("submit_samples"),

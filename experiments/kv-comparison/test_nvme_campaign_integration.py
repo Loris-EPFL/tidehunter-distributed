@@ -37,123 +37,17 @@ class CampaignModeTests(unittest.TestCase):
     def exported(job):
         """Simulate the effective configuration exported by the current binary."""
         return {'configuration': {
-            'live_leased_sync': cloud_campaign.requested_leased_sync(job),
-            'live_leased_flush_min_frame_bytes': cloud_campaign.requested_leased_flush_min_frame_bytes(job),
             'live_polled_writes': job.get('live_polled_writes', False)}}
 
-    def test_executed_sync_provenance_not_job_defaults(self):
-        job = next(j for j in cloud_campaign.make_focused_matrix('nvmeof_f8')
-                   if j['value_size'] == 65536 and j['concurrency'] == 16
-                   and 'live_leased_sync' not in j)
-        old = self.f6_evidence(completed_write_ops=4, completed_write_bytes=4096,
-                               leased_frames=4, leased_skip_markers=1, fua_writes=5)
-        for record in (old['start']['live_nvmeof'], old['end']['live_nvmeof'],
-                       old['live_nvmeof']['counters']):
-            del record['leased_flushes']
-            del record['leased_flush_covered_frames']
-        archived = dict(job, selection='nvmeof_parallel_writes', group='G23W')
-        self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(old, archived)['qualified'])
-        self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(
-            old, job, self.exported(job))['qualified'])
-        new = self.f6_evidence(completed_write_ops=4, completed_write_bytes=4096,
-                               leased_frames=4, fua_writes=2,
-                               leased_flushes=1, leased_flush_covered_frames=3)
-        self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(
-            new, job, self.exported(job))['qualified'])
-        self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(new, archived)['qualified'])
-        with self.assertRaisesRegex(ValueError, 'live_leased_sync differs'):
-            cloud_campaign.admit_live_write_contract(
-                dict(job, live_leased_sync='per_frame_fua'), self.exported(job))
 
-    def test_absent_key_polled_export_is_configured_group_flush_but_uses_fua(self):
-        job = next(j for j in cloud_campaign.make_focused_matrix('nvmeof_f8')
-                   if 'live_leased_sync' not in j)
-        job = dict(job, selection='nvmeof_contracts', group='G21W', live_polled_writes=True)
-        backend = self.exported(job)
-        self.assertEqual(backend['configuration']['live_leased_sync'], 'group_flush')
-        cloud_campaign.admit_live_write_contract(
-            {'live_polled_writes': True}, backend)
-        evidence = self.f6_evidence(completed_write_ops=4, completed_write_bytes=4096,
-                                    leased_frames=4, leased_skip_markers=1, fua_writes=5)
-        self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(evidence, job, backend)['qualified'])
-        for field, value in (('fua_writes', 4), ('leased_flushes', 1)):
-            bad = copy.deepcopy(evidence)
-            bad['end']['live_nvmeof'][field] = bad['start']['live_nvmeof'][field] + value
-            bad['live_nvmeof']['counters'][field] = value
-            self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(bad, job, backend)['qualified'])
 
-    def test_f8_arms_require_the_reviewed_executed_configuration(self):
-        jobs = cloud_campaign.make_focused_matrix('nvmeof_f8')
-        default = next(j for j in jobs if j['backend'] == 'tidehunter_nvme_rdma'
-                       and 'live_leased_sync' not in j)
-        fua = next(j for j in jobs if j.get('live_leased_sync') == 'per_frame_fua')
-        evidence = self.f6_evidence(completed_write_ops=4, completed_write_bytes=4096,
-                                    leased_frames=4, fua_writes=4)
-        good = self.exported(default)
-        self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(evidence, default, good)['qualified'])
-        invalid = [None, {'configuration': {}},
-                   {'configuration': {**good['configuration'], 'live_leased_sync': 'per_frame_fua'}},
-                   {'configuration': {**good['configuration'], 'live_leased_flush_min_frame_bytes': 0}},
-                   {'configuration': {**good['configuration'], 'live_polled_writes': True}}]
-        for backend in invalid:
-            with self.subTest(backend=backend):
-                self.assertIn('F8 default arm did not run the engine default',
-                              cloud_campaign.qualify_live_nvme_measurement(evidence, default, backend)['reasons'])
-        self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(
-            evidence, fua, self.exported(fua))['qualified'])
-        for backend in (None, good):
-            self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(evidence, fua, backend)['qualified'])
 
-    def test_f6_sync_qualification_branches(self):
-        jobs = cloud_campaign.make_focused_matrix('nvmeof_f6')
-        for group in ('G29W', 'G29X'):
-            for concurrency in ((1, 16, 64) if group == 'G29W' else (16,)):
-                for sync in ('per_frame_fua', 'group_flush'):
-                    job = next(j for j in jobs if j['group'] == group and j['concurrency'] == concurrency
-                               and j['live_leased_sync'] == sync and j.get('live_leased_write_window') != 1)
-                    evidence = self.f6_evidence(completed_write_ops=4, completed_write_bytes=4096,
-                        leased_frames=4, leased_skip_markers=1,
-                        fua_writes=5 if sync == 'per_frame_fua' else 1,
-                        leased_flushes=1, leased_flush_covered_frames=3)
-                    with self.subTest(group=group, concurrency=concurrency, sync=sync):
-                        self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(evidence, job, self.exported(job))['qualified'])
-                        changes = [('fua_writes', 4 if sync == 'per_frame_fua' else 6)]
-                        if sync == 'group_flush':
-                            for name in ('leased_flushes', 'leased_flush_covered_frames'):
-                                bad = copy.deepcopy(evidence)
-                                bad['live_nvmeof']['counters'][name] += 1
-                                self.assertIn('invalid live NVMe counter ' + name,
-                                              cloud_campaign.qualify_live_nvme_measurement(bad, job, self.exported(job))['reasons'])
-                                del bad['live_nvmeof']['counters'][name]
-                                self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(bad, job, self.exported(job))['qualified'])
-                            if job['value_size'] == 65536 and concurrency in (16, 64):
-                                changes += [('leased_flushes', 0), ('leased_flush_covered_frames', 1)]
-                            else:
-                                lone = self.f6_evidence(completed_write_ops=1, completed_write_bytes=1024,
-                                                       leased_frames=1, fua_writes=1)
-                                self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(lone, job, self.exported(job))['qualified'])
-                                # A lone frame that crosses a fragment also writes a FUA skip marker.
-                                crossing = self.f6_evidence(completed_write_ops=1, completed_write_bytes=1024,
-                                                            leased_frames=1, leased_skip_markers=1, fua_writes=2)
-                                self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(crossing, job, self.exported(job))['qualified'])
-                        for name, value in changes:
-                            bad = copy.deepcopy(evidence)
-                            bad['end']['live_nvmeof'][name] = bad['start']['live_nvmeof'][name] + value
-                            bad['live_nvmeof']['counters'][name] = value
-                            self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(bad, job, self.exported(job))['qualified'])
 
-    def test_f6_group_flush_window_of_one_needs_no_shared_coverage(self):
-        # F6 G29X-r0-c8b826d0881ac415257f counters: window 1 cannot share a flush.
-        job = next(j for j in cloud_campaign.make_focused_matrix('nvmeof_f6')
-                   if j['group'] == 'G29X' and j['live_leased_sync'] == 'group_flush'
-                   and j.get('live_leased_write_window') == 1)
-        evidence = self.f6_evidence(completed_write_ops=2070, completed_write_bytes=4096,
-                                    leased_frames=2070, leased_skip_markers=8, fua_writes=2063,
-                                    leased_flushes=15, leased_flush_covered_frames=15)
-        self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(evidence, job, self.exported(job))['qualified'])
-        unbounded = dict(job, live_leased_write_window=None)
-        self.assertIn('group flush did not cover shared frames',
-                      cloud_campaign.qualify_live_nvme_measurement(evidence, unbounded, self.exported(unbounded))['reasons'])
+
+
+
+
+
 
     def test_f6_read_pinning_and_inline_qualification(self):
         jobs = cloud_campaign.make_focused_matrix('nvmeof_f6')
@@ -183,67 +77,17 @@ class CampaignModeTests(unittest.TestCase):
                 self.assertIn('invalid live NVMe counter read_lane_pin_failures',
                               cloud_campaign.qualify_live_nvme_measurement(bad, job)['reasons'])
 
-    def test_engine_default_flush_qualification_and_admission(self):
-        for job in cloud_campaign.make_focused_matrix('nvmeof_f8'):
-            if job["backend"] == "native":
-                continue
-            evidence = self.f6_evidence(completed_write_ops=4, completed_write_bytes=4096,
-                                        leased_frames=4, leased_skip_markers=1, fua_writes=5)
-            default = 'live_leased_sync' not in job
-            needs_shared = default and job['value_size'] == 65536 and job['concurrency'] in (16, 64)
-            self.assertEqual(cloud_campaign.qualify_live_nvme_measurement(evidence, job, self.exported(job))['qualified'],
-                             not needs_shared)
-            evidence = self.f6_evidence(completed_write_ops=4, completed_write_bytes=4096,
-                                        leased_frames=4, leased_skip_markers=1, fua_writes=2,
-                                        leased_flushes=1, leased_flush_covered_frames=3)
-            self.assertEqual(cloud_campaign.qualify_live_nvme_measurement(evidence, job, self.exported(job))['qualified'], default)
-        for polled, mode in ((False, 'group_flush'), (True, 'group_flush')):
-            job = {'live_polled_writes': polled}
-            self.assertEqual(cloud_campaign.requested_leased_sync(job), mode)
-            self.assertEqual(cloud_campaign.requested_leased_flush_min_frame_bytes(job), 65536)
-            cloud_campaign.admit_live_write_contract(job, {'configuration': {
-                'live_leased_sync': mode, 'live_leased_flush_min_frame_bytes': 65536}})
-            cloud_campaign.admit_live_write_contract(job, {'configuration': {
-                'live_leased_sync': mode, 'live_leased_flush_min_frame_bytes': 0}})
 
-    def test_flush_minimum_validation_and_effective_binding(self):
-        key = 'live_leased_flush_min_frame_bytes'
-        for value in (-1, True, 1.5, None):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                cloud_campaign.admit_live_write_contract(
-                    {'live_leased_sync': 'group_flush', key: value}, {})
-        with self.assertRaises(ValueError):
-            cloud_campaign.admit_live_write_contract({key: 0}, {})
-        for value in (0, 32768):
-            job = {'live_leased_sync': 'group_flush', key: value}
-            with self.assertRaises(ValueError):
-                cloud_campaign.admit_live_write_contract(
-                    job, {'configuration': {'live_leased_sync': 'group_flush'}})
-            cloud_campaign.admit_live_write_contract(
-                job, {'configuration': {'live_leased_sync': 'group_flush', key: value}})
-        for job in cloud_campaign.make_focused_matrix('nvmeof_f6b'):
-            if job['group'] not in ('G31W', 'G31H', 'G31S', 'G31X'):
-                continue
-            evidence = self.f6_evidence(completed_write_ops=4, completed_write_bytes=4096,
-                                        leased_frames=4, fua_writes=4)
-            requires_shared = (job['live_leased_sync'] == 'group_flush'
-                               and job['value_size'] == 65536 and job['concurrency'] in (16, 64)
-                               and job.get('live_leased_write_window') != 1)
-            self.assertEqual(cloud_campaign.qualify_live_nvme_measurement(evidence, job, self.exported(job))['qualified'],
-                             not requires_shared)
-            if requires_shared:
-                gated = dict(job, live_leased_flush_min_frame_bytes=
-                             job['value_size'] * job['concurrency'] + 1)
-                self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(evidence, gated, self.exported(gated))['qualified'])
+
+
 
     def test_optional_effective_configuration_admission(self):
-        for key, configuration in (
-                ('live_leased_sync', {'live_leased_sync': 'group_flush'}),
-                ('live_pin_read_lanes', {'client': {'pin_read_lanes': True}})):
-            value = 'group_flush' if key == 'live_leased_sync' else True
-            with self.assertRaises(ValueError):
-                cloud_campaign.admit_live_write_contract({key: value}, {'configuration': {}})
-            cloud_campaign.admit_live_write_contract({key: value}, {'configuration': configuration})
+        with self.assertRaises(ValueError):
+            cloud_campaign.admit_live_write_contract(
+                {'live_pin_read_lanes': True}, {'configuration': {}})
+        cloud_campaign.admit_live_write_contract(
+            {'live_pin_read_lanes': True},
+            {'configuration': {'client': {'pin_read_lanes': True}}})
         cloud_campaign.admit_live_write_contract({}, {'configuration': {}})
 
     def test_owner_history_receipt_defaults_and_freshness(self):
@@ -251,7 +95,8 @@ class CampaignModeTests(unittest.TestCase):
                   'node': {'partition': {'partition': 0, 'inventory': {'database': [1] * 16}}}}
         receipt = {'partition': 0, 'database': [1] * 16, 'address': '127.0.0.1:1',
                    'launch_nonce': 'nonce', 'pid': 1, 'boot_id': 'boot',
-                   'started_unix_ns': 1, 'durability': {'tier': 'native'}}
+                   'started_unix_ns': 1,
+                   'durability': {'max_unsynced_age_ms': None, 'max_pending_completions': 8}}
         cloud_campaign.validate_owner_receipt(receipt, launch)
         explicit = dict(receipt, history_persistence='on_disk')
         cloud_campaign.validate_owner_receipt(explicit, launch)
@@ -374,12 +219,7 @@ class CampaignModeTests(unittest.TestCase):
         info = {'configuration': {'live_export_mode': 'per_owner',
                 'live_queue_geometry': {'io_queues': 1, 'queue_size': 32, 'poll_queues': 0},
                 'live_write': {
-                               'acknowledgement_contract': (
-                                   'leased extent: page-cache write' if job['durability_tier'] == 'native'
-                                   else 'synchronous leased: written and covered by a FUA write or a later namespace flush before acknowledgement; owner frontier root asynchronous')}}}
-        info['configuration'].update(
-            live_leased_sync=cloud_campaign.requested_leased_sync(job),
-            live_leased_flush_min_frame_bytes=cloud_campaign.requested_leased_flush_min_frame_bytes(job))
+                               'acknowledgement_contract': 'leased extent: page-cache write'}}}
         info['configuration'].update({key: job[key] for key in ('live_lease_ahead', 'live_polled_writes')
                                       if key in job})
         if job['selection'] in ('nvmeof_parallel_writes', 'nvmeof_single_caller', 'nvmeof_f6', 'nvmeof_f6b', 'nvmeof_f8', 'nvmeof_f7_highmem32', 'nvmeof_reads_geometry', 'nvmeof_reads_geometry_rest', 'nvmeof_reads_geometry_rest2'):
@@ -438,7 +278,7 @@ class CampaignModeTests(unittest.TestCase):
             else:
                 evidence['end']['live_nvmeof']['fua_writes'] += 1
                 evidence['live_nvmeof']['counters']['fua_writes'] += 1
-                self.assertIn('leased FUA count differs from frames and skip markers',
+                self.assertIn('native leased writes submitted FUA',
                     cloud_campaign.qualify_live_nvme_measurement(evidence, job, self.exported(job))['reasons'])
 
     def test_planned_write_capacity_counts_writes_and_rounds_up_per_owner(self):
@@ -470,7 +310,7 @@ class CampaignModeTests(unittest.TestCase):
         jobs = cloud_campaign.make_focused_matrix('nvmeof_parallel_writes')
         for window in (None, 1, 4):
             job = next(j for j in jobs if j.get('live_leased_write_window') == window
-                       and j.get('live_write_mode') == 'leased' and j['durability_tier'] == 'native')
+                       and j.get('live_write_mode') == 'leased')
             configuration = dict(live_export_mode=job['live_export_mode'],
                 live_queue_geometry=dict(io_queues=1, queue_size=32, poll_queues=0),
                 live_lease_ahead=True, live_polled_writes=False,
@@ -491,37 +331,25 @@ class CampaignModeTests(unittest.TestCase):
 
     def test_prepared_live_client_exact_contract(self):
         host_nqn = 'nqn.2014-08.org.nvmexpress:uuid:01234567-89ab-4def-8123-456789abcdef'
-        for tier in ('native', 'synchronous'):
-            for inline in (False, True):
-                prep = {'max_inflight_requests': 32, 'max_inflight_bytes': 16777216,
-                        'connect_timeout_ms': 30000, 'io_timeout_ms': 30000,
-                        'inline_reads': inline, 'export_mode': 'per_owner',
-                        'lease_ahead': True, 'polled_writes': False,
-                        'queue_geometry': {'io_queues': 1, 'queue_size': 32, 'poll_queues': 0}}
-                client = {**prep, 'host_nqn': host_nqn, 'host_id': controller.live_host_identity(host_nqn),
-                          'leased_durability': tier}
-                exported = dict(client, leased_sync='group_flush', leased_flush_min_frame_bytes=65536)
-                self.assertEqual(controller.admit_prepared_live_client(exported, prep, tier), host_nqn)
-                polled_prep = dict(prep, polled_writes=True)
-                polled_client = dict(exported, polled_writes=True)
-                self.assertEqual(controller.admit_prepared_live_client(polled_client, polled_prep, tier), host_nqn)
+        for inline in (False, True):
+            prep = {'max_inflight_requests': 32, 'max_inflight_bytes': 16777216,
+                    'connect_timeout_ms': 30000, 'io_timeout_ms': 30000,
+                    'inline_reads': inline, 'export_mode': 'per_owner',
+                    'lease_ahead': True, 'polled_writes': False,
+                    'queue_geometry': {'io_queues': 1, 'queue_size': 32, 'poll_queues': 0}}
+            client = {**prep, 'host_nqn': host_nqn,
+                      'host_id': controller.live_host_identity(host_nqn)}
+            self.assertEqual(controller.admit_prepared_live_client(client, prep), host_nqn)
+            polled_prep = dict(prep, polled_writes=True)
+            polled_client = dict(client, polled_writes=True)
+            self.assertEqual(controller.admit_prepared_live_client(polled_client, polled_prep), host_nqn)
+            for field in client:
+                changed = dict(client)
+                changed[field] = None
+                if changed[field] == client[field]:
+                    changed[field] = 'changed'
                 with self.assertRaises(controller.SafetyError):
-                    controller.admit_prepared_live_client(
-                        dict(exported, leased_flush_min_frame_bytes=0), prep, tier)
-                self.assertEqual(controller.admit_prepared_live_client(client, prep, tier), host_nqn)
-                for key, value in (('leased_sync', 'group_flush'),):
-                    requested = dict(prep, **{key: value})
-                    with self.assertRaises(controller.SafetyError):
-                        controller.admit_prepared_live_client(client, requested, tier)
-                    self.assertEqual(controller.admit_prepared_live_client(
-                        dict(client, **{key: value}), requested, tier), host_nqn)
-                for field in client:
-                    changed = dict(client)
-                    changed[field] = None
-                    if changed[field] == client[field]:
-                        changed[field] = 'changed'
-                    with self.assertRaises(controller.SafetyError):
-                        controller.admit_prepared_live_client(changed, prep, tier)
+                    controller.admit_prepared_live_client(changed, prep)
 
     def test_live_compact_admission_is_exact(self):
         jobs = cloud_campaign.make_focused_matrix('nvmeof_path_core')
@@ -539,14 +367,13 @@ class CampaignModeTests(unittest.TestCase):
             with self.assertRaises(controller.SafetyError):
                 controller.live_nvme_preparation(config, live['case_id'], 'rdma')
 
-    def test_leased_measurement_evidence_rejects_counter_changes(self):
+    def test_native_leased_measurement_rejects_counter_changes(self):
         job = next(j for j in cloud_campaign.make_focused_matrix('nvmeof_path_core')
-                   if j['group'] == 'G18W' and j['durability_tier'] == 'synchronous')
-        job = dict(job, live_leased_sync='per_frame_fua')
+                   if j['group'] == 'G18W')
         names = (*cloud_campaign.LIVE_NVME_COUNTERS, 'grant_misses', 'controller_connect_ns',
                  'controller_connect_samples', 'leased_frames', 'leased_skip_markers', 'fua_writes')
         start = {name: 0 for name in names}
-        end = dict(start, completed_write_ops=2, completed_write_bytes=2048, leased_frames=2, fua_writes=2)
+        end = dict(start, completed_write_ops=2, completed_write_bytes=2048, leased_frames=2)
         evidence = {'measurement_attempted': True, 'measurement_drained': True,
                     'start': {'live_nvmeof': start}, 'end': {'live_nvmeof': end},
                     'live_nvmeof': {'available': True, 'counters': dict(end)}}
@@ -557,16 +384,9 @@ class CampaignModeTests(unittest.TestCase):
             bad = copy.deepcopy(evidence)
             bad['end']['live_nvmeof']['fua_writes'] = 1
             bad['live_nvmeof']['counters']['fua_writes'] = 1
-            self.assertIn('leased FUA count differs from frames and skip markers',
+            self.assertIn('native leased writes submitted FUA',
                           cloud_campaign.qualify_live_nvme_measurement(bad, current)['reasons'])
-        skipped = copy.deepcopy(evidence)
-        skipped['end']['live_nvmeof'].update(leased_skip_markers=1, fua_writes=3)
-        skipped['live_nvmeof']['counters'].update(leased_skip_markers=1, fua_writes=3)
-        self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(skipped, job)['qualified'])
-        skipped['end']['live_nvmeof']['fua_writes'] = 2
-        skipped['live_nvmeof']['counters']['fua_writes'] = 2
-        self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(skipped, job)['qualified'])
-        for name, value in [('leased_frames', 0), ('fua_writes', 1)]:
+        for name, value in [('leased_frames', 0)]:
             changed = copy.deepcopy(evidence)
             changed['end']['live_nvmeof'][name] = value
             changed['live_nvmeof']['counters'][name] = value
@@ -574,14 +394,6 @@ class CampaignModeTests(unittest.TestCase):
         missing = copy.deepcopy(evidence)
         del missing['live_nvmeof']['counters']['leased_skip_markers']
         self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(missing, job)['qualified'])
-        native = dict(job, durability_tier='native')
-        native_evidence = copy.deepcopy(evidence)
-        native_evidence['end']['live_nvmeof']['fua_writes'] = 0
-        native_evidence['live_nvmeof']['counters']['fua_writes'] = 0
-        self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(native_evidence, native)['qualified'])
-        native_evidence['end']['live_nvmeof']['fua_writes'] = 1
-        native_evidence['live_nvmeof']['counters']['fua_writes'] = 1
-        self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(native_evidence, native)['qualified'])
 
     def test_live_contract_and_inline_admission(self):
         jobs = cloud_campaign.make_focused_matrix('nvmeof_path_compact')
@@ -594,7 +406,7 @@ class CampaignModeTests(unittest.TestCase):
                 'live_queue_geometry': {'io_queues': job['live_io_queues'], 'queue_size': job['live_io_queue_size'],
                                         'poll_queues': job['live_poll_queues']},
                 'live_write': {
-                'acknowledgement_contract': 'synchronous leased: written and covered by a FUA write or a later namespace flush before acknowledgement; owner frontier root asynchronous'}}}
+                'acknowledgement_contract': 'leased extent: page-cache write'}}}
             cloud_campaign.admit_live_write_contract(job, info)
             for field in ('acknowledgement_contract',):
                 bad = copy.deepcopy(info)
@@ -839,11 +651,9 @@ class ControllerBoundaryTests(unittest.TestCase):
 
     def test_shared_tcp_source_reuses_prepared_owner_dataset(self):
         options = {'external_remote_config': {'read_lanes': 1}, 'evidence': 'old'}
-        self.c.shared_tide = {'identity': ('source', 'tcp', 'synchronous',
-                                          'native', 'adaptive'),
+        self.c.shared_tide = {'identity': ('source', 'tcp', 'adaptive'),
                               'options': copy.deepcopy(options)}
-        job = {'backend': 'tidehunter_nvme_tcp', 'sealed_dataset': {'source_id': 'source'}, 'read_lanes': 4,
-               'durability_tier': 'synchronous'}
+        job = {'backend': 'tidehunter_nvme_tcp', 'sealed_dataset': {'source_id': 'source'}, 'read_lanes': 4}
         self.c.prepare_tide = Mock(side_effect=AssertionError('must reuse prepared dataset'))
         actual = self.c.prepared_tide_options(job, self.root / 'case')
         self.assertEqual(actual['external_remote_config']['read_lanes'], 4)
@@ -851,9 +661,9 @@ class ControllerBoundaryTests(unittest.TestCase):
         self.assertEqual(self.c.shared_tide['options'], options)
         self.c.prepare_tide.assert_not_called()
 
-        self.c.shared_tide = {'identity': ('source', 'tcp', 'native'), 'options': {}}
+        self.c.shared_tide = {'identity': ('other', 'tcp', 'adaptive'), 'options': {}}
         job = {'backend': 'tidehunter_nvme_tcp', 'sealed_dataset': {'source_id': 'source'},
-               'durability_tier': 'synchronous', 'read_lanes': 1, 'case_id': 'fresh'}
+               'read_lanes': 1, 'case_id': 'fresh'}
         self.c.stop_tide = Mock()
         self.c.prepare_tide = Mock(side_effect=RuntimeError('fresh owners requested'))
         with patch.object(controller, 'controller_matrix', return_value=[job]), \
