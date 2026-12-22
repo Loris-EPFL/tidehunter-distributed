@@ -24,7 +24,6 @@ use crate::storage::Storage;
 use kv_research::backends::tidehunter::TidehunterBackend;
 use minibytes::Bytes;
 use prometheus::Registry;
-use serde::Deserialize;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tidehunter::distributed::sui::Db as SuiDb;
@@ -165,7 +164,6 @@ impl DistributedTidehunter {
             _memory_reporter: memory_reporter,
             db: Some(db),
             ks,
-            recovery,
             frame_limits: Some(frame_limits),
             write_window,
             write_window_bound,
