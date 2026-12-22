@@ -82,10 +82,11 @@ impl SnapshotConfig {
 
 /// Whether one cadence check runs a snapshot pass.
 ///
-/// Native `db.rs:571-615`: while a WAL-based relocation run is active, the
-/// byte trigger is off because the run's own copies advance the WAL position
-/// and would otherwise store a region every `snapshot_written_bytes`; only
-/// the timed hourly root runs meanwhile. The flag only selects the cadence.
+/// Native `relocation/mod.rs:78-93` and `db.rs:801-824`: while a WAL-based
+/// relocation run is active, the byte trigger is off because the run's own
+/// copies advance the WAL position and would otherwise store a region every
+/// `snapshot_written_bytes`; only the timed hourly root runs meanwhile. The
+/// flag only selects the cadence.
 pub(crate) fn snapshot_pass_due(
     timed: bool,
     relocating: bool,
@@ -132,7 +133,7 @@ pub(crate) fn spawn_snapshot_thread(
                 let timed = last_root.elapsed() >= config.interval;
                 // Native keeps the timed root on under relocation and turns
                 // off the byte trigger while the pass's own copies advance the
-                // tails (`db.rs:571-615`).
+                // tails (`relocation/mod.rs:78-93`, `db.rs:801-824`).
                 if !snapshot_pass_due(
                     timed,
                     db.relocation_running(),
@@ -144,7 +145,7 @@ pub(crate) fn spawn_snapshot_thread(
                 }
                 // Native sets its position to the `replay_from` that
                 // `rebuild_control_region` returns after every pass
-                // (`db.rs:605-609`), which is where value-WAL replay resumes,
+                // (`db.rs:819-824`), which is where value-WAL replay resumes,
                 // not the pass start: a lagging cell holds that baseline back
                 // so the replay tail stays within `snapshot_written_bytes`. A
                 // pass that stores nothing returns the stored region's
