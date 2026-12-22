@@ -547,7 +547,6 @@ impl CutSources {
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes.get()
     }
-
 }
 
 /// `min(durable, applied, lowest held latch)` (plan invariant I2/I6).

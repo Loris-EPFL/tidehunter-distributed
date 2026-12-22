@@ -58,7 +58,6 @@ fn an_absent_frame_packing_key_resolves_by_tier_and_is_not_serialized() {
         FramePacking::Pack,
         "an absent key must select the packed native layout"
     );
-
 }
 
 #[test]
@@ -115,4 +114,3 @@ fn the_pack_layout_round_trips_by_name() {
         "an unknown layout value must fail at parse"
     );
 }
-

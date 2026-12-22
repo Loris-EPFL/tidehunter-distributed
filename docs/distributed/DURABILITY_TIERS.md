@@ -1,73 +1,54 @@
 # Distributed write-durability tiers
 
-Code: `tidehunter/src/distributed/durability/` (`mod.rs`, `frontier.rs`, `native.rs`, `synchronous.rs`, `tests.rs`). Code for durable-prefix recovery: `tidehunter/src/distributed/remote_db/durable_cut.rs`.
+Code: `tidehunter/src/distributed/durability/` (`mod.rs`, `frontier.rs`, `native.rs`, `tests.rs`). Code for durable-prefix recovery: `tidehunter/src/distributed/remote_db/durable_cut.rs`.
 `ReceiptDurability` is an in-memory label. Durable-prefix recovery adds one coordinator file (`durable-cut.v1`, see [Native recovery](#native-recovery-durable-prefix)). It also adds the owner `DurableProgress` request. The wire tag is frozen in `tidehunter/src/distributed/tcp/wire_tag_tests.rs`.
 
 ## Decision
 
-Distributed Tidehunter offers two write-acknowledgement tiers. `native` is the contract of native Tidehunter: page-cache acknowledgement. It is the default in the engine (`DurabilityConfig::default`), in the kv-research adapter, and in the comparison campaign (`cloud_campaign.DEFAULT_DURABILITY_TIER`). The campaign uses it when a job or spec names no tier. `synchronous` is the stricter option. It stays available and unchanged when you select it explicitly. Reviewed campaign specs that were generated with the earlier synchronous matrix default name it explicitly.
+Distributed Tidehunter has one write-acknowledgement contract: native Tidehunter.
+An owner acknowledges a batch when its contiguous appended frontier covers the
+batch (page cache); no fsync wait is part of acknowledgement. It is the default
+in the engine (`DurabilityConfig::default`), in the kv-research adapter, and in
+the comparison campaign. A config that names the removed `durability.tier` or
+`live_client.leased_durability` key is refused at parse with a removal message.
 
-The tiers have this crash-loss difference. After an owner kernel crash or power loss, `native` can lose acknowledged batches above the owner's synced frontier. `synchronous` loses no acknowledged batch. The failure matrix gives the details. Both tiers use one frontier tracker and one syncer for each owner WAL. They differ only in the acknowledgement condition.
+After an owner kernel crash or power loss, acknowledged batches above the
+owner's synced frontier can be lost. One frontier tracker and one syncer run for
+each owner WAL. Background fsync follows the native cadence: when an owner WAL
+fragment is finalized (the appended frontier crosses a fragment boundary), with
+no age bound by default. Explicit flush is a separate barrier.
 
-| | `native` (default) | `synchronous` |
-|---|---|---|
-| Config label (`DurabilityTier::as_str`) | `native` | `synchronous` |
-| Receipt label (`ReceiptDurability::as_str`) | `appended` | `synced` |
-| Acknowledgement condition | owner **appended** frontier covers the batch | owner **synced** frontier covers the batch |
-| Waits for fsync | no | yes (group commit) |
-| Background fsync | yes, native cadence: when an owner WAL fragment is finalized (appended frontier crosses a fragment boundary), no age bound by default; immediately when requested | same syncer; every acknowledgement is a trigger when requested |
-| Explicit flush | `native::flush`, `frontier::flush_all` | same; returns immediately when nothing is unsynced |
-| Matched benchmark cohort (`comparison_cohort`) | `native_pagecache` | `value_wal_barrier_and_valkey_appendfsync_always` |
+| Property | Native |
+|---|---|
+| Receipt label (`ReceiptDurability::as_str`) | `appended` |
+| Acknowledgement condition | owner **appended** frontier covers the batch |
+| Waits for fsync | no |
+| Background fsync | native cadence, no age bound by default; immediately when requested |
+| Explicit flush | `native::flush`, `frontier::flush_all` |
+| Matched benchmark cohort (`comparison_cohort`) | `native_pagecache` |
 
-Native source of the `native` contract: Tidehunter paper §3.1 and §5 (`papers/parsed/Tidehunter-2026-v2.md`). The writer allocates a WAL position. It copies the data into the mmap WAL (page cache). It updates the index. It completes without a wait for fsync. A tracker advances the highest WAL offset below which every entry is processed. A syncer batches fsyncs. Durability against an application crash is immediate. Durability against a kernel crash needs the fsync. Applications that need more call an explicit flush.
-
-## Visibility is orthogonal to durability
-
-`RemoteDatabaseConfig::visibility` (serde `snake_case`, absent means `native`)
-is a read-visibility setting, not a durability setting. It selects what a live
-point or batch read sees and what the acknowledgement waits for. Both tiers
-support both modes.
-
-| | `native` (default) | `global_prefix` |
-|---|---|---|
-| Acknowledgement | The batch's own slot outcome, installed after its index insert; no wait for another owner or batch | The published prefix covering the batch |
-| Live read cut | All inserted entries, behind the batch fence | Published watermark |
-| Batch atomic for live readers | Yes (fence) | Yes (cut) |
-| Cross-key order between concurrent batches | Insert order | Version order |
-| Snapshots, held checkpoints, durable cut, recovery | Published/durable prefix | Published/durable prefix |
-| Crash-loss set per tier | Unchanged | Unchanged |
-
-The crash-loss table above is unaffected: an acknowledged `native`-tier batch
-can be lost above the owner's synced frontier in both visibility modes, and a
-`synchronous`-tier batch is never lost after its acknowledgement. Native
-visibility makes a batch visible earlier in wall time, so the window in which a
-reader can observe a batch that a later crash removes is longer; the set of
-batches that can be lost is the same.
+Source of the contract: Tidehunter paper §3.1 and §5
+(`papers/parsed/Tidehunter-2026-v2.md`). The writer allocates a WAL position,
+copies data into the mmap WAL (page cache), and updates the index without
+waiting for fsync. A tracker advances the highest WAL offset below which every
+entry is processed. A syncer batches fsyncs. An application crash does not lose
+an appended batch; a kernel crash needs the fsync. Applications that need more
+call an explicit flush.
 
 ## Packed frames (`frame_packing`)
 
 `RemoteDatabaseConfig::frame_packing` (serde `snake_case`) selects the leased
-owner-WAL frame layout. An explicit value wins. An absent key resolves by tier
-through `RemoteDatabaseConfig::effective_frame_packing`: `pack` at `native`
-and `off` at `synchronous`. `off` rounds every frame up to one 4 KiB block and
-starts it on a block boundary, byte-identical to the earlier writer. `pack`
-writes exact 8-byte-aligned frame lengths back to back and uses the 4 KiB
-block page as the write unit: the coordinator appends frames to an open page
-buffer and rewrites that page as frames arrive. At 64 B a packed frame costs
-about 240 B instead of one 4096 B block.
+owner-WAL frame layout. An explicit value wins; an absent key resolves to
+`pack`. `off` rounds every frame up to one 4 KiB block and starts it on a block
+boundary, byte-identical to the earlier writer. `pack` writes exact
+8-byte-aligned frame lengths back to back and uses the 4 KiB block page as the
+write unit: the coordinator appends frames to an open page buffer and rewrites
+that page as frames arrive. At 64 B a packed frame costs about 240 B instead of
+one 4096 B block.
 
-The `native` default is `pack` because it matches single-host parity: the
-single-host value WAL writes each entry at its exact length with 8-byte
-alignment, while the block layout pays one 4 KiB write per small frame. The
-synchronous tier keeps the block layout by default because it cannot rewrite a
-page. An explicit `off` stays `off` at `native`, and an explicit `pack` is
-refused with `synchronous`: a page rewrite would have to be atomic at the
-4096-byte write, while the measured power-fail unit of the laptop NVMe devices
-is one 512-byte logical block. The synchronous tier therefore keeps the block
-layout, which writes each block once (design
-`local://ParLeased.md` §16.4 fallback (a)). A packed stream is accepted only at
-`native`, where an acknowledged byte is a page-cache acknowledgement and no
-cross-block atomicity is claimed.
+The default is `pack` because it matches single-host parity: the single-host
+value WAL writes each entry at its exact length with 8-byte alignment, while
+the block layout pays one 4 KiB write per small frame.
 
 Crash rule. A page write starts at the page boundary and reproduces every byte
 below its fill point identically. A later rewrite can therefore change only
@@ -87,7 +68,7 @@ Positions are byte offsets in the owner WAL. A completed range is `[start, end)`
 * **Synced frontier** (`Frontier::synced`): the highest offset below which every position is durable. Only the syncer advances it, after its fsync callback returned `Ok`.
 * **Syncer** (`Syncer::spawn`): one thread for each owner WAL. It captures the whole appended frontier. It calls `sync(end)` once, without any lock. Then it publishes the synced frontier and wakes the waiters. Every batch that completed during the fsync is covered by the next call. Group commit needs no per-request queue.
 * **Cadence** (`SyncPolicy`, default `SyncPolicy::native(fragment_bytes)`): the syncer runs when the appended frontier is past a fragment boundary above the synced frontier. Native Tidehunter syncs a WAL map when it is finalized (paper §3.1, no other trigger). `fragment_bytes` is the owner storage `fragment_bytes`. Pass it to `DurabilityConfig::frontier_config(start, fragment_bytes)`. The syncer also runs immediately when any waiter exists. `max_unsynced_age_ms: Option<u64>` (config key `max_unsynced_age_ms`, default `None`) is an opt-in extra sync trigger. It is stronger than native. It is not a guaranteed bound (see the failure matrix). It is not part of the native-matched contract. A run that sets it is not a native-matched run and must say so.
-* **Waiters** block on condition variables. `wait_appended` is the Native acknowledgement. `wait_synced` is the Synchronous acknowledgement; it raises demand so the syncer starts immediately. `request_sync` + `wait_flush` is the flush.
+* **Waiters** block on condition variables. `wait_appended` is the acknowledgement. `request_sync` + `wait_flush` is the flush.
 * **Flush**: `native::flush(frontier, deadline)` takes the appended frontier at the call. It requests a sync of that frontier. It waits until the synced frontier reaches it. It therefore covers everything acknowledged before the call.
 * **`flush_all(owners, deadline)`**: it starts a flush on every owner (`FlushTarget::begin_flush`). Then it waits for all of them against one deadline (`finish_flush`). The fsyncs run in parallel on the owner syncers. The report has one result for each owner. One failing owner does not hide the others. The coordinator implements `FlushTarget` for a remote owner client. Begin means send the request. Finish means await the reply.
 
@@ -95,7 +76,7 @@ Positions are byte offsets in the owner WAL. A completed range is `[start, end)`
 
 > The stored control region of the coordinator index must name only positions inside each owner's **synced** frontier, or batches that the durable cut records as aborted.
 
-Reason. A stored region lets recovery skip WAL replay below it. Assume that a region names an appended-but-unsynced batch. Assume also that the owner then loses that batch in a kernel crash. The index then points at bytes that do not exist. This is the `AcknowledgeBeforeBarrier` fault of `group_model.rs`, moved from the acknowledgement to the stored region. The rule holds for both tiers. A Native acknowledgement can be ahead of the synced frontier, but a stored region cannot.
+Reason. A stored region lets recovery skip WAL replay below it. Assume that a region names an appended-but-unsynced batch. Assume also that the owner then loses that batch in a kernel crash. The index then points at bytes that do not exist. This is the `AcknowledgeBeforeBarrier` fault of `group_model.rs`, moved from the acknowledgement to the stored region. The rule holds for every native owner. An acknowledgement can be ahead of the synced frontier, but a stored region cannot.
 
 **Capture rule.** The snapshot cadence has no age bound. The lag of the region therefore has no bound. The snapshot pass (`hybrid/snapshot.rs`) stores a region only up to the persisted version B durable cut, which the durable-cut actor advances only from owner-reported synced ends. The pass never forces an owner sync. In release mode, the pass proves that the head of the region is at or below that cut. A head above the cut is a version B defect. The pass then stores nothing and returns `Invalid`. The pass never cuts at a synced frontier that it read earlier without a new request.
 
@@ -119,7 +100,7 @@ Mechanism.
 * **Owner continuity.** The owner creates its incarnation once at open: 128 random bits from the OS generator, never persisted and never zero. It returns the incarnation in `NodeStatus::incarnation` and in every `DurableProgressReport`. Every owner process restart and every reboot opens again, so the incarnation changes. A restarted owner is never continuous, on the same boot too. After a writeback error the kernel can drop the dirty pages. The old process saw the error and stopped. Nothing outside that process proves the loss. `NodeStatus::recovery_clean` is false when a WAL recovery that this incarnation ran ended early at a lost, torn or invalid frame and a later fragment still starts with a valid frame. This is a hole below the recovered tail. The recovery that this incarnation ran can be at open or at a live fence. `recovery_clean` is also false, until the owner process restarts, once this incarnation saw a persistence failure or a reader poison. A reader poison is a failed log frontier or either poison funnel. It includes a recoverable live failure that a later live fence recovered in-process. A damaged or unwritten frame at the very tail is the normal crash tail and keeps the flag clean. Frames after a defect inside the same fragment cannot be located without a scan of user bytes for magic. The code therefore probes only later fragments. An owner is continuous when its fence `incarnation` equals its mark and `recovery_clean` is true. It is then the same owner process that appended, with no failed sync, so it lost nothing it appended. A coordinator-only crash keeps every owner continuous. The continuity bound is the minimum recorded `synced_next` over the owners that are not continuous. It is unbounded when all are continuous. It is 0 when an owner has no mark. A possible later improvement, not implemented: the coordinator verifies continuity for an owner-only restart while the coordinator stays up.
 * **Restart durability guard.** After a writeback error the kernel can also leave pages clean with content that never reached the device. A restarted process reads those frames. A later fsync then succeeds because nothing is dirty. A WAL-replay recovery of an unsealed stream therefore writes back every frame and skip marker that it accepts above the persisted root position. It writes them from the bytes that it validated. The root position is `partition-wal-root-v1` `synced_end`, or the live frontier root. The write of a frame is `CrcFrame::new(payload)` (the checked length and checksum). The write of a skip marker is its header and checked zeros. Recovery syncs each written file before any root, seal or barrier. No byte is read again, so a page evicted after validation cannot change what becomes durable. Any write or sync error fails the recovery, and the owner stops. Cost: one write and fsync of the uncheckpointed suffix above the root position for each recovery. The cost is never on the write path (`storage/wal_replay/recovered_suffix.rs`).
 * **Recovery.** For the previously tracked epoch, the bound starts at `max(live.next, stored-region cut + 1)`. Recovery keeps the run of surviving sequences from the bound. A missing sequence below the continuity bound was never written. It was an aborted version, or a version that never reached a continuous owner. The run skips it. A missing sequence at or above the bound may have been lost by an owner that is not continuous. The run stops there. Fencing synced every surviving batch, so the run is durable. The result is still an exact prefix. Recovery appends `{epoch, next}` to `truncations`. It persists the record before the new epoch activates, so a discarded batch never returns. Every open honours every recorded truncation. Each tracked fencing generation has at most one entry. The open that trims a fencing generation removes its entry only after every owner acknowledged the trim. The list is therefore bounded by the retained fencing generations. The new tracked epoch starts with one mark for each fenced owner (its fence incarnation, `synced_next = 0`).
-* **Scope.** An epoch is tracked when every owner reports the `native` tier at fence time. Synchronous owners are per-batch durable and are never truncated. WAL replay is the only history. The removed `on_disk` receipt history and `per_owner` recovery are archived designs.
+* **Scope.** An epoch is tracked when every owner reports the `native` tier at fence time. WAL replay is the only history. The removed `on_disk` receipt history and `per_owner` recovery are archived designs.
 * **Stats.** `RemoteDatabase::durable_cut_stats()`: `enabled`, `persisted_next`, `reports`, `nudges`, `persists`, `persist_failures`, `poll_failures`, `certifications` (completed `wait_through` barriers). `RecoveryStats`: `cut_discarded_batches`, `cut_extended_batches`, `cut_skipped_versions`, `cut_continuity_bound`, `recovered_cut`. A failed record write is counted and retried at the next evaluation. The record then lags, which only makes recovery keep less.
 * **Shutdown.** The service stops after the shutdown checkpoint. Stop signals each poller's stop eventfd. A parked poll then ends immediately without a failed-poll reconnect. The poller closes its session and is joined. Owner shutdown signals the listener's shutdown eventfd before it joins the sessions.
 
@@ -156,31 +137,28 @@ The durable cut above applies to every tracked owner stream.
 | Hole: a frame is missing or corrupt, later frames are valid | hole plus a valid suffix | Prefix up to the hole recovered; the suffix above it dropped |
 | Owner power loss above its synced frontier | suffix may be absent or torn | Scan ends at the first missing frame; acknowledged batches above it can be lost (the `native` acknowledgement contract) |
 | Owner process restart (new incarnation) | page-cache tail survived | Same contiguous-prefix scan |
-| `fsync` error at the `synchronous` tier | sticky failure, stream poisoned | Reopen recovers the contiguous prefix that the device kept |
 | Crash exactly while the scan rewrites an accepted frame | rewrite is idempotent (same bytes, same offset) | Next open accepts the same prefix |
 | Recovery reads a frame whose successor is missing | prefix ends there | Prefix kept; no frame above the hole is published |
 
 ## Failure matrix
 
-`Appended` = in the owner page cache with every earlier batch. `Synced` = covered by a completed fsync. Rows for the owner assume that the owner WAL is a local file. The NVMe-oF row covers the live path, where the owner writes the WAL through an NVMe-oF initiator.
+`Appended` = in the owner page cache with every earlier batch. Rows for the
+owner assume that the owner WAL is a local file. The NVMe-oF row covers the live
+path, where the owner writes the WAL through an NVMe-oF initiator.
 
-| Failure | `native` | `synchronous` |
-|---|---|---|
-| Owner process crash (kernel up) | Every acknowledged batch survives in the page cache and is recovered. The frontiers restart at the recovered end. This is the same as native Tidehunter. Local WAL: recovery replays the tail above the last durable root. Live NVMe-oF WAL (`storage.rs`): recovery scans strictly below the persisted live frontier root as before. Beyond it, recovery adopts complete valid frames and stops quietly at the first missing or invalid frame. It then installs a new root before the history root advances. The Native live acknowledgement requires the contiguous appended frontier, so no acknowledged frame lies beyond a hole. The live root is written by persistence barriers: the syncer (at a fragment crossing), flush, fence/retire, shutdown and the durable-progress nudge. The restart durability guard makes the adopted suffix durable before the recovery syncs it. With `durable_prefix`, the restarted owner is not continuous. Recovery keeps the durable cut prefix. Acknowledged batches beyond it can be discarded at the first missing version at or above the continuity bound. That version is an aborted version or a version lost to a writeback error. Writeback errors never break the prefix. Tests: `storage/tests/live_native.rs`, `remote_db/durable_cut_tests.rs`. | Same, and every acknowledged batch is also below the root. |
-| Owner kernel crash or power loss | Batches above the synced frontier can be lost, although they were acknowledged. The window is everything above the synced frontier. The fragment trigger and the opt-in age trigger decide when the syncer *starts* an fsync. Neither trigger is a hard bound on the loss window. The syncer cannot interrupt an fsync in flight. Scheduling delay, I/O delay or a stalled fsync therefore lets acknowledged writes accumulate past one fragment or past the age. No backpressure limits that. In normal operation the unsynced suffix is about one fragment, as in native Tidehunter, which has the same property. The stored control region never references those batches (invariant), so recovery is consistent, not complete. With `durable_prefix` the loss is a suffix of the coordinator version order. Batches of other owners above the first lost version are discarded too. | No acknowledged batch is lost. |
-| Coordinator crash | Owner WALs hold every acknowledged batch. Recovery loads the last stored control region (synced batches only). It replays the owner streams in batch-version order from the offsets that the region names. Replay has no length limit. `durable_prefix` + `extend` has two cases. Case 1: every owner process kept running, saw no persistence failure and recovered without a hole. The code then keeps every surviving batch and skips a missing version (aborted or unwritten). Case 2: one of these conditions is false, for example an owner process also restarted. A missing version at or above the continuity bound then stops the run. An acknowledged batch above it is discarded unless the persisted cut or a flush covered it. A kernel crash of an owner at the same time loses its unsynced tail as above. | No acknowledgement can lie above the synced frontier, so nothing is ever truncated at the cut. |
-| NVMe-oF target crash or target host kernel crash (live WAL path) | The initiator write completion and the target page cache (`buffered_io=1`) are not durability. Batches not yet covered by the owner's persist barrier can be lost. Reads of the sealed and live route fail until the target restarts and the owner fences and recovers. [INFERENCE: loss window equals the owner's unsynced window; it depends on the barrier reaching the target backing file, see `experiments/nvmeof/LIVE_WAL.md`.] | A receipt exists only after the barrier that LIVE_WAL.md requires, so acknowledged batches survive. |
-| Coordinator-to-owner connection break (owner process alive, same incarnation, lease valid) | The coordinator reconnects. It probes the owner's adopted prefix. It rewrites the unadopted suffix with identical bytes at identical offsets. It re-declares adoption. A frame is acknowledged at the same point as before (owner page cache). A rewrite that cannot complete fails the database as today. The unacknowledged suffix is then replayed or truncated at the first invalid frame. | Same, and every resent frame carries FUA exactly as its original submission did, so a receipt still implies the barrier. |
-| The coordinator's NVMe-oF controller is deleted while the owner process and the lease stay valid | The kernel cancels the in-flight command and answers `EIO`. The engine treats `EIO`/`EBADF` as a data break when the pinned controller is verified not live. It evicts the controller and its namespace cache, reconnects through the registry, and rewrites the unadopted suffix. | Same. |
-| Same break with a new owner incarnation, a lapsed coordinator lease, or an owner that is not recovery-clean | Fail-stop and reopen, as without the resume. | Same. |
-| fsync error | The error is sticky. The frontier fails. Waiters get `FrontierError::Failed`. Completions are refused. The owner must reopen and recover. A retry is never issued, because a failed fsync can drop dirty pages and a later success would not prove durability. The reopened owner is a new incarnation, so it is not continuous. Its recovery makes the adopted suffix durable (restart durability guard): `durable_prefix` keeps an exact prefix. | Same; no receipt for data that may be lost. |
-| Owner crash with RF1 | Not tolerated for data on a lost disk. RF1 is one durable owner, not failover. | Same. |
+| Failure | Native |
+|---|---|
+| Owner process crash (kernel up) | Every acknowledged batch survives in the page cache and is recovered. Recovery replays the tail above the last durable root; the live WAL root is written by persistence barriers, so no acknowledged frame lies beyond a hole. |
+| Owner kernel crash or power loss | Batches above the synced frontier can be lost although they were acknowledged. The fragment trigger and the opt-in age trigger decide when the syncer starts an fsync, not a hard bound on the loss window. The stored control region never references those batches, so recovery is consistent, not complete. |
+| Coordinator crash | Owner WALs hold every acknowledged batch. Recovery loads the last stored control region and replays the owner streams in batch-version order from the offsets that the region names. The durable cut keeps an exact prefix. |
+| NVMe-oF target crash or target host kernel crash (live WAL path) | Initiator write completion and the target page cache are not durability. Batches not yet covered by the owner's persist barrier can be lost. Reads of the sealed and live route fail until the target restarts and the owner fences and recovers. |
+| Coordinator-to-owner connection break (owner process alive, same incarnation, lease valid) | The coordinator reconnects, probes the owner's adopted prefix, and rewrites the unadopted suffix with identical bytes at identical offsets before re-declaring adoption. |
+| Coordinator-to-owner break with a new owner incarnation, a lapsed coordinator lease, or an owner that is not recovery-clean | Fail-stop and reopen, as without the resume. |
+| The coordinator's NVMe-oF controller is deleted while the owner process and lease stay valid | The engine treats `EIO`/`EBADF` as a data break when the pinned controller is verified not live, evicts the controller and namespace cache, reconnects, and rewrites the unadopted suffix. |
+| fsync error | The error is sticky. The frontier fails; waiters get `FrontierError::Failed`; completions are refused. The owner must reopen and recover. A retry is never issued because a failed fsync can drop dirty pages. |
+| Owner crash with RF1 | Not tolerated for data on a lost disk. RF1 is one durable owner, not failover. |
 
-Neither tier provides cross-batch transactions or failover.
-
-Controller close keep-alive. Steady-state NVMe-oF keep-alive stays 5 s. Before any live controller delete with exported namespaces, the coordinator raises the target controller's keep-alive to `clamp(ceil(3 * namespaces * 60 ms), 60, 255)` s so nvmet does not expire the controller while the host removes its namespaces. Empty and lost controllers skip the raise and keep the caller's deadline. If the coordinator process crashes after the raise, the host kernel controller stays alive and keeps sending keep-alives; the next open's registry reconcile adopts or retires it. If the host kernel also dies, the stale target controller can remain for up to `2 * kato` (120 s at 221 namespaces, 370 s at 1024) and holds its QPs/MRs and namespaces until expiry or cleanup.
-
-Write resume (W1). A transient transport break on the leased write path is not a database failure. The coordinator keeps the frame bytes that it submitted and the owner did not adopt. The bound is two write windows, with a hard cap of 64 MiB for each owner worker. The coordinator reconnects the control session on the same authenticated route. It asks the owner how far each open extent is adopted. It rewrites only the missing frames in ascending offset order. Then it declares adoption again. It refuses in three cases: the owner reports a different incarnation, the lease has lapsed, or the owner is not recovery-clean. In each case the in-memory adoption prefix no longer describes the file. One budget bounds the whole episode: two of the write path's own I/O deadlines, capped by the coordinator lease's deadline. Every probe, declaration, queue open and rewritten frame runs inside it. The code rechecks the lease and the budget before the resume reports success. A deadline is a probe, not a verdict. The resume first keeps the live queue and grants the outstanding work one more window. It escalates to detaching the queue and rewriting only when that window passes with no completion at all. A failed namespace flush is classified by its errno. `ENOSPC`, `EFBIG` and `EINVAL` fail the database on the first report. `EIO` and `EBADF` are ambiguous. They resume only when the engine proves that the pinned controller is not live: its `state` is not `live`, its sysfs entry vanished or was reused, or its namespace node is gone. Otherwise they are the media verdict and fail the database. A target rejection such as `EREMOTEIO` always fails the database. On a data break the pool evicts the lost controller and clears its namespace cache before the resume opens a queue, so the reconnect goes through the connection registry and creates a new controller. The engine requests `keep_alive_tmo=5` and records it in the route evidence. Reads use the same controller pool, so a read grant shares its subsystem's controller with the write path. A read that fails with `EIO`/`EBADF` resumes when the pinned controller is verifiably not live: the lane evicts the dead lease, reconnects, and retries the members inside the read's own deadline. One reconnect is allowed for each request, and a second lost controller returns a transient error to the caller. A caller-inline read never sets up a controller, so it declines the member to the lane instead of poisoning the read authority. `EIO` with a live controller and `EREMOTEIO` still fail the database. A namespace open or verify that reports a controller which is not live is the same resumable class: the engine types the cause, not the message. A refused `delete_controller` store on a controller that is already deleting counts as a teardown in progress, and the engine then waits for the removal. The eviction retires only an entry whose lease is verifiably not live, it evicts only the subsystem of the queue that broke, and it uses the connect window as its own bound. A lost inline read declines the member to the lane instead of failing the read authority. A lost controller resumes like a lost write. A detached queue that the database's reaper cannot accept (capacity or stopped) is a fail-stop, not a break. The queue is parked for the shutdown drain instead of being dropped on the worker thread. The retained budget is admission backpressure. A submission above it is deferred, never queued. Counters: `resume_attempts`, `resume_rewrites`, `resume_frames`, `resume_refused`. A database that fail-stops with `owner <p> restarted` or `coordinator lease lapsed on owner partition <p>` needs a reopen. A database that fail-stops with `live_resume` twice in a row needs the link checked.
+Native Tidehunter does not provide cross-batch transactions or failover.
 
 ## Runbook: permanent loss of one owner disk (RF1)
 
@@ -216,14 +194,14 @@ Locking. One `parking_lot::Mutex` for each frontier (one for each owner WAL, so 
 ## Residual serialization
 
 * One mutex for each owner is taken by each completion, wait, and syncer capture. The critical sections are a few loads and stores. The owner append is already serialized under the partition state lock. This mutex therefore adds no new contention domain. [INFERENCE: not measured; no benchmark was run.]
-* One syncer thread for each owner WAL: at most one fsync in flight for each owner. A Synchronous acknowledgement that arrives during an fsync waits for that fsync and for the next one. With no fsync stall that is about two fsync times. A stalled fsync delays every waiter that follows it without limit. More fsync parallelism for each owner needs a different WAL layout, not this module.
-* A Synchronous acknowledgement waits for the contiguous predecessors to complete first (the frontier is contiguous). A Native acknowledgement waits for the same predecessors, but not for any fsync.
+* One syncer thread for each owner WAL: at most one fsync in flight for each owner. A stalled fsync delays explicit flush waiters without limit. More fsync parallelism for each owner needs a different WAL layout, not this module.
 * Different owners sync in parallel. `flush_all` takes the slowest owner, not the sum.
 
 ## Benchmark pairing
 
-Compare each tier only with its cohort. Never rank across cohorts.
-
-* `native` with the native `page_cache` cohort (`native_pagecache`; the `native_async_write` pure-write cohort uses the same `page_cache` boundary). Distributed `native` still adds the owner hop, so it is not a no-network equivalent.
-* `synchronous` with native `value_wal_barrier` and Valkey `appendfsync always`.
-* State the tier next to every number. The harness refuses a run whose backend receipt `configuration.durability_tier` differs from the requested tier.
+Compare only within the native cohort (`native_pagecache`; the
+`native_async_write` pure-write cohort uses the same `page_cache` boundary).
+Distributed `native` still adds the owner hop, so it is not a no-network
+equivalent. State the contract next to every number. The harness refuses a run
+whose backend receipt `configuration.durability_tier` differs from the requested
+contract.

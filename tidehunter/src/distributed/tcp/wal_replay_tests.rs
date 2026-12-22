@@ -29,7 +29,6 @@ const PARTITION_EXPIRY: u32 = u32::MAX - 17;
 
 #[test]
 fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
-    
     use crate::distributed::tcp::live_client::leased_tests::Fixture;
     use crate::distributed::write_timeline::WriteTimeline;
     let fixture = Fixture::new(16384);
@@ -934,7 +933,6 @@ fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
 
 #[test]
 fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
-    
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::region::StreamFront;

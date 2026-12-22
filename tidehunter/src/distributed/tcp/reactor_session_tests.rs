@@ -61,7 +61,6 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
 
 #[test]
 fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
-    
     use crate::distributed::tcp::leased_tests::Fixture;
     for variant in 0..3 {
         let fixture = Fixture::new(128 * 1024);
@@ -172,7 +171,6 @@ fn control_admission_keeps_the_existing_session_bound() {
 
 #[test]
 fn lease_triggers_file_preparation_and_fence_joins_its_worker() {
-    
     use crate::distributed::storage::LivePausePoint;
     use crate::distributed::tcp::leased_tests::Fixture;
     for paused in [false, true] {

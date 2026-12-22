@@ -308,6 +308,10 @@ pub struct NodeInventory {
     /// Ledger revision of this incarnation, raised per `persist_manifest`; pages freeze at one.
     revision: u64,
     #[cfg(test)]
+    pub(super) shape_adopt_fail_after: usize,
+    #[cfg(test)]
+    pub(super) shape_adopt_install_fail: bool,
+    #[cfg(test)]
     trim_crash: Option<super::generation_control::OwnerTrimCrash>,
     #[cfg(test)]
     trim_detach_pause: Option<generations::TrimPause>,
@@ -531,6 +535,9 @@ impl NodeInventory {
             Err(error) => return Err(error.into()),
         };
         generations::validate_manifest(&manifest, &config.partition, &config.shape_yaml)?;
+        if manifest.shape_yaml != config.shape_yaml {
+            manifest.shape_yaml = config.shape_yaml.clone();
+        }
         // Hold the node lock before revoking capabilities: another process
         // must never revoke a currently running owner's namespaces.
         let mut live_target = {
@@ -664,6 +671,10 @@ impl NodeInventory {
                     directory(&path)?;
                     let expected = partition_at(&config.partition, epoch.epoch);
                     let active = epoch.state == EpochState::Active;
+                    crate::distributed::storage::update_registration_shape(
+                        &path, &expected, &shape,
+                    )
+                    .map_err(TcpError::component)?;
                     let log = if PartitionLog::is_live_path(&path).map_err(TcpError::component)? {
                         let target = live_target.as_mut().ok_or_else(|| {
                             TcpError::new(
@@ -684,7 +695,11 @@ impl NodeInventory {
                         PartitionLog::recover_sealed(&path, &expected, metrics.clone())
                     };
                     let log = log.map_err(TcpError::component)?;
-                    if log.key_shape().to_yaml().map_err(TcpError::component)? != config.shape_yaml
+                    if crate::distributed::shape_compat::same_compatible(
+                        log.key_shape().as_ref(),
+                        &shape,
+                    )
+                    .is_err()
                     {
                         return Err(TcpError::new("node stream schema differs"));
                     }
@@ -756,6 +771,10 @@ impl NodeInventory {
             metrics,
             incarnation: super::durable_progress::new_incarnation()?,
             revision: 0,
+            #[cfg(test)]
+            shape_adopt_fail_after: 0,
+            #[cfg(test)]
+            shape_adopt_install_fail: false,
             #[cfg(test)]
             trim_crash: None,
             #[cfg(test)]
@@ -1172,6 +1191,71 @@ impl NodeInventory {
                 .any(|entry| { entry.epoch == epoch && entry.state == EpochState::Sealed })
         );
         Arc::clone(self.logs.get(&epoch).expect("sealed stream missing"))
+    }
+
+    /// Extend the in-memory and durable shape of every stream without opening a
+    /// new owner incarnation. Each stream registration is committed before its
+    /// descriptor is replaced; the manifest is persisted after all streams.
+    pub(super) fn adopt_shape<H: InventoryAccess>(
+        inventory: &mut H,
+        shape: KeyShape,
+    ) -> Result<(), TcpError> {
+        let manifest_shape = crate::distributed::shape_compat::parse_shape(
+            &inventory.manifest.shape_yaml,
+            "owner manifest shape",
+        )
+        .map_err(|error| TcpError::with_kind(error.kind(), error.to_string()))?;
+        crate::distributed::shape_compat::prefix_extension(&manifest_shape, &shape).map_err(
+            |error| {
+                TcpError::with_kind(
+                    error.kind(),
+                    format!("owner manifest shape differs: {error}"),
+                )
+            },
+        )?;
+        let shape_yaml = shape.to_yaml().map_err(TcpError::component)?;
+        #[cfg(test)]
+        let fail_after = inventory.shape_adopt_fail_after;
+        #[cfg(test)]
+        let mut adopted = 0;
+        for log in inventory.logs.values() {
+            log.adopt_shape(shape.clone())
+                .map_err(TcpError::component)?;
+            #[cfg(test)]
+            {
+                adopted += 1;
+                if fail_after != 0 && adopted >= fail_after {
+                    inventory.shape_adopt_fail_after = 0;
+                    return Err(TcpError::new("injected crash between owner streams"));
+                }
+            }
+        }
+        let mut manifest = inventory.manifest.clone();
+        manifest.shape_yaml = shape_yaml.clone();
+        let bytes = encode_metadata(&manifest).map_err(TcpError::component)?;
+        let revision = inventory
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| TcpError::new("owner inventory revision exhausted"))?;
+        #[cfg(test)]
+        if inventory.shape_adopt_install_fail {
+            inventory.shape_adopt_install_fail = false;
+            return Err(TcpError::new("injected owner manifest install failure"));
+        }
+        let root = inventory.config.root.clone();
+        inventory
+            .released(|| install_metadata(&root, MANIFEST, &bytes))
+            .map_err(TcpError::component)?;
+        inventory.manifest = manifest;
+        inventory.revision = revision;
+        inventory.shape = shape;
+        inventory.config.shape_yaml = shape_yaml;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream_count(&self) -> usize {
+        self.logs.len()
     }
 
     pub(super) fn active(&self, epoch: u64) -> Result<Arc<PartitionLog>, TcpError> {

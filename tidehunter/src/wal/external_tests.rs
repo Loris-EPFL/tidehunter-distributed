@@ -215,5 +215,3 @@ fn a_fresh_file_is_allocated_without_zero_fill_even_with_the_knob() {
         "the fallocation stays unwritten"
     );
 }
-
-

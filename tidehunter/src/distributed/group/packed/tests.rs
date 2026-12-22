@@ -123,7 +123,14 @@ fn scan_reads_a_contiguous_packed_stream_and_stops_at_zero() {
     }
     let page_padded = page_ceil(bytes.len() as u64);
     bytes.resize(page_padded as usize, 0);
-    let parsed = scan(byte_reader(&bytes), 0, page_padded, page_padded, 1024 * 1024, usize::MAX)
+    let parsed = scan(
+        byte_reader(&bytes),
+        0,
+        page_padded,
+        page_padded,
+        1024 * 1024,
+        usize::MAX,
+    )
     .expect("scan");
     assert_eq!(
         parsed
@@ -148,15 +155,21 @@ fn scan_stops_at_the_first_shape_invalid_frame_and_at_the_frontier() {
     // A zero length is not a frame: the unwritten tail terminates the scan.
     let frame_len = bytes.len();
     bytes.resize(frame_len + 64, 0);
-    let parsed = scan(byte_reader(&bytes), 0, 4096, 4096, 1024 * 1024, usize::MAX)
-    .expect("scan");
+    let parsed = scan(byte_reader(&bytes), 0, 4096, 4096, 1024 * 1024, usize::MAX).expect("scan");
     assert_eq!(parsed.frames.len(), 1, "bytes={bytes:?}");
     assert_eq!(parsed.stop, ScanStop::Zero);
 
     // A non-zero but impossible length is invalid, and no frame is accepted.
     let mut invalid = 3u32.to_be_bytes().to_vec();
     invalid.resize(64, 0);
-    let parsed = scan(byte_reader(&invalid), 0, 4096, 4096, 1024 * 1024, usize::MAX)
+    let parsed = scan(
+        byte_reader(&invalid),
+        0,
+        4096,
+        4096,
+        1024 * 1024,
+        usize::MAX,
+    )
     .expect("scan");
     assert!(parsed.frames.is_empty());
     assert_eq!(parsed.stop, ScanStop::Invalid);
@@ -165,13 +178,11 @@ fn scan_stops_at_the_first_shape_invalid_frame_and_at_the_frontier() {
     let mut two = encoded(&frame(64, 2));
     let start = two.len() as u64;
     two.extend_from_slice(&encoded(&frame(64, 3)));
-    let parsed = scan(byte_reader(&two), 0, start, 4096, 1024 * 1024, usize::MAX)
-    .expect("scan");
+    let parsed = scan(byte_reader(&two), 0, start, 4096, 1024 * 1024, usize::MAX).expect("scan");
     assert_eq!(parsed.frames.len(), 1);
     assert_eq!(parsed.accepted_end, start);
     assert_eq!(parsed.stop, ScanStop::Frontier);
 }
-
 
 /// A page written at `fill` and later rewritten at a larger fill. Every logical
 /// block below the divergence byte is identical old and new; the tear test
@@ -203,7 +214,14 @@ fn torn_rewrite_at_every_logical_block_preserves_acknowledged_frames() {
 
     for boundary_sector in 0..(PACKED_PAGE_BYTES as usize / 512) {
         let page = torn_page(old_fill, &new, boundary_sector);
-        let scan = scan(byte_reader(&page), 0, PACKED_PAGE_BYTES, PACKED_PAGE_BYTES, 1024 * 1024, usize::MAX)
+        let scan = scan(
+            byte_reader(&page),
+            0,
+            PACKED_PAGE_BYTES,
+            PACKED_PAGE_BYTES,
+            1024 * 1024,
+            usize::MAX,
+        )
         .expect("scan of a torn page");
         // Every acknowledged frame is present at its identical offset, with
         // identical bytes, whichever logical blocks the tear kept.
@@ -245,12 +263,18 @@ fn torn_rewrite_at_every_logical_block_preserves_acknowledged_frames() {
 #[test]
 fn crash_before_the_first_page_write_leaves_no_frame() {
     let page = vec![0u8; PACKED_PAGE_BYTES as usize];
-    let scan = scan(byte_reader(&page), 0, PACKED_PAGE_BYTES, PACKED_PAGE_BYTES, 1024 * 1024, usize::MAX)
+    let scan = scan(
+        byte_reader(&page),
+        0,
+        PACKED_PAGE_BYTES,
+        PACKED_PAGE_BYTES,
+        1024 * 1024,
+        usize::MAX,
+    )
     .expect("scan");
     assert!(scan.frames.is_empty(), "no write means no frame");
     assert_eq!(scan.stop, ScanStop::Zero);
 }
-
 
 #[test]
 fn flush_len_is_whole_pages_from_the_first_to_the_last_page() {
@@ -353,7 +377,14 @@ fn a_landed_page_above_an_unwritten_page_is_not_the_recovery_prefix() {
     bytes.resize(PACKED_PAGE_BYTES as usize, 0);
     bytes.extend_from_slice(&encoded(&later));
     bytes.resize(PACKED_PAGE_BYTES as usize * 2, 0);
-    let scan = scan(byte_reader(&bytes), 0, PACKED_PAGE_BYTES * 2, PACKED_PAGE_BYTES * 2, 1024 * 1024, usize::MAX)
+    let scan = scan(
+        byte_reader(&bytes),
+        0,
+        PACKED_PAGE_BYTES * 2,
+        PACKED_PAGE_BYTES * 2,
+        1024 * 1024,
+        usize::MAX,
+    )
     .expect("scan");
     assert_eq!(
         scan.accepted_end, gap,

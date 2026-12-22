@@ -158,7 +158,6 @@ fn invalid_frontier_config_is_rejected() {
     );
 }
 
-
 #[test]
 fn native_ack_does_not_wait_for_fsync() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
@@ -518,10 +517,7 @@ fn failed_fsync_fails_every_waiter_and_never_advances_synced() {
     })
     .unwrap();
     f.complete(0, 10, 1).unwrap();
-    assert_eq!(
-        native::flush(&f, soon()),
-        Err(FrontierError::Failed)
-    );
+    assert_eq!(native::flush(&f, soon()), Err(FrontierError::Failed));
     assert_eq!(f.synced(), 0);
     assert_eq!(f.complete(10, 20, 1), Err(FrontierError::Failed));
     assert_eq!(f.request_sync(), Err(FrontierError::Failed));
@@ -535,10 +531,7 @@ fn syncer_panic_fails_the_frontier() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
     let syncer = Syncer::spawn("panicking", Arc::clone(&f), |_| panic!("injected")).unwrap();
     f.complete(0, 10, 1).unwrap();
-    assert_eq!(
-        native::flush(&f, soon()),
-        Err(FrontierError::Failed)
-    );
+    assert_eq!(native::flush(&f, soon()), Err(FrontierError::Failed));
     assert_eq!(syncer.shutdown(), Err(FrontierError::Failed));
 }
 
@@ -547,10 +540,7 @@ fn synced_wait_times_out_while_the_fsync_is_stalled() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
     let stall = stalled(&f);
     f.complete(0, 10, 1).unwrap();
-    assert_eq!(
-        f.wait_flush(10, expired()),
-        Err(FrontierError::Timeout)
-    );
+    assert_eq!(f.wait_flush(10, expired()), Err(FrontierError::Timeout));
     assert_eq!(stall.entered.recv_timeout(LIMIT), Ok(10));
     stall.release.send(()).unwrap();
     assert_eq!(f.wait_flush(10, soon()), Ok(10));
@@ -606,7 +596,6 @@ fn flush_all_reports_each_owner_and_waits_for_the_healthy_ones() {
     }
 }
 
-
 #[test]
 fn config_defaults_to_native_and_parses_from_yaml() {
     assert_eq!(
@@ -616,10 +605,8 @@ fn config_defaults_to_native_and_parses_from_yaml() {
     );
     let empty: DurabilityConfig = serde_yaml::from_str("{}").unwrap();
     assert_eq!(empty, DurabilityConfig::default());
-    let parsed: DurabilityConfig = serde_yaml::from_str(
-        "max_unsynced_age_ms: 5\nmax_pending_completions: 16\n",
-    )
-    .unwrap();
+    let parsed: DurabilityConfig =
+        serde_yaml::from_str("max_unsynced_age_ms: 5\nmax_pending_completions: 16\n").unwrap();
     let frontier = parsed.frontier_config(77, 4096);
     assert_eq!(
         (frontier.start, frontier.max_pending, frontier.policy),
@@ -732,8 +719,7 @@ fn concurrent_writers_keep_acknowledgements_and_checkpoints_behind_the_device() 
                     f.complete(start, start + len, 1).unwrap();
                     match (w + i) % 3 {
                         0 | 1 => {
-                            let ack =
-                                native::acknowledge(&f, start + len, soon()).unwrap();
+                            let ack = native::acknowledge(&f, start + len, soon()).unwrap();
                             assert_eq!(ack, ReceiptDurability::Appended);
                             assert!(f.appended() >= start + len);
                         }

@@ -232,12 +232,25 @@ pub(crate) fn rebuild_control_region(
         ));
     }
     // A frontier above the head would flush cells past the cut the region stores,
-    // so the stored region would name positions its own head excludes. Fail
-    // closed on the caller's precondition before doing any work.
-    if flush_frontier > head {
+    // so the stored region would name positions its own head excludes. Above the
+    // published floor it is a caller defect and is refused. At or below it, only a
+    // checkpoint latch visible during the head read can hold the head back:
+    // defer the forced store instead of failing the relocation pass. The
+    // previous region and files remain authoritative.
+    if flush_frontier > head && flush_frontier > table.current() {
         return Err(LocalDbError::new(
             "forced promotion cut above the stored target",
         ));
+    }
+    if flush_frontier > head {
+        return Ok(StoredSnapshot {
+            cut: stored,
+            stored: false,
+            forced: false,
+            promotion_cut: flush_frontier,
+            replay_from: stored_serving_replay_from(table),
+            deferred_sync: None,
+        });
     }
     // Pin the clamp across both passes. Without it the frontier advances while
     // the pass runs, and the region would name flushed cells above the head this
@@ -324,7 +337,12 @@ pub(crate) fn rebuild_control_region(
     // asynchronous, so persist those files before the region can become
     // durable; the processed frontier was captured before these syncs, so every
     // write below it has finished.
-    let index_complete_below = layout.locate_file(index_writer.last_processed().as_u64());
+    // The unlatched frontier is safe here without `wait_processed_through`:
+    // tracker.rs guarantees every position below it is already applied to the
+    // index, so no write below it is unfinished. `sync_files_through` records
+    // that completeness in `synced_below`, so later calls skip those files;
+    // this is a stronger completion bound than the latch, not a wider scan.
+    let index_complete_below = layout.locate_file(index_writer.unlatched_last_processed().as_u64());
     if let Some(max_live_file) = max_live_file {
         index_wal.sync_files_through(max_live_file, index_complete_below)?;
     }

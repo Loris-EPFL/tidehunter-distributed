@@ -23,6 +23,7 @@ fn layout(frag_size: u64) -> WalLayout {
         max_maps: INITIAL_MAPS_BUFFER + 1,
         direct_io: false,
         wal_file_size: 8 * frag_size,
+        label: "wal".to_string(),
         kind: WalKind::Replay,
     }
 }
@@ -90,7 +91,6 @@ fn a_single_host_wal_populates_its_writer_and_lookahead_maps() {
     }
     drop(writer);
 }
-
 
 /// A lagging map id must not make a replacement map target a removed victim
 /// file. The successor file exists (current = 1), while map id 2 still lies in

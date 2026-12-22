@@ -45,6 +45,10 @@ pub(crate) enum WalMapperMessage {
 pub(crate) struct WalMapper {
     jh: Option<JoinHandle<()>>,
     sender: Option<mpsc::SyncSender<WalMapperMessage>>,
+    /// Owner streams join before releasing the directory lock; native keeps
+    /// upstream's timed join and warning.
+    #[cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
+    pub(super) strict_join: bool,
     #[cfg(feature = "experimental-distributed")]
     external_preparation: Arc<ExternalPreparation>,
     #[cfg(feature = "experimental-distributed")]
@@ -140,6 +144,10 @@ struct WalMapperThread {
 /// mmapped ahead of time so the writer never waits for a map to appear.
 pub(super) const INITIAL_MAPS_BUFFER: usize = 2;
 
+/// The fewest maps a WAL with a writer can be configured with: the writer's
+/// fragment and the [`INITIAL_MAPS_BUFFER`] lookahead.
+pub(crate) const MIN_MAX_MAPS: usize = INITIAL_MAPS_BUFFER + 1;
+
 /// Background worker that performs `remove_file` calls and closes the
 /// underlying `File` off the mapper thread. Sparse GC can produce large
 /// delete batches; running the syscalls (or `File::drop`, which closes the
@@ -158,14 +166,16 @@ struct UnlinkMessage {
 impl UnlinkWorker {
     fn start(
         metrics: Arc<Metrics>,
-        kind: &'static str,
+        label: String,
         #[cfg(feature = "experimental-distributed")] health: Arc<BackgroundHealth>,
     ) -> Self {
         let (sender, receiver) = mpsc::channel::<UnlinkMessage>();
-        let time_mcs = metrics.wal_unlinker_time_mcs.with_label_values(&[kind]);
+        let time_mcs = metrics
+            .wal_unlinker_time_mcs
+            .with_label_values(&[label.as_str()]);
         let retry_count = metrics
             .wal_unlinker_close_retry_count
-            .with_label_values(&[kind]);
+            .with_label_values(&[label.as_str()]);
         let run = move || {
             for msg in receiver {
                 let _timer = time_mcs.clone().mcs_timer();
@@ -178,7 +188,7 @@ impl UnlinkWorker {
         #[cfg(feature = "experimental-distributed")]
         let run = move || health.run(BackgroundThread::WalUnlinker, run);
         let jh = thread::Builder::new()
-            .name("wal-unlinker".to_string())
+            .name(format!("{label}-unlinker"))
             .spawn(run)
             .expect("failed to start wal-unlinker thread");
         Self {
@@ -263,10 +273,9 @@ impl WalMapper {
             !maps.maps.is_empty(),
             "Should not pass empty maps to WalMapper::start"
         );
-        let min_max_maps = INITIAL_MAPS_BUFFER + 1;
-        if wal.layout.max_maps < min_max_maps {
+        if wal.layout.max_maps < MIN_MAX_MAPS {
             panic!(
-                "Provided layout with max_maps {}, minimum allowed {min_max_maps}",
+                "Provided layout with max_maps {}, minimum allowed {MIN_MAX_MAPS}",
                 wal.layout.max_maps
             );
         }
@@ -280,15 +289,16 @@ impl WalMapper {
         } else {
             Some(UnlinkWorker::start(
                 wal.metrics.clone(),
-                wal.layout.kind.name(),
+                wal.layout.label.clone(),
                 wal.background_health.clone(),
             ))
         };
         #[cfg(not(feature = "experimental-distributed"))]
         let unlinker = Some(UnlinkWorker::start(
             wal.metrics.clone(),
-            wal.layout.kind.name(),
+            wal.layout.label.clone(),
         ));
+        let mapper_thread_name = format!("{}-mapper", wal.layout.label);
         let this = WalMapperThread {
             maps,
             maps_arc: wal.maps.clone(),
@@ -326,7 +336,7 @@ impl WalMapper {
             }
         };
         let jh = thread::Builder::new()
-            .name("wal-mapper".to_string())
+            .name(mapper_thread_name)
             .spawn(run)
             .expect("failed to start wal-mapper thread");
         let sender = Some(sender);
@@ -334,6 +344,7 @@ impl WalMapper {
         Self {
             jh,
             sender,
+            strict_join: wal.first_file_created.is_some(),
             #[cfg(feature = "experimental-distributed")]
             external_preparation: wal.external_preparation.clone(),
             #[cfg(feature = "experimental-distributed")]
@@ -358,6 +369,7 @@ impl WalMapper {
             Self {
                 jh: None,
                 sender: Some(sender),
+                strict_join: false,
                 #[cfg(feature = "experimental-distributed")]
                 // Message-loop fixtures never grant or fill: the dummy
                 // geometry only keeps the fragment-to-file division total.
@@ -368,6 +380,7 @@ impl WalMapper {
                     files: BTreeMap::new(),
                     created: false,
                     read_pins: None,
+                    deletions: Default::default(),
                 })),
             },
             receiver,
@@ -434,6 +447,13 @@ impl Drop for WalMapper {
     fn drop(&mut self) {
         self.sender.take();
         if let Some(jh) = self.jh.take() {
+            #[cfg(feature = "experimental-distributed")]
+            if self.strict_join {
+                crate::thread_util::join_thread_strict(jh, "wal-mapper");
+            } else {
+                crate::thread_util::join_thread_with_timeout(jh, "wal-mapper", 10);
+            }
+            #[cfg(not(feature = "experimental-distributed"))]
             crate::thread_util::join_thread_with_timeout(jh, "wal-mapper", 10);
         }
     }
@@ -841,6 +861,13 @@ impl WalMaps {
                 .filter(|(id, _)| files.binary_search(&layout.file_for_map(**id)).is_err())
                 .map(|(id, map)| (*id, map.clone()))
                 .collect(),
+        }
+    }
+
+    /// Marks every map below `map_id` non-writeable, as finalization does.
+    pub fn mark_readonly_below(&mut self, map_id: MapId) {
+        for (_, map) in self.maps.range_mut(..map_id) {
+            map.writeable = false;
         }
     }
 

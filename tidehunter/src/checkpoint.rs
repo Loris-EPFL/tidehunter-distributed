@@ -87,6 +87,7 @@ impl DbCheckpoint {
         let _timer = context.db_op_timer(DbOpKind::Get);
         let reduced_key = context.ks_config.reduce_key(k);
         let last_processed = self.latch.position();
+        let deletions = db.value_wal_deletions();
         match db
             .large_table
             .get_checkpoint(context, reduced_key.as_ref(), last_processed, db)?
@@ -99,7 +100,10 @@ impl DbCheckpoint {
                 }
                 Ok(Some(value))
             }
-            GetResult::WalPosition(w) => db.read_record_check_key(context, k, w),
+            GetResult::WalPosition(w) => db.read_looked_up_value(context, k, deletions, w, || {
+                db.large_table
+                    .get_checkpoint(context, reduced_key.as_ref(), last_processed, db)
+            }),
             GetResult::NotFound => Ok(None),
         }
     }
@@ -143,6 +147,7 @@ impl DbCheckpoint {
         let _timer = context.db_op_timer(DbOpKind::NextEntry);
         let last_processed = self.latch.position();
         loop {
+            let deletions = db.value_wal_deletions();
             let Some(result) = db.large_table.next_entry(
                 context,
                 cell,
@@ -161,7 +166,21 @@ impl DbCheckpoint {
                 // produced; handle it for completeness.
                 GetResult::Value(ref full_key, ref v) => (full_key.clone(), v.clone()),
                 GetResult::WalPosition(w) => {
-                    match db.read_record_for_indexed_key(context, w, result.key.as_ref())? {
+                    let record = db.read_looked_up_record(
+                        context,
+                        result.key.as_ref(),
+                        deletions,
+                        w,
+                        || {
+                            db.large_table.get_checkpoint(
+                                context,
+                                result.key.as_ref(),
+                                last_processed,
+                                db,
+                            )
+                        },
+                    )?;
+                    match record {
                         // Deliberately no `update_lru`: a checkpoint read must
                         // not seed the live value LRU with as-of values that
                         // may be stale for live reads. (Sharing the

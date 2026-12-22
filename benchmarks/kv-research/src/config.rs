@@ -22,11 +22,6 @@ impl DurabilityTier {
         "native_pagecache"
     }
 }
-/// Coordinator live-visibility mode, re-used so the harness cannot drift from
-/// the engine. It defaults to the native contract of single-host Tidehunter;
-/// `global_prefix` is the explicit opt-in arm and is never mixed in one
-/// comparison.
-pub use tidehunter::distributed::remote_db::VisibilityMode;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -520,20 +515,6 @@ impl RunConfig {
         }
     }
 
-    /// Requested live-visibility mode. The explicit `backend.options.visibility`
-    /// key wins; otherwise the prepared `external_remote_config.visibility`
-    /// decides, and an absent key is the engine's `native` default. `None` for
-    /// other backends, whose visibility contract is fixed by their own options.
-    pub fn visibility(&self) -> BackendResult<Option<VisibilityMode>> {
-        if self.backend.kind != "tidehunter" {
-            return Ok(None);
-        }
-        match self.requested_mode("visibility")? {
-            Some(value) => Ok(Some(VisibilityMode::deserialize(&value)?)),
-            None => Ok(Some(VisibilityMode::Native)),
-        }
-    }
-
     /// The raw value of a mode key: the run option first, else the prepared
     /// external config document. A prepared config is authoritative only for
     /// keys the run does not override.
@@ -569,8 +550,10 @@ impl RunConfig {
                 "backend.options.durability_tier was removed; the only durability is native",
             );
         }
-        if self.visibility().is_err() {
-            return invalid("backend.options.visibility must be \"native\" or \"global_prefix\"");
+        if self.requested_mode("visibility")?.is_some() {
+            return invalid(
+                "backend.options.visibility was removed from the main line; the only visibility is native. Remove the key.",
+            );
         }
         if self.requested_mode("recovery")?.is_some() {
             return invalid(

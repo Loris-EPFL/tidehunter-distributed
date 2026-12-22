@@ -228,9 +228,9 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
     assert!(db.drain().is_err());
     assert!(db.core.ensure_healthy().is_err());
     assert!(db.ensure_healthy().is_err());
-    // The failed publication call returns before it advances the floor, so
-    // the predecessor published in that same call is not installed either.
-    assert_eq!(db.core.published_next(), 0);
+    // Parallel publication may cross the predecessor that really published;
+    // the failing sequence is never crossed.
+    assert!(db.core.published_next() <= 1);
     assert!(db.core.admission.charges().slots > 0);
     drop(db);
     // Client clones keep the live connection registry (and its lock) alive.

@@ -120,40 +120,36 @@ fn leased_close_rejects_missing_marker_and_nonzero_suffix() {
 
 #[test]
 fn leased_self_adoption_stops_at_torn_frame_and_flush_discovers_complete_frames() {
-    
-        let (_temp, config, log) = fixture();
-        let frontier = log
-            .attach_frontier(&DurabilityConfig::default())
-            .unwrap();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-        let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
-        let receipt = expected(&config, &group, 0, frame.len())[0];
-        let reference = group.batches()[0]
-            .record_reference(receipt.address(), 0)
-            .unwrap();
-        write(&extent, 0, &frame[..100]);
-        log.self_adopt_live_extent().unwrap();
-        assert_eq!(log.receipt_count(), 0);
-        assert!(log.state.lock().poison.is_none());
-        write(&extent, 0, &frame);
-        
-            assert_eq!(
-                log.read_record(&reference).unwrap(),
-                batch(&config, 0).mutations()[0]
-            );
-        
-        assert_eq!(frontier.appended(), 4096);
-        assert_eq!(log.synced_frontier(), 0);
-        let (_, frame) = encoded(&config, vec![batch(&config, 1)]);
-        write(&extent, 4096, &frame);
-        // Flush discovers complete frames which no explicit adoption reported.
-        assert_eq!(log.persist_appended().unwrap(), 8192);
-        assert_eq!(log.receipt_count(), 2);
-        assert_eq!(
-            log.read_record(&reference).unwrap(),
-            batch(&config, 0).mutations()[0]
-        );
-    
+    let (_temp, config, log) = fixture();
+    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let receipt = expected(&config, &group, 0, frame.len())[0];
+    let reference = group.batches()[0]
+        .record_reference(receipt.address(), 0)
+        .unwrap();
+    write(&extent, 0, &frame[..100]);
+    log.self_adopt_live_extent().unwrap();
+    assert_eq!(log.receipt_count(), 0);
+    assert!(log.state.lock().poison.is_none());
+    write(&extent, 0, &frame);
+
+    assert_eq!(
+        log.read_record(&reference).unwrap(),
+        batch(&config, 0).mutations()[0]
+    );
+
+    assert_eq!(frontier.appended(), 4096);
+    assert_eq!(log.synced_frontier(), 0);
+    let (_, frame) = encoded(&config, vec![batch(&config, 1)]);
+    write(&extent, 4096, &frame);
+    // Flush discovers complete frames which no explicit adoption reported.
+    assert_eq!(log.persist_appended().unwrap(), 8192);
+    assert_eq!(log.receipt_count(), 2);
+    assert_eq!(
+        log.read_record(&reference).unwrap(),
+        batch(&config, 0).mutations()[0]
+    );
 }
 
 #[test]
@@ -604,20 +600,17 @@ fn leased_stale_opportunistic_scan_tolerates_close_and_two_rollovers() {
 
 #[test]
 fn leased_whole_batch_reads_keep_the_synchronous_owner_barrier() {
-    
-        let (_temp, config, log) = fixture();
-        log.attach_frontier(&DurabilityConfig::default())
-            .unwrap();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-        let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
-        let receipt = expected(&config, &group, 0, frame.len())[0];
-        write(&extent, 0, &frame);
-        
-            assert_eq!(log.read_batch(receipt).unwrap().id(), receipt.id());
-        
-        log.persist_appended().unwrap();
-        assert_eq!(log.read_batch(receipt).unwrap().id(), receipt.id());
-    
+    let (_temp, config, log) = fixture();
+    log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let receipt = expected(&config, &group, 0, frame.len())[0];
+    write(&extent, 0, &frame);
+
+    assert_eq!(log.read_batch(receipt).unwrap().id(), receipt.id());
+
+    log.persist_appended().unwrap();
+    assert_eq!(log.read_batch(receipt).unwrap().id(), receipt.id());
 }
 
 #[test]
@@ -723,8 +716,7 @@ fn leased_concurrent_reader_and_control_match_independent_canonical_receipt_dige
     for _ in 0..8 {
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
-        log.attach_frontier(&DurabilityConfig::default())
-            .unwrap();
+        log.attach_frontier(&DurabilityConfig::default()).unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let mut receipts = Vec::new();
         let mut reference = None;
@@ -779,8 +771,7 @@ fn leased_seal_and_flush_scan_past_a_concurrent_adopter() {
     for operation in 0..2 {
         let (temp, config, log) = fixture();
         let log = Arc::new(log);
-        log.attach_frontier(&DurabilityConfig::default())
-            .unwrap();
+        log.attach_frontier(&DurabilityConfig::default()).unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let mut reference = None;
         for n in 0..2 {
@@ -1130,5 +1121,72 @@ fn leased_native_geometry_close_rejects_a_crash_style_tail() {
             ),
             "{damage}"
         );
+    }
+}
+
+#[test]
+fn repeated_prelease_waits_for_the_namespace_witness() {
+    for fail_witness in [false, true] {
+        let (_temp, config, log) = fixture();
+        let log = std::sync::Arc::new(log);
+        let auth = authority(&config);
+        let first = log.lease_live_extent(auth).unwrap().0;
+        close_for_preparation(&log, &config, &first, 0);
+        let current = log.lease_live_extent(auth).unwrap().0;
+        assert_eq!(current.start, config.fragment_bytes);
+        assert_eq!(current.end, config.wal_file_bytes);
+        let (syncing, release_sync) = log.pause_next_persist();
+        if fail_witness {
+            log.fail_next_inventory_witness(false);
+        }
+        let owner = log.clone();
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
+        let first_thread = std::thread::spawn(move || {
+            first_tx
+                .send(owner.prelease_live_extent_or_repeated(auth, current.token))
+                .unwrap();
+        });
+        syncing
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first prelease reaches its namespace sync");
+        let (waiting, release_wait) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
+        let owner = log.clone();
+        let (second_tx, second_rx) = std::sync::mpsc::sync_channel(1);
+        let second_thread = std::thread::spawn(move || {
+            second_tx
+                .send(owner.prelease_live_extent_or_repeated(auth, current.token))
+                .unwrap();
+        });
+        waiting
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the repeated prelease waits for the namespace witness");
+        assert!(
+            matches!(
+                second_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "the repeat must not return before the namespace witness is durable, fail={fail_witness}"
+        );
+        release_wait.send(()).unwrap();
+        release_sync.send(()).unwrap();
+        let first = first_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first prelease finishes");
+        let second = second_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the repeated prelease finishes");
+        first_thread.join().unwrap();
+        second_thread.join().unwrap();
+        if fail_witness {
+            assert!(matches!(first, Err(StorageError::Unknown(_))));
+            assert!(matches!(second, Err(StorageError::Poisoned)));
+        } else {
+            let (first, _first_profile, first_granted) =
+                first.expect("the first prelease succeeds");
+            let (second, _second_profile, second_granted) = second.expect("the repeat succeeds");
+            assert!(first_granted, "the first request creates the reservation");
+            assert!(!second_granted, "the repeat answers that reservation");
+            assert_eq!(first, second, "both requests receive the same extent");
+        }
     }
 }

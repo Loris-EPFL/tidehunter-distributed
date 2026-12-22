@@ -600,12 +600,7 @@ impl Frontier {
             if st.syncer_exited {
                 return Err(FrontierError::Stopped);
             }
-            if self
-                .synced_cv
-                .wait_until(&mut st, deadline)
-                .timed_out()
-                && st.synced_end < target
-            {
+            if self.synced_cv.wait_until(&mut st, deadline).timed_out() && st.synced_end < target {
                 return Err(FrontierError::Timeout);
             }
         }

@@ -60,8 +60,7 @@ fn local_file_reuses_write_queue_with_per_group_stats() {
         let frame = vec![index as u8 + 1; 4096];
         let deadline = Instant::now() + Duration::from_secs(10);
         assert_eq!(
-            io.submit_write(1, index * 4096, &frame, deadline)
-            .unwrap(),
+            io.submit_write(1, index * 4096, &frame, deadline).unwrap(),
             LiveSubmitOutcome::Submitted
         );
         loop {

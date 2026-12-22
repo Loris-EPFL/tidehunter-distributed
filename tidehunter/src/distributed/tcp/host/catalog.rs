@@ -154,9 +154,7 @@ impl From<&DatabaseLiveTarget> for PersistedDatabaseLiveTarget {
 }
 
 impl PersistedDatabaseLiveTarget {
-    pub(crate) fn into_runtime(
-        self,
-    ) -> (DatabaseLiveTarget, Option<PersistedTier>) {
+    pub(crate) fn into_runtime(self) -> (DatabaseLiveTarget, Option<PersistedTier>) {
         (
             DatabaseLiveTarget {
                 initiator_nqn: self.initiator_nqn,

@@ -86,8 +86,8 @@ fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
     };
     let (dir, table, cuts) = open(name, shape, config);
     let ks = single_ks(&table);
-    let lower_keys = vec![[0u8, 0, 0, 1], [0u8, 0, 0, 2]];
-    let upper_keys = vec![[0u8, 0, 0, 3], [0u8, 0, 0, 4]];
+    let lower_keys = [[0u8, 0, 0, 1], [0u8, 0, 0, 2]];
+    let upper_keys = [[0u8, 0, 0, 3], [0u8, 0, 0, 4]];
     let cell = table.shape().ks(ks).cell_id(&lower_keys[0]);
 
     let (park_latch, park_guard) = Latch::new();
@@ -98,7 +98,7 @@ fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
     let (entered, resume) = table.pause_after_member(0);
     let lower = {
         let table = table.clone();
-        let keys = lower_keys.clone();
+        let keys = lower_keys;
         std::thread::spawn(move || {
             let value = Bytes::from_static(b"v");
             let mutations: Vec<PublishedMutation<'_>> = keys
@@ -155,8 +155,8 @@ fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
         resume,
         park_guard,
         cell,
-        lower_keys,
-        upper_keys,
+        lower_keys: lower_keys.to_vec(),
+        upper_keys: upper_keys.to_vec(),
         upper_position,
     }
 }
@@ -341,13 +341,13 @@ fn anchor_bound_holds_through_the_flusher_callback() {
     }
     park_promotion.store(true, Ordering::SeqCst);
 
-    let lower_keys = vec![[0u8, 0, 0, 10], [0u8, 0, 0, 11]];
+    let lower_keys = [[0u8, 0, 0, 10], [0u8, 0, 0, 11]];
     let upper_keys = [[0u8, 0, 0, 12], [0u8, 0, 0, 13]];
     let cell = table.shape().ks(ks).cell_id(&lower_keys[0]);
     let (entered, resume) = table.pause_after_member(0);
     let lower = {
         let table = table.clone();
-        let keys = lower_keys.clone();
+        let keys = lower_keys;
         std::thread::spawn(move || {
             let value = Bytes::from_static(b"v");
             let mutations: Vec<PublishedMutation<'_>> = keys
@@ -487,11 +487,11 @@ fn snapshot_clean_cell_advance_replays_a_staged_batch() {
         "the clean cell frontier starts below the staged batch: {before:?}",
     );
 
-    let lower_keys = vec![[0u8, 0, 0, 1], [0u8, 0, 0, 2]];
+    let lower_keys = [[0u8, 0, 0, 1], [0u8, 0, 0, 2]];
     let (entered, resume) = table.pause_after_member(0);
     let lower = {
         let table = table.clone();
-        let keys = lower_keys.clone();
+        let keys = lower_keys;
         std::thread::spawn(move || {
             let value = Bytes::from_static(b"staged");
             let mutations: Vec<PublishedMutation<'_>> = keys
@@ -556,7 +556,7 @@ fn snapshot_clean_cell_advance_replays_a_staged_batch() {
     if version(4) >= replay_from {
         for (slot, key) in lower_keys.iter().enumerate() {
             let cell = reopened.shape().ks(ks).cell_id(key);
-            replay.insert(
+            replay.insert::<true>(
                 ks,
                 cell,
                 Bytes::copy_from_slice(key),
@@ -1101,6 +1101,7 @@ fn commit_pool_failure_in_a_later_group_exposes_nothing() {
             value: Some(&value),
         })
         .collect();
+    table.fail_insert_after_staged_groups(2);
     table.fail_insert_at_member(2);
     let error = table
         .insert_published(&mutations, 64)

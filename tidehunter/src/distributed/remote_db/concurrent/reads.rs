@@ -43,11 +43,11 @@ impl ConcurrentRemoteDatabase {
             .collect())
     }
 
-    /// One key: an index lookup at the live cut (the publication watermark in
-    /// `global_prefix` visibility, every inserted entry behind the batch fence
-    /// in `native`), then either the native per-cell LRU's resident value or
-    /// the owner read of the member frame the position names. The lookup is cut-checked: the LRU answers
-    /// only when the key is unchanged since the watermark.
+    /// One key: an index lookup at the live cut (every inserted entry behind
+    /// the batch fence), then either the native per-cell LRU's resident value
+    /// or the owner read of the member frame the position names. The lookup is
+    /// cut-checked: the LRU answers only when the key is unchanged since the
+    /// watermark.
     ///
     /// The owner may retire the file between the lookup and the fetch (release
     /// is an unlink and a directory sync, with no reader pin), so the fetch gets

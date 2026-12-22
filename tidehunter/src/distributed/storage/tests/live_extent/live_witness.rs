@@ -37,7 +37,8 @@ fn a_replay_from_a_batch_end_starts_at_the_group_that_contains_it() {
         matches!(error, StorageError::Invalid(_)),
         "the strict reader refuses the mid-group cursor: {error}"
     );
-    let page = recovered.replay_page_from_front(inside, 4, usize::MAX, 0)
+    let page = recovered
+        .replay_page_from_front(inside, 4, usize::MAX, 0)
         .expect("a stored front replays from its group");
     assert_eq!(
         page.groups.len(),

@@ -5949,3 +5949,59 @@ fn archive_retirement_status_wait_refuses_past_bound() {
     );
     live_fencing::shutdown(&node, 2);
 }
+
+/// Two control sessions can request the same prelease after a break: the new
+/// session retries while the old session's request still runs at the owner.
+/// Both must receive the one reservation, never a refusal that stops writes.
+#[test]
+fn concurrent_prelease_sessions_share_one_reservation() {
+    use crate::distributed::durability::DurabilityConfig;
+    use crate::distributed::storage::LivePausePoint;
+    let temp = tempdir::TempDir::new("concurrent-prelease").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path());
+    let log = node.inventory.lock().active(1).expect("the active log");
+    log.attach_frontier(&DurabilityConfig::default())
+        .expect("the native frontier activates");
+    // Start the first extent in file 0 so its successor starts in file 1.
+    log.set_live_position_for_test(16 * 1024, 0);
+    drop(log);
+    let first = node
+        .control_context
+        .lease_live_published(1, None, inventory::InlineExport::Lease)
+        .expect("the open extent is granted");
+    let log = node.inventory.lock().active(1).expect("the active log");
+    let (entered, resume) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
+    drop(log);
+    let (first_reply, second_reply) = std::thread::scope(|scope| {
+        let context = &node.control_context;
+        let token = first.extent.token;
+        let worker = scope.spawn(move || {
+            context.lease_live_published(1, Some(token), inventory::InlineExport::Prelease)
+        });
+        entered
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the first prelease waits in the cold persistence path");
+        let second = context
+            .lease_live_published(1, Some(token), inventory::InlineExport::Prelease)
+            .expect("the concurrent prelease answers the existing reservation");
+        resume.send(()).expect("release the first prelease");
+        let first_reply = worker
+            .join()
+            .expect("the first prelease thread finishes")
+            .expect("the first prelease answers the existing reservation");
+        (first_reply, second)
+    });
+    assert_eq!(
+        first_reply.extent.token, second_reply.extent.token,
+        "both sessions receive the one preleased extent"
+    );
+    assert_eq!(
+        first_reply.extent.start, second_reply.extent.start,
+        "both sessions receive the same successor start"
+    );
+    assert_eq!(
+        first_reply.extent.end, second_reply.extent.end,
+        "both sessions receive the same successor end"
+    );
+    live_fencing::shutdown(&node, 1);
+}

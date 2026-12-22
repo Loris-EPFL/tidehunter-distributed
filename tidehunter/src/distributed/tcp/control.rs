@@ -2299,6 +2299,16 @@ impl ControlContext {
         // Optional preparation timed out; a later grant publishes the file.
     }
 
+    fn map_lease_error(&self, error: StorageError) -> TcpError {
+        if matches!(error, StorageError::Unknown(_) | StorageError::Poisoned) {
+            self.poison_readers();
+        }
+        match error {
+            StorageError::CurrentFileCapExhausted(cap) => TcpError::current_file_cap(cap),
+            error => TcpError::component(error),
+        }
+    }
+
     /// `kind` names the request (lease, prelease or rollover) that counts an
     /// export created inline here.
     pub(super) fn lease_live_published(
@@ -2315,28 +2325,17 @@ impl ControlContext {
             lookup_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         // A prelease whose reply was lost is answered with the reservation it
         // already made: the same grant, no second allocation and no second
-        // grant event. Every other state takes the ordinary grant path.
-        let repeated =
-            after.and_then(|after| log.repeated_prelease(RequestAuthority { epoch }, after));
-        let granted = repeated.is_none();
-        let (extent, mut profile) = match repeated {
-            Some(reservation) => reservation,
+        // grant event. The repeat check and the grant share the owner's state
+        // lock, so two sessions cannot both pass the check before one grants.
+        let (extent, mut profile, granted) = match after {
+            Some(after) => log
+                .prelease_live_extent_or_repeated(RequestAuthority { epoch }, after)
+                .map_err(|error| self.map_lease_error(error))?,
             None => {
-                let leased = match after {
-                    Some(after) => log.prelease_live_extent(RequestAuthority { epoch }, after),
-                    None => log.lease_live_extent(RequestAuthority { epoch }),
-                };
-                leased.map_err(|error| {
-                    if matches!(error, StorageError::Unknown(_) | StorageError::Poisoned) {
-                        self.poison_readers();
-                    }
-                    match error {
-                        StorageError::CurrentFileCapExhausted(cap) => {
-                            TcpError::current_file_cap(cap)
-                        }
-                        error => TcpError::component(error),
-                    }
-                })?
+                let (extent, profile) = log
+                    .lease_live_extent(RequestAuthority { epoch })
+                    .map_err(|error| self.map_lease_error(error))?;
+                (extent, profile, true)
             }
         };
         let publish_started = Instant::now();
@@ -2468,11 +2467,7 @@ impl ControlContext {
                 .lease_live_published(epoch, None, super::inventory::InlineExport::Lease)
                 .map(Response::LiveLeased),
             Request::PreleaseLiveExtent { epoch, after } => self
-                .lease_live_published(
-                    epoch,
-                    Some(after),
-                    super::inventory::InlineExport::Prelease,
-                )
+                .lease_live_published(epoch, Some(after), super::inventory::InlineExport::Prelease)
                 .map(Response::LiveLeased),
             Request::AdoptLiveExtent {
                 epoch,
@@ -2524,6 +2519,13 @@ impl ControlContext {
                         }
                         TcpError::component(error)
                     })?;
+                // A close-and-successor pair whose owner reply was lost is not
+                // replayed by resume; if the owner applied the close, probing
+                // Current as closed is refused as a mismatch before any second
+                // grant. If the owner had not applied it, the retried pair can
+                // overlap the old session and lose at live extent already open,
+                // which is a fail-stop, not a double grant. This pair is used
+                // only when lease_ahead is false; the campaign default is true.
                 let next = if lease_next {
                     Some(self.lease_live_published(
                         epoch,

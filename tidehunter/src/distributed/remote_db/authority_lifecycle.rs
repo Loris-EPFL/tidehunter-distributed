@@ -25,6 +25,7 @@ pub(crate) use namespace::{NamespaceGuard, NamespaceMode};
 use super::coordinator_io::CoordinatorIoCategory;
 use super::fencing_generations::{AUTHORITY_FORMAT, read_authority_manifest};
 use super::{AuthorityManifest, MANIFEST, RemoteDatabaseConfig, RemoteEndpoint, persist_manifest};
+use crate::distributed::shape_compat;
 use crate::distributed::storage::{LocalDbError, LocalInventoryConfig, read_metadata};
 use crate::distributed::tcp::host::catalog::{
     PersistedDatabaseLiveTarget, PersistedTier, synchronous_tier_removed,
@@ -33,10 +34,11 @@ use crate::distributed::tcp::{
     DatabaseLiveTarget, DatabaseProvisionSpec, HostClient, LiveInitiatorIdentity, TlsFiles,
     host_identity,
 };
+use crate::key_shape::{KeyShape, KeySpace};
 use crate::lock::DbLock;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -244,6 +246,8 @@ pub(super) struct OpenedAuthority {
     pub(super) path: PathBuf,
     pub(super) manifest: AuthorityManifest,
     pub(super) namespace: NamespaceGuard,
+    pub(super) shape: KeyShape,
+    pub(super) exposed: HashMap<String, KeySpace>,
 }
 
 /// Configured initiator and requested tier of every partition, exactly as
@@ -417,9 +421,10 @@ fn acquire_authority_lock(
 pub(super) fn open_authority(
     path: &Path,
     config: &mut RemoteDatabaseConfig,
-    shape_yaml: &str,
-    new_manifest: impl FnOnce(&RemoteDatabaseConfig) -> AuthorityManifest,
+    declared_shape: &KeyShape,
+    new_manifest: impl FnOnce(&RemoteDatabaseConfig, &str) -> AuthorityManifest,
 ) -> Result<OpenedAuthority, LocalDbError> {
+    let declared = declared_shape.clone();
     let namespace = NamespaceGuard::acquire(path, NamespaceMode::Open)?;
     step(AuthorityStep::OpenAfterNamespace)?;
     let lock = acquire_authority_lock(namespace.target(), &config.index)?;
@@ -448,17 +453,47 @@ pub(super) fn open_authority(
             ));
         }
         resolve_identity(config, manifest.storage.database)?;
+        if manifest.storage != config.storage
+            || manifest.endpoints != config.endpoints
+            || manifest
+                .live_nvme_identity
+                .as_ref()
+                .map(|(host_nqn, host_id)| (host_nqn.as_str(), *host_id))
+                != Some((config.live_nvme.host_nqn.as_str(), config.live_nvme.host_id))
+            || config.live_nvme.owner_identities != manifest.live_nvme_owner_identities
+        {
+            return Err(invalid_input(
+                "authority configuration differs from the recorded authority",
+            ));
+        }
+        let registry = shape_compat::parse_shape(&manifest.shape_yaml, "authority manifest shape")
+            .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
+        let reconciled =
+            shape_compat::reconcile(declared.clone(), Some(&registry)).map_err(|error| {
+                LocalDbError::with_kind(error.kind(), format!("schema reconciliation: {error}"))
+            })?;
+        let canonical_yaml = reconciled
+            .shape
+            .to_yaml()
+            .map_err(LocalDbError::component)?;
         let mut manifest = manifest;
-        if lifecycle == AuthorityLifecycle::Provisioning {
-            if manifest.storage != config.storage
-                || manifest.endpoints != config.endpoints
-                || manifest.shape_yaml != shape_yaml
-            {
-                return Err(invalid_input(
-                    "authority configuration differs from the provisioning record",
-                ));
+        let mut provisioning = lifecycle == AuthorityLifecycle::Provisioning;
+        if reconciled.appended {
+            // The extended manifest and the incomplete provisioning marker are
+            // one durable write before any owner sees the new shape.
+            manifest.shape_yaml = canonical_yaml.clone();
+            manifest.lifecycle = Some(AuthorityLifecycle::Provisioning);
+            persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
+            step(AuthorityStep::ProvisionAfterManifest)?;
+            provisioning = true;
+        }
+        if provisioning {
+            if manifest.shape_yaml != canonical_yaml {
+                manifest.shape_yaml = canonical_yaml.clone();
+                persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
+                step(AuthorityStep::ProvisionAfterManifest)?;
             }
-            provision_owners(config, &manifest, shape_yaml)?;
+            provision_owners(config, &manifest, &canonical_yaml)?;
             manifest.lifecycle = Some(AuthorityLifecycle::Ready);
             persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
             step(AuthorityStep::ProvisionAfterReady)?;
@@ -468,6 +503,8 @@ pub(super) fn open_authority(
             path,
             manifest,
             namespace,
+            shape: reconciled.shape,
+            exposed: reconciled.exposed,
         });
     }
     // A new database. Only the lock, a pending manifest and nested
@@ -489,6 +526,13 @@ pub(super) fn open_authority(
             "storage.database is provisioned and must not appear in remote configuration",
         ));
     }
+    let reconciled = shape_compat::reconcile(declared, None).map_err(|error| {
+        LocalDbError::with_kind(error.kind(), format!("schema validation: {error}"))
+    })?;
+    let canonical_yaml = reconciled
+        .shape
+        .to_yaml()
+        .map_err(LocalDbError::component)?;
     let tls = resolved_tls(&config.tls)?;
     let mut control = OwnerControlConfig {
         tls,
@@ -504,13 +548,13 @@ pub(super) fn open_authority(
     }
     step(AuthorityStep::ProvisionAfterPreflight)?;
     config.storage.database = random_database()?;
-    let mut manifest = new_manifest(config);
+    let mut manifest = new_manifest(config, &canonical_yaml);
     manifest.format = AUTHORITY_FORMAT;
     manifest.lifecycle = Some(AuthorityLifecycle::Provisioning);
     manifest.owner_control = Some(control);
     persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
     step(AuthorityStep::ProvisionAfterManifest)?;
-    provision_owners(config, &manifest, shape_yaml)?;
+    provision_owners(config, &manifest, &canonical_yaml)?;
     manifest.lifecycle = Some(AuthorityLifecycle::Ready);
     persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
     step(AuthorityStep::ProvisionAfterReady)?;
@@ -519,6 +563,8 @@ pub(super) fn open_authority(
         path,
         manifest,
         namespace,
+        shape: reconciled.shape,
+        exposed: reconciled.exposed,
     })
 }
 
@@ -633,9 +679,8 @@ pub(crate) fn provision_for_test(
     config: &mut RemoteDatabaseConfig,
 ) -> Result<(), LocalDbError> {
     config.validate()?;
-    let shape_yaml = shape.to_yaml().map_err(LocalDbError::component)?;
-    open_authority(path, config, &shape_yaml, |config| {
-        super::new_authority_manifest(config, &shape_yaml)
+    open_authority(path, config, shape, |config, shape_yaml| {
+        super::new_authority_manifest(config, shape_yaml)
     })
     .map(drop)
 }
@@ -647,3 +692,7 @@ mod tests;
 #[cfg(test)]
 #[path = "authority_lifecycle/e2e_tests.rs"]
 mod e2e_tests;
+
+#[cfg(test)]
+#[path = "authority_lifecycle/schema_tests.rs"]
+mod schema_tests;

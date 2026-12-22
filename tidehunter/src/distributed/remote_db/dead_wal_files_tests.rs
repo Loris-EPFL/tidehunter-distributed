@@ -14,9 +14,7 @@
 //!
 //! Ordinary files never qualify the Linux target; kernel namespace drain is
 //! the CI kernel job's to prove.
-use super::pipeline_tests::{
-    open_live_fixture_host, test_parallel_publication, trusted_owner_host_config,
-};
+use super::pipeline_tests::{open_live_fixture_host, trusted_owner_host_config};
 use super::*;
 use crate::Decision;
 use crate::distributed::codec::BatchLimits;
@@ -251,9 +249,6 @@ impl Fixture {
             max_wait_us: 0,
             leased_min_batches_per_frame: 2.0,
             leased_seal_mode: LeasedSealMode::Adaptive,
-            publication_combine_budget_us: 0,
-            publication_defer_finalize: false,
-            parallel_publication: test_parallel_publication(),
             tracker_linger_us: 200,
             read_cache_bytes: 0,
             read_memory_allowance_bytes: 128 * 1024 * KIB as usize,
@@ -290,8 +285,6 @@ impl Fixture {
                 archive_read_io_cap: None,
             },
             durable_cut: Default::default(),
-            recovery: None,
-            visibility: Default::default(),
             frame_packing: Default::default(),
             index: Default::default(),
         };
@@ -600,13 +593,10 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
         // Keep writing past the file that was open at the first retirement.
         churn(&db, written, 2 * ROUND_WRITES);
         written += 2 * ROUND_WRITES;
-        let highest_at_retirement = retired_while_writing
-            .unwrap_or_else(|| panic!("no dead sealed file was retired"));
+        let highest_at_retirement =
+            retired_while_writing.unwrap_or_else(|| panic!("no dead sealed file was retired"));
         let files = fixture.wal_files(generation);
-        assert!(
-            !files.contains(&0),
-            "file 0 still present: {files:?}"
-        );
+        assert!(!files.contains(&0), "file 0 still present: {files:?}");
         // Writes went on into files after the one open at the retirement.
         assert!(files.last().copied() > Some(highest_at_retirement));
         let stats = fixture.node().file_maintenance_stats();
@@ -1507,9 +1497,7 @@ fn writes_roll_into_a_later_file_while_a_retirement_is_parked_before_unlink() {
                 });
                 acknowledged
                     .recv_timeout(Duration::from_secs(60))
-                    .unwrap_or_else(|_| {
-                        panic!("writes stalled behind a parked retirement")
-                    });
+                    .unwrap_or_else(|_| panic!("writes stalled behind a parked retirement"));
                 written += 3 * ROUND_WRITES;
                 let after = log.live_allocator_file().unwrap();
                 assert!(after > open, "writes stayed in file {open}");

@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tidehunter::distributed::durability::DurabilityConfig;
 use tidehunter::distributed::nvmeof::NvmeofTransport;
-use tidehunter::distributed::remote_db::{RemoteDatabaseConfig, VisibilityMode};
+use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::storage::{
     LocalInventoryConfig, NATIVE_FRAGMENT_BYTES, NATIVE_WAL_FILE_BYTES,
 };
@@ -180,10 +180,6 @@ struct ExternalPreparationInput {
     /// Tier written into every owner launch file; absent means the native tier.
     #[serde(default)]
     durability_tier: DurabilityTier,
-    /// Coordinator live-visibility mode written into `remote.yaml`; absent means
-    /// `native`, the single-host contract.
-    #[serde(default)]
-    visibility: VisibilityMode,
     /// Coordinator frame layout written into `remote.yaml`; absent means
     /// `off`, the block layout, so a prepare input from before the key still
     /// parses. The prepared document names the layout explicitly because the
@@ -539,7 +535,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     remote.read_cache_bytes = input.coordinator_cache_bytes;
     remote.read_memory_allowance_bytes = coordinator_allowance;
     remote.cpu_dma_latency = input.cpu_dma_latency;
-    remote.visibility = input.visibility;
     // The engine's absent key resolves to `pack` at the native tier, so write
     // the layout the prepare input selected explicitly. A prepare input that
     // predates the key keeps the block layout.
@@ -583,7 +578,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             "transport": input.transport.label(),
             "remote_config_yaml": output.join("remote.yaml"),
             "remote_config_json": output.join("remote.json"),
-            "visibility": remote.visibility.as_str(),
             "coordinator_read_memory_allowance_bytes": remote.read_memory_allowance_bytes,
             "owner_launch_files": (0..addresses.len()).map(|partition| output.join(format!("node-{partition}/launch.yaml"))).collect::<Vec<_>>()
         }))?
@@ -956,11 +950,6 @@ async fn open_with_shape_and_index(
     if let Some(native) = index_override {
         remote_config = remote_config.with_native_index(&native);
     }
-    // An explicit run option is the A/B arm; otherwise the prepared document's
-    // own key decides, and an absent key stays the engine's `native` default.
-    if let Some(visibility) = options.visibility {
-        remote_config.visibility = visibility;
-    }
     if !remote_config.tls.transport.same_protocol(&transport) {
         return Err(format!(
             "{} requires transport {}",
@@ -1123,10 +1112,6 @@ async fn open_with_shape_and_index(
     // the limit. The index assignment mirrors the lifecycle timeout above.
     effective_configuration["client"]["leased_seal_mode"] =
         serde_json::json!(remote_config.leased_seal_mode.as_str());
-    effective_configuration["client"]["publication_combine_budget_us"] =
-        serde_json::json!(remote_config.publication_combine_budget_us);
-    effective_configuration["client"]["publication_defer_finalize"] =
-        serde_json::json!(remote_config.publication_defer_finalize);
     // The caller outcome deadline the engine fixed at open: one live frame
     // timeout plus a margin when that is longer than the configured timeout.
     effective_configuration["client"]["outcome_timeout_ms"] =
@@ -1156,9 +1141,6 @@ async fn open_with_shape_and_index(
     };
     let open_start_ns = tidehunter::distributed::remote_db::diagnostics_clock_ns();
     let metrics_enabled = remote_config.index.metrics_enabled;
-    // The open consumes the document; keep the mode it opened with for the
-    // receipt.
-    let opened_visibility = remote_config.visibility;
     let (db, isolated_registry) = if local {
         #[cfg(all(feature = "test-utils", target_os = "linux"))]
         {
@@ -1244,17 +1226,6 @@ async fn open_with_shape_and_index(
     });
     effective_configuration["durability_tier"] =
         serde_json::json!(options.durability_tier.as_str());
-    // The contract the coordinator actually opened with: an explicit run key,
-    // else the prepared document, else the engine's native default. Both modes
-    // are recorded even when they are the default, so a report never guesses.
-    effective_configuration["visibility"] = serde_json::json!(opened_visibility.as_str());
-    effective_configuration["contract_modes"] = serde_json::json!({
-        "visibility": {
-            "mode": opened_visibility.as_str(),
-            "native_default": opened_visibility.is_native(),
-            "rule": "native: a write is visible when its own batch is inserted, no cross-owner prefix; global_prefix is opt-in",
-        },
-    });
     effective_configuration["durable_cut"] = serde_json::to_value(options.durable_cut)?;
     effective_configuration["durability"] = durability_receipt;
     effective_configuration["live_write"] = live_write_evidence.clone();

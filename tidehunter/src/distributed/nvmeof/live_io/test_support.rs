@@ -86,7 +86,6 @@ impl LiveIo {
         &self.submitted_writes
     }
 
-
     /// `(offset, bytes)` of every page command a write retry submitted, in
     /// order.
     pub(crate) fn retried_writes(&self) -> &[(u64, Vec<u8>)] {

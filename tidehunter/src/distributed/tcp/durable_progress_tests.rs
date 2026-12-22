@@ -1,7 +1,7 @@
 use super::super::tests::{batch, certificates, config, metrics};
 use super::*;
-use crate::distributed::durability::frontier::FrontierError;
 use crate::distributed::durability::DurabilityConfig;
+use crate::distributed::durability::frontier::FrontierError;
 use crate::distributed::storage::LivePausePoint;
 use std::collections::HashMap;
 
@@ -188,8 +188,7 @@ fn idle_owner_reports_at_once_without_fixing_its_tier() {
     // A nudge with nothing to sync answers at once and starts no frontier.
     submit(&node, 2, poll(1, 1, 0, WAIT_MS, true), &completed);
     assert!(report(receive(&completions, 2)).idle);
-    node.set_durability(DurabilityConfig::default())
-        .unwrap();
+    node.set_durability(DurabilityConfig::default()).unwrap();
 }
 
 #[test]
@@ -272,27 +271,24 @@ fn hub_answers_polls_beyond_its_waiter_bound_at_once() {
 
 #[test]
 fn status_and_fence_report_the_owner_state() {
-        let temp = tempdir::TempDir::new("progress-tier").unwrap();
-        let config = config(&temp.path().join("node"));
-        let node = StorageNode::open(config, metrics()).unwrap();
-        node.set_durability(DurabilityConfig::default())
-            .unwrap();
-        let (completed, completions) = mpsc::sync_channel(2);
-        let status = Request::Status {
-            protocol: PROTOCOL,
-            database: Some(node.database()),
+    let temp = tempdir::TempDir::new("progress-tier").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config, metrics()).unwrap();
+    node.set_durability(DurabilityConfig::default()).unwrap();
+    let (completed, completions) = mpsc::sync_channel(2);
+    let status = Request::Status {
+        protocol: PROTOCOL,
+        database: Some(node.database()),
+    };
+    submit(&node, 1, status, &completed);
+    submit(&node, 2, Request::Fence { epoch: 1 }, &completed);
+    for id in 1..=2 {
+        let Ok(Response::Status(StatusReply::Database(status))) = receive(&completions, id) else {
+            panic!("expected a status reply")
         };
-        submit(&node, 1, status, &completed);
-        submit(&node, 2, Request::Fence { epoch: 1 }, &completed);
-        for id in 1..=2 {
-            let Ok(Response::Status(StatusReply::Database(status))) = receive(&completions, id)
-            else {
-                panic!("expected a status reply")
-            };
-            assert_eq!(status.incarnation, node.inventory.lock().incarnation());
-            assert!(status.recovery_clean);
-        }
-    
+        assert_eq!(status.incarnation, node.inventory.lock().incarnation());
+        assert!(status.recovery_clean);
+    }
 }
 
 /// Every owner open is a new incarnation, so an owner process restart changes it on
@@ -648,9 +644,7 @@ fn barrier_wake_waits_for_the_served_round_not_the_report() {
     let log = node.log_for_test(1);
     // No syncer is spawned: the demand can only be served by the test itself,
     // so the assertions below are deterministic.
-    let frontier = log
-        .attach_frontier(&DurabilityConfig::default())
-        .unwrap();
+    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let (_, epoch) = frontier.request_barrier_sync().unwrap();
     let (completed, _completions) = mpsc::sync_channel(1);
     let waiter = Waiter {

@@ -91,16 +91,13 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # W1 write resume: monotonic attempt, rewrite, frame and refusal counts
     # (fetch_add in live_metrics.rs), so they are measurement deltas too.
     "resume_attempts", "resume_rewrites", "resume_frames", "resume_refused",
-    # Publication actor (hand-off lag, busy time, passes, the caller's floor
-    # wait) and the leased frame shape (members per frame, window occupancy),
-    # the adoption request queue wait, the control wait behind an adoption and
-    # the readable wait. All are monotonic sums or counts in live_metrics.rs.
+    # Publication actor (hand-off lag, busy time, passes) and the leased frame
+    # shape (members per frame, window occupancy), the adoption request queue
+    # wait and the control wait behind an adoption. All are monotonic sums or
+    # counts in live_metrics.rs.
     "publication_lag_ns", "publication_lag_samples", "actor_busy_ns",
     "actor_busy_samples", "actor_passes", "actor_spin_hits", "actor_parks",
-    "inline_installs", "inline_drained_messages", "inline_fallback_queue_nonempty",
-    "inline_fallback_actor_draining", "inline_fallback_lock_busy",
-    "inline_fallback_not_frontier", "floor_wait_ns", "floor_wait_samples",
-    "floor_wait_parks", "leased_seal_members", "leased_seal_samples",
+    "inline_installs", "leased_seal_members", "leased_seal_samples",
     "leased_slots_in_flight", "leased_slots_in_flight_samples",
     "adoption_queue_wait_ns",
     "adoption_queue_wait_samples", "adoption_queue_deferrals",
@@ -108,10 +105,6 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # the number of such requests (monotonic counts in live_metrics.rs).
     "adoption_frontier_frames", "adoption_frontier_samples",
     "control_adoption_waits", "control_adoption_wait_ns",
-    "wait_readable_ns", "wait_readable_samples",
-    # Native visibility (default): acknowledgements that needed no floor wait.
-    # Monotonic count in live_metrics.rs.
-    "native_ack_waits_avoided",
     # Read controller loss: the verified-lost read resumes (monotonic event count).
     "read_controller_resumes",
     # Always-on lock evidence (kv-research `lock_metrics.rs` delta block):
@@ -140,10 +133,8 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "write_eio_retries", "write_eio_exhausted",
     "resume_failed_step_session", "resume_failed_step_probe", "resume_failed_step_declare",
     "resume_failed_step_reopen", "resume_failed_step_data", "resume_failed_step_bound",
-    # Parallel publication tracker and flat-combining evidence: the
-    # harvester's per-frame publication cost, the tracker pass lag, bounded
-    # claim CAS losses, and the combine hits and give-ups.
-    "publication_combine_hits", "publication_combine_gives_up",
+    # Parallel publication tracker evidence: the harvester's per-frame
+    # publication cost, the tracker pass lag and bounded claim CAS losses.
     "parallel_claim_contentions",
     "parallel_publish_one_ns", "parallel_publish_one_samples",
     "parallel_tracker_lag", "parallel_tracker_lag_samples")
@@ -160,21 +151,16 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
 # intervals, not nested.
 LEASED_PUT_STAGES = ("leased_put_admission", "leased_put_encode", "leased_put_submit",
                      "leased_put_completion", "leased_put_ack")
-# The acknowledgement wait splits into two sub-intervals of the same sampled put:
-# `own` waits for this put's own batch to publish, `prefix` waits afterwards for
-# an earlier unresolved batch (head-of-line). Own plus prefix is the readable
-# wait inside `leased_put_ack`; neither replaces it.
-LEASED_PUT_READABLE_STAGES = ("leased_put_readable_own", "leased_put_readable_prefix")
 # M2 inline stage: exported when a measured artifact carries it. It is not in the
 # required set, because artifacts recorded before the stage existed lack it, the
 # same compatibility rule as `nvme_completed` in the read diagnostic coverage.
 LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline", "grant_resolve",
                             "delivery", "controller_connect", "controller_disconnect", "leased_write",
-                            *LEASED_PUT_STAGES, *LEASED_PUT_READABLE_STAGES,
+                            *LEASED_PUT_STAGES,
                             "extent_switch", "adoption_async", "adoption_settle")
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
 LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
-                    "max_publication_queue_depth", "max_leased_seal_members",
+                    "max_leased_seal_members",
                     "max_leased_slots_in_flight",
                     # Deepest per-slot dependent mailbox observed at a gate
                     # registration (parallel publication).
@@ -194,12 +180,19 @@ def live_nvmeof_expected_counters():
 ARCHIVE_LIVE_NVME_FIELDS = ("reserve_exchanges", "complete_exchanges", "payload_rpc_requests",
                             "native_fence_reresolves", "native_insert_hold_ns",
                             "native_insert_hold_samples", "native_insert_park_ns",
-                            "native_insert_park_samples",
+                            "native_insert_park_samples", "inline_drained_messages",
+                            "inline_fallback_queue_nonempty", "inline_fallback_actor_draining",
+                            "inline_fallback_lock_busy", "inline_fallback_not_frontier",
+                            "publication_combine_hits", "publication_combine_gives_up",
+                            "native_ack_waits_avoided", "floor_wait_ns", "floor_wait_samples",
+                            "floor_wait_parks", "wait_readable_ns", "wait_readable_samples",
                             "fua_writes", "leased_flushes", "leased_flush_ns",
                             "leased_flush_samples", "leased_flush_covered_frames",
                             "leased_flush_bytes")
 ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
-                            "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace")
+                            "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace",
+                            "leased_put_readable_own", "leased_put_readable_prefix")
+ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth",)
 ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | {
     stage + suffix for stage in ARCHIVE_LIVE_NVME_STAGES for suffix in ("_ns", "_samples")}
 
@@ -761,7 +754,7 @@ def client_pool_metrics(evidence, labels):
 def live_nvmeof_peak_metrics(evidence, labels):
     if evidence is None:
         return ""
-    if not isinstance(evidence, dict) or set(evidence) - set(LIVE_NVMEOF_PEAKS):
+    if not isinstance(evidence, dict) or set(evidence) - set(LIVE_NVMEOF_PEAKS) - set(ARCHIVE_LIVE_NVME_PEAKS):
         raise ValueError("invalid live NVMe-oF peaks")
     result = ""
     for field, row in evidence.items():
@@ -1189,7 +1182,7 @@ LIVE_NVME_WRITE_COUNTERS = {
                                    "publication", "namespace_setup", "read_io", "read_io_inline",
                                    "delivery",
                                    "controller_connect", "controller_disconnect", "leased_write",
-                                   *LEASED_PUT_STAGES, *LEASED_PUT_READABLE_STAGES,
+                                   *LEASED_PUT_STAGES,
                                    "extent_switch", "adoption_async", "adoption_settle")
       for suffix in ("_ns", "_samples")),
 }

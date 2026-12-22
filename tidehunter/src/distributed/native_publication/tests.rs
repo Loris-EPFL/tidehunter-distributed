@@ -281,7 +281,6 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
         Metrics::new(),
         &[0],
         &retained,
-        crate::distributed::remote_db::VisibilityMode::Native,
     )
     .unwrap();
     routing.publish(&batch, receipt, &table).unwrap();

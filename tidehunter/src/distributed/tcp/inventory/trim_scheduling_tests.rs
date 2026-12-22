@@ -338,9 +338,9 @@ fn grant_completes_between_two_file_steps_of_an_online_trim() {
     let lessee = {
         let node = node.clone();
         std::thread::spawn(move || {
-            let leased =
-                node.control_context
-                    .lease_live_published(2, None, InlineExport::Lease);
+            let leased = node
+                .control_context
+                .lease_live_published(2, None, InlineExport::Lease);
             let _ = done.send(leased.is_ok());
         })
     };
