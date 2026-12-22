@@ -1762,6 +1762,18 @@ impl StorageNode {
         self.control.flush_barriers_sent()
     }
 
+    /// Test-only: an admitted fence is queued behind earlier work.
+    #[cfg(test)]
+    pub(crate) fn queued_fence_for_test(&self) -> bool {
+        self.control.queued_fence_for_test()
+    }
+
+    /// Test-only: an admitted live-export request is queued behind earlier work.
+    #[cfg(test)]
+    pub(crate) fn queued_live_exports_for_test(&self) -> bool {
+        self.control.queued_live_exports_for_test()
+    }
+
     /// Test-only: park the next serving retirement between its revoke and its
     /// root. Returns `(entered, resume)`.
     #[cfg(test)]

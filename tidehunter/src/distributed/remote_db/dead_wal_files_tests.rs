@@ -1245,16 +1245,24 @@ fn fence_waits_for_a_parked_serving_retirement() {
                 let fenced = fencer.fence_to(generation + 1);
                 (fencer, fenced)
             });
-            // Give the fence time to reach the owner while the retirement is
-            // parked; it must still be waiting when released.
-            let window = Instant::now() + Duration::from_secs(2);
-            while !fence.is_finished() && Instant::now() < window {
-                thread::sleep(Duration::from_millis(10));
+            // The owner accepted the fence and queues it behind the parked
+            // retirement; it must still be waiting when the retirement is
+            // released.
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !fixture.node().queued_fence_for_test() {
+                assert!(
+                    !fence.is_finished(),
+                    "fence completed while the retirement was parked"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "the owner did not accept the fence while the retirement was parked"
+                );
+                thread::yield_now();
             }
             assert!(
                 !fence.is_finished(),
-                "fence did not wait for the parked retirement: {:?}",
-                fence.join().unwrap().1
+                "fence completed before the parked retirement was released"
             );
             resume.send(()).unwrap();
             retirement.join().unwrap().unwrap();
@@ -1334,17 +1342,35 @@ fn live_exports_wait_for_a_retirement_parked_after_its_revoke() {
                     .send(client.open_live_exports(generation))
                     .expect("test receiver dropped");
             });
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !fixture.node().queued_live_exports_for_test() {
+                match exports.try_recv() {
+                    Ok(result) => panic!(
+                        "the export completed between a retirement's revoke and its root: \
+                         {result:?}"
+                    ),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("the export worker ended without a reply")
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the owner did not accept the export request while the retirement was parked"
+                );
+                thread::yield_now();
+            }
             assert!(
                 matches!(
-                    exports.recv_timeout(Duration::from_millis(500)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    exports.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
                 ),
-                "the export ran between a retirement's revoke and its root"
+                "the export completed before the retirement root"
             );
             resume.send(()).unwrap();
             retirement.join().unwrap().unwrap();
             exports
-                .recv_timeout(Duration::from_secs(30))
+                .recv_timeout(Duration::from_secs(120))
                 .unwrap()
                 .expect("the export failed after the retirement");
             checked = true;
