@@ -2439,6 +2439,7 @@ impl RemoteDatabase {
         }
         recovery_stats.cut_discarded_batches = cut_plan.as_ref().map_or(0, |plan| plan.discarded);
         let mut cut_record = None;
+        let mut cut_record_changed = false;
         if let Some(plan) = cut_plan {
             let recovery_result = plan.finish(epoch, &served_retained);
             for recovered in &recovery_result.recovered {
@@ -2475,7 +2476,8 @@ impl RemoteDatabase {
                     recovered_state_cut.sequence
                 )));
             }
-            cut_record = recovery_result.record;
+            cut_record_changed = recovery_result.changed;
+            cut_record = Some(recovery_result.record);
         }
         recovery_stats.tail_replay_ns = elapsed(replay_started);
         // W1: one thread per database retires a queue a resume detached. It
@@ -2587,7 +2589,7 @@ impl RemoteDatabase {
         }
         // The truncation decided above and the tracked epoch are durable before
         // any caller can observe this epoch: a discarded batch never returns.
-        if let Some(record) = &cut_record {
+        if cut_record_changed && let Some(record) = &cut_record {
             durable_cut::persist_open_record(&path, record)?;
         }
         #[cfg(test)]
@@ -3047,7 +3049,8 @@ impl RemoteDatabase {
     /// the credit is split, so one call can issue several owner reads per owner
     /// (see [`Self::get_many_with`]). A failed owner page
     /// re-reads every slot through the scalar path so one bad member fails only
-    /// its own slot; the reduced scalar read also verifies the full key.
+    /// its own slot; the reduced scalar read also verifies the full key. A page
+    /// that hit its deadline fails the call.
     ///
     /// Every key is resolved at the one sampled `cut`: a publication landing
     /// mid-call must not let different slots observe different publication
@@ -3203,9 +3206,10 @@ impl RemoteDatabase {
             // so the page falls back to the scalar read per slot: one bad
             // member fails only its own key, like native `multi_get`. The
             // scalar read also re-resolves a retired member exactly once and
-            // verifies the full key for a reduced index.
+            // verifies the full key for a reduced index. A deadline is not a
+            // member error: the re-reads would wait it out once per slot.
             let fetched: Result<(), LocalDbError> = match fetched {
-                Err(_) => {
+                Err(error) if error.kind() != std::io::ErrorKind::TimedOut => {
                     for (slot, (_, position)) in slots.iter().copied().zip(&rows) {
                         results[slot] = self.read_value(
                             ks,
@@ -3217,7 +3221,7 @@ impl RemoteDatabase {
                     }
                     Ok(())
                 }
-                Ok(()) => Ok(()),
+                other => other,
             };
             if let Some(started) = fetch_started {
                 self.core

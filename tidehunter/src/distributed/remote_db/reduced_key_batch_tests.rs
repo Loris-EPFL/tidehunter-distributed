@@ -212,11 +212,11 @@ fn a_reduced_multi_get_fetches_each_owner_once_for_unloaded_cells() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// A retired member is the one failure the index can repair. The page cannot say
-/// which slot held it, so every slot re-reads through the scalar reduced read,
-/// which re-resolves once and checks the full key. Any other failure is terminal.
+/// The page cannot say which slot held a failed member, so every slot re-reads
+/// through the scalar reduced read, which re-resolves a retired member once and
+/// checks the full key. A deadline fails the whole page.
 #[test]
-fn a_reduced_multi_get_repairs_a_retired_member_and_fails_other_kinds() {
+fn a_reduced_multi_get_repairs_a_retired_member_and_fails_on_a_deadline() {
     let fixture = fixture("reduced-batch-retired", reduced_shape(16));
     let ks = KeySpace(0);
     {
@@ -232,14 +232,11 @@ fn a_reduced_multi_get_repairs_a_retired_member_and_fails_other_kinds() {
     let keys: Vec<Vec<u8>> = (1..=4u16).map(key).collect();
     let reader = &db.remote_for_test().reader;
 
-    reader.set_read_many_fault_for_test(Some(io::ErrorKind::PermissionDenied));
+    reader.set_read_many_fault_for_test(Some(io::ErrorKind::TimedOut));
     let failed = db.multi_get(ks, &keys);
     reader.set_read_many_fault_for_test(None);
     for (slot, value) in failed.iter().enumerate() {
-        assert!(
-            value.is_err(),
-            "a non-retired page failure fails slot {slot}",
-        );
+        assert!(value.is_err(), "a page deadline fails slot {slot}");
     }
 
     // Nothing was fetched above, so all four slots are still cold.
@@ -418,15 +415,14 @@ fn a_reduced_multi_get_across_a_page_boundary_keeps_every_slot() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// A damaged member frame on a reduced page never yields a value: every slot of
-/// the page fails, exactly as a plain batched page fails when one of its frames
-/// cannot be decoded. The damage is detected at one of two layers, and both are
-/// fail-closed: the reader refuses the payload CRC, or the owner refuses the
-/// damaged log before it serves the frame, which fail-stops the engine. A page
-/// that ignored the damage would answer `Some` for the rewritten value; a page
-/// that mapped it to absent would answer `Ok(None)`. Both are killed here.
+/// A damaged member frame on a reduced page fails only its own slot, like
+/// native `multi_get`. The damage is detected at one of two layers: the reader
+/// refuses the payload CRC, or the owner refuses the damaged log before it
+/// serves the frame, which fail-stops the engine. A page that ignored the damage
+/// would answer `Some` for the rewritten value; a page that mapped it to absent
+/// would answer `Ok(None)`. Both are killed here.
 #[test]
-fn a_corrupt_member_frame_fails_the_whole_reduced_batch() {
+fn a_corrupt_member_frame_fails_only_its_own_slot_of_a_reduced_batch() {
     let fixture = Fixture::new_with_root(
         tempdir::TempDir::new("reduced-batch-corrupt").expect("scratch directory"),
         2,
@@ -463,42 +459,36 @@ fn a_corrupt_member_frame_fails_the_whole_reduced_batch() {
 
     let decodes = remote.reader.decode_failure_count();
     let values = db.multi_get(ks, &keys);
-    let mut messages = Vec::with_capacity(values.len());
-    for (slot, value) in values.iter().enumerate() {
-        let Err(error) = value else {
-            panic!("slot {slot} served the damaged member: {value:?}");
-        };
-        messages.push(format!("{error:?}"));
-    }
-    // A slot either names the member check, or the call fails because the owner
-    // refused the damaged log and the engine recorded that cause. Either way the
-    // failure names the damage and no slot answers.
+    let Err(error) = &values[0] else {
+        panic!("slot 0 served the damaged member: {:?}", values[0]);
+    };
+    let message = format!("{error:?}");
+    // The failure names the member check, or the owner refused the damaged log
+    // and the engine recorded that cause.
     let recorded = remote
         .ensure_healthy()
         .err()
         .map(|cause| format!("{cause:?}"))
         .unwrap_or_default();
-    let named = messages
-        .iter()
-        .any(|message| message.contains("member payload CRC mismatch"))
+    let named = message.contains("member payload CRC mismatch")
         || recorded.contains("log control authority is poisoned");
     assert!(
         named,
-        "the failure names the damaged member, got {messages:?} and {recorded}",
+        "the failure names the damaged member, got {message} and {recorded}",
     );
-    if messages
-        .iter()
-        .any(|message| message.contains("member payload CRC mismatch"))
-    {
+    if recorded.is_empty() {
+        assert_eq!(
+            values[1]
+                .as_ref()
+                .expect("the healthy slot answers")
+                .as_deref(),
+            Some([0xCDu8; 32].as_slice()),
+            "the healthy slot holds its own value",
+        );
         assert_eq!(
             remote.reader.decode_failure_count() - decodes,
-            1,
-            "the reader refused the damaged payload once",
-        );
-    } else {
-        assert!(
-            !recorded.is_empty(),
-            "an owner refusal must fail-stop the engine",
+            2,
+            "the page and the scalar re-read refused the damaged payload",
         );
     }
     if remote.ensure_healthy().is_ok() {

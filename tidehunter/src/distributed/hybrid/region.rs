@@ -486,7 +486,6 @@ impl HybridRegionStore {
         if let Some(hook) = &self.after_rename_hook {
             hook();
         }
-        self.stored_head = stored_head;
         // Make the new name durable. Until then a crash can reopen the
         // previous control region, which can reference files the caller
         // deletes after this call.
@@ -505,6 +504,7 @@ impl HybridRegionStore {
                 ))
             })?;
         self.last_position = new_position;
+        self.stored_head = stored_head;
         self.streams = streams;
         self.locations = locations;
         Ok(())

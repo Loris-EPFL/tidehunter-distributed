@@ -191,13 +191,14 @@ impl ValueReader {
     }
 
     /// Arm or clear a test-only failure of every [`Self::read_many`] call.
-    /// `NotFound` is the retired-member kind the per-slot batch re-reads; any
-    /// other kind is terminal. Tests only.
+    /// `TimedOut` fails the whole batch; any other kind makes it re-read per
+    /// slot. Tests only.
     #[cfg(test)]
     pub(crate) fn set_read_many_fault_for_test(&self, kind: Option<io::ErrorKind>) {
         let code = match kind {
             None => 0,
             Some(io::ErrorKind::NotFound) => 1,
+            Some(io::ErrorKind::TimedOut) => 3,
             Some(_) => 2,
         };
         self.read_many_fault.store(code, Ordering::Relaxed);
@@ -572,6 +573,10 @@ impl ValueReader {
             0 => Ok(()),
             1 => Err(LocalDbError::with_kind(
                 io::ErrorKind::NotFound,
+                "test-injected batched fetch failure",
+            )),
+            3 => Err(LocalDbError::with_kind(
+                io::ErrorKind::TimedOut,
                 "test-injected batched fetch failure",
             )),
             _ => Err(LocalDbError::with_kind(
