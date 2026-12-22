@@ -129,7 +129,9 @@ impl WriteCore {
                 first
             };
             // Without a durable cut every applied write is durable already.
-            let Some(floor) = store.deferred_sync.filter(|_| self.durable_cut.get().is_some())
+            let Some(floor) = store
+                .deferred_sync
+                .filter(|_| self.durable_cut.get().is_some())
             else {
                 return Ok(store);
             };

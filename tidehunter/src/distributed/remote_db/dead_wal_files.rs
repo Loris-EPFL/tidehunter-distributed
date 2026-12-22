@@ -37,9 +37,7 @@
 //! Later retirements are the next stripe, the next pass, the snapshot thread's
 //! check (also on an idle database), its start at open, and close.
 
-use super::file_inventory::{
-    FileInventoryReply, MAX_FILE_INVENTORY_PAGE, WalFileObservation,
-};
+use super::file_inventory::{FileInventoryReply, MAX_FILE_INVENTORY_PAGE, WalFileObservation};
 use super::write_core::core::WriteCore;
 use super::{Client, LocalDbError};
 use crate::distributed::storage::{RetireProof, RetirementWitness, WalInode};
