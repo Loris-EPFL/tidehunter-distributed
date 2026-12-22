@@ -4172,6 +4172,8 @@ fn receive<T>(pending: Pending<T>) -> Result<T, LocalDbError> {
 #[cfg(test)]
 mod sui_adapter_tests;
 #[cfg(test)]
+mod sui_write_gate_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
