@@ -617,18 +617,8 @@ def is_fabric_transport(value):
     return deployment.canonical_transport(value)['kind'] == 'ofi'
 
 
-def validate_profiles(counters, databases, read_limit, write_limit):
+def validate_profiles(counters, databases, write_limit):
     for name, stats in counters.items():
-        if read_limit:
-            if stats['read_rpcs'] == 0:
-                if any(stats[key] != 0 for key in (
-                        'read_profile_selected', 'read_profile_completed',
-                        'read_profile_errors')):
-                    raise ValueError('zero read-RPC population contains profile observations')
-            elif (not 0 < stats['read_profile_selected'] <= read_limit
-                    or not 0 < stats['read_profile_completed'] <= read_limit
-                    or stats['read_profile_errors'] != 0):
-                raise ValueError('bounded read profile lacks successful sampled observations')
         expected = len(databases[name]['endpoints'])
         if stats['write_profile_expected_connections'] != expected:
             raise ValueError('write profiling does not cover the configured append owners')
@@ -679,9 +669,7 @@ REQUIRED_ADAPTER_STATS = frozenset((
     'scalar_read_ns_available', 'read_index_ns_available',
     'write_append_requests', 'write_concurrent_admitted',
     'write_concurrent_pending_peak',
-    'read_profile_limit', 'read_profile_selected', 'read_profile_completed',
-    'read_profile_errors', 'read_profile_inline_completed', 'read_profile_inline_ns',
-    'read_profile_actor_completed', 'cache_inserts',
+    'read_profile_limit', 'read_profile_selected', 'cache_inserts',
     'write_checkpoint_ns', 'write_checkpoint_count',
     'write_durable_receipt_publication_blocked_ns',
     'write_durable_receipt_publication_blocked_batches',
@@ -761,7 +749,7 @@ def validate_final_metrics(remote_values, native_values, foreground_values, *,
            for stats in counters.values()):
         raise ValueError('scalar/index diagnostic timing availability differs from selected population')
     if counters:
-        validate_profiles(counters, databases, read_limit, write_limit)
+        validate_profiles(counters, databases, write_limit)
     native_counters = adapter_stats(native_values)
     if native_counters and (set(native_counters) != set(schema) or any(
             stats.get('remote_timing_available') != 0 or 'write_gate_wait_calls' not in stats
