@@ -4,6 +4,7 @@
 //! sequential oracle in the parent module. Local-file leased I/O is not a power
 //! loss simulator or a kernel NVMe-oF proof.
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use rand::seq::SliceRandom;
 
 pub(super) fn wave(
@@ -212,21 +213,18 @@ fn write_model_retry_during_flight_after_publication_and_flush_in_flight() {
             invoked.send(()).unwrap();
             flushed.send(db.flush_durable()).unwrap();
         });
-        let retry_invoked = invocations.recv_timeout(Duration::from_secs(5));
-        let flush_invoked = invocations.recv_timeout(Duration::from_secs(5));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let both_reserved = (0..1_000_000)
-            .find_map(|_| {
-                if db.pipeline_stats().concurrent_queued_peak >= 2 {
-                    return Some(true);
-                }
-                if Instant::now() >= deadline {
-                    return Some(false);
-                }
-                thread::yield_now();
-                None
-            })
-            .unwrap_or(false);
+        let retry_invoked = invocations.recv_timeout(PROGRESS_CAP);
+        let flush_invoked = invocations.recv_timeout(PROGRESS_CAP);
+        let deadline = Instant::now() + PROGRESS_CAP;
+        let both_reserved = loop {
+            if db.pipeline_stats().concurrent_queued_peak >= 2 {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::yield_now();
+        };
         let before_release = writes.try_recv();
         let flush_before_release = flush.try_recv();
         // Release before asserting so a failed assertion cannot strand a join.
@@ -244,16 +242,10 @@ fn write_model_retry_during_flight_after_publication_and_flush_in_flight() {
             Err(mpsc::TryRecvError::Empty)
         ));
     });
-    let first = writes
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
-    let retry = writes
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
+    let first = writes.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
+    let retry = writes.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
     assert_eq!(first, retry);
-    flush.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    flush.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
     // A published retry must not overwrite a newer value or allocate a version.
     db.write_batch(
         fixture.operation(1, 43),
@@ -458,8 +450,8 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
                 .send(db.write_batch(operation, mutations(&second, 4096)))
                 .unwrap()
         });
-        let paused = entered.recv_timeout(Duration::from_secs(5));
-        let acknowledged = result.recv_timeout(Duration::from_secs(5));
+        let paused = entered.recv_timeout(PROGRESS_CAP);
+        let acknowledged = result.recv_timeout(PROGRESS_CAP);
         let read = if acknowledged.as_ref().is_ok_and(|result| result.is_ok()) {
             // Read at the live cut: a parallel tracker advances the published
             // floor in batches, so the floor can lag an acknowledged frame that

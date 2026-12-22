@@ -1410,13 +1410,13 @@ fn drain_refills_a_ready_node_while_the_first_logical_group_is_stalled() {
     });
     // The signal comes from drain's unresolved-work completion wait, not
     // thread startup. Owner 0 remains locked throughout this observation.
-    entering.recv_timeout(Duration::from_secs(5)).unwrap();
+    entering.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(
         matches!(completion.try_recv(), Err(mpsc::TryRecvError::Empty)),
         "drain must not acknowledge beyond the unresolved prefix"
     );
     drop(first_guard);
-    let (mut db, result) = completion.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (mut db, result) = completion.recv_timeout(PROGRESS_CAP).unwrap();
     drainer.join().unwrap();
     result.unwrap();
     assert_eq!(db.core.published_next(), 6);
@@ -1733,9 +1733,9 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
         let invalid = db.submit_many(&next);
         assert!(finished.send((db, retried, invalid)).is_ok());
     });
-    let entered_in_time = entering.recv_timeout(Duration::from_secs(10)).is_ok();
+    let entered_in_time = entering.recv_timeout(PROGRESS_CAP).is_ok();
     drop(guard);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let refilled = loop {
         if observer.stats().unwrap().appended_groups == 3 {
             break true;
@@ -1747,7 +1747,7 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
     };
     // Always release the explicit gate before checking assertions.
     resume.send(()).unwrap();
-    let (mut db, retried, result) = completion.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (mut db, retried, result) = completion.recv_timeout(PROGRESS_CAP).unwrap();
     preparer.join().unwrap();
     // Six READY batches wait in the owner ring; the worker forms three pairs.
     assert_eq!(
@@ -1815,7 +1815,7 @@ fn hold_first_frame(db: &RemoteDatabase, owner: usize) -> u64 {
 /// Wait until `frames` more write CQEs were reaped on `owner`: those frames
 /// are in its WAL file, held completions included.
 fn wait_frames_written(db: &RemoteDatabase, owner: usize, before: u64, frames: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     loop {
         if db.core.clients[owner]
             .client
@@ -1938,7 +1938,7 @@ fn held_owner_frame_does_not_block_later_or_cross_owner_confirmation() {
     let other_owner = db
         .submit(fixture.operation(1, 3), vec![put(20, 3)])
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while value(&mut db, 11).is_none() || value(&mut db, 20).is_none() {
         assert!(
             Instant::now() < deadline,
@@ -2243,7 +2243,7 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
     let (resume, resuming) = mpsc::sync_channel(1);
     db.core.test_hooks.lock().before_publish = Some((entered, resuming));
     drop(held);
-    entering.recv_timeout(Duration::from_secs(10)).unwrap();
+    entering.recv_timeout(PROGRESS_CAP).unwrap();
     let visible_prefix = |db: &RemoteDatabase| {
         let (cut, pin) = db.core.table.pin_checkpoint();
         let visible: Vec<bool> = (0..11u32)

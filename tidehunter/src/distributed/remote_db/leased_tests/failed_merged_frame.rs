@@ -18,7 +18,7 @@ fn leased_worker_failed_merged_frame_marks_every_command_unknown() {
         drop(guard);
         for (batch, reply) in batches.iter().zip(replies) {
             let error = reply
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(PROGRESS_CAP)
                 .unwrap()
                 .unwrap_err();
             assert_eq!(error.uncertain_version, Some(batch.version()));
