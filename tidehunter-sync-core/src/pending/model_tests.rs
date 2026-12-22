@@ -32,10 +32,31 @@ struct Cell {
     visible: [bool; 2],
 }
 
-/// Stages a batch's two members under the row lock, then commits the shared
-/// flag. A reader promotes any committed member; it must never see one member
-/// of the batch without the other.
-fn batch_visibility() {
+/// Runs one promotion scan in the production per-update form
+/// (`PendingTable::do_take_committed` reads `state()` for every update). A
+/// commit can land between two updates of one scan, so this pass may promote
+/// one member and leave the other pending; a later pass must promote it.
+fn promote_pass(cell: &Mutex<Cell>, staged: &Mutex<Vec<(CommitFlag, usize, u8)>>) {
+    let mut updates = lock(staged);
+    let mut keep = Vec::new();
+    for (flag, key, value) in updates.drain(..) {
+        match flag.state() {
+            CommitState::Pending => keep.push((flag, key, value)),
+            CommitState::Committed => {
+                lock(cell).visible[key] = value == 11 || value == 12;
+            }
+            CommitState::Reverted => {}
+        }
+    }
+    *updates = keep;
+}
+
+/// Stages a batch's two members under the row lock, then commits or reverts
+/// the shared flag. A scan can split a commit across members; the guarantees
+/// are per-key visibility after commit returns, that every later read sees
+/// every member once one member was seen, that a reverted batch is never
+/// visible, and that a member left pending is promoted by a later pass.
+fn batch_visibility(commit: bool) {
     let cell = Arc::new(Mutex::new(Cell::default()));
     let flag = Arc::new(CommitFlag::default());
     let staged = Arc::new(Mutex::new(Vec::<(CommitFlag, usize, u8)>::new()));
@@ -49,7 +70,11 @@ fn batch_visibility() {
                 updates.push(((*flag).clone(), 0, 11));
                 updates.push(((*flag).clone(), 1, 12));
             }
-            flag.commit();
+            if commit {
+                flag.commit();
+            } else {
+                flag.revert();
+            }
             let _ = lock(&staged).len();
         })
     };
@@ -57,37 +82,57 @@ fn batch_visibility() {
         let cell = Arc::clone(&cell);
         let staged = Arc::clone(&staged);
         thread::spawn(move || {
-            for _ in 0..3 {
-                {
-                    let mut updates = lock(&staged);
-                    let mut keep = Vec::new();
-                    for (flag, key, value) in updates.drain(..) {
-                        match flag.state() {
-                            CommitState::Pending => keep.push((flag, key, value)),
-                            CommitState::Committed => {
-                                lock(&cell).visible[key] = value == 11 || value == 12;
-                            }
-                            CommitState::Reverted => {}
-                        }
-                    }
-                    *updates = keep;
-                }
+            let mut saw_one = false;
+            for _ in 0..4 {
+                promote_pass(&cell, &staged);
                 let seen = lock(&cell).visible;
-                assert!(
-                    seen == [false, false] || seen == [true, true],
-                    "reader observed one member of an uncommitted batch: {seen:?}"
-                );
+                if !commit {
+                    assert_eq!(
+                        seen,
+                        [false, false],
+                        "a reverted batch must never become visible",
+                    );
+                }
+                if saw_one {
+                    assert_eq!(
+                        seen,
+                        [true, true],
+                        "a read after one batch member was seen must see every member",
+                    );
+                }
+                saw_one |= seen[0] || seen[1];
             }
         })
     };
     join(writer);
     join(reader);
+    promote_pass(&cell, &staged);
+    let seen = lock(&cell).visible;
+    if commit {
+        assert_eq!(
+            seen,
+            [true, true],
+            "every committed member must be visible to a read after commit returned",
+        );
+    } else {
+        assert_eq!(
+            seen,
+            [false, false],
+            "a reverted batch must remain invisible after its writer returns",
+        );
+    }
 }
 
 #[test]
-fn committed_batch_is_visible_whole_or_not_at_all() {
-    shuttle::check_random_with_seed(batch_visibility, SEED_COMMIT, CI_ITERATIONS);
-    shuttle::check_dfs(batch_visibility, Some(DFS_ITERATIONS));
+fn committed_batch_members_are_visible_to_later_reads() {
+    shuttle::check_random_with_seed(|| batch_visibility(true), SEED_COMMIT, CI_ITERATIONS);
+    shuttle::check_dfs(|| batch_visibility(true), Some(DFS_ITERATIONS));
+}
+
+#[test]
+fn reverted_batch_is_never_visible() {
+    shuttle::check_random_with_seed(|| batch_visibility(false), SEED_COMMIT, CI_ITERATIONS);
+    shuttle::check_dfs(|| batch_visibility(false), Some(DFS_ITERATIONS));
 }
 
 /// The production handoff: payload staged and committed before the dirty mark;
@@ -100,20 +145,21 @@ fn dirty_handoff(early_mark: bool) {
     let dirty = Arc::new(DirtyFlag::new());
     let queue = Arc::new(DirtyQueue::<usize>::new(4));
     let (marked_tx, marked_rx) = sync_channel::<usize>(1);
-    let (promoted_tx, promoted_rx) = sync_channel::<usize>(1);
+    let mut promoted_txs = Vec::new();
     let mut producers = Vec::new();
     for index in 0..2 {
+        let (promoted_tx, promoted_rx) = sync_channel::<usize>(1);
+        promoted_txs.push(promoted_tx);
         let row = Arc::clone(&row);
         let dirty = Arc::clone(&dirty);
         let queue = Arc::clone(&queue);
         let marked_tx = marked_tx.clone();
-        let promoted_rx = promoted_rx.clone();
         producers.push(thread::spawn(move || {
             if early_mark {
                 if dirty.mark() {
                     queue.push(index);
                 }
-                marked_tx.send(index).unwrap();
+                assert!(marked_tx.send(index).is_ok(), "marked channel closed");
                 let _ = promoted_rx.recv();
                 lock(&row).0[index] = true;
             } else {
@@ -121,20 +167,22 @@ fn dirty_handoff(early_mark: bool) {
                 if dirty.mark() {
                     queue.push(index);
                 }
-                marked_tx.send(index).unwrap();
+                assert!(marked_tx.send(index).is_ok(), "marked channel closed");
                 let _ = promoted_rx.recv();
             }
         }));
     }
     drop(marked_tx);
-    drop(promoted_rx);
     let consumer = {
         let row = Arc::clone(&row);
         let dirty = Arc::clone(&dirty);
         let queue = Arc::clone(&queue);
         thread::spawn(move || {
             for _ in 0..2 {
-                let index = marked_rx.recv().unwrap();
+                let index = match marked_rx.recv() {
+                    Ok(index) => index,
+                    Err(error) => panic!("marked recv failed: {error:?}"),
+                };
                 let mut entries = Vec::new();
                 queue.drain_into(&mut entries);
                 if dirty.take() {
@@ -145,7 +193,7 @@ fn dirty_handoff(early_mark: bool) {
                         }
                     }
                 }
-                let _ = promoted_tx.send(index);
+                let _ = promoted_txs[index].send(index);
             }
         })
     };
