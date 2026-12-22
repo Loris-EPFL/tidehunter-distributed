@@ -550,16 +550,11 @@ impl Drop for ApplyGuard<'_> {
     }
 }
 
-/// Result of inspecting a slot after its caller consumed a handoff.
-enum HandoffClaim {
-    Claimed(DurableBatch, Box<SlotPublication>),
-    Retry,
-    Outcome(Result<BatchVersion, LocalDbError>),
-}
-
 enum CallerWaitStep {
     Outcome(Result<BatchVersion, LocalDbError>),
-    Handoff(Option<Resolution>),
+    /// The handoff is consumed and the slot claimed for this caller.
+    Apply,
+    Failed(LocalDbError),
     Wait,
 }
 
@@ -600,7 +595,7 @@ impl Drop for ChargeToken<'_> {
         // Both parts are attempted independently: the unfinished return is
         // the CrossOwner PR1 hook point and must run even after a partition
         // return error.
-        self.core.return_unfinished(unfinished, terminal);
+        self.core.return_unfinished(partition, unfinished, terminal);
         // The charge token is dropped outside every slot lock, so a fail-stop
         // here cannot deadlock.
         if let Some(error) = partition_error {
@@ -941,10 +936,8 @@ impl PublisherHandle {
             return Ok(false);
         }
         let slot = core.sequencer.slot(sequence);
-        // The guard is constructed before the slot lock: declaration order
-        // drops the lock first on unwind, and `finish_failure` locks every
-        // slot, so a guard dropped while `slot.data` is held would deadlock.
-        let mut apply_guard = allow_inline.then(|| ApplyGuard::new(core, sequence));
+        // Declared before the slot lock: see `claim_payload`.
+        let mut apply_guard = None;
         let payload = {
             let mut data = slot.data.lock();
             if core.sequencer.generation(sequence) != Some(sequence)
@@ -972,50 +965,11 @@ impl PublisherHandle {
                 self.wake();
                 Ok(None)
             } else {
-                match core.sequencer.claim(sequence) {
-                    Err(error) => Err(error),
-                    Ok(false) => {
-                        if let Some(counters) = &self.shared.counters {
-                            counters.record_claim_contention();
-                        }
-                        Ok(None)
-                    }
-                    Ok(true) => {
-                        if data.receipt.is_none() {
-                            Err(LocalDbError::new("durable slot has no receipt"))
-                        } else {
-                            match data.publication.take() {
-                                Some(publication)
-                                    if data.last_mutation == Some(publication.last_mutation) =>
-                                {
-                                    Ok(data.receipt.map(|durable| (durable, publication)))
-                                }
-                                Some(_) => Err(LocalDbError::new(
-                                    "publication mutation frontier differs from its slot",
-                                )),
-                                None => Err(LocalDbError::new(
-                                    "durable slot has no publication payload",
-                                )),
-                            }
-                        }
-                    }
-                }
+                self.claim_payload(core, sequence, &mut data, &mut apply_guard)
             }
         };
-        let payload = match payload {
-            Ok(Some(payload)) => payload,
-            Ok(None) => {
-                if let Some(guard) = apply_guard.as_mut() {
-                    guard.disarm();
-                }
-                return Ok(false);
-            }
-            Err(error) => {
-                if let Some(guard) = apply_guard.as_mut() {
-                    guard.disarm();
-                }
-                return Err(error);
-            }
+        let Some((durable, publication)) = payload? else {
+            return Ok(false);
         };
         let Some(apply_guard) = apply_guard else {
             return Err(LocalDbError::new(
@@ -1025,13 +979,62 @@ impl PublisherHandle {
         self.apply_claimed(
             core,
             sequence,
-            payload.0,
-            payload.1,
+            durable,
+            publication,
             apply_guard,
             work,
             false,
         )?;
         Ok(true)
+    }
+
+    /// Claims a durable slot under its `slot.data` hold and takes its
+    /// publication payload. The apply guard is armed in the caller's frame,
+    /// declared before the slot guard, so an unwind drops the lock first:
+    /// `finish_failure` locks every slot. `None`: another applier won.
+    fn claim_payload<'a>(
+        &self,
+        core: &'a WriteCore,
+        sequence: u64,
+        data: &mut SlotData,
+        apply_guard: &mut Option<ApplyGuard<'a>>,
+    ) -> Result<Option<(DurableBatch, SlotPublication)>, LocalDbError> {
+        let guard = apply_guard.insert(ApplyGuard::new(core, sequence));
+        let payload = match core.sequencer.claim(sequence) {
+            Err(error) => Err(error),
+            Ok(false) => {
+                if let Some(counters) = &self.shared.counters {
+                    counters.record_claim_contention();
+                }
+                Ok(None)
+            }
+            Ok(true) => {
+                #[cfg(test)]
+                {
+                    let panic_here = core
+                        .test_hooks
+                        .lock()
+                        .panic_after_claim
+                        .take_if(|target| *target == sequence)
+                        .is_some();
+                    assert!(!panic_here, "injected claim panic");
+                }
+                match (data.receipt, data.publication.take()) {
+                    (Some(durable), Some(publication))
+                        if data.last_mutation == Some(publication.last_mutation) =>
+                    {
+                        Ok(Some((durable, publication)))
+                    }
+                    _ => Err(LocalDbError::new(
+                        "durable slot lost its publication payload",
+                    )),
+                }
+            }
+        };
+        if !matches!(payload, Ok(Some(_))) {
+            guard.disarm();
+        }
+        payload
     }
 
     /// Applies one generation whose claim this thread won. The armed guard is
@@ -1063,29 +1066,19 @@ impl PublisherHandle {
         let result = self.apply_claimed_inner(core, sequence, durable, publication, work);
         match result {
             Ok(version) => {
-                if caller_mode {
-                    // The caller dispatches its dependents while the guard
-                    // stays armed, but never applies another batch. A
-                    // dependent with a waiting caller receives a handoff;
-                    // every other dependent is left for the tracker. The
-                    // caller's own installed outcome wins even if the
-                    // dispatch fails and fail-stops the database.
-                    if let Err(error) = self.dispatch_dependents(core, work) {
-                        let failure = LocalDbError::unknown(version, error);
-                        guard.fail(&failure);
-                        return Ok(version);
-                    }
-                    guard.disarm();
-                    Ok(version)
-                } else {
-                    if let Err(error) = self.drain_work(core, work) {
-                        let failure = LocalDbError::unknown(version, error);
-                        guard.fail(&failure);
-                        return Err(failure);
-                    }
-                    guard.disarm();
-                    Ok(version)
+                // A caller dispatches its dependents while the guard stays
+                // armed, but never applies another batch: a waiting caller
+                // receives a handoff, every other dependent goes to the
+                // tracker. Its installed outcome wins even if the dispatch
+                // fails and fail-stops the database. The worker and the
+                // tracker drain `work` in their own loop, under fail-stop, so
+                // no chain recurses here.
+                if caller_mode && let Err(error) = self.dispatch_dependents(core, work) {
+                    guard.fail(&LocalDbError::unknown(version, error));
+                    return Ok(version);
                 }
+                guard.disarm();
+                Ok(version)
             }
             Err(error) => {
                 let failure = LocalDbError::unknown(version, error);
@@ -1153,69 +1146,6 @@ impl PublisherHandle {
             self.publish_sequence(core, sequence, &mut discarded, false, false)?;
         }
         Ok(())
-    }
-
-    /// Claims a durable slot whose handoff the caller already consumed. The
-    /// caller's `ApplyGuard` is armed before this call and owns the unwind
-    /// cleanup; this method holds `slot.data` only while it inspects or claims.
-    fn claim_handoff(&self, core: &WriteCore, sequence: u64) -> Result<HandoffClaim, LocalDbError> {
-        let slot = core.sequencer.slot(sequence);
-        let version = BatchVersion {
-            epoch: core.epoch,
-            sequence,
-        };
-        let mut data = slot.data.lock();
-        if core.sequencer.generation(sequence) != Some(sequence) {
-            return Ok(HandoffClaim::Outcome(Err(LocalDbError::unknown(
-                version,
-                "write slot generation changed",
-            ))));
-        }
-        if core.sequencer.resolution(sequence) != Some(Resolution::Durable) {
-            return Ok(if data.outcome.is_some() {
-                HandoffClaim::Outcome(outcome_from_slot(&data, version))
-            } else {
-                HandoffClaim::Retry
-            });
-        }
-        match core.sequencer.claim(sequence) {
-            Err(error) => Err(error),
-            Ok(false) => {
-                if let Some(counters) = &self.shared.counters {
-                    counters.record_claim_contention();
-                }
-                Ok(HandoffClaim::Retry)
-            }
-            Ok(true) => {
-                #[cfg(test)]
-                {
-                    let panic_here = {
-                        let mut hooks = core.test_hooks.lock();
-                        let panic_here = hooks.panic_after_claim == Some(sequence);
-                        if panic_here {
-                            hooks.panic_after_claim = None;
-                        }
-                        panic_here
-                    };
-                    if panic_here {
-                        panic!("injected claim panic");
-                    }
-                }
-                let payload = match (data.receipt, data.publication.take()) {
-                    (Some(durable), Some(publication))
-                        if data.last_mutation == Some(publication.last_mutation) =>
-                    {
-                        Some((durable, publication))
-                    }
-                    _ => None,
-                };
-                let Some((durable, publication)) = payload else {
-                    return Err(LocalDbError::new("handoff lost its publication payload"));
-                };
-                data.caller_claimed = true;
-                Ok(HandoffClaim::Claimed(durable, Box::new(publication)))
-            }
-        }
     }
 
     fn apply_claimed_inner(
@@ -1441,10 +1371,14 @@ impl PublisherHandle {
                     let _ = resume.recv();
                 }
             }
-            let mut consumed_handoff = false;
+            // Declaration order is drop order in reverse: an unwind drops the
+            // slot lock first, then the apply guard (fail-stop), then the
+            // handoff count, which stays until the outcome or the fail-stop.
+            let mut _handoff = None;
+            let mut apply_guard = None;
+            let mut claimed = None;
             let step = {
                 let mut data = slot.data.lock_parking();
-                let resolution = core.sequencer.resolution(version.sequence);
                 if core.sequencer.generation(version.sequence) != Some(version.sequence) {
                     CallerWaitStep::Outcome(Err(LocalDbError::unknown(
                         version,
@@ -1453,9 +1387,28 @@ impl PublisherHandle {
                 } else if data.handoff {
                     data.handoff = false;
                     data.waiting = false;
-                    consumed_handoff = true;
+                    _handoff = Some(HarvestGuard(&self.shared.handoff_in_flight));
                     slot.turn_ready.store(false, Ordering::Relaxed);
-                    CallerWaitStep::Handoff(resolution)
+                    // Consume and claim in one hold, so no dispatcher applies
+                    // the batch in between.
+                    if core.sequencer.resolution(version.sequence) != Some(Resolution::Durable) {
+                        CallerWaitStep::Wait
+                    } else {
+                        match self.claim_payload(
+                            core,
+                            version.sequence,
+                            &mut data,
+                            &mut apply_guard,
+                        ) {
+                            Ok(Some(payload)) => {
+                                data.caller_claimed = true;
+                                claimed = Some(payload);
+                                CallerWaitStep::Apply
+                            }
+                            Ok(None) => CallerWaitStep::Wait,
+                            Err(error) => CallerWaitStep::Failed(error),
+                        }
+                    }
                 } else if data.outcome.is_some() {
                     CallerWaitStep::Outcome(outcome_from_slot(&data, version))
                 } else if Instant::now() >= deadline {
@@ -1477,55 +1430,32 @@ impl PublisherHandle {
                     CallerWaitStep::Wait
                 }
             };
-            // Declared before the apply guard, so it drops after it: the
-            // count stays until the outcome or the fail-stop.
-            let _handoff = consumed_handoff.then(|| HarvestGuard(&self.shared.handoff_in_flight));
             match step {
                 CallerWaitStep::Outcome(outcome) => return outcome,
                 CallerWaitStep::Wait => continue,
-                CallerWaitStep::Handoff(resolution) => {
-                    if resolution != Some(Resolution::Durable) {
-                        if let Some(outcome) = self.installed_outcome(core, version.sequence) {
-                            return outcome;
-                        }
-                        continue;
-                    }
-                    // Built after the phase-one slot lock is released and
-                    // before claim_handoff takes the slot lock again, so the
-                    // lock always drops before this guard on unwind.
-                    let mut apply_guard = ApplyGuard::new(core, version.sequence);
-                    match self.claim_handoff(core, version.sequence) {
-                        Ok(HandoffClaim::Claimed(durable, publication)) => {
-                            self.apply_claimed(
-                                core,
-                                version.sequence,
-                                durable,
-                                *publication,
-                                apply_guard,
-                                &mut work,
-                                true,
-                            )?;
-                            return Ok(version);
-                        }
-                        Ok(HandoffClaim::Retry) => {
-                            apply_guard.disarm();
-                        }
-                        Ok(HandoffClaim::Outcome(outcome)) => {
-                            apply_guard.disarm();
-                            return outcome;
-                        }
-                        Err(error) => {
-                            apply_guard.disarm();
-                            let failure = LocalDbError::unknown(version, error);
-                            let installed = self.installed_outcome(core, version.sequence);
-                            core.begin_failure(&failure);
-                            core.finish_failure();
-                            return match installed {
-                                Some(outcome) => outcome,
-                                None => Err(failure),
-                            };
-                        }
-                    }
+                CallerWaitStep::Apply => {
+                    let (Some((durable, publication)), Some(guard)) =
+                        (claimed.take(), apply_guard.take())
+                    else {
+                        return Err(LocalDbError::unknown(version, "claim lost its payload"));
+                    };
+                    self.apply_claimed(
+                        core,
+                        version.sequence,
+                        durable,
+                        publication,
+                        guard,
+                        &mut work,
+                        true,
+                    )?;
+                    return Ok(version);
+                }
+                CallerWaitStep::Failed(error) => {
+                    let failure = LocalDbError::unknown(version, error);
+                    let installed = self.installed_outcome(core, version.sequence);
+                    core.begin_failure(&failure);
+                    core.finish_failure();
+                    return installed.unwrap_or(Err(failure));
                 }
             }
         }
@@ -1534,8 +1464,10 @@ impl PublisherHandle {
     /// Cleanup for a caller that exits before consuming its handoff.
     pub(super) fn abandon_window_sequence(&self, core: &WriteCore, sequence: u64) {
         let slot = core.sequencer.slot(sequence);
-        let mut handoff_resolution = None;
-        {
+        // Same drop order as `wait_owning_caller`.
+        let mut _handoff = None;
+        let mut apply_guard = None;
+        let claimed = {
             let mut data = slot.data.lock();
             if core.sequencer.generation(sequence) != Some(sequence) {
                 return;
@@ -1557,40 +1489,34 @@ impl PublisherHandle {
             if data.handoff {
                 data.handoff = false;
                 data.waiting = false;
+                _handoff = Some(HarvestGuard(&self.shared.handoff_in_flight));
                 slot.turn_ready.store(false, Ordering::Relaxed);
-                handoff_resolution = Some(resolution);
-            } else if data.waiting {
+                if resolution == Some(Resolution::Durable) {
+                    let claimed = self.claim_payload(core, sequence, &mut data, &mut apply_guard);
+                    data.caller_claimed |= matches!(claimed, Ok(Some(_)));
+                    claimed
+                } else {
+                    Ok(None)
+                }
+            } else {
                 data.waiting = false;
+                Ok(None)
             }
-        }
-        let Some(resolution) = handoff_resolution else {
-            return;
         };
-        let _handoff = HarvestGuard(&self.shared.handoff_in_flight);
-        if resolution != Some(Resolution::Durable) {
-            return;
-        }
-        // Created with the phase-one slot lock already dropped; on unwind the
-        // claim's slot lock drops before this guard.
-        let mut apply_guard = ApplyGuard::new(core, sequence);
-        match self.claim_handoff(core, sequence) {
-            Ok(HandoffClaim::Claimed(durable, publication)) => {
+        match (claimed, apply_guard) {
+            (Ok(Some((durable, publication))), Some(guard)) => {
                 let mut work = SmallVec::new();
                 let _ = self.apply_claimed(
                     core,
                     sequence,
                     durable,
-                    *publication,
-                    apply_guard,
+                    publication,
+                    guard,
                     &mut work,
                     true,
                 );
             }
-            Ok(HandoffClaim::Retry | HandoffClaim::Outcome(_)) => {
-                apply_guard.disarm();
-            }
-            Err(error) => {
-                apply_guard.disarm();
+            (Err(error), _) => {
                 let failure = LocalDbError::unknown(
                     BatchVersion {
                         epoch: core.epoch,
@@ -1601,6 +1527,7 @@ impl PublisherHandle {
                 core.begin_failure(&failure);
                 core.finish_failure();
             }
+            _ => {}
         }
     }
 
@@ -2461,16 +2388,21 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
 
 impl WriteCore {
     /// Terminal hook for the unfinished-work charge: one call per version with
-    /// its terminal tag, after `slot.data` is released. The per-owner limits
-    /// return their share here.
-    pub(super) fn return_unfinished(&self, unfinished: usize, terminal: TerminalTag) {
+    /// its owner and terminal tag, after `slot.data` is released. The
+    /// per-owner limits return their share here.
+    pub(super) fn return_unfinished(
+        &self,
+        partition: Option<usize>,
+        unfinished: usize,
+        terminal: TerminalTag,
+    ) {
         #[cfg(test)]
         self.test_hooks
             .lock()
             .terminal_returns
-            .push((unfinished, terminal));
+            .push((partition, unfinished, terminal));
         #[cfg(not(test))]
-        let _ = (unfinished, terminal);
+        let _ = (partition, unfinished, terminal);
     }
 
     /// Publishes one harvested frame on the calling owner worker.
