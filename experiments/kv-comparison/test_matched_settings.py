@@ -110,7 +110,7 @@ class MatchedSettingsTest(unittest.TestCase):
         self.assertEqual(
             {row.native for row in settings.SHARED_RULES if row.native},
             {name for name in settings.NATIVE_CONFIG_FIELDS
-             if name != "relocation_stripe_bytes"},
+             if name not in settings.NATIVE_ONLY_CONFIG_FIELDS},
         )
         self.assertEqual(
             settings.SHARED_DISTRIBUTED_INDEX_KEYS,
@@ -135,6 +135,51 @@ class MatchedSettingsTest(unittest.TestCase):
             ]
             self.assertTrue(all(result["matched"] for result in evidence), profile)
             self.assertTrue(all(result["shape_match"] for result in evidence), profile)
+
+    def test_owner_wal_keeps_the_fragment_file_ratio(self):
+        for profile in ("paper_w1_w3", "sui_w2_w2n"):
+            values = settings.profile_values(profile)
+            fragment = values["frag_size"]
+            ratio = values["wal_file_size"] // fragment
+            self.assertEqual(values["owner_fragment_bytes"], fragment - 4096)
+            self.assertEqual(values["owner_wal_file_bytes"],
+                             ratio * (fragment - 4096))
+        native = native_evidence("paper_w1_w3")
+        document = distributed_document("paper_w1_w3")
+        result = settings.compare_arm_evidence(
+            native, settings.load_distributed_evidence(document), "paper_w1_w3")
+        self.assertTrue(result["matched"], result)
+        document["remote_database_config"]["storage"]["wal_file_bytes"] = (
+            (10 << 30) - 4096)
+        result = settings.compare_arm_evidence(
+            native, settings.load_distributed_evidence(document), "paper_w1_w3")
+        self.assertFalse(result["matched"])
+        self.assertIn("owner_wal_file_bytes",
+                      [row["setting"] for row in result["differences"]])
+
+    def test_cpu_dma_latency_must_stay_off_in_both_arms(self):
+        native = native_evidence("paper_w1_w3")
+        document = distributed_document("paper_w1_w3")
+        document["remote_database_config"]["cpu_dma_latency"] = True
+        result = settings.compare_arm_evidence(
+            native, settings.load_distributed_evidence(document), "paper_w1_w3")
+        self.assertFalse(result["matched"])
+        self.assertTrue(any("cpu_dma_latency" in row for row in result["errors"]))
+
+    def test_desktop_rehearsal_profile_matches_research_owner_geometry(self):
+        workload = {"write_threads": 4, "key_len": 32, "max_maps": 8,
+                    "max_dirty_keys": 1024, "snapshot_written_bytes": 1 << 30}
+        native = native_evidence("desktop_rehearsal", workload=workload)
+        document = distributed_document(
+            "desktop_rehearsal", workload=workload)
+        self.assertEqual(document["remote_database_config"]["storage"]
+                         ["fragment_bytes"], 4 * 1024 * 1024)
+        self.assertEqual(document["remote_database_config"]["storage"]
+                         ["wal_file_bytes"], 8 * 1024 * 1024)
+        result = settings.compare_arm_evidence(
+            native, settings.load_distributed_evidence(document),
+            "desktop_rehearsal")
+        self.assertTrue(result["matched"], result)
 
     def test_sui_perpetual_maps_double(self):
         self.assertEqual(

@@ -46,10 +46,11 @@ NATIVE_CONFIG_FIELDS = (
     "direct_io", "num_flusher_threads", "sync_flush", "wal_file_size",
     "relocation_strategy", "relocation_max_reclaim_pct",
     "relocation_batch_max_bytes", "relocation_stripe_bytes",
-    "index_min_occupancy_pct", "metrics_enabled", "memory_gauge_interval_secs",
+    "side_wal_min_occupancy_pct", "index_min_occupancy_pct", "metrics_enabled",
+    "replay_buffer_max_entries", "memory_gauge_interval_secs",
     "commit_pool_size", "num_pending_promotion_threads", "open_lock_retry_timeout",
     "index_auto_shard_threshold", "batch_codec", "compressed_batch_cache_bytes",
-    "index_blob_cache_bytes", "index_blob_cache_min_bytes",
+    "index_blob_cache_bytes", "index_blob_cache_min_bytes", "wal_generations",
 )
 
 # Distributed HybridIndexConfig fields.  commit_pool_size is the C8 shared
@@ -63,7 +64,7 @@ HYBRID_INDEX_FIELDS = (
     "memory_gauge_interval_secs", "commit_pool_size",
     "num_pending_promotion_threads", "open_lock_retry_timeout",
     "index_auto_shard_threshold", "batch_codec", "compressed_batch_cache_bytes",
-    "index_blob_cache_bytes", "index_blob_cache_min_bytes",
+    "index_blob_cache_bytes", "index_blob_cache_min_bytes", "wal_generations",
 )
 
 # RemoteDatabaseConfig top-level fields.  The shared index rows live in its
@@ -109,11 +110,19 @@ SHARED_INDEX_DESCRIPTIONS = {
     "compressed_batch_cache_bytes": "compressed batch cache",
     "index_blob_cache_bytes": "index blob cache",
     "index_blob_cache_min_bytes": "index blob cache floor",
+    "wal_generations": "WAL generation count",
 }
 
-# The owner Value-WAL geometry is the native WAL geometry less the 4 KiB
-# live-extent headroom documented by OwnerWalGeometry::Paper.  These two rows
-# catch the B-07 W2 mismatch (16 MiB/256 MiB versus 1 GiB/10 GiB).
+# The owner Value-WAL geometry keeps the native fragment/file ratio and removes
+# the 4 KiB live-extent headroom from each fragment (OwnerWalGeometry::Paper:
+# fragment = native fragment - 4096; file = ratio * fragment). The paper arm
+# therefore has a 4096-byte smaller fragment and a 10 * 4096 = 40960-byte
+# smaller file, not a 4096-byte smaller file. These two rows catch the B-07 W2
+# mismatch (16 MiB/256 MiB versus 1 GiB/10 GiB).
+NATIVE_ONLY_CONFIG_FIELDS = (
+    "relocation_stripe_bytes", "side_wal_min_occupancy_pct",
+    "replay_buffer_max_entries",
+)
 SHARED_RULES = (
     tuple(
         SettingRule(
@@ -123,7 +132,7 @@ SHARED_RULES = (
             description=SHARED_INDEX_DESCRIPTIONS[name],
         )
         for name in NATIVE_CONFIG_FIELDS
-        if name != "relocation_stripe_bytes"
+        if name not in NATIVE_ONLY_CONFIG_FIELDS
     )
     + (
         SettingRule(
@@ -137,8 +146,8 @@ SHARED_RULES = (
             name="owner_wal_file_bytes",
             native="wal_file_size",
             distributed="remote_database_config.storage.wal_file_bytes",
-            transform="minus_4096",
-            description="owner Value-WAL file size",
+            transform="owner_wal_ratio",
+            description="owner Value-WAL file size (native fragment/file ratio)",
         ),
     )
 )
@@ -150,6 +159,20 @@ NATIVE_ONLY_RULES = (
         distributed=None,
         scope="native_only",
         description="native striped relocation range; distributed owns its stream",
+    ),
+    SettingRule(
+        name="side_wal_min_occupancy_pct",
+        native="side_wal_min_occupancy_pct",
+        distributed=None,
+        scope="native_only",
+        description="native side-WAL reclamation floor; distributed uses its own cells",
+    ),
+    SettingRule(
+        name="replay_buffer_max_entries",
+        native="replay_buffer_max_entries",
+        distributed=None,
+        scope="native_only",
+        description="native WAL replay spill bound; distributed replays through its authority",
     ),
 )
 
@@ -175,8 +198,10 @@ PAPER_W1_W3_VALUES = {
     "relocation_max_reclaim_pct": 5,
     "relocation_batch_max_bytes": None,
     "relocation_stripe_bytes": 64 << 30,
+    "side_wal_min_occupancy_pct": 50,
     "index_min_occupancy_pct": 15,
     "metrics_enabled": True,
+    "replay_buffer_max_entries": None,
     "memory_gauge_interval_secs": 0,
     "commit_pool_size": 0,
     "num_pending_promotion_threads": 4,
@@ -186,8 +211,9 @@ PAPER_W1_W3_VALUES = {
     "compressed_batch_cache_bytes": None,
     "index_blob_cache_bytes": None,
     "index_blob_cache_min_bytes": 64 << 20,
+    "wal_generations": 1,
     "owner_fragment_bytes": (1 << 30) - 4096,
-    "owner_wal_file_bytes": (10 << 30) - 4096,
+    "owner_wal_file_bytes": 10 * ((1 << 30) - 4096),
 }
 
 SUI_W2_W2N_VALUES = {
@@ -207,8 +233,10 @@ SUI_W2_W2N_VALUES = {
     "relocation_max_reclaim_pct": 100,
     "relocation_batch_max_bytes": None,
     "relocation_stripe_bytes": 64 << 30,
+    "side_wal_min_occupancy_pct": 50,
     "index_min_occupancy_pct": 15,
     "metrics_enabled": True,
+    "replay_buffer_max_entries": None,
     "memory_gauge_interval_secs": 0,
     "commit_pool_size": 8,
     "num_pending_promotion_threads": 4,
@@ -218,13 +246,55 @@ SUI_W2_W2N_VALUES = {
     "compressed_batch_cache_bytes": None,
     "index_blob_cache_bytes": None,
     "index_blob_cache_min_bytes": 64 << 20,
+    "wal_generations": 1,
     "owner_fragment_bytes": (1 << 30) - 4096,
-    "owner_wal_file_bytes": (10 << 30) - 4096,
+    "owner_wal_file_bytes": 10 * ((1 << 30) - 4096),
+}
+
+# Desktop rehearsal keeps the four-lane small geometry: native fragment
+# 4 MiB + 4096 B and file 8 MiB + 8192 B (2 * fragment), owner research
+# geometry 4 MiB / 8 MiB. The paper ratio rule maps both pairs exactly.
+REHEARSAL_FRAGMENT_BYTES = 4 * 1024 * 1024 + 4096
+REHEARSAL_WAL_FILE_BYTES = 2 * REHEARSAL_FRAGMENT_BYTES
+DESKTOP_REHEARSAL_VALUES = {
+    "frag_size": REHEARSAL_FRAGMENT_BYTES,
+    "max_maps": 8,
+    "max_index_maps": None,
+    "max_dirty_keys": 1024,
+    "l0_max_entries": None,
+    "snapshot_written_bytes": 1 << 30,
+    "snapshot_unload_threshold": 64 << 30,
+    "unload_jitter_pct": 30,
+    "direct_io": False,
+    "num_flusher_threads": 8,
+    "sync_flush": False,
+    "wal_file_size": REHEARSAL_WAL_FILE_BYTES,
+    "relocation_strategy": "WalBased",
+    "relocation_max_reclaim_pct": 5,
+    "relocation_batch_max_bytes": None,
+    "relocation_stripe_bytes": 64 << 30,
+    "side_wal_min_occupancy_pct": 50,
+    "index_min_occupancy_pct": 15,
+    "metrics_enabled": True,
+    "replay_buffer_max_entries": None,
+    "memory_gauge_interval_secs": 0,
+    "commit_pool_size": 0,
+    "num_pending_promotion_threads": 4,
+    "open_lock_retry_timeout": 5,
+    "index_auto_shard_threshold": None,
+    "batch_codec": None,
+    "compressed_batch_cache_bytes": None,
+    "index_blob_cache_bytes": None,
+    "index_blob_cache_min_bytes": 64 << 20,
+    "wal_generations": 1,
+    "owner_fragment_bytes": REHEARSAL_FRAGMENT_BYTES - 4096,
+    "owner_wal_file_bytes": REHEARSAL_WAL_FILE_BYTES - 8192,
 }
 
 PROFILE_VALUES = {
     "paper_w1_w3": PAPER_W1_W3_VALUES,
     "sui_w2_w2n": SUI_W2_W2N_VALUES,
+    "desktop_rehearsal": DESKTOP_REHEARSAL_VALUES,
 }
 
 PROFILE_WORKLOAD = {
@@ -249,6 +319,13 @@ PROFILE_WORKLOAD = {
         "sample_interval_seconds": 60,
         "memory_gauge_interval_secs": 0,
         "seed": 1775,
+    },
+    "desktop_rehearsal": {
+        "write_threads": 4,
+        "key_len": 32,
+        "max_maps": 8,
+        "max_dirty_keys": 1024,
+        "snapshot_written_bytes": 1 << 30,
     },
 }
 
@@ -890,15 +967,34 @@ def compare_arm_evidence(native, distributed, profile):
         errors.append(
             "distributed read_cache_bytes must be 0: native has no coordinator "
             "read cache; only the shared key-space value LRU exists")
+    if remote.get("cpu_dma_latency") not in (None, False):
+        errors.append(
+            "distributed cpu_dma_latency must be off: native has no PM QoS request; "
+            "both arms must stay equal")
     differences = []
     profile_mismatches = []
 
+    native_frag = native_config.get("frag_size")
+    native_wal = native_config.get("wal_file_size")
+    owner_ratio = None
+    if (isinstance(native_frag, int) and not isinstance(native_frag, bool)
+            and isinstance(native_wal, int) and not isinstance(native_wal, bool)
+            and native_frag > 0 and native_wal % native_frag == 0):
+        owner_ratio = native_wal // native_frag
     for rule in SHARED_RULES:
         native_raw = native_config.get(rule.native)
         if rule.native not in native_config:
             errors.append(f"native effective config lacks {rule.native} for {rule.name}")
             continue
-        native_value = _transform_native(rule, native_raw)
+        if rule.transform == "owner_wal_ratio":
+            if owner_ratio is None or owner_ratio < 1 or native_frag <= 4096:
+                errors.append(
+                    "native wal_file_size is not a positive multiple of frag_size; "
+                    "owner WAL ratio cannot be derived")
+                continue
+            native_value = owner_ratio * (native_frag - 4096)
+        else:
+            native_value = _transform_native(rule, native_raw)
         distributed_value, present = _get_path(distributed, rule.distributed)
         if not present:
             errors.append(f"distributed effective config lacks {rule.distributed} for {rule.name}")

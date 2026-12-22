@@ -19,7 +19,7 @@ MIB = 1024 * 1024
 # Owner Value-WAL geometry that matches the native 1 GiB / 10 GiB layout with
 # the live-extent headroom used by the paper windows.
 PAPER_FRAGMENT_BYTES = 1024 * MIB - 4096
-PAPER_WAL_FILE_BYTES = 10 * 1024 * MIB - 4096
+PAPER_WAL_FILE_BYTES = 10 * PAPER_FRAGMENT_BYTES
 HARDWARE_TRANSPORTS = ('efa', 'efa-direct', 'efa-native')
 SOFTWARE_TRANSPORTS = ('fabric-tcp', 'fabric-tcp-native')
 TRUSTED_TRANSPORTS = ('efa-native', 'fabric-tcp-native')

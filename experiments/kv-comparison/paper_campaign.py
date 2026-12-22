@@ -1512,6 +1512,8 @@ def _client_argv(binary, paper, phase, *, db_path, config_document=None,
                 "pause_between_phases_seconds", 0))]
     if config_document is not None:
         argv += ["--distributed-config", str(config_document)]
+    if paper.get("parameters_path") is not None:
+        argv += ["--parameters-path", str(paper["parameters_path"])]
     if phase == "fill":
         argv += ["--db-path", str(db_path), "--mixed-duration-secs", "0"]
     else:
