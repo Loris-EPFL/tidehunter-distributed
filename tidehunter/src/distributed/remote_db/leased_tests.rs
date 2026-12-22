@@ -336,6 +336,10 @@ fn leased_worker_group_flush_replies_and_control_closes_the_open_extent() {
         extent_open,
         "the group flush must leave the leased extent open"
     );
+    worker
+        .client
+        .lock()
+        .leased_test_restore_expected_partition();
     let (reply, status) = mpsc::sync_channel(1);
     worker
         .send(Command::Control(Box::new(move |client| {

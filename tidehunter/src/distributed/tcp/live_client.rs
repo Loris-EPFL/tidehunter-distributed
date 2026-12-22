@@ -6020,6 +6020,11 @@ impl super::Client {
     pub(crate) fn leased_test_single_batch_groups(&mut self) {
         self.expected.group_limits.max_batches = 1;
     }
+    pub(crate) fn leased_test_restore_expected_partition(&mut self) {
+        if let Some(status) = &self.connected_status {
+            self.expected = status.partition.clone();
+        }
+    }
     pub(crate) fn leased_test_hold_next_completion(&mut self) {
         let id = self.live_leased.next_flight_id.checked_add(1).unwrap();
         self.leased_test_hold_completions(&[id]);
