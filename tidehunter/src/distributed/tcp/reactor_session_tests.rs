@@ -35,7 +35,7 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
         "{error}"
     );
     assert!(
-        error.contains("(kind 11) was still executing after "),
+        error.contains("(kind 45) was still executing after "),
         "{error}"
     );
     assert!(
@@ -56,8 +56,8 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
         .partition_stats()
         .expect("the owner serves diagnostics after a deadline close");
     assert_eq!(
-        stats.control.deadline_closes[11], 1,
-        "the close is counted once under the stats kind"
+        stats.control.deadline_closes[45], 1,
+        "the close is counted once under the partition stats kind"
     );
 }
 
