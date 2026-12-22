@@ -1209,10 +1209,10 @@ impl Client {
         }
         let (progressed, _) = self.stream.progress(None)?;
         self.reactor.progressed = progressed;
-        for _ in 0..SESSION_REQUESTS {
-            let Some((frame, frame_len)) = self.stream.receive(self.frame_limit)? else {
-                break;
-            };
+        // One exchange is in flight, so read at most its reply. The owner may
+        // close right after that reply, and reading on would report the close
+        // and discard the reply.
+        if let Some((frame, frame_len)) = self.stream.receive(self.frame_limit)? {
             self.reactor.progressed = true;
             let measured = self.diagnostics.is_some() || self.reactor.control_profiled;
             let began = measured.then(Instant::now);
@@ -1231,19 +1231,14 @@ impl Client {
                     _ => TcpError::new("invalid unsolicited response"),
                 });
             }
-            if self
-                .reactor
-                .control
-                .is_some_and(|(id, _)| id == envelope.id)
-            {
-                if self.reactor.control_result.is_some() {
-                    return Err(TcpError::new("duplicate control response"));
-                }
-                self.reactor.control_result = Some(envelope.body);
-                self.reactor.control_decode_ns += decoded;
-                continue;
+            if self.reactor.control.is_none_or(|(id, _)| id != envelope.id) {
+                return Err(TcpError::new("unknown or duplicate response ID"));
             }
-            return Err(TcpError::new("unknown or duplicate response ID"));
+            if self.reactor.control_result.is_some() {
+                return Err(TcpError::new("duplicate control response"));
+            }
+            self.reactor.control_result = Some(envelope.body);
+            self.reactor.control_decode_ns += decoded;
         }
         self.reactor.progressed |= self.stream.progress_output()?;
         Ok(())
