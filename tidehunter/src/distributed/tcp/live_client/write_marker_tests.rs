@@ -6,7 +6,7 @@
 //! settle its slot only after the resend completed.
 
 use super::super::leased_tests::{Fixture, owner_read};
-use super::super::{Client, LeasedSubmit};
+use super::super::{Client, HeldWrite, LeasedSubmit};
 use super::RetainedBytes;
 use crate::distributed::codec::CompleteBatch;
 
@@ -358,11 +358,10 @@ fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scena
 #[test]
 fn next_extent_frame_is_not_confirmed_before_the_tail_marker() {
     for client_dies in [false, true] {
+        let mut hold = None;
         let mut scenario =
             rollover_state_with(Fixture::new(6 * 4096), FramePacking::Off, |client| {
-                // The switch submits the marker first: it takes the next id.
-                let marker = client.live_leased.next_flight_id + 1;
-                client.leased_test_hold_completions(&[marker]);
+                hold = Some(client.leased_test_hold(HeldWrite::Marker));
             });
         let deadline = Instant::now() + PROGRESS_CAP;
         while scenario
@@ -646,7 +645,7 @@ fn packed_marker_completion_lost_during_drain_is_rewritten() {
             .live_leased
             .retained
             .iter()
-            .any(|frame| matches!(&frame.payload, RetainedBytes::Skip)),
+            .any(|frame| matches!(&frame.payload, RetainedBytes::Skip { .. })),
         "the rewritten marker stayed in the retained list"
     );
     scenario
@@ -675,7 +674,7 @@ fn completed_marker_is_dropped_before_close() {
                 .retained
                 .iter()
                 .any(|frame| frame.token == scenario.closing_token
-                    && matches!(frame.payload, RetainedBytes::Skip)),
+                    && matches!(frame.payload, RetainedBytes::Skip { .. })),
             "{packing:?}: a completed marker stayed retained"
         );
         scenario
@@ -780,7 +779,7 @@ fn second_break_after_closed_at_owner_skips_closed_extent() {
             .retained
             .iter()
             .any(|frame| frame.token == closing_token
-                && matches!(&frame.payload, RetainedBytes::Skip)),
+                && matches!(&frame.payload, RetainedBytes::Skip { .. })),
         "a closed extent still retained its marker"
     );
     let rewrites_before = scenario.client.leased_test_rewrites().len();
@@ -824,7 +823,7 @@ fn prune_retained_drops_adopted_current_frames_behind_closing_marker() {
             .retained
             .iter()
             .any(|frame| frame.token == scenario.closing_token
-                && matches!(&frame.payload, RetainedBytes::Skip)),
+                && matches!(&frame.payload, RetainedBytes::Skip { .. })),
         "the closing marker is retained before pruning"
     );
     scenario
@@ -926,7 +925,7 @@ fn skip_marker_above_incomplete_front_releases_without_a_receipt() {
     let fixture = Fixture::single_partition(1 << 20);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Off);
-    client.leased_test_hold_completions(&[1]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     assert_eq!(submit_batch(&mut client, fixture.batch(0)), 1);
     client.write_leased_skip().expect("the tail marker submits");
     let mut released = Vec::new();

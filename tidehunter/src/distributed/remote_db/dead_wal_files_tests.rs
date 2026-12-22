@@ -79,7 +79,8 @@ fn freeze(src: &Path, dst: &Path) {
         } else if entry.file_name().to_string_lossy().starts_with("wal_") {
             fs::hard_link(&from, &to)
         } else {
-            fs::copy(&from, &to).map(drop)
+            super::crash_image::copy_file(&from, &to);
+            Ok(())
         };
         match result {
             Ok(()) => {}
@@ -239,6 +240,7 @@ impl Fixture {
             admission_timeout: None,
             max_admitted_batches: 8192,
             max_pending_batches: 64,
+            fixed_window: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
             inbox_spin_us: 0,
             ack_spin_us: 0,
@@ -959,7 +961,9 @@ fn coordinator_pass_crash_cuts_match_the_no_gc_control() {
             .source_log_for_test(generation, generation)
             .arm_crash_cut(cut);
         let deadline = Instant::now() + Duration::from_secs(120);
+        let mut round = 0usize;
         loop {
+            round += 1;
             churn(&db, written, ROUND_WRITES);
             written += ROUND_WRITES;
             match retire(&db) {
@@ -978,8 +982,9 @@ fn coordinator_pass_crash_cuts_match_the_no_gc_control() {
                 }
             }
             assert!(
-                Instant::now() < deadline,
-                "{cut:?}: no retirement reached the boundary"
+                round < 200 && Instant::now() < deadline,
+                "{cut:?}: no retirement reached the boundary after {round} rounds \
+                 ({written} writes)"
             );
         }
         let db = fixture.crash(db);

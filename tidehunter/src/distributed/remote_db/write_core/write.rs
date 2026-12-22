@@ -1,8 +1,7 @@
 use super::super::{
-    CompleteBatch, DependencyKey, LocalDbError, Mutation, WriteTimelineSample, WriteTimelineStage,
-    WriteWait, elapsed,
+    CompleteBatch, LocalDbError, Mutation, WriteTimelineSample, WriteTimelineStage, WriteWait,
+    elapsed,
 };
-use super::Dependency;
 use super::core::WriteCore;
 use super::inflight::InFlightEntry;
 use super::owner_queue::OwnerQueue;
@@ -13,7 +12,7 @@ use crate::distributed::native_publication::UnboundNativePublicationRouting;
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::RecentReceipt;
-use crate::distributed::remote_db::concurrent::{WriteCredit, WriteGrant};
+use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest, PhysicalValueAddress};
 use crate::distributed::write_timeline::WriteBlockStage;
 use crate::wal::position::IndexCut;
@@ -45,8 +44,8 @@ struct Planned<'a> {
     routing: Option<UnboundNativePublicationRouting<'a>>,
     owner: usize,
     bytes: usize,
-    /// Inline for the scalar write: one key, no heap allocation on admission.
-    keys: SmallVec<[Dependency; 2]>,
+    /// Inputs of the window this plan answers: itself and its duplicates.
+    inputs: usize,
     /// A receipt already in the retry window: the window answers with the
     /// original version and no owner byte is appended.
     retry: Option<RecentReceipt>,
@@ -59,6 +58,28 @@ struct Planned<'a> {
 }
 
 impl Planned<'_> {
+    /// The admission bytes of every input this plan answers.
+    fn input_bytes(&self) -> Result<usize, LocalDbError> {
+        self.bytes
+            .checked_mul(self.inputs)
+            .ok_or_else(|| LocalDbError::new("write admission byte overflow"))
+    }
+
+    /// What this plan holds of its owner's share: its inputs count, so retries
+    /// and duplicates of a slow owner do not take the global request budget.
+    fn owner_charge(&self, share: usize) -> Result<OwnerCharge, LocalDbError> {
+        Ok(OwnerCharge {
+            owner: self.owner,
+            batches: self.inputs.min(share),
+            records: if self.is_owned() {
+                0
+            } else {
+                self.validated.mutations().len()
+            },
+            bytes: self.input_bytes()?,
+        })
+    }
+
     /// An already-owned operation id: the retry window or an in-flight
     /// generation answers it with the recorded version, so this plan allocates
     /// nothing, takes no owner order and charges no slot (`WriteGrant`).
@@ -400,7 +421,7 @@ impl WriteCore {
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let drop_cells = kind == WindowKind::DropCells;
         self.ensure_writable()?;
-        if inputs.len() > self.config.max_pending_batches {
+        if inputs.len() > self.admission.bounds().unfinished {
             return Err(LocalDbError::new("write exceeds admission request budget"));
         }
         // A DropCells member needs the publication barrier: only the
@@ -448,6 +469,7 @@ impl WriteCore {
                     return Err(LocalDbError::new("retry changed original batch"));
                 }
                 aliases.push(plan_index);
+                plans[plan_index].inputs += 1;
                 continue;
             }
             let id = BatchId {
@@ -464,20 +486,9 @@ impl WriteCore {
                 .ok_or_else(|| LocalDbError::new("write names an unregistered owner"))?;
             let routing = UnboundNativePublicationRouting::prepare(&self.shape, &validated)
                 .map_err(LocalDbError::component)?;
-            let dependency_bytes = routing
-                .keys()
-                .try_fold(0usize, |bytes, (_, reduced_key)| {
-                    bytes.checked_add(if reduced_key.len() > 32 {
-                        reduced_key.len().checked_mul(2)?
-                    } else {
-                        0
-                    })
-                })
-                .ok_or_else(|| LocalDbError::new("dependency key reservation overflow"))?;
             // Two complete-batch metadata vectors (slot and owner, each with
-            // the member CRCs), one routing vector, key/registry bucket slack,
-            // and bounded predecessor storage. Values have only the caller input
-            // and one canonical encoding.
+            // the member CRCs) and one routing vector. Values have only the
+            // caller input and one canonical encoding.
             let credit = validated
                 .encoded_len()
                 .checked_mul(2)
@@ -487,18 +498,11 @@ impl WriteCore {
                     n.checked_add(mutations.len().checked_mul(
                         2 * (std::mem::size_of::<Mutation>()
                             + std::mem::size_of::<crate::distributed::types::RecordDescriptor>()
-                            + std::mem::size_of::<u32>())
-                            + 4 * std::mem::size_of::<(DependencyKey, u64)>()
-                            + 2 * std::mem::size_of::<u64>(),
+                            + std::mem::size_of::<u32>()),
                     )?)
                 })
-                .and_then(|n| n.checked_add(dependency_bytes))
                 .and_then(|n| n.checked_add(2048))
                 .ok_or_else(|| LocalDbError::new("write admission byte overflow"))?;
-            let keys = routing
-                .keys()
-                .map(|(keyspace, reduced_key)| (keyspace, DependencyKey::from_slice(reduced_key)))
-                .collect();
             let plan_index = plans.len();
             if let Some(ids) = &mut duplicate_inputs {
                 ids.insert(*operation, (plan_index, input_index));
@@ -510,7 +514,7 @@ impl WriteCore {
                 routing: Some(routing),
                 owner,
                 bytes: credit,
-                keys,
+                inputs: 1,
                 retry: None,
                 in_flight: None,
                 allocation: None,
@@ -595,52 +599,51 @@ impl WriteCore {
         Ok(queued)
     }
 
-    /// Splits the planned window, in input order, into consecutive segments
-    /// whose per-partition batch and record totals each fit one fresh
+    /// Splits the planned window, in input order, into consecutive segments of
+    /// one owner that each fit its share, its byte share and one fresh
     /// reference directory. Retry plans are counted conservatively.
     fn partition_segments(
         &self,
         plans: &[Planned<'_>],
         aliases: &[usize],
     ) -> Result<SmallVec<[Segment; 1]>, LocalDbError> {
+        let bounds = self.admission.bounds();
         let max_batches = self.config.storage.max_batches_per_partition.min(1024);
         let max_bytes = self.config.storage.max_reference_metadata_bytes;
         let mut segments = SmallVec::<[Segment; 1]>::new();
-        // (partition, batches, records) of the open segment.
-        let mut totals = SmallVec::<[(usize, usize, usize); 4]>::new();
-        let mut start = 0;
+        // Charges of the open segment.
+        let (mut start, mut batches, mut records, mut bytes) = (0, 0usize, 0usize, 0usize);
         for (index, plan) in plans.iter().enumerate() {
-            let records = plan.validated.mutations().len();
-            let (batches, total) = totals
-                .iter()
-                .find(|entry| entry.0 == plan.owner)
-                .map_or((1, records), |entry| {
-                    (entry.1.saturating_add(1), entry.2.saturating_add(records))
-                });
+            let charge = plan.owner_charge(bounds.share)?;
+            let fits = |batches: usize, records: usize, bytes: usize| {
+                batches <= bounds.share
+                    && bytes <= bounds.owner_bytes
+                    && ReferenceDirectory::check_fresh_total_capacity(
+                        max_batches,
+                        max_bytes,
+                        batches,
+                        records,
+                    )
+                    .is_ok()
+            };
             if index > start
-                && ReferenceDirectory::check_fresh_total_capacity(
-                    max_batches,
-                    max_bytes,
-                    batches,
-                    total,
-                )
-                .is_err()
+                && (plan.owner != plans[start].owner
+                    || !fits(
+                        batches.saturating_add(charge.batches),
+                        records.saturating_add(charge.records),
+                        bytes.saturating_add(charge.bytes),
+                    ))
             {
                 segments.push(Segment {
                     plans: start..index,
                     requests: 0,
                     bytes: 0,
                 });
-                start = index;
-                totals.clear();
+                (start, batches, records, bytes) = (index, 0, 0, 0);
             }
-            match totals.iter_mut().find(|entry| entry.0 == plan.owner) {
-                Some(entry) => {
-                    entry.1 += 1;
-                    entry.2 += records;
-                }
-                None => totals.push((plan.owner, 1, records)),
-            }
+            batches = batches.saturating_add(charge.batches);
+            records = records.saturating_add(charge.records);
+            bytes = bytes.saturating_add(charge.bytes);
         }
         segments.push(Segment {
             plans: start..plans.len(),
@@ -656,6 +659,14 @@ impl WriteCore {
                 .bytes
                 .checked_add(plans[alias].bytes)
                 .ok_or_else(|| LocalDbError::new("write admission byte overflow"))?;
+        }
+        let total = segments
+            .iter()
+            .try_fold(0usize, |total, segment| total.checked_add(segment.bytes));
+        // A window larger than the whole budget is refused before any
+        // segment allocates.
+        if segments.len() > 1 && total.is_none_or(|total| total > self.config.max_pending_bytes) {
+            return Err(LocalDbError::new("write exceeds admission byte budget"));
         }
         Ok(segments)
     }
@@ -683,6 +694,7 @@ impl WriteCore {
         // appears between preflight and grant just turns that plan into a
         // retry, which re-returns the published version without an owner byte.
         let deadline = Instant::now() + self.config.effective_admission_timeout();
+        let share = self.admission.bounds().share;
         loop {
             self.ensure_writable()?;
             if Instant::now() >= deadline {
@@ -708,7 +720,11 @@ impl WriteCore {
                 };
                 if !plan.is_owned() {
                     grant.slots += 1;
-                    grant.add_partition(plan.owner, plan.validated.mutations().len())?;
+                }
+                // A new version charges its owner until its terminal state; a
+                // retry waiting on one charges it until the caller drops.
+                if plan.retry.is_none() {
+                    grant.add_owner(plan.owner_charge(share)?)?;
                 }
             }
             if let Some(sample) = sample {
@@ -770,9 +786,6 @@ impl WriteCore {
                     })?;
                 }
             }
-            let shards = self
-                .dependencies
-                .shard_indices(plans.iter().flat_map(|plan| plan.keys.iter()));
             let mut owners: SmallVec<[(usize, &OwnerQueue); 2]> = plans
                 .iter()
                 .filter(|plan| !plan.is_owned())
@@ -782,7 +795,7 @@ impl WriteCore {
                 owners.push((0, self.clients[0].queue.as_ref()));
             }
             // Option D: the owner-ordering stage is the caller's own allocation
-            // in the key → owner-order critical section.
+            // in the in-flight → owner-order critical section.
             if let Some(sample) = sample {
                 self.write_timeline
                     .event(sample, WriteTimelineStage::OwnerEnqueueStarted);
@@ -792,7 +805,7 @@ impl WriteCore {
             // A fresh DropCells allocation holds the range gate outside its
             // short allocate transaction and installs the barrier before it
             // releases, so no higher sequence can publish ahead of it. Order:
-            // range gate → key shards → owner order → slot; it never takes
+            // range gate → in-flight shards → owner order → slot; it never takes
             // Admission while holding the gate, and the publication actor takes
             // the gate alone, never while it holds an index, owner or slot lock.
             let mut range_allocation = drop_cells.then(|| self.range.allocate());
@@ -804,112 +817,113 @@ impl WriteCore {
             let allocated = self
                 .in_flight
                 .with_operations(&owned_operations, |in_flight| {
-                    self.dependencies.with_shards(shards, |keys| {
-                        OwnerQueue::with_owners(&owners, |owners| {
-                            if let Err(error) = self.ensure_writable() {
-                                return Ok(AllocationResult::Closed(error));
+                    OwnerQueue::with_owners(&owners, |owners| {
+                        if let Err(error) = self.ensure_writable() {
+                            return Ok(AllocationResult::Closed(error));
+                        }
+                        if range_allocation
+                            .as_ref()
+                            .is_some_and(|allocation| allocation.busy())
+                        {
+                            return Ok(AllocationResult::RangeBusy);
+                        }
+                        // Freeze every observed owner before allocating any
+                        // member: a generation that appeared since the
+                        // lookup must be waited on, not duplicated.
+                        for plan in plans.iter() {
+                            if plan.retry.is_some() {
+                                continue;
                             }
-                            if range_allocation
-                                .as_ref()
-                                .is_some_and(|allocation| allocation.busy())
+                            if in_flight.get(plan.operation) != plan.in_flight {
+                                return Ok(AllocationResult::Replan);
+                            }
+                        }
+                        // A window probe made before the grant can be stale:
+                        // a same-id generation may have published — and
+                        // retired its in-flight entry — while this caller
+                        // waited for admission. This section holds the
+                        // in-flight shards of these operations, which is what
+                        // excludes a concurrent allocation for the same id;
+                        // a receipt visible here is therefore authoritative and
+                        // the grant is replanned instead of allocating a second
+                        // version that would overwrite a newer value.
+                        for plan in plans.iter() {
+                            if plan.retry.is_none()
+                                && plan.in_flight.is_none()
+                                && self.receipts.get(&plan.operation).is_some()
                             {
-                                return Ok(AllocationResult::RangeBusy);
+                                return Ok(AllocationResult::Replan);
                             }
-                            // Freeze every observed owner before allocating any
-                            // member: a generation that appeared since the
-                            // lookup must be waited on, not duplicated.
-                            for plan in plans.iter() {
-                                if plan.retry.is_some() {
-                                    continue;
-                                }
-                                if in_flight.get(plan.operation) != plan.in_flight {
-                                    return Ok(AllocationResult::Replan);
-                                }
+                        }
+                        for plan in plans.iter_mut() {
+                            if plan.is_owned() {
+                                continue;
                             }
-                            // A window probe made before the grant can be stale:
-                            // a same-id generation may have published — and
-                            // retired its in-flight entry — while this caller
-                            // waited for admission. This section holds the
-                            // in-flight shards of these operations, which is what
-                            // excludes a concurrent allocation for the same id;
-                            // a receipt visible here is therefore authoritative and
-                            // the grant is replanned instead of allocating a second
-                            // version that would overwrite a newer value.
-                            for plan in plans.iter() {
-                                if plan.retry.is_none()
-                                    && plan.in_flight.is_none()
-                                    && self.receipts.get(&plan.operation).is_some()
-                                {
-                                    return Ok(AllocationResult::Replan);
-                                }
+                            let id = BatchId {
+                                database: self.config.storage.database,
+                                operation: plan.operation,
+                            };
+                            let mut charge = WriteGrant {
+                                requests: plan.inputs,
+                                bytes: plan.input_bytes()?,
+                                slots: 1,
+                                owner: Some(plan.owner_charge(share)?),
+                            };
+                            queued._credit.hand_to_slot(&charge);
+                            // The ring slot returns at the prefix crossing.
+                            charge.slots = 0;
+                            let (owner_sequence, sequence) = owners
+                                .reserve(plan.owner, || self.sequencer.allocate(id))
+                                .ok_or_else(|| {
+                                    LocalDbError::new("allocation lost its locked owner")
+                                })?;
+                            #[cfg(test)]
+                            assert!(
+                                !std::mem::take(&mut self.test_hooks.lock().panic_in_allocation),
+                                "injected allocation panic"
+                            );
+                            let version = BatchVersion {
+                                epoch: self.epoch,
+                                sequence,
+                            };
+                            if first_allocated.get().is_none() {
+                                first_allocated.set(Some(version));
                             }
-                            queued._credit.mark_allocated();
-                            for plan in plans.iter_mut() {
-                                if plan.is_owned() {
-                                    continue;
-                                }
-                                let id = BatchId {
-                                    database: self.config.storage.database,
-                                    operation: plan.operation,
-                                };
-                                let (owner_sequence, sequence) = owners
-                                    .reserve(plan.owner, || self.sequencer.allocate(id))
-                                    .ok_or_else(|| {
-                                        LocalDbError::new("allocation lost its locked owner")
-                                    })?;
-                                let version = BatchVersion {
-                                    epoch: self.epoch,
-                                    sequence,
-                                };
-                                if first_allocated.get().is_none() {
-                                    first_allocated.set(Some(version));
-                                }
-                                queued.owned.push(sequence);
-                                let slot = self.sequencer.slot(sequence);
-                                let mut data = slot.data.lock();
-                                keys.register(
-                                    &plan.keys,
-                                    sequence,
-                                    &mut data.predecessors,
-                                    |prior| self.sequencer.resolved(prior),
-                                );
-                                data.keys.extend(plan.keys.drain(..));
-                                in_flight.insert(
-                                    plan.operation,
-                                    InFlightEntry {
-                                        version,
-                                        seq: sequence,
-                                    },
-                                );
-                                plan.in_flight = Some(InFlightEntry {
+                            queued.owned.push(sequence);
+                            let slot = self.sequencer.slot(sequence);
+                            let mut data = slot.data.lock();
+                            in_flight.insert(
+                                plan.operation,
+                                InFlightEntry {
                                     version,
                                     seq: sequence,
-                                });
-                                data.partition = Some(plan.owner);
-                                data.batches = 1;
-                                data.records = plan.validated.mutations().len();
-                                data.unfinished = 1;
-                                plan.allocation = Some(Allocation {
-                                    sequence,
-                                    owner_sequence,
-                                });
-                                if let Some(allocation) = range_allocation.as_mut() {
-                                    // The busy check above ran under the same
-                                    // gate, so this always installs. The call is
-                                    // unconditional: `debug_assert!` around a
-                                    // side effect would skip it entirely in a
-                                    // release build, leaving the range
-                                    // unbarriered and letting a higher sequence
-                                    // publish ahead of the drop.
-                                    let installed = allocation.install(sequence);
-                                    debug_assert!(
-                                        installed,
-                                        "a fresh range lost the barrier it reserved"
-                                    );
-                                }
+                                },
+                            );
+                            plan.in_flight = Some(InFlightEntry {
+                                version,
+                                seq: sequence,
+                            });
+                            data.charge = charge;
+                            plan.allocation = Some(Allocation {
+                                sequence,
+                                owner_sequence,
+                            });
+                            if let Some(allocation) = range_allocation.as_mut() {
+                                // The busy check above ran under the same
+                                // gate, so this always installs. The call is
+                                // unconditional: `debug_assert!` around a
+                                // side effect would skip it entirely in a
+                                // release build, leaving the range
+                                // unbarriered and letting a higher sequence
+                                // publish ahead of the drop.
+                                let installed = allocation.install(sequence);
+                                debug_assert!(
+                                    installed,
+                                    "a fresh range lost the barrier it reserved"
+                                );
                             }
-                            Ok(AllocationResult::Allocated)
-                        })
+                        }
+                        Ok(AllocationResult::Allocated)
                     })
                 });
             drop(range_allocation);

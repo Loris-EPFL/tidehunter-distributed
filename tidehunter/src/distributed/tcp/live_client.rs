@@ -6,9 +6,13 @@ use serde::{Deserialize, Serialize};
 mod leased_lanes;
 mod resume;
 mod resume_reaper;
+#[cfg(test)]
+mod test_holds;
 mod write_accounting;
 pub(crate) use resume::BreakKind;
 pub(crate) use resume_reaper::ResumeReaper;
+#[cfg(test)]
+pub(crate) use test_holds::{CompletionHold, HeldWrite};
 pub(crate) use write_accounting::LiveGroupBudget;
 #[cfg(test)]
 use write_accounting::record_write_io;
@@ -829,9 +833,10 @@ enum FrameSeal<'a> {
     },
     /// Bytes a resume rebuilt from the retained frames of a page write.
     Packed(&'a [u8]),
-    /// The fixed 4 KiB extent tail marker: zeros with the skip header. It has
-    /// no member copies, so it is written directly on the ordering thread.
-    Skip,
+    /// The fixed 4 KiB extent tail marker: the skip header after `lead`, the
+    /// frame bytes of its block, and zeros. It has no member copies, so it is
+    /// written directly on the ordering thread.
+    Skip { lead: &'a [u8] },
 }
 
 /// What a resume re-sends for one retained write.
@@ -851,8 +856,9 @@ enum RetainedBytes {
     },
     /// The extent's fixed 4 KiB tail marker. It carries no frame bytes but is
     /// a write like any other: a detached queue must resend it in stream order
-    /// before the next extent's frames are trusted.
-    Skip,
+    /// before the next extent's frames are trusted. `lead` holds the frame
+    /// bytes below a marker that shares their page (empty otherwise).
+    Skip { lead: Vec<u8> },
 }
 
 impl RetainedBytes {
@@ -860,7 +866,7 @@ impl RetainedBytes {
         match self {
             Self::Frame(frame) => frame.len(),
             Self::Packed { len, .. } => *len,
-            Self::Skip => crate::distributed::group::LIVE_BLOCK_SIZE,
+            Self::Skip { .. } => crate::distributed::group::LIVE_BLOCK_SIZE,
         }
     }
 }
@@ -1579,6 +1585,9 @@ pub(super) struct LeasedWriter {
     /// Every completion id a write command used, in submission order.
     #[cfg(test)]
     submitted_ids: Vec<u64>,
+    /// Completion holds a test armed.
+    #[cfg(test)]
+    holds: test_holds::TestHolds,
     #[cfg(test)]
     next_write_result: Option<i32>,
     /// Report this result on the next frame write's first CQE only, even when
@@ -2284,10 +2293,15 @@ impl super::Client {
     /// Drop the retained tail marker once its own write completed. A completed
     /// write cannot be lost by a later queue break, so only its slot release or
     /// its successful rewrite still needs bookkeeping.
+    ///
+    /// A marker in the page of the last frames stays until the extent closes:
+    /// a resume writes the retained snapshots of that page again, and only the
+    /// retained marker page restores the marker over them.
     fn drop_retained_skip_in(leased: &mut LeasedWriter, token: [u8; 16]) {
         let mut dropped = 0usize;
         leased.retained.retain(|frame| {
-            let drop = frame.token == token && matches!(frame.payload, RetainedBytes::Skip);
+            let drop = frame.token == token
+                && matches!(&frame.payload, RetainedBytes::Skip { lead } if lead.is_empty());
             if drop {
                 dropped += frame.payload.byte_len();
             }
@@ -3468,9 +3482,11 @@ impl super::Client {
                 buffer.copy_from_slice(bytes);
                 Ok(())
             }
-            FrameSeal::Skip => {
-                buffer.fill(0);
-                buffer[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
+            FrameSeal::Skip { lead } => {
+                let (below, marker) = buffer.split_at_mut(lead.len());
+                below.copy_from_slice(lead);
+                marker.fill(0);
+                marker[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
                 Ok(())
             }
         };
@@ -3530,6 +3546,14 @@ impl super::Client {
                 });
             }
         }
+        #[cfg(test)]
+        self.live_leased.holds.write_submitted(
+            &mut writer.io,
+            id,
+            offset,
+            len,
+            matches!(seal, FrameSeal::Skip { .. }),
+        );
         if writer.failed_accounting.is_none()
             && let Some(counters) = &self.live_counters
         {
@@ -4570,17 +4594,37 @@ impl super::Client {
         // it starts at the next page boundary (design §15.4); everything
         // between the written prefix and that boundary is the zero padding of
         // the last page write.
-        let marker = if self.frame_packing.is_pack() {
+        let mut marker = if self.frame_packing.is_pack() {
             crate::distributed::group::packed::page_ceil(cursor)
         } else {
             cursor
         };
-        if self.frame_packing.is_pack() && marker >= current.lease.extent.end {
-            return Ok(());
+        // The last page of the extent has no next page: the marker follows the
+        // last frame in it, and the page is written again with the same frame
+        // bytes. Frames are 8-aligned and the extent ends on a page, so the
+        // header fits. No page write is in flight here.
+        let mut lead = Vec::new();
+        if marker >= current.lease.extent.end {
+            marker = crate::distributed::group::packed::page_floor(cursor);
+            let len = usize::try_from(cursor - marker)
+                .map_err(|_| super::TcpError::new("tail marker offset overflows"))?;
+            lead = self
+                .live_leased
+                .packed
+                .buffered(marker, len)
+                .filter(|bytes| bytes.len() == len)
+                .ok_or_else(|| super::TcpError::new("tail marker page is not buffered"))?
+                .to_vec();
         }
         let offset = marker % current.lease.extent.segment.bytes;
-        let (id, deadline, submitted_at, _) =
-            self.submit_leased_frame(offset, 4096, true, &mut FrameSeal::Skip, false, None)?;
+        let (id, deadline, submitted_at, _) = self.submit_leased_frame(
+            offset,
+            4096,
+            true,
+            &mut FrameSeal::Skip { lead: &lead },
+            false,
+            None,
+        )?;
         self.live_leased.slots.push(Slot {
             id,
             token,
@@ -4617,7 +4661,7 @@ impl super::Client {
                 token,
                 start: marker,
                 end: marker.saturating_add(crate::distributed::group::LIVE_BLOCK_SIZE as u64),
-                payload: RetainedBytes::Skip,
+                payload: RetainedBytes::Skip { lead },
             };
             self.live_leased.retained_bytes = self
                 .live_leased
@@ -5131,6 +5175,8 @@ impl super::Client {
             return Err(super::TcpError::new("frame does not fit granted extent"));
         }
         let offset = cursor % current.lease.extent.segment.bytes;
+        #[cfg(test)]
+        self.live_leased.holds.frame_sealed(offset, frame_len);
         let end = cursor
             .checked_add(frame_len as u64)
             .ok_or_else(|| super::TcpError::new("leased write offset overflow"))?;
@@ -5549,9 +5595,6 @@ impl super::Client {
     pub(crate) fn leased_test_fail_declare_once(&mut self) {
         self.live_leased.fail_declare_once = true;
     }
-    pub(crate) fn leased_test_next_flight_id(&self) -> u64 {
-        self.live_leased.next_flight_id
-    }
     pub(crate) fn leased_test_slots_len(&self) -> usize {
         self.live_leased.slots.len()
     }
@@ -5583,31 +5626,6 @@ impl super::Client {
     }
     pub(crate) fn leased_test_single_batch_groups(&mut self) {
         self.expected.group_limits.max_batches = 1;
-    }
-    /// Holds the completion of the write that carries the next frame.
-    pub(crate) fn leased_test_hold_next_completion(&mut self) {
-        let frame = self.live_leased.next_flight_id.checked_add(1).unwrap();
-        // A packed frame takes an id of its own and no I/O; the page write that
-        // carries it takes the next one.
-        let write = frame + u64::from(self.frame_packing.is_pack());
-        self.leased_test_hold_completions(&[write]);
-    }
-    /// Completions the queue reaped and holds back.
-    pub(crate) fn leased_test_held_completions(&self) -> usize {
-        self.live_writer
-            .as_ref()
-            .map_or(0, |writer| writer.io.held_completion_count())
-    }
-    pub(crate) fn leased_test_hold_completions(&mut self, ids: &[u64]) {
-        if self.live_leased.current.is_none() {
-            let leased = self.lease_live_extent(1).unwrap();
-            self.install_leased_extent(leased).unwrap();
-        }
-        self.ensure_leased_queue().unwrap();
-        self.live_writer.as_mut().unwrap().io.hold_completions(ids);
-    }
-    pub(crate) fn leased_test_release_held(&mut self) {
-        self.live_writer.as_mut().unwrap().io.release_held();
     }
     /// Write CQEs the queue has reaped, held ones included. Published
     /// counters advance only when a completion is delivered.

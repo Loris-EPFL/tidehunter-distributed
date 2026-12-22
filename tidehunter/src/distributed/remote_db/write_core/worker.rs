@@ -109,7 +109,7 @@ impl ClientWorker {
         let leased_write_window = client.leased_write_window();
         let client = Arc::new(Mutex::new(client));
         let worker_client = Arc::clone(&client);
-        let queue = Arc::new(OwnerQueue::new(policy.max_pending_batches));
+        let queue = Arc::new(OwnerQueue::new(policy.window));
         let (sender, receiver) = OwnerSender::channel(queue_capacity, Arc::clone(&queue), timeout);
         sender.set_worker_wake(Arc::clone(&worker_wake));
         let worker_queue = Arc::clone(&queue);
@@ -177,13 +177,15 @@ impl ClientWorker {
                             WorkerItem::Control(Command::Stats(_))
                             | WorkerItem::Control(Command::ArmProfile(..))
                             | WorkerItem::Control(Command::OwnerTimelineArm(..))
-                            | WorkerItem::Control(Command::DrainTo(..))
                             | WorkerItem::Control(Command::FinishProfile(_)) => {
                                 client.wait_leased_control(released, Some(&write_timeline))
                             }
-                            WorkerItem::Append(..) | WorkerItem::Control(Command::QueueReady) => {
-                                Ok(())
-                            }
+                            // A save's drain needs only the reservations this
+                            // worker recorded at each submission: the frames in
+                            // flight and their adoption need no wait.
+                            WorkerItem::Append(..)
+                            | WorkerItem::Control(Command::QueueReady)
+                            | WorkerItem::Control(Command::DrainTo(..)) => Ok(()),
                         };
                         let result = result.and_then(|()| {
                             release_leased_replies(

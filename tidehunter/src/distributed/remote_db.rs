@@ -338,7 +338,15 @@ pub struct RemoteDatabaseConfig {
     /// Resident suffix identities and ordering slots, not a lifetime write limit.
     /// Completed identities leave the bounded retry window as newer batches publish.
     pub max_admitted_batches: usize,
+    /// Unfinished batches and writes waiting for an outcome. Every owner keeps
+    /// at least one write window, so with many owners the total can be above
+    /// it; with few owners they split it.
     pub max_pending_batches: usize,
+    /// Every write bound equals `max_pending_batches`, so a test fills the
+    /// window with a few batches.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) fixed_window: bool,
     pub max_pending_bytes: usize,
     /// Queued and active append commands per owner; one transport slot is reserved for control.
     #[serde(default = "default_owner_append_occupancy")]
@@ -433,6 +441,11 @@ pub struct RemoteDatabaseConfig {
     )]
     pub tracker_linger_us: u64,
     /// Derivative verified-record cache. Zero disables it; never authoritative.
+    ///
+    /// A value is cached only if it fits one shard of the budget: at most about
+    /// 0.92 MiB at 8 and 64 MiB, 3.68 MiB at 256 MiB and 7.36 MiB at 512 MiB,
+    /// growing with the budget above that. Under the Sui policy the unprotected
+    /// keyspaces get three quarters of these.
     #[serde(default = "default_read_cache_bytes")]
     pub read_cache_bytes: usize,
     /// Explicit host slice for cache ownership and bounded pending read buffers.
@@ -552,6 +565,9 @@ struct RemoteDatabaseConfigDef {
     admission_timeout: Option<Duration>,
     max_admitted_batches: usize,
     max_pending_batches: usize,
+    #[cfg(test)]
+    #[serde(skip)]
+    fixed_window: bool,
     max_pending_bytes: usize,
     #[serde(default = "default_owner_append_occupancy")]
     owner_append_occupancy: usize,
@@ -1456,7 +1472,6 @@ impl RecoveryStats {
 }
 
 // Own only reduced key bytes: a dependency must not pin an old value's batch.
-type DependencyKey = SmallVec<[u8; 32]>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenInterruption {
@@ -1576,8 +1591,6 @@ pub struct AuthorityWriteStats {
     pub durable_receipt_publication_waiting_peak: u64,
     /// Batches published while an earlier admission remained unresolved.
     pub out_of_prefix_published_batches: u64,
-    /// Durable batches observed waiting for a native-index predecessor, once each.
-    pub dependency_wait_batches: u64,
     /// Publication-view admission: live reservations examined and grown, and the
     /// time the exclusive index guard was held (sum and maximum per admission).
     pub admission_view_scanned: u64,
@@ -2457,6 +2470,7 @@ impl RemoteDatabase {
         ));
         let concurrent_failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let first_failure = Arc::new(std::sync::OnceLock::new());
+        let owner_window = concurrent::WriteBounds::new(&config, clients.len()).share;
         let completion = Arc::new(write_core::completion::CoreCompletion::unbound());
         // The per-stream extent queue spans one snapshot interval (A12): the
         // drain runs once per real store, so the queue must hold every extent
@@ -2464,7 +2478,7 @@ impl RemoteDatabase {
         let allocation_queue_capacity = allocation_capacity(
             table.config().snapshot_written_bytes,
             4096,
-            config.max_pending_batches,
+            config.max_pending_batches.max(owner_window),
         );
         for mut client in clients {
             let partition = config.endpoints[workers.len()].partition;
@@ -2484,7 +2498,7 @@ impl RemoteDatabase {
                     partition,
                     policy: WorkerPolicy::new(
                         config.partition_config(epoch, partition),
-                        config.max_pending_batches,
+                        owner_window,
                         config.effective_owner_append_occupancy(),
                         config.leased_submit_redrain,
                         config.leased_seal_policy(),
@@ -2826,6 +2840,9 @@ impl RemoteDatabase {
     }
 
     /// Enqueue without acknowledging durability. Capacity rejection has no effect.
+    /// `operation` comes from the caller's own counter or generator, never from
+    /// untrusted input: the in-flight and receipt maps hash it with a seeded
+    /// hash that does not resist chosen collisions.
     pub fn submit(
         &self,
         operation: [u8; 16],
@@ -2851,6 +2868,9 @@ impl RemoteDatabase {
         self.core.drain()
     }
 
+    /// Write one batch and wait for its publication. `operation` comes from the
+    /// caller's own counter or generator, never from untrusted input: the maps
+    /// keyed by it do not resist chosen collisions.
     pub fn write_batch(
         &self,
         operation: [u8; 16],
@@ -3641,14 +3661,22 @@ impl StreamControls {
         Self { handles }
     }
 
-    /// Drains every owner stream to `target` and waits for each acknowledgement.
-    /// Owners are drained one after the other: a store is cold and the slowest
-    /// owner bounds it either way.
+    /// Drains every owner stream to `target`: asks all owners, then waits for
+    /// each acknowledgement, so a store waits for the slowest owner and not for
+    /// the sum of all of them.
     pub(crate) fn drain_to(&self, target: BatchVersion) -> Result<(), LocalDbError> {
+        let failed = |partition: u32, error: LocalDbError| {
+            LocalDbError::new(format!("drain owner {partition} to {target:?}: {error}"))
+        };
+        let mut pending = Vec::with_capacity(self.handles.len());
         for (partition, handle) in &self.handles {
-            handle.drain_to(target).map_err(|error| {
-                LocalDbError::new(format!("drain owner {partition} to {target:?}: {error}"))
-            })?;
+            let ack = handle
+                .drain_to(target)
+                .map_err(|error| failed(*partition, error))?;
+            pending.push((*partition, ack));
+        }
+        for (partition, ack) in pending {
+            receive(ack).map_err(|error| failed(partition, error))?;
         }
         Ok(())
     }
@@ -3704,17 +3732,18 @@ impl ControlHandle {
         signal_worker_wake(&fd)
     }
 
-    /// Freezes this owner worker's allocation view at `target` and waits for its
-    /// acknowledgement. A worker that already failed drops the acknowledgement,
-    /// which surfaces as an error instead of covering a queue that never drained.
-    fn drain_to(&self, target: BatchVersion) -> Result<(), LocalDbError> {
+    /// Asks this owner worker to freeze its allocation view at `target` and
+    /// returns the acknowledgement to wait on. A worker that already failed
+    /// drops it, which surfaces as an error instead of covering a queue that
+    /// never drained.
+    fn drain_to(&self, target: BatchVersion) -> Result<Pending<()>, LocalDbError> {
         let (reply, pending) = mpsc::sync_channel(1);
         self.sender
             .upgrade()
             .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
             .send(Command::DrainTo(target, reply))?;
         self.wake_worker()?;
-        receive(pending)
+        Ok(pending)
     }
 
     fn owner_timeline_arm(&self, limit: usize) -> Result<(), LocalDbError> {
@@ -4078,6 +4107,8 @@ fn receive<T>(pending: Pending<T>) -> Result<T, LocalDbError> {
 #[cfg(test)]
 mod sui_adapter_tests;
 #[cfg(test)]
+mod sui_write_gate_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
@@ -4089,6 +4120,8 @@ mod live_bench_tests;
 
 #[cfg(test)]
 mod copy_durable_pass_tests;
+#[cfg(test)]
+mod crash_image;
 
 #[cfg(test)]
 mod relocation_copy_cas_tests;
@@ -4147,6 +4180,9 @@ mod value_cache_tests;
 
 #[cfg(test)]
 mod empty_value_tests;
+
+#[cfg(test)]
+mod save_drain_tests;
 
 #[cfg(test)]
 mod reduced_key_batch_tests;

@@ -752,15 +752,15 @@ fn idle_socket_wait_wakes_on_data_without_consuming_it() {
     assert_ne!(available, 0);
     assert_eq!(&bytes[..available], &b"wake"[..available]);
     // Readiness is level-triggered, not an edge that can be lost before parking.
+    let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
     assert!(
         pair.session
-            .wait_idle(
-                Some(Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP),
-                &shutdown,
-                &close,
-                None
-            )
+            .wait_idle(Some(deadline), &shutdown, &close, None)
             .unwrap()
+    );
+    assert!(
+        Instant::now() < deadline,
+        "the idle wait returned at its deadline instead of on readiness"
     );
 }
 
