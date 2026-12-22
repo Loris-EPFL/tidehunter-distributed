@@ -2,8 +2,8 @@ use super::*;
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::group::{CompleteGroup, GroupLimits};
 use crate::distributed::storage::{PartitionConfig, PartitionLog, StaticInventory};
-use crate::distributed::types::RequestAuthority;
-use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpaceConfig, KeyType};
+use crate::distributed::types::{BatchId, RequestAuthority};
+use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
 use crate::metrics::Metrics;
 use minibytes::Bytes;
 
@@ -111,55 +111,7 @@ fn durable(log: &PartitionLog, batches: &[CompleteBatch]) -> Vec<DurableBatch> {
 }
 
 #[test]
-fn unbound_routing_rejects_count_order_and_value_mismatches() {
-    let shape = shape();
-    let expected = batch(0);
-    let validated = CompleteBatch::validated_mutations(
-        &shape,
-        expected.mutations(),
-        BatchLimits {
-            max_operations: 100,
-            max_encoded_bytes: 64 * 1024,
-        },
-    )
-    .unwrap();
-    let routing = UnboundNativePublicationRouting::prepare(&shape, &validated).unwrap();
-    assert_eq!(routing.routes.len(), expected.mutations().len());
-    assert!(routing.owned_bytes(&shape).is_some());
-    assert!(routing.bind(&expected).is_ok());
-    let mut variants = Vec::with_capacity(3);
-    variants.push(expected.mutations()[..expected.mutations().len() - 1].to_vec());
-    let mut reordered = expected.mutations().to_vec();
-    reordered.swap(0, 1);
-    variants.push(reordered);
-    let mut replaced = expected.mutations().to_vec();
-    let Mutation::Put { value, .. } = &mut replaced[0] else {
-        panic!("fixture starts with a put");
-    };
-    *value = Bytes::from_static(b"changed payload");
-    variants.push(replaced);
-    for mutations in variants {
-        let other = CompleteBatch::new(
-            &shape,
-            expected.id(),
-            expected.version(),
-            mutations,
-            BatchLimits {
-                max_operations: 100,
-                max_encoded_bytes: 64 * 1024,
-            },
-        )
-        .unwrap();
-        let routing = UnboundNativePublicationRouting::prepare(&shape, &validated).unwrap();
-        assert!(matches!(
-            routing.bind(&other),
-            Err(NativePublicationError::ReceiptMismatch)
-        ));
-    }
-}
-
-#[test]
-fn preflight_routing_binds_exact_receipt_and_refuses_a_substitute_before_touching_the_index() {
+fn publish_refuses_a_receipt_of_another_batch_before_touching_the_index() {
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::table::HybridTable;
@@ -167,11 +119,8 @@ fn preflight_routing_binds_exact_receipt_and_refuses_a_substitute_before_touchin
     let log = open(&temp.path().join("log"));
     let batches = [batch(0), batch(1)];
     let receipts = durable(&log, &batches);
-    let routing = NativePublicationRouting::prepare(&shape(), &batches[0]).unwrap();
-    assert_eq!(routing.key_count(), 6);
-    assert!(routing.owned_bytes(&shape()).unwrap() >= 6 * std::mem::size_of::<MemberRoute>());
-    // Only the receipt/batch/routing binding is under test: the refusal
-    // happens before the table is touched, so a minimal table is enough.
+    // Only the receipt/batch binding is under test: the refusal happens
+    // before the table is touched, so a minimal table is enough.
     let index = tempdir::TempDir::new("native-routing-index").unwrap();
     let table = HybridTable::open(
         index.path(),
@@ -183,7 +132,7 @@ fn preflight_routing_binds_exact_receipt_and_refuses_a_substitute_before_touchin
     )
     .unwrap();
     assert!(matches!(
-        routing.publish(&batches[0], receipts[1], &table),
+        publish(&batches[0], receipts[1], &table),
         Err(NativePublicationError::ReceiptMismatch)
     ));
     assert_eq!(
@@ -264,7 +213,6 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
         .next()
         .unwrap();
     let address = receipt.appended().address();
-    let routing = NativePublicationRouting::prepare(&plain, &batch).unwrap();
     let index = tempdir::TempDir::new("native-publish-multicell-index").unwrap();
     // The location table is frozen at open; the partition log publishes on its
     // configured stream generation, so name that retained stream here.
@@ -279,7 +227,7 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
         &retained,
     )
     .unwrap();
-    routing.publish(&batch, receipt, &table).unwrap();
+    publish(&batch, receipt, &table).unwrap();
     // (key space, key, operation index of the surviving member)
     let members: [(u8, &[u8], u32); 3] = [
         (0, &[0, 0, 0, 1], 4),
@@ -315,11 +263,15 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
                 + u64::from(reference.descriptor.offset)
         );
         assert_eq!(found.len(), reference.descriptor.len);
+        // A reader checks this CRC over the member's native entry.
+        let entry = reference.descriptor.offset as usize;
+        let payload = &batch.encoded()[entry + 8..entry + reference.descriptor.len as usize];
+        assert_eq!(found.payload_crc(), crc32fast::hash(payload));
     }
 }
 
 #[test]
-fn hash_routing_reserves_derived_key_owners_for_short_inputs() {
+fn hash_keyspace_credit_covers_the_reduced_keys_publication_derives() {
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::Hash,
         1,
@@ -338,30 +290,15 @@ fn hash_routing_reserves_derived_key_owners_for_short_inputs() {
         max_encoded_bytes: 8192,
     };
     let validated = CompleteBatch::validated_mutations(&shape, &mutations, limits).unwrap();
-    let batch = validated
-        .encode(
-            BatchId {
-                database: [7; 16],
-                operation: [3; 16],
-            },
-            BatchVersion {
-                epoch: EPOCH,
-                sequence: 0,
-            },
-        )
-        .unwrap();
-    let routing = NativePublicationRouting::prepare(&shape, &batch).unwrap();
     // Hashing creates a separate Vec and minibytes Arc owner per operation;
     // unlike fixed/reduced keys, none aliases the canonical batch backing.
     let owner = std::mem::size_of::<Vec<u8>>() + 2 * std::mem::size_of::<usize>();
-    let derived_bytes: usize = routing
-        .routes
+    let derived_bytes: usize = mutations
         .iter()
-        .map(|route| route.reduced_key.len() + owner)
+        .map(|mutation| {
+            let key = mutation.point_key().unwrap().clone();
+            shape.ks(KeySpace(0)).reduced_key_bytes(key).len() + owner
+        })
         .sum();
     assert!(validated.routing_heap_bound() >= derived_bytes);
-    assert!(
-        routing.owned_bytes(&shape).unwrap()
-            >= routing.routes.capacity() * std::mem::size_of::<MemberRoute>() + derived_bytes
-    );
 }
