@@ -737,6 +737,61 @@ fn flush_nudges_only_the_lagging_owner() {
     db.shutdown().unwrap();
 }
 
+/// A flush waiting for the cut while the database stops must report the stopped
+/// error at once, not wait for its configured timeout.
+#[test]
+fn flush_waiting_when_the_cut_stops_returns_the_stopped_error() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-stopped-flush").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.durable_cut = quiet();
+            config.storage.fragment_bytes = 64 * 1024;
+            config.storage.wal_file_bytes = 1024 * 1024;
+            config.timeout = Duration::from_secs(20);
+        },
+        |_| {},
+    );
+    let db = fixture.open();
+    let epoch = db.epoch();
+    let version = db
+        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let acknowledged_end = {
+        let address = db
+            .core
+            .durable_receipt(version.sequence)
+            .expect("receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    let (entered, resume) = log.pause_persist_covering(acknowledged_end);
+    let error = std::thread::scope(|scope| {
+        let core = &db.core;
+        let flusher = scope.spawn(move || core.flush_durable());
+        entered
+            .recv_timeout(PROGRESS_CAP)
+            .expect("flush nudged the owner sync into its pause");
+        let cut = core.durable_cut.get().expect("native durable cut");
+        cut.stop();
+        let result = flusher.join().expect("flush thread");
+        resume.send(()).expect("release the owner persist");
+        result
+    })
+    .expect_err("a flush during shutdown must fail");
+    assert!(
+        error.to_string().contains("durable cut stopped"),
+        "expected the stopped error, not a timeout: {error}"
+    );
+    assert!(!error.is_durable_cut_failed());
+    db.shutdown().unwrap();
+}
+
 /// A wedged owner persist bounds `flush_durable` by the configured timeout and
 /// returns the retryable `TimedOut` kind, not a terminal cut failure.
 #[test]
