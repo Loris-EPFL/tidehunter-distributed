@@ -898,50 +898,6 @@ fn shutdown_after_a_failed_owner_persist_returns_without_the_owner_deadline() {
     );
 }
 
-/// Copies `from` over `to`, keeping the inode of an existing `to`. A fully
-/// allocated file (an owner's preallocated WAL file, whose geometry the owner
-/// checks) stays fully allocated; a sparse file stays sparse, because a dense
-/// copy of the coordinator's large sparse files fills the test disk.
-fn copy_file(from: &std::path::Path, to: &std::path::Path) {
-    use std::os::unix::fs::{FileExt, MetadataExt};
-    const CHUNK: usize = 64 * KIB as usize;
-    let source = match std::fs::File::open(from) {
-        Ok(source) => source,
-        // Removed since the directory listing, by a thread of the running
-        // database (a temporary marker): the image is a crash after it.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(error) => panic!("open the copied file {from:?}: {error}"),
-    };
-    let metadata = source.metadata().expect("stat the copied file");
-    let len = metadata.len();
-    let dense = metadata.blocks().saturating_mul(512) >= len;
-    let target = std::fs::File::create(to).expect("create the file copy");
-    target
-        .set_permissions(metadata.permissions())
-        .expect("copy the permissions");
-    target.set_len(len).expect("size the file copy");
-    let mut chunk = vec![0; CHUNK];
-    let mut offset = 0;
-    while offset < len {
-        let take = CHUNK.min(usize::try_from(len - offset).unwrap_or(CHUNK));
-        source
-            .read_exact_at(&mut chunk[..take], offset)
-            .expect("read the copied file");
-        if dense || chunk[..take].iter().any(|&byte| byte != 0) {
-            target
-                .write_all_at(&chunk[..take], offset)
-                .expect("write the file copy");
-        }
-        offset += take as u64;
-    }
-    let copied = target.metadata().expect("stat the file copy");
-    assert!(
-        !dense || copied.blocks().saturating_mul(512) >= len,
-        "the copy of the allocated file {from:?} is sparse: {} of {len} bytes allocated",
-        copied.blocks().saturating_mul(512)
-    );
-}
-
 /// Copies a directory tree: the owner's files frozen at one instant.
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).expect("create crash image directory");
@@ -951,7 +907,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         if entry.file_type().expect("entry type").is_dir() {
             copy_dir(&entry.path(), &target);
         } else {
-            copy_file(&entry.path(), &target);
+            super::crash_image::copy_file(&entry.path(), &target);
         }
     }
 }
@@ -981,7 +937,7 @@ fn restore_in_place(image: &std::path::Path, live: &std::path::Path) {
             restore_in_place(&entry.path(), &target);
         } else {
             // Onto an existing path this truncates and rewrites that inode.
-            copy_file(&entry.path(), &target);
+            super::crash_image::copy_file(&entry.path(), &target);
         }
     }
 }
