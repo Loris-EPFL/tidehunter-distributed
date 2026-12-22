@@ -17,4 +17,5 @@ mod sync;
 
 pub mod committer;
 pub mod floor;
+pub mod read;
 pub mod slots;
