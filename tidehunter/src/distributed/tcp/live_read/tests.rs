@@ -273,3 +273,44 @@ fn shutdown_control_keeps_a_deferred_slot_until_its_reader_releases() {
         "pins and grants finish draining"
     );
 }
+
+/// A dedicated pin session that breaks while a pin is still referenced has had
+/// that pin released by the owner: the authority stops instead of replacing the
+/// session under it.
+#[test]
+fn a_lost_pin_session_with_a_referenced_pin_fails_stop() {
+    let mut fixture = fixture();
+    let mut pin_client = fixture._running.client();
+    pin_client.break_session_for_test();
+    let pins = Arc::new(OwnerPins::new(4, Some(pin_client)).expect("pin table"));
+    let referenced = (1, 2, 1, 0);
+    let _lease = pins.acquire_synthetic(
+        referenced,
+        PinLocation {
+            bytes: 8192,
+            block_size: 4096,
+            address: String::new(),
+            service: 0,
+            transport: NvmeofTransport::Tcp,
+            path: None,
+        },
+    );
+    let address = crate::distributed::types::PhysicalValueAddress {
+        partition: 2,
+        segment_generation: 1,
+        offset: 0,
+        len: 1,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let error = pins
+        .resolve(&mut fixture.client, 1, 2, 1, 1, address, deadline)
+        .err()
+        .expect("the closed session cannot be replaced");
+    assert!(error.to_string().contains("session lost"), "{error}");
+    assert!(pins.session_lost(), "the loss latches");
+    let again = pins
+        .resolve(&mut fixture.client, 1, 2, 1, 0, address, deadline)
+        .err()
+        .expect("the old pin is not served");
+    assert!(again.to_string().contains("session lost"), "{again}");
+}

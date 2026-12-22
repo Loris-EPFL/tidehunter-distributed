@@ -748,6 +748,11 @@ fn direct_exhausted_eio_fails_only_that_read() {
     let case = Case::new(2);
     case.reads.direct.arm_next_read_eio_exhausted_for_test();
     let error = read_first(&case).expect_err("the exhausted EIO fails the read");
+    assert_eq!(
+        error.kind(),
+        io::Error::from_raw_os_error(libc::EIO).kind(),
+        "the device error keeps its kind: {error}"
+    );
     assert!(
         error.to_string().contains("os error 5"),
         "the error names the device error: {error}"
@@ -1239,4 +1244,92 @@ fn a_failed_construction_leaves_no_control_actor() {
         0,
         "the actor was joined, so it holds its client no longer"
     );
+}
+
+/// Read position `index` on the calling thread of a new thread.
+fn spawn_read(case: &Case, index: usize) -> std::thread::JoinHandle<Result<Vec<Bytes>, LocalDbError>> {
+    let address = case.positions[index]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let reads = Arc::clone(&case.reads);
+    std::thread::spawn(move || {
+        reads.read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+    })
+}
+
+#[test]
+fn more_callers_than_rings_each_read_their_own_member() {
+    let case = Case::build(8, 2, WAIT);
+    let barrier = Arc::new(Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|index| {
+            let address = case.positions[index]
+                .resolve_address(&case.locations)
+                .expect("position resolves");
+            let expected = case.frames[index].clone();
+            let reads = Arc::clone(&case.reads);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..32 {
+                    let frames = reads
+                        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+                        .expect("a caller waits for a ring and reads");
+                    assert_eq!(frames[0], expected, "each caller gets its own member");
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("caller thread completes");
+    }
+    assert!(
+        case.reads.direct_rings_created_for_test() <= 2,
+        "the pool bound holds"
+    );
+}
+
+#[test]
+fn the_reaper_releases_a_read_that_timed_out_in_flight() {
+    // One ring and one request credit: the next read needs both back.
+    let case = Case::build(2, 1, WAIT);
+    let (paused, resume) = case.reads.direct.pause_next_submitted_read_for_test();
+    let reader = spawn_read(&case, 0);
+    paused.recv_timeout(WAIT).expect("the read submits");
+    resume.send(true).expect("abandon the read");
+    let error = reader
+        .join()
+        .expect("reader thread completes")
+        .expect_err("the abandoned read times out");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert_next_reads_serve(&case);
+    case.reads.stop().expect("nothing is left in flight");
+}
+
+#[test]
+fn a_file_retired_under_a_read_in_flight_serves_that_read_and_later_ones() {
+    let case = Case::build(2, 4, WAIT);
+    let (paused, resume) = case.reads.direct.pause_next_submitted_read_for_test();
+    let in_flight = spawn_read(&case, 0);
+    paused.recv_timeout(WAIT).expect("the read submits");
+    // A failed read of the same file retires it while the first one holds it.
+    case.reads.direct.arm_next_read_eio_exhausted_for_test();
+    spawn_read(&case, 1)
+        .join()
+        .expect("reader thread completes")
+        .expect_err("the exhausted EIO fails its read");
+    let later = spawn_read(&case, 1);
+    resume.send(false).expect("resume the read");
+    let first = in_flight
+        .join()
+        .expect("reader thread completes")
+        .expect("the read in flight completes");
+    assert_eq!(first[0], case.frames[0], "it returns its member");
+    let later = later
+        .join()
+        .expect("reader thread completes")
+        .expect("the file opens again");
+    assert_eq!(later[0], case.frames[1], "the later read returns its member");
+    assert_next_reads_serve(&case);
+    case.reads.stop().expect("nothing is left in flight");
 }

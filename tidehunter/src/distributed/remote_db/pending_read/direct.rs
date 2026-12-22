@@ -338,6 +338,9 @@ struct RingSlab {
     next_eio_exhausted: AtomicBool,
     #[cfg(test)]
     next_resolve_cold: AtomicBool,
+    /// One-shot pause of a read after its submission.
+    #[cfg(test)]
+    submitted_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<bool>)>>,
 }
 
 impl RingSlab {
@@ -372,6 +375,8 @@ impl RingSlab {
             next_enter: AtomicI32::new(NO_TEST_OVERRIDE),
             #[cfg(test)]
             next_eio_exhausted: AtomicBool::new(false),
+            #[cfg(test)]
+            submitted_pause: Mutex::new(None),
             #[cfg(test)]
             next_resolve_cold: AtomicBool::new(false),
         }
@@ -1578,6 +1583,21 @@ impl DirectReads {
                 }
             }
 
+            #[cfg(test)]
+            {
+                let pause = self.slab.submitted_pause.lock().take();
+                if let Some((entered, resume)) = pause {
+                    let _ = entered.send(());
+                    if resume.recv().unwrap_or(false) {
+                        // As at an I/O deadline that expires before the
+                        // completion is harvested.
+                        let _ = call.ring_mut().submit_and_wait_reads(0, Duration::ZERO);
+                        call.quarantine();
+                        return Err(deadline_error("remote read I/O deadline expired"));
+                    }
+                }
+            }
+
             let mut completion = None;
             let mut progress_error = None;
             let mut polled_spins = 0u32;
@@ -1849,6 +1869,18 @@ impl DirectReads {
     #[cfg(test)]
     pub(super) fn arm_next_read_eio_exhausted_for_test(&self) {
         self.slab.next_eio_exhausted.store(true, Ordering::SeqCst);
+    }
+
+    /// Pause the next submitted read. It reports on the receiver and resumes on
+    /// the sender: `true` abandons it to the reaper as timed out.
+    #[cfg(test)]
+    pub(super) fn pause_next_submitted_read_for_test(
+        &self,
+    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<bool>) {
+        let (entered, paused) = mpsc::sync_channel(1);
+        let (resume, resumed) = mpsc::sync_channel(1);
+        *self.slab.submitted_pause.lock() = Some((entered, resumed));
+        (paused, resume)
     }
 
     #[cfg(test)]
