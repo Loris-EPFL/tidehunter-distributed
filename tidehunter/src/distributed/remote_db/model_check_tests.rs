@@ -535,37 +535,24 @@ fn recover_child(directory: &Path) {
     )
     .unwrap();
     assert_eq!(db.database_id(), restart.database);
-    // Durable-prefix recovery must run exactly for Native owners with WAL
-    // replay, and may discard only batches that no caller saw acknowledged
-    // (checked against the history by the parent).
+    // Durable-prefix recovery runs exactly for Native owners with WAL replay;
+    // the parent checks that discarded acknowledged batches form a prefix
+    // suffix in global version order.
     let recovery = db.recovery_stats();
     assert_eq!(
-        recovery.recovered_cut.is_some(),
+        !recovery.recovered_epochs.is_empty(),
         durable_prefix(&case),
         "durable-prefix recovery selection {case:?}"
     );
-    // Owner continuity: when every owner process kept running without a failure
-    // and recovered without a hole, a missing version was never written, so
-    // Extend discards nothing.
-    if recovery.cut_continuity_bound == Some(u64::MAX) {
-        assert_eq!(
-            recovery.cut_discarded_batches, 0,
-            "continuous owners lost no batch {case:?}"
-        );
-    }
     fs::write(
         directory.join("cut-discarded.json"),
         serde_json::to_vec(&recovery.cut_discarded_batches).unwrap(),
     )
     .unwrap();
-    let discard = recovery.recovered_cut.map(|cut| Discard {
-        epoch: cut.epoch,
-        next: cut.next,
-        bound: recovery.cut_continuity_bound,
-    });
+    let report = RecoveryReport::from_recovery(db.epoch(), &recovery);
     fs::write(
         directory.join("recovered-cut.json"),
-        serde_json::to_vec(&discard).unwrap(),
+        serde_json::to_vec(&report).unwrap(),
     )
     .unwrap();
     let epoch = db.epoch();
@@ -588,7 +575,7 @@ fn recover_child(directory: &Path) {
     for call in &calls {
         if let Action::Write { operation, edits } = &call.action
             && let Some(receipt) = &call.receipt
-            && !discard.is_some_and(|discard| discard.covers(receipt))
+            && !report.discarded(receipt)
             && retried.insert(*operation)
         {
             let new_receipt = db
@@ -653,20 +640,98 @@ fn write_model_child() {
     }
 }
 
-/// The bound of a durable-prefix recovery: it discarded every batch of `epoch`
-/// at or above `next`. `bound` is its continuity bound (Extend only).
+/// One recovered epoch: every batch of `epoch` at or above `next` is dropped.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 struct Discard {
     epoch: u64,
     next: u64,
-    bound: Option<u64>,
 }
 
-impl Discard {
-    /// Whether recovery discarded the batch acknowledged with `receipt`.
-    fn covers(&self, receipt: &str) -> bool {
+/// Persisted by the recovery child: the serving epoch and every recovered
+/// epoch's end. Recovery keeps a global version-order prefix, so lost
+/// acknowledged batches form a suffix of the pre-crash acknowledged writes.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct RecoveryReport {
+    recovery_epoch: u64,
+    epochs: Vec<Discard>,
+}
+
+impl RecoveryReport {
+    fn from_recovery(epoch: u64, recovery: &RecoveryStats) -> Self {
+        Self {
+            recovery_epoch: epoch,
+            epochs: recovery
+                .recovered_epochs
+                .iter()
+                .map(|cut| Discard {
+                    epoch: cut.epoch,
+                    next: cut.recovered_end,
+                })
+                .collect(),
+        }
+    }
+
+    fn end(&self, epoch: u64) -> Option<u64> {
+        self.epochs
+            .iter()
+            .find(|entry| entry.epoch == epoch)
+            .map(|entry| entry.next)
+    }
+
+    fn discarded(&self, receipt: &str) -> bool {
         let version = receipt_version(receipt);
-        version.epoch == self.epoch && version.sequence >= self.next
+        version.epoch < self.recovery_epoch
+            && self
+                .end(version.epoch)
+                .is_some_and(|next| version.sequence >= next)
+    }
+
+    /// Acknowledged pre-crash writes that recovery discarded.
+    fn lost(&self, calls: &[Call]) -> HashSet<usize> {
+        calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| {
+                call.end.is_some()
+                    && matches!(call.action, Action::Write { .. })
+                    && call
+                        .receipt
+                        .as_deref()
+                        .is_some_and(|receipt| self.discarded(receipt))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn assert_lost_is_suffix(
+        &self,
+        calls: &[Call],
+        lost: &HashSet<usize>,
+        context: &str,
+    ) -> Result<(), String> {
+        let mut acknowledged: Vec<(usize, BatchVersion)> = calls
+            .iter()
+            .enumerate()
+            .filter_map(|(index, call)| {
+                if call.end.is_none() || !matches!(call.action, Action::Write { .. }) {
+                    return None;
+                }
+                let version = receipt_version(call.receipt.as_deref()?);
+                (version.epoch < self.recovery_epoch).then_some((index, version))
+            })
+            .collect();
+        acknowledged.sort_by_key(|(_, version)| (version.epoch, version.sequence));
+        let mut first_lost = None;
+        for (index, version) in acknowledged {
+            if lost.contains(&index) {
+                first_lost.get_or_insert(version);
+            } else if let Some(first) = first_lost {
+                return Err(format!(
+                    "durable cut discarded the suffix from {first:?} but kept acknowledged batch {version:?} ({context})"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -951,45 +1016,30 @@ fn run_case(case: &Case) {
         acknowledged.len() >= case.gate_acks(),
         "gate has no acknowledged WAL tail"
     );
-    // Prefix oracle. A discarded tail batch is pending, or acknowledged and at or
-    // above the continuity bound of an owner that restarted or failed: only
-    // there can a missing version hide a lost batch, so the run stops and the
-    // acknowledged batches after it go with the discarded suffix (Native
-    // acknowledges before the sync). No acknowledged batch below the bound may
-    // be discarded, and none at all when every owner was continuous.
+    // Prefix oracle: recovery keeps one global version-order prefix. A lost
+    // acknowledged batch opens a suffix of the pre-crash acknowledged writes;
+    // every later acknowledged write must be lost too. Pending writes may be
+    // discarded without an acknowledgement.
     let discarded: u64 =
         serde_json::from_slice(&fs::read(directory.join("cut-discarded.json")).unwrap()).unwrap();
-    let discard: Option<Discard> =
+    let report: RecoveryReport =
         serde_json::from_slice(&fs::read(directory.join("recovered-cut.json")).unwrap()).unwrap();
     let pending = calls
         .iter()
         .filter(|call| call.end.is_none() && matches!(call.action, Action::Write { .. }))
         .count() as u64;
-    let lost: HashSet<usize> = calls
-        .iter()
-        .enumerate()
-        .filter(|(_, call)| {
-            call.receipt
-                .as_ref()
-                .is_some_and(|receipt| discard.is_some_and(|discard| discard.covers(receipt)))
-        })
-        .map(|(index, _)| index)
-        .collect();
-    for &index in &lost {
-        let sequence = receipt_version(calls[index].receipt.as_ref().unwrap()).sequence;
-        assert!(
-            discard
-                .and_then(|discard| discard.bound)
-                .is_some_and(|bound| bound != u64::MAX && sequence >= bound),
-            "durable cut discarded acknowledged sequence {sequence} below its bound \
-             {discard:?} {case:?} artifacts={}",
-            directory.display()
-        );
-    }
+    let lost = report.lost(&calls);
+    report
+        .assert_lost_is_suffix(
+            &calls,
+            &lost,
+            &format!("{case:?} artifacts={}", directory.display()),
+        )
+        .unwrap();
     assert!(
         discarded <= pending + lost.len() as u64,
         "durable cut discarded {discarded} batches but only {pending} writes were pending \
-         and {} acknowledged ones were allowed {case:?} artifacts={}",
+         and {} acknowledged ones were lost {case:?} artifacts={}",
         lost.len(),
         directory.display()
     );

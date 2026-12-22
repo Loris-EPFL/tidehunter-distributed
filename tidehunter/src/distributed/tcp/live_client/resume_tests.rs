@@ -2329,6 +2329,31 @@ fn rollover_with_current_frames(
     (closing_snapshot(client), current_snapshot(client))
 }
 
+/// A frame in a preleased successor is acknowledged before the owner promotes
+/// that successor; on the synchronous tier the strict batch boundary answers
+/// `NeedsPersistence` until the closing extent's close runs, while the live
+/// read resolves the pinned successor directly (synchronizing its file). The
+/// deterministic form of `write_survives_one_owner_connection_break`'s
+/// rollover window: the new extent's first frame is already acknowledged and
+/// the owner still has the old extent open.
+#[test]
+fn owner_read_serves_a_preleased_rollover_frame_on_the_synchronous_tier() {
+    let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    let (closing, current) = rollover_with_current_frames(&fixture, &mut client, &mut released, 0);
+    assert_eq!(closing.cursor, closing.end, "the closing extent is full");
+    assert_eq!(
+        current.start, closing.end,
+        "the acknowledged frame is in the preleased successor"
+    );
+    let (_, receipts) = released.last().expect("the successor's frame receipt");
+    let receipt = receipts
+        .first()
+        .expect("one receipt for the successor frame");
+    assert_reads_back(&fixture, &fixture.batch(8), receipt);
+}
+
 /// A break while one extent is closing resumes the closing extent first, then
 /// the current one: the closing grant is probed and closed before the extent
 /// that replaced it, every resend is byte-identical at its recorded offset, and

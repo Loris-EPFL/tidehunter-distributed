@@ -96,7 +96,7 @@ fn preparation_outputs_are_deterministic_apart_from_initiator_identities() {
             ),
             (
                 "shape.yaml",
-                "6efb7cce3608d1efd70139999b0ed9bccf26dcd7ce4000ecdbe4726cdfe5f3fa97a2adf46b163fa55078a9e450b9d857e7eba5c3588656c41d90e14999e10f78",
+                "25ea4be661aa1f9d9c2f26b5d2bf407b67429d6f616eb8c47abc6fb2773a0678a40640b19eb1442812d14b818a79e3a73730319085ec714b1dc339bf28ec28dc",
             ),
         ] {
             assert_eq!(hashes[file], hash, "{file}");

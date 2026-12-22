@@ -730,6 +730,24 @@ fn wait_metrics_reconcile_concurrent_tcp_puts_beyond_timeline_limit() {
 }
 
 #[test]
+fn armed_write_timeline_exports_the_leased_tail_histogram() {
+    let fixture = Fixture::new();
+    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    db.arm_write_timeline(64, 1).unwrap();
+    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
+        .unwrap();
+    let export = db.finish_write_timeline().unwrap();
+    let tail = export
+        .leased_tail
+        .expect("an armed timeline exports its tail histogram");
+    assert!(tail.count >= 1, "the released frame is recorded");
+    assert_eq!(tail.buckets.iter().sum::<u64>(), tail.count);
+    assert_eq!(tail.pre_arm_frames_skipped, 0);
+    assert_eq!(tail.collected_before_front_pass, 0);
+    db.shutdown().unwrap();
+}
+
+#[test]
 fn timeline_preserves_validation_error_without_inventing_batch() {
     let fixture = Fixture::new();
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();

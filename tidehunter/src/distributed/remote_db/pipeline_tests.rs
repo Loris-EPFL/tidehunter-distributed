@@ -1889,6 +1889,45 @@ fn same_shard_window_appends_successor_before_prefix_is_durable() {
     db.shutdown().unwrap();
 }
 
+/// A held frame on owner 0 must not stop a later frame on owner 0 or a frame
+/// on owner 1 from being confirmed and read through the native index.
+#[test]
+fn held_owner_frame_does_not_block_later_or_cross_owner_confirmation() {
+    let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
+    let fixture = Fixture::new_with_config(128, shape, 2, |config| {
+        frame_room(config);
+        config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
+    });
+    let mut db = fixture.open();
+    let reaped = hold_first_frame(&db, 0);
+    let held = db
+        .submit(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    assert!(wait_frames_written(&db, 0, reaped, 1));
+    let later_owner = db
+        .submit(fixture.operation(0, 2), vec![put(11, 2)])
+        .unwrap();
+    let other_owner = db
+        .submit(fixture.operation(1, 3), vec![put(20, 3)])
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while value(&mut db, 11).is_none() || value(&mut db, 20).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "holder blocked confirmation: held={held:?} later={later_owner:?} other={other_owner:?} published={}",
+            db.core.published_next()
+        );
+        thread::yield_now();
+    }
+    assert_eq!(value(&mut db, 11), Some(vec![2; 32]));
+    assert_eq!(value(&mut db, 20), Some(vec![3; 32]));
+    assert_eq!(value(&mut db, 10), None, "the held frame is not confirmed");
+    release_frames(&db, 0);
+    db.drain().unwrap();
+    assert_eq!(value(&mut db, 10), Some(vec![1; 32]));
+    db.shutdown().unwrap();
+}
+
 #[test]
 fn tail_flush_dispatches_third_group_before_prior_durability() {
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));

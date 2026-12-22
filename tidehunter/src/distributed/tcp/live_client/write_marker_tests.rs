@@ -809,3 +809,59 @@ fn lost_marker_completion_is_rewritten_without_tearing_bytes() {
         .expect("the close succeeds");
     scenario.assert_all_readable();
 }
+
+#[test]
+fn skip_marker_above_incomplete_front_releases_without_a_receipt() {
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Off);
+    client.leased_test_hold_completions(&[1]);
+    assert_eq!(submit_batch(&mut client, fixture.batch(0)), 1);
+    client.write_leased_skip().expect("the tail marker submits");
+    let mut released = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if client
+            .live_leased
+            .slots
+            .at(1)
+            .is_some_and(|slot| slot.completed)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the skip marker CQE is harvested"
+        );
+        client
+            .wait_leased_flights()
+            .expect("wait for the marker CQE");
+        client
+            .progress_leased_flights(&mut released, None)
+            .expect("harvest the marker CQE");
+    }
+    assert!(released.is_empty(), "the skip marker has no receipt");
+    assert!(!client.live_leased.slots.at(0).expect("frame").completed);
+    assert!(!client.live_leased.slots.at(0).expect("frame").released);
+    assert!(client.live_leased.slots.at(1).expect("marker").released);
+    assert_eq!(
+        client
+            .live_leased
+            .current
+            .as_ref()
+            .expect("extent")
+            .written_end,
+        0,
+        "the held front keeps the written frontier"
+    );
+    client.leased_test_release_held();
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the front and released marker ack");
+    assert_eq!(
+        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        vec![1],
+        "only the frame releases a receipt"
+    );
+    assert!(client.live_leased.slots.is_empty());
+}
