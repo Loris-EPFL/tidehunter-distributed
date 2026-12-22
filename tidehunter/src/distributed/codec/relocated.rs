@@ -66,7 +66,7 @@ impl CompleteBatch {
     ) -> Result<Self, CodecError> {
         check_members(RELOCATED_FORMAT_VERSION, &mutations)?;
         let size = Self::encoded_len_for_mutations(shape, &mutations, limits)?;
-        Self::encode_validated(id, version, mutations, size, RELOCATED_FORMAT_VERSION)
+        Self::encode_validated(id, version, &mutations, size, RELOCATED_FORMAT_VERSION)
     }
 
     /// Validates `mutations` (all `Put`) for a relocated-copy batch without

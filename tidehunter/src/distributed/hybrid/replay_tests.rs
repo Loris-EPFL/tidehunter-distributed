@@ -84,7 +84,6 @@ fn batch_of(epoch: u64, sequence: u64, keys: &[([u8; 4], &[u8])]) -> CompleteBat
         limits(),
     )
     .expect("valid batch")
-    .into_canonical_owned()
 }
 
 fn address(partition: u32, offset: u64, batch: &CompleteBatch) -> PhysicalValueAddress {
@@ -780,8 +779,7 @@ fn a_range_clear_is_one_lone_entry_and_never_a_buffered_position() {
         }],
         limits(),
     )
-    .expect("range clear")
-    .into_canonical_owned();
+    .expect("range clear");
     let pages = ScriptedPages::new().page(0, 1, 0, vec![(clear, 0)], None);
     let mut source = source(pages, |_| true, &[front(0, 1, 0)]).expect("source");
     let first = source
@@ -867,7 +865,6 @@ fn relocated_batch(sequence: u64, keys: &[([u8; 4], &[u8])]) -> CompleteBatch {
         limits(),
     )
     .expect("valid relocated batch")
-    .into_canonical_owned()
 }
 
 /// Folds the frames the index would receive into "which version wrote each key
@@ -938,8 +935,7 @@ fn replay_counts_relocated_copies_and_excludes_range_clears() {
         }],
         limits(),
     )
-    .expect("range clear")
-    .into_canonical_owned();
+    .expect("range clear");
     let expected = u64::from(address(0, 0, &ordinary).len) + u64::from(address(0, 128, &copy).len);
     let pages = ScriptedPages::new().page(
         0,
@@ -1091,7 +1087,6 @@ fn delete_batch(sequence: u64, key: [u8; 4]) -> CompleteBatch {
         limits(),
     )
     .expect("valid delete batch")
-    .into_canonical_owned()
 }
 
 /// [`published_put`] for a delete.

@@ -801,7 +801,7 @@ fn concurrent_forced_and_cadence_passes_all_complete() {
 /// Invariant I(cell): `cell.last_processed <= min version of the cell's
 /// uncovered overlay entries`. Publication inserts in durable-arrival order, so
 /// v300 can reach the cell before v200 (`publish_work` inserts a durable slot as
-/// soon as its same-key predecessors resolved). A dirty cell anchored at the
+/// soon as it is durable). A dirty cell anchored at the
 /// FIRST insert (300) would let a snapshot at head > 300 name replay_from 300
 /// while v200 is only in the overlay, and a crash would lose it. The anchor is
 /// the minimum version inserted, so the region cut stays at or below 200.
