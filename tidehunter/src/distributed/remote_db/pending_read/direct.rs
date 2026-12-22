@@ -2176,9 +2176,11 @@ pub(super) mod fail_start {
     use std::cell::RefCell;
     use std::sync::Weak;
 
+    /// The owner to fail at, and the control clients taken until then.
+    type Armed = Option<(usize, Vec<Weak<Mutex<Client>>>)>;
+
     std::thread_local! {
-        static ARMED: RefCell<Option<(usize, Vec<Weak<Mutex<Client>>>)>> =
-            const { RefCell::new(None) };
+        static ARMED: RefCell<Armed> = const { RefCell::new(None) };
     }
 
     /// Fail at owner `node`.
