@@ -3255,8 +3255,14 @@ impl ControlContext {
                 })
             }
             Request::PartitionStats => {
+                let partition = {
+                    let inventory = self.inventory.lock();
+                    let mut stats = inventory.stats()?;
+                    stats.deferred_retirements = inventory.file_maintenance.deferred_retirements;
+                    stats
+                };
                 Ok(Response::PartitionStats(Box::new(PartitionStatsReply {
-                    partition: self.inventory.lock().stats()?,
+                    partition,
                     transport: self.transport.snapshot(),
                     control: self.control_stats(),
                 })))

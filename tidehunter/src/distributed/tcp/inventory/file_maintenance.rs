@@ -15,7 +15,8 @@ pub struct FileMaintenanceStats {
     /// Finish passes that unlinked nothing although cleanups were pending:
     /// the allocator had not passed a victim (`WouldBlock` from the mapper).
     /// Sealed victims are always passed, so an idle owner retires them without
-    /// a later allocation; a later pass repeats any remaining cleanup.
+    /// a later allocation; a later pass repeats any remaining cleanup. Exported
+    /// in `PartitionStats::deferred_retirements`.
     pub deferred_retirements: u64,
     /// Grants answered from an already published binding: no lifecycle gate.
     pub ready_binding_grants: u64,

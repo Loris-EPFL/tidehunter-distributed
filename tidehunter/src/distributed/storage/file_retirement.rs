@@ -23,8 +23,8 @@
 //! later request presents an unpassed file, the pass returns no outcomes with
 //! `cleanup_pending` still set, counted in
 //! `FileMaintenanceStats::deferred_retirements`, and a later pass (or recovery
-//! at open) repeats it. The count is exported through
-//! `StorageNode::file_maintenance_stats`. The pending set is bounded by the
+//! at open) repeats it. The count is exported through `PartitionStats`.
+//! The pending set is bounded by the
 //! files of one pass (at most 256 per request, `retire_active_files`) and by
 //! `MAX_PENDING_RETIREMENTS`, which blocks new authorizations (`Busy`) before
 //! it can grow.
