@@ -36,6 +36,11 @@ impl SharedLastProcessed {
         shared.set(value);
         shared
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, value: LastProcessed) {
+        self.set(value);
+    }
 }
 
 /// WalTracker tracks "last processed position" for the wal.

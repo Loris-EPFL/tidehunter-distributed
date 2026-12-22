@@ -264,12 +264,17 @@ fn version_replay_filters_entries_below_a_non_empty_cell_frontier() {
     let p4 = VersionPosition::from_parts(version(4), 0, 100, 64, 0, 0).expect("valid position");
     let p5 = VersionPosition::from_parts(version(5), 0, 200, 64, 0, 0).expect("valid position");
     fixture.replay(vec![record(p4, 1), record(p5, 2)]);
-    assert_eq!(
-        fixture.lookup(1),
-        None,
-        "v4 below the stored frontier is covered by the blob and dropped"
-    );
-    assert_eq!(fixture.lookup(2), Some(p5));
+    fixture.table.with_entry_for_test(&context, &cell, |entry| {
+        assert_eq!(
+            entry.data.get(&Bytes::from(1u64.to_be_bytes().to_vec())),
+            None,
+            "v4 below the stored frontier is covered by the blob and dropped"
+        );
+        assert_eq!(
+            entry.data.get(&Bytes::from(2u64.to_be_bytes().to_vec())),
+            Some(p5)
+        );
+    });
 }
 
 #[test]

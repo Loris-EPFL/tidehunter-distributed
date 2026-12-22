@@ -260,11 +260,19 @@ impl IndexPosition for LogicalPosition {
     type Tagged = LogicalTagged;
     type Rows<V: Send> = crate::primitives::sharded_mutex::ShardedMutex<V>;
     type Extra = crate::wal::position::CadenceEntryExtra;
-    type RequestCut = ();
+    type RequestCut = TestCut;
     const SEPARATE_CADENCE: bool = true;
+    const REQUEST_CUT: bool = true;
 
     #[inline]
-    fn request_cut(_cut: Self::Cut) -> Self::RequestCut {}
+    fn request_cut(cut: Self::Cut) -> Self::RequestCut {
+        cut
+    }
+
+    #[inline]
+    fn unpack_request_cut(cut: Self::RequestCut) -> Self::Cut {
+        cut
+    }
 
     // [ordinal: u64][address | kind << 30: u32], the native flat row size.
     const LENGTH: usize = 12;
