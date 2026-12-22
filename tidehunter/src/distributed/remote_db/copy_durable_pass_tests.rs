@@ -1220,7 +1220,8 @@ fn put_on(db: &Db, node: usize, sequence: u64, value: u8) {
 /// A power cut of the owner of endpoint `lost`: images of every owner and the
 /// coordinator are taken while the database runs, the lost owner's image drops
 /// every byte it did not make durable, and all restart from the images.
-fn crash_losing_unsynced_tail(fixture: &mut Fixture, db: Arc<Db>, lost: usize) -> Arc<Db> {
+/// Returns the reopened database and the bytes the owner lost.
+fn crash_losing_unsynced_tail(fixture: &mut Fixture, db: Arc<Db>, lost: usize) -> (Arc<Db>, u64) {
     let epoch = db.remote_for_test().write_core().epoch;
     let image = tempdir::TempDir::new("copy-durable-pass-power-cut").unwrap();
     let owner_images: Vec<_> = (0..fixture.nodes.len())
@@ -1242,10 +1243,6 @@ fn crash_losing_unsynced_tail(fixture: &mut Fixture, db: Arc<Db>, lost: usize) -
         .max(log.frontier().unwrap().synced());
     let appended = log.frontier().unwrap().appended();
     drop(log);
-    assert!(
-        durable < appended,
-        "premise: owner {lost} holds unsynced bytes ({durable} to {appended})"
-    );
     lose_everything_above(&owner_images[lost], epoch, durable);
     db.wait_for_background_threads_to_finish().unwrap();
     fixture.stop_owners();
@@ -1254,7 +1251,7 @@ fn crash_losing_unsynced_tail(fixture: &mut Fixture, db: Arc<Db>, lost: usize) -
     }
     restore_in_place(&coordinator_image, &fixture.authority());
     fixture.restart_owners().unwrap();
-    open(fixture)
+    (open(fixture), appended.saturating_sub(durable))
 }
 
 /// A region stored while owner 1 holds a published, unsynced overwrite must not
@@ -1284,7 +1281,8 @@ fn a_region_stored_over_an_unsynced_write_opens_after_a_power_cut() {
         .flush_index()
         .expect("store a region over the unsynced overwrite");
 
-    let db = crash_losing_unsynced_tail(&mut fixture, db, 1);
+    let (db, lost) = crash_losing_unsynced_tail(&mut fixture, db, 1);
+    assert!(lost > 0, "premise: the power cut drops the unsynced write");
     let ks = db.ks("a");
     assert_eq!(
         db.get(ks, &key(KEY)).unwrap().as_deref(),
@@ -1296,6 +1294,126 @@ fn a_region_stored_over_an_unsynced_write_opens_after_a_power_cut() {
         Some(vec![0x01; VALUE].as_slice())
     );
     db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// What hides the old value on the other owner while relocation runs.
+#[derive(Clone, Copy, Debug)]
+enum Hide {
+    Overwrite,
+    Delete,
+    DropRange,
+}
+
+/// Relocation copies a value of owner 0, a write on owner 1 hides it after the
+/// copy is durable and before the re-point, and the pass retires the old file.
+/// Then owner 1 loses its unsynced tail. A marker written after the hiding
+/// write on the same owner says which state recovery reached: with it, the
+/// hiding write holds; without it, the old value must be back. Native syncs the
+/// value WAL before it deletes files.
+///
+/// Negative control (base): the pass retires the old file without waiting, the
+/// marker and the hiding write are lost, and the old value is gone.
+fn power_cut_after_a_hiding_write(hide: Hide) {
+    const KEY: u64 = 500;
+    const MARKER: u64 = 700;
+    const OLD: u8 = 0xa1;
+    const NEW: u8 = 0xb2;
+    let mut fixture = fixture_with_owners(2, shape(), 128 * KIB as usize, 256 * KIB as usize);
+    let db = open(&fixture);
+    let epoch = db.remote_for_test().write_core().epoch;
+    // Owner 0's first file: the old value, then padding whose live versions
+    // lie above the file.
+    put_on(&db, 0, KEY, OLD);
+    for sequence in 0..200 {
+        put_on(&db, 0, PAD_BASE + sequence % 20, 1);
+    }
+    stop_marker(&db);
+    db.remote_for_test()
+        .write_core()
+        .flush_durable()
+        .expect("certify the data set");
+    let (entered, paused) = std::sync::mpsc::sync_channel(1);
+    let (release, resume) = std::sync::mpsc::sync_channel(1);
+    db.remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .relocation_copy_pause = Some((entered, resume));
+    std::thread::scope(|scope| {
+        let release = release;
+        let relocation = scope.spawn(|| pass(&db));
+        paused
+            .recv_timeout(WAIT)
+            .expect("the pass parked with its copy durable, before the re-point");
+        let remote = db.remote_for_test();
+        let ks = db.ks("a");
+        match hide {
+            Hide::Overwrite => put_on(&db, 1, KEY, NEW),
+            Hide::Delete => {
+                remote
+                    .write_batch(
+                        operation_on(&db, 1),
+                        vec![crate::distributed::codec::Mutation::Delete {
+                            keyspace: ks,
+                            key: key(KEY).into(),
+                        }],
+                    )
+                    .expect("delete on owner 1");
+            }
+            Hide::DropRange => {
+                remote
+                    .drop_cells(
+                        operation_on(&db, 1),
+                        ks,
+                        crate::cell::CellId::Integer(0),
+                        crate::cell::CellId::Integer(0),
+                    )
+                    .expect("range drop on owner 1");
+            }
+        }
+        put_on(&db, 1, MARKER, 0xc3);
+        release.send(()).expect("resume the pass");
+        let receipt = relocation.join().expect("relocation thread");
+        assert!(receipt.stored_target.is_some(), "{receipt:?}");
+    });
+    assert!(
+        !owner_wal_exists(&fixture, 0, epoch, 0),
+        "premise: the pass retired the file that held the old value"
+    );
+
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, db, 1);
+    let ks = db.ks("a");
+    let read = |sequence| {
+        db.get(ks, &key(sequence))
+            .expect("read after the power cut")
+    };
+    let expected = match (read(MARKER).is_some(), hide) {
+        (false, _) => Some(OLD),
+        (true, Hide::Overwrite) => Some(NEW),
+        (true, Hide::Delete | Hide::DropRange) => None,
+    };
+    let value = read(KEY);
+    assert_eq!(
+        value.as_deref(),
+        expected.map(|byte| vec![byte; VALUE]).as_deref(),
+        "{hide:?}: wrong value after the power cut"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+#[test]
+fn a_power_cut_after_an_overwrite_during_relocation_loses_no_value() {
+    power_cut_after_a_hiding_write(Hide::Overwrite);
+}
+
+#[test]
+fn a_power_cut_after_a_delete_during_relocation_loses_no_value() {
+    power_cut_after_a_hiding_write(Hide::Delete);
+}
+
+#[test]
+fn a_power_cut_after_a_range_drop_during_relocation_loses_no_value() {
+    power_cut_after_a_hiding_write(Hide::DropRange);
 }
 
 /// Consecutive passes complete without failure: the first pass waits for its

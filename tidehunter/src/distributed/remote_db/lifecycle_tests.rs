@@ -9,6 +9,7 @@
 
 use super::pipeline_tests::Fixture;
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 
 fn put(value: u8) -> Mutation {
     Mutation::Put {
@@ -379,7 +380,7 @@ fn public_diagnostic_controls_wait_for_pending_control() {
                 let _ = release.recv();
             })))
             .unwrap();
-        in_flight.recv_timeout(Duration::from_secs(5)).unwrap();
+        in_flight.recv_timeout(PROGRESS_CAP).unwrap();
         let (started, starting) = mpsc::sync_channel(1);
         let (finished, result) = mpsc::sync_channel(1);
         let owner = thread::spawn(move || {
@@ -395,7 +396,7 @@ fn public_diagnostic_controls_wait_for_pending_control() {
             };
             let _ = finished.send((db, outcome));
         });
-        starting.recv_timeout(Duration::from_secs(5)).unwrap();
+        starting.recv_timeout(PROGRESS_CAP).unwrap();
         // The parked control is in flight and the gate is closed, so the
         // worker cannot have dispatched the diagnostic control.
         assert!(
@@ -404,7 +405,7 @@ fn public_diagnostic_controls_wait_for_pending_control() {
         );
         gate.send(()).unwrap();
         let (mut db, outcome) = result
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the diagnostic control completes once the parked control returns");
         owner.join().unwrap();
         outcome.unwrap();
@@ -433,7 +434,7 @@ fn concurrent_eviction_waits_for_pending_control() {
             let _ = release.recv();
         })))
         .unwrap();
-    in_flight.recv_timeout(Duration::from_secs(5)).unwrap();
+    in_flight.recv_timeout(PROGRESS_CAP).unwrap();
     let db = ConcurrentRemoteDatabase::new(db).unwrap();
     let (started, starting) = mpsc::sync_channel(1);
     let (finished, result) = mpsc::sync_channel(1);
@@ -442,14 +443,14 @@ fn concurrent_eviction_waits_for_pending_control() {
         let outcome = db.evict_mapped_wal_for_benchmark();
         let _ = finished.send((db, outcome));
     });
-    starting.recv_timeout(Duration::from_secs(5)).unwrap();
+    starting.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(
         result.try_recv().is_err(),
         "mapped-WAL eviction passed the parked owner control"
     );
     gate.send(()).unwrap();
     let (db, outcome) = result
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("eviction completes once the parked control returns");
     owner.join().unwrap();
     assert_eq!(outcome.unwrap().len(), 5);
