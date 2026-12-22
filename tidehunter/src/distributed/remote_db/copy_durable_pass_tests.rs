@@ -905,8 +905,13 @@ fn shutdown_after_a_failed_owner_persist_returns_without_the_owner_deadline() {
 fn copy_file(from: &std::path::Path, to: &std::path::Path) {
     use std::os::unix::fs::{FileExt, MetadataExt};
     const CHUNK: usize = 64 * KIB as usize;
-    let source = std::fs::File::open(from)
-        .unwrap_or_else(|error| panic!("open the copied file {from:?}: {error}"));
+    let source = match std::fs::File::open(from) {
+        Ok(source) => source,
+        // Removed since the directory listing, by a thread of the running
+        // database (a temporary marker): the image is a crash after it.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("open the copied file {from:?}: {error}"),
+    };
     let metadata = source.metadata().expect("stat the copied file");
     let len = metadata.len();
     let dense = metadata.blocks().saturating_mul(512) >= len;
