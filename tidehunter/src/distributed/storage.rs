@@ -2654,9 +2654,9 @@ impl PartitionLog {
     // before that close under `shape_gate`, waits for every allocated sequence
     // to publish, and clears the coordinator cells before asking owners to
     // adopt the tombstone. A frame still in the live extent is therefore an
-    // old pre-tombstone frame: adoption accepts it, while replay and per-member
-    // publication skip the destroyed keyspace. The RPC `append_group` path
-    // stays strict and refuses a destroyed keyspace in a new append.
+    // old pre-tombstone frame: adoption accepts it, and replay skips the
+    // destroyed keyspace. The RPC `append_group` path stays strict and refuses
+    // a destroyed keyspace in a new append.
     fn adopt_live_frame(
         &self,
         state: &mut State,

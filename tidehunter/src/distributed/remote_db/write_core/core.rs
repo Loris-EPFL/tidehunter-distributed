@@ -328,8 +328,10 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// Orders the tombstone close and the sequence watermark captured with it
     /// against allocation's destroyed-keyspace recheck. A writer holds the read
     /// side only for its allocation transaction; destroy holds the write side
-    /// only while it marks the tombstone and snapshots the next sequence.
-    pub(crate) shape_gate: RwLock<()>,
+    /// only while it closes the keyspace and snapshots the next sequence, and
+    /// again to tombstone it. The value is the keyspace closed to new writes
+    /// but not yet tombstoned.
+    pub(crate) shape_gate: RwLock<Option<crate::key_shape::KeySpace>>,
     /// Opt-in ordered R1 evidence stream; inert until enabled.
     pub(crate) r1_events: super::super::r1_events::R1EventSlot,
     pub stats: CoreCounters,
@@ -450,7 +452,7 @@ impl WriteCore {
             range,
             retirement: Mutex::new(()),
             shape_change: Mutex::new(()),
-            shape_gate: RwLock::new(()),
+            shape_gate: RwLock::new(None),
             r1_events: Default::default(),
             stats: CoreCounters::new(open.recovery),
             admission,

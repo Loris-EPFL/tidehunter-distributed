@@ -1739,14 +1739,15 @@ impl RemoteDatabase {
     /// Destroy a retained keyspace. Native panics when the name is declared or
     /// unknown; this backend returns typed `InvalidInput` or `NotFound` errors.
     ///
-    /// The tombstone closes validation first (`Acquire` on the flag), then the
-    /// call waits until every sequence allocated before the close has
-    /// published before it persists the manifest tombstone, clears every
-    /// tombstone of that name and its read cache, and finally updates every
-    /// owner to the tombstoned canonical shape and `Ready`. A crash before the
-    /// manifest commit leaves the old shape. A crash after it leaves the
-    /// tombstone; reopening converges the owners before serving and ignores
-    /// old cells. A failure after the manifest commit fail-stops this process.
+    /// The call first closes the keyspace to new writes and waits until every
+    /// sequence allocated before has published; if the wait fails, the
+    /// keyspace opens again unchanged. It then tombstones the keyspace,
+    /// persists the manifest tombstone, clears every tombstone of that name and
+    /// its read cache, and finally updates every owner to the tombstoned
+    /// canonical shape and `Ready`. A crash before the manifest commit leaves
+    /// the old shape. A crash after it leaves the tombstone; reopening
+    /// converges the owners before serving and ignores old cells. A failure
+    /// after the manifest commit fail-stops this process.
     pub fn destroy_key_space(&self, name: &str) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         let _shape_guard = self.core.shape_change.lock();
@@ -1776,26 +1777,26 @@ impl RemoteDatabase {
             return Ok(());
         };
 
-        let desc = self.core.shape.ks(live);
-        let (shape_yaml, next) = {
-            let _shape_gate = self.core.shape_gate.write();
-            if desc.mark_destroyed() {
-                self.clear_destroyed_cells(name);
-                return Ok(());
-            }
-            let shape_yaml = match self.core.shape.to_yaml() {
-                Ok(yaml) => yaml,
-                Err(error) => {
-                    desc.unmark_destroyed();
-                    return Err(LocalDbError::component(error));
-                }
-            };
-            (shape_yaml, self.core.current_sequence())
+        // Close the keyspace to new writes and wait for every batch admitted
+        // before. Nothing sees the tombstone until that wait succeeds, so a
+        // failed wait leaves the keyspace as it was.
+        let next = {
+            let mut closing = self.core.shape_gate.write();
+            *closing = Some(live);
+            self.core.current_sequence()
         };
-        if let Err(error) = self.core.wait_published_before(next) {
-            desc.unmark_destroyed();
-            return Err(error);
-        }
+        let published = self.core.wait_published_before(next);
+        let desc = self.core.shape.ks(live);
+        let shape_yaml = {
+            let mut closing = self.core.shape_gate.write();
+            *closing = None;
+            published?;
+            desc.mark_destroyed();
+            self.core.shape.to_yaml().map_err(|error| {
+                desc.unmark_destroyed();
+                LocalDbError::component(error)
+            })?
+        };
         let manifest = self
             .core
             .update_manifest(|manifest| {

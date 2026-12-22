@@ -813,13 +813,15 @@ impl WriteCore {
                 .with_operations(&owned_operations, |in_flight| {
                     self.dependencies.with_shards(shards, |keys| {
                         OwnerQueue::with_owners(&owners, |owners| {
-                            let _shape_gate = self.shape_gate.read();
+                            let closing = self.shape_gate.read();
                             if let Err(error) = self.ensure_writable() {
                                 return Ok(AllocationResult::Closed(error));
                             }
                             for plan in plans.iter().filter(|plan| plan.retry.is_none()) {
                                 for &keyspace in &plan.shape_keys {
-                                    if self.shape.ks(keyspace).destroyed_acquire() {
+                                    if *closing == Some(keyspace)
+                                        || self.shape.ks(keyspace).destroyed_acquire()
+                                    {
                                         return Ok(AllocationResult::Closed(
                                             LocalDbError::component(
                                                 crate::distributed::codec::CodecError::DestroyedKeySpace(

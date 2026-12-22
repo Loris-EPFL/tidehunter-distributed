@@ -753,8 +753,73 @@ fn destroy_keeps_status_checks_passing_until_the_owners_adopt_the_tombstone() {
     db.shutdown().expect("close after destroy");
 }
 
+/// A destroy that times out leaves the table as it was: a batch admitted
+/// before the close and published during the wait keeps its rows.
 #[test]
-fn destroy_waits_for_a_pre_tombstone_write_and_filters_its_destroyed_member() {
+fn destroy_timeout_keeps_rows_published_during_the_wait() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let mut fixture = fixture(initial.clone());
+    fixture.config.timeout = Duration::from_secs(5);
+    let path = authority_path(&fixture);
+    RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open the initial database")
+        .shutdown()
+        .expect("close the initial database");
+    let mut db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open with beta retained");
+    let core = Arc::clone(&db.core);
+    // Parks one batch at its owner worker's publication hand-off.
+    let park = |operation, mutations| {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+        core.test_hooks.lock().before_publish = Some((entered_tx, resume_rx));
+        let writer_core = Arc::clone(&core);
+        let writer = std::thread::spawn(move || writer_core.write(operation, mutations, None));
+        entered_rx
+            .recv_timeout(Duration::from_secs(120))
+            .expect("the batch parks before publication");
+        (resume_tx, writer)
+    };
+    let (resume_mixed, mixed) = park(fixture.operation(0, 1), vec![put(0, 3, 13), put(1, 3, 23)]);
+    let (resume_barrier, barrier) = park(fixture.operation(1, 2), vec![put(0, 4, 14)]);
+    let destroyed = std::thread::scope(|scope| {
+        let destroy = scope.spawn(|| db.destroy_key_space("beta"));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while db.core.shape_gate.read().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "destroy must close beta before it waits for publication"
+            );
+            std::thread::yield_now();
+        }
+        resume_mixed.send(()).expect("resume the mixed write");
+        mixed
+            .join()
+            .expect("writer thread")
+            .expect("the mixed write publishes during the wait");
+        destroy.join().expect("destroy thread")
+    });
+    resume_barrier.send(()).expect("resume the barrier write");
+    barrier
+        .join()
+        .expect("writer thread")
+        .expect("the barrier write publishes");
+    assert!(
+        destroyed.is_err(),
+        "destroy times out while a batch admitted before the close is unpublished"
+    );
+    db.ensure_healthy().expect("the database stays healthy");
+    assert_eq!(read_remote(&mut db, 1, 3), Some(23));
+    assert_eq!(read_remote(&mut db, 0, 3), Some(13));
+    db.write_batch(fixture.operation(0, 5), vec![put(1, 5, 25)])
+        .expect("the table accepts writes again");
+    assert_eq!(read_remote(&mut db, 1, 5), Some(25));
+    db.shutdown().expect("close");
+}
+
+#[test]
+fn destroy_waits_for_a_pre_tombstone_write() {
     let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
     let retained = shape(&[("alpha", fixed(), 1)]);
     let fixture = fixture(initial.clone());
@@ -788,17 +853,10 @@ fn destroy_waits_for_a_pre_tombstone_write_and_filters_its_destroyed_member() {
     let (write_result, destroy_result) = std::thread::scope(|scope| {
         let destroy = scope.spawn(|| db.destroy_key_space("beta"));
         let deadline = Instant::now() + Duration::from_secs(120);
-        while !db
-            .core
-            .shape
-            .iter_ks()
-            .find(|desc| desc.name() == "beta")
-            .expect("beta descriptor")
-            .destroyed_acquire()
-        {
+        while db.core.shape_gate.read().is_none() {
             assert!(
                 Instant::now() < deadline,
-                "destroy must close validation before it waits for publication"
+                "destroy must close beta before it waits for publication"
             );
             std::thread::yield_now();
         }
