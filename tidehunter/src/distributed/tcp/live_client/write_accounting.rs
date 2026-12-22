@@ -29,16 +29,16 @@ impl LiveGroupBudget {
 
     /// Counters of a group after adding `extra`, or `None` if it would exceed the
     /// owner's reservation limits (batch count, payload, aligned frame size).
-    pub(crate) fn extend(
+    pub(crate) fn extend<B: std::borrow::Borrow<CompleteBatch>>(
         &self,
         count: usize,
         payload: usize,
-        extra: &[CompleteBatch],
+        extra: &[B],
     ) -> Option<(usize, usize)> {
         use crate::distributed::group::CompleteGroup;
         let count = count.checked_add(extra.len())?;
         let mut payload = payload;
-        for batch in extra {
+        for batch in extra.iter().map(std::borrow::Borrow::borrow) {
             payload = payload
                 .checked_add(CompleteGroup::encoded_member_len(batch.encoded().len()).ok()?)?;
         }

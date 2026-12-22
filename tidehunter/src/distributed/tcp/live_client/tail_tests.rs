@@ -1,7 +1,6 @@
 use super::super::Client;
 use super::HeldWrite;
 use super::leased_tests::Fixture;
-use crate::distributed::tcp;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::thread;
@@ -9,7 +8,7 @@ use std::time::Instant;
 
 fn progress_until(
     client: &mut Client,
-    released: &mut Vec<(u64, Vec<tcp::DurableBatch>)>,
+    released: &mut Vec<(u64, crate::distributed::tcp::Receipts)>,
     timeline: &WriteTimeline,
     ready: impl Fn(&Client) -> bool,
 ) {

@@ -1,6 +1,8 @@
 use crate::distributed::codec::CompleteBatch;
 use crate::lock_metrics::{LockClass, MutexProbe, ProbedMutex};
 use parking_lot::Mutex;
+use smallvec::SmallVec;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const ALLOCATED: u64 = 1;
@@ -22,7 +24,7 @@ struct OwnerEntry {
     /// The sequence, the batch and whether the put that queued it carries an
     /// armed stage sample. The sample rides the handoff so the frame that ends
     /// up carrying the batch is the cohort of that put.
-    batch: Mutex<Option<(u64, CompleteBatch, bool)>>,
+    batch: Mutex<Option<(u64, Arc<CompleteBatch>, bool)>>,
 }
 
 /// One worker consumes this bounded ring; callers reserve while holding the
@@ -39,7 +41,8 @@ pub(crate) struct OwnerQueue {
 }
 
 pub(super) struct LockedOwnerOrders<'a> {
-    owners: Vec<(usize, &'a OwnerQueue, MutexProbe<'a, u64>)>,
+    /// Inline for the one or two owners a put or small window locks.
+    owners: SmallVec<[(usize, &'a OwnerQueue, MutexProbe<'a, u64>); 2]>,
 }
 
 impl LockedOwnerOrders<'_> {
@@ -80,7 +83,7 @@ impl OwnerQueue {
         owners: &[(usize, &Self)],
         allocate: impl FnOnce(&mut LockedOwnerOrders<'_>) -> T,
     ) -> T {
-        let mut owners = owners.to_vec();
+        let mut owners: SmallVec<[(usize, &Self); 2]> = SmallVec::from_slice(owners);
         owners.sort_unstable_by_key(|entry| entry.0);
         owners.dedup_by_key(|entry| entry.0);
         let owners = owners
@@ -132,9 +135,11 @@ impl OwnerQueue {
         &self,
         owner_sequence: u64,
         sequence: u64,
-        batch: CompleteBatch,
+        batch: impl Into<Arc<CompleteBatch>>,
         sampled: bool,
     ) -> bool {
+        // Converted before the entry lock: an owned batch allocates here.
+        let batch = batch.into();
         let entry = self.entry(owner_sequence);
         *entry.batch.lock() = Some((sequence, batch, sampled));
         // Batch handoff: the batch mutex orders the payload, and the SeqCst
@@ -155,7 +160,7 @@ impl OwnerQueue {
     pub(crate) fn take_ready(
         &self,
         fits: impl FnMut(&CompleteBatch) -> bool,
-    ) -> Option<(u64, CompleteBatch, bool)> {
+    ) -> Option<(u64, Arc<CompleteBatch>, bool)> {
         self.take_ready_before(u64::MAX, fits)
     }
 
@@ -163,7 +168,7 @@ impl OwnerQueue {
         &self,
         before_owner_seq: u64,
         mut fits: impl FnMut(&CompleteBatch) -> bool,
-    ) -> Option<(u64, CompleteBatch, bool)> {
+    ) -> Option<(u64, Arc<CompleteBatch>, bool)> {
         // Only this owner worker changes head. Acquire also supports park's
         // independent diagnostic/readiness observation without stale data.
         let head = self.head.load(Ordering::Acquire);

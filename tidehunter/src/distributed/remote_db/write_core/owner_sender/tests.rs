@@ -189,3 +189,45 @@ fn control_handles_preserve_closed_and_deadline_admission_errors() {
     assert!(receiver.recv().is_err());
     database.shutdown().unwrap();
 }
+
+#[test]
+fn a_dropped_receiver_stops_the_sender() {
+    let queue = Arc::new(OwnerQueue::new(4));
+    let (sender, receiver) = OwnerSender::channel(1, queue, Duration::from_secs(5));
+    assert!(!sender.stopped(), "the worker holds its receiver");
+    drop(receiver);
+    assert!(sender.stopped(), "a gone worker is seen without a send");
+}
+
+/// The worker's wait returns on every wake: a control whose token another park
+/// consumed first, a READY unpark and the close of the sender.
+#[test]
+fn park_recv_loses_no_wake() {
+    let (done, finished) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let queue = Arc::new(OwnerQueue::new(4));
+        let (sender, receiver) = OwnerSender::channel(2, queue, Duration::from_secs(5));
+        sender.set_worker(thread::current());
+        sender.send(Command::QueueReady).unwrap();
+        // Consumes the send's token, as a park between the worker's poll and
+        // its wait would.
+        thread::park();
+        let control = receiver.park_recv(None).expect("the queued control");
+        assert!(matches!(control.command, Command::QueueReady));
+        sender.unpark_worker();
+        assert!(matches!(
+            receiver.park_recv(None),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        sender.close();
+        thread::park();
+        assert!(matches!(
+            receiver.park_recv(None),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(PROGRESS_CAP)
+        .expect("every wake returns from park_recv");
+}
