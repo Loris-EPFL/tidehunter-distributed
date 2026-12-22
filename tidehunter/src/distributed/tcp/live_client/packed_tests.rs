@@ -219,7 +219,7 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while client.live_leased.packed.inflight.len() > 1 {
         assert!(std::time::Instant::now() < deadline, "fresh page CQE");
-        let _ = client.wait_leased_flights(false);
+        let _ = client.wait_leased_flights();
         client
             .progress_leased_flights(&mut released, None)
             .expect("the fresh page completion is harvested");

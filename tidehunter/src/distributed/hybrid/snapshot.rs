@@ -242,6 +242,7 @@ pub(crate) fn rebuild_control_region(
             stored: false,
             forced: false,
             promotion_cut: flush_frontier,
+            replay_from: stored_serving_replay_from(table),
             deferred_sync: None,
         });
     }
