@@ -61,10 +61,11 @@ const MAX_PREFETCH: usize = 256;
 /// decode, digest and accumulator). Local serial work per record is
 /// `local_ns + gap_ns`, remote wait is `fetch_ns`. All stores and loads are
 /// `Relaxed`: these are independent statistics, never a data hand-off. Each
-/// iterator accumulates its counters locally and publishes them once when the
-/// walk is dropped; a concurrent scrape loads the cumulative counters
-/// independently, so it is not a global cut across calls, and `local_ns` is
-/// accumulated per call rather than derived at read time.
+/// iterator accumulates its counters locally and publishes them once per
+/// refill page and once more when the walk is dropped; a concurrent scrape
+/// loads the cumulative counters independently, so it is not a global cut
+/// across calls, and `local_ns` is accumulated per call rather than derived
+/// at read time.
 #[derive(Default)]
 pub(super) struct IteratorScanMetrics {
     next_calls: AtomicU64,
@@ -123,8 +124,8 @@ pub(crate) enum ScalarTestFault {
     RetiredGone,
 }
 
-/// Counters accumulated by one `next_entry` call and published together at its
-/// end.
+/// Counters accumulated by one `next_entry` call and merged into the
+/// iterator's local counters at its end.
 #[derive(Default)]
 struct CallTiming {
     fetch_ns: u64,
@@ -136,8 +137,8 @@ struct CallTiming {
 }
 
 /// Counters owned by one iterator for the whole walk. They touch no shared
-/// cache line per record; `publish` adds them to the database metrics once,
-/// when the iterator is dropped.
+/// cache line per record; `publish` adds them to the database metrics once per
+/// refill page and once when the iterator is dropped.
 #[derive(Default)]
 struct LocalScanMetrics {
     next_calls: u64,
@@ -154,31 +155,40 @@ struct LocalScanMetrics {
 }
 
 impl LocalScanMetrics {
-    fn publish(&self, metrics: &IteratorScanMetrics, scanned: &AtomicU64) {
+    fn publish(&mut self, metrics: &IteratorScanMetrics, scanned: &AtomicU64) {
         if self.next_calls == 0 && self.scanned == 0 {
             return;
         }
+        let published = std::mem::take(self);
         metrics
             .next_calls
-            .fetch_add(self.next_calls, Ordering::Relaxed);
-        metrics.total_ns.fetch_add(self.total_ns, Ordering::Relaxed);
-        metrics.fetch_ns.fetch_add(self.fetch_ns, Ordering::Relaxed);
-        metrics.local_ns.fetch_add(self.local_ns, Ordering::Relaxed);
-        metrics.index_ns.fetch_add(self.index_ns, Ordering::Relaxed);
-        metrics.gap_ns.fetch_add(self.gap_ns, Ordering::Relaxed);
+            .fetch_add(published.next_calls, Ordering::Relaxed);
+        metrics
+            .total_ns
+            .fetch_add(published.total_ns, Ordering::Relaxed);
+        metrics
+            .fetch_ns
+            .fetch_add(published.fetch_ns, Ordering::Relaxed);
+        metrics
+            .local_ns
+            .fetch_add(published.local_ns, Ordering::Relaxed);
+        metrics
+            .index_ns
+            .fetch_add(published.index_ns, Ordering::Relaxed);
+        metrics.gap_ns.fetch_add(published.gap_ns, Ordering::Relaxed);
         metrics
             .refill_pages
-            .fetch_add(self.refill_pages, Ordering::Relaxed);
+            .fetch_add(published.refill_pages, Ordering::Relaxed);
         metrics
             .walked_entries
-            .fetch_add(self.walked_entries, Ordering::Relaxed);
+            .fetch_add(published.walked_entries, Ordering::Relaxed);
         metrics
             .fallback_pages
-            .fetch_add(self.fallback_pages, Ordering::Relaxed);
+            .fetch_add(published.fallback_pages, Ordering::Relaxed);
         metrics
             .fallback_records
-            .fetch_add(self.fallback_records, Ordering::Relaxed);
-        scanned.fetch_add(self.scanned, Ordering::Relaxed);
+            .fetch_add(published.fallback_records, Ordering::Relaxed);
+        scanned.fetch_add(published.scanned, Ordering::Relaxed);
     }
 }
 
@@ -268,10 +278,11 @@ struct HybridIterSource {
     failure: Option<String>,
     /// Maximum index entries one refill walks and fetches ahead.
     prefetch: usize,
-    /// Cumulative iterator timing and batch counters, published once at the
-    /// end of the walk.
+    /// Cumulative iterator timing and batch counters, published per refill page
+    /// and at walk end.
     metrics: Arc<IteratorScanMetrics>,
-    /// This iterator's unpublished counters; no per-record shared writes.
+    /// This iterator's counters waiting for the next page publication or drop;
+    /// no per-record shared writes.
     local: LocalScanMetrics,
     /// The FIFO and walk cursor of this iterator.
     state: PrefetchState,
@@ -809,6 +820,9 @@ impl DistributedIterSource for HybridIterSource {
         local.fallback_records = local
             .fallback_records
             .saturating_add(timing.fallback_records);
+        if timing.refill_pages != 0 {
+            self.local.publish(&self.metrics, &self.scanned);
+        }
         result.map_err(remote_error)
     }
 

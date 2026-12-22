@@ -1368,7 +1368,7 @@ fn remote_open_refuses_requested_batch_compression() {
 }
 
 #[test]
-fn iterator_counters_publish_only_at_walk_end() {
+fn iterator_counters_publish_once_per_refill_page() {
     use crate::distributed::sui::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
@@ -1376,40 +1376,66 @@ fn iterator_counters_publish_only_at_walk_end() {
     let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
         .expect("open the fixture database");
     let ks = db.ks("root");
-    db.insert(ks, 1u32.to_be_bytes().to_vec(), vec![7u8; 16])
-        .expect("insert the scan row");
+    for key in 0u32..5 {
+        db.insert(ks, key.to_be_bytes().to_vec(), vec![key as u8; 16])
+            .expect("insert a scan row");
+    }
     let before = iterator_timing(&db);
     let scanned_before = db
         .scan_records
         .load(std::sync::atomic::Ordering::Relaxed);
     let mut iterator = db.iterator(ks);
-    assert!(iterator.next().expect("a scan row").is_ok());
-    let during = iterator_timing(&db);
+    assert!(iterator.next().expect("the first scan row").is_ok());
+    let after_page = iterator_timing(&db);
     assert_eq!(
-        during["iterator_next_calls"], before["iterator_next_calls"],
-        "the per-step counter stays local while the walk is open"
+        after_page["iterator_refill_pages"] - before["iterator_refill_pages"],
+        1,
+        "one refill page is published"
     );
     assert_eq!(
-        during["iterator_walked_entries"], before["iterator_walked_entries"],
-        "the walked-entry counter stays local while the walk is open"
+        after_page["iterator_walked_entries"] - before["iterator_walked_entries"],
+        5,
+        "a page of five rows adds five walked entries in one publication"
+    );
+    assert!(
+        after_page["iterator_next_calls"] > before["iterator_next_calls"],
+        "the page publishes its call counters"
+    );
+    let scanned_after_page = scanned_before + 1;
+    assert_eq!(
+        db.scan_records
+            .load(std::sync::atomic::Ordering::Relaxed),
+        scanned_after_page,
+        "the first returned row is published with the page"
+    );
+    let calls_after_page = after_page["iterator_next_calls"];
+    assert!(iterator.next().expect("the second scan row").is_ok());
+    let after_second = iterator_timing(&db);
+    assert_eq!(
+        after_second["iterator_next_calls"], calls_after_page,
+        "a row inside the page adds no shared counter update"
+    );
+    assert_eq!(
+        after_second["iterator_walked_entries"], after_page["iterator_walked_entries"],
+        "a row inside the page adds no walked-entry update"
     );
     assert_eq!(
         db.scan_records
             .load(std::sync::atomic::Ordering::Relaxed),
-        scanned_before,
-        "the scan-record counter stays local while the walk is open"
+        scanned_after_page,
+        "a row inside the page adds no scan-record update"
     );
     drop(iterator);
-    let after = iterator_timing(&db);
+    let after_drop = iterator_timing(&db);
     assert!(
-        after["iterator_next_calls"] > before["iterator_next_calls"],
-        "the walk publishes its counters once when it ends"
+        after_drop["iterator_next_calls"] > after_second["iterator_next_calls"],
+        "drop publishes the remaining call counters"
     );
     assert_eq!(
         db.scan_records
             .load(std::sync::atomic::Ordering::Relaxed),
-        scanned_before + 1,
-        "the walk publishes its returned-row count when it ends"
+        scanned_after_page + 1,
+        "drop publishes the remaining returned rows"
     );
     let _ = db.wait_for_background_threads_to_finish();
 }
