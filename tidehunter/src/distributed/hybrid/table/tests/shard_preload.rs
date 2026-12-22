@@ -673,7 +673,10 @@ fn unexamined_witness_at_the_serving_epoch_start_keeps_the_published_cut() {
             64,
         )
         .expect("publish one key");
-    let targets = [(0u32, 1u64, 20_000u64)];
+    // The fixture's location table has one stream: id 0 is partition 0 at
+    // the serving epoch 2. The expectation below carries a previous-epoch
+    // logical version on that stream.
+    let targets = [(0u32, 2u64, 20_000u64)];
 
     // (a) A live cell, with an expectation for a key it does not hold.
     let absent_expected = position(1, 500);

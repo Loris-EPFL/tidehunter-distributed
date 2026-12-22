@@ -172,13 +172,12 @@ fn the_none_window_fires_the_cap_once_and_the_next_pass_proceeds() {
         db.core.table.set_after_pin_sample(Box::new(move || {
             // Once: the hook stays installed for later passes.
             if !fired.swap(true, Ordering::AcqRel) {
-                *in_window.lock() =
-                    Some(
-                        take_snapshot(&core, &mut no_witness())
-                            .expect("snapshot capture")
-                            .watermark
-                            .is_empty(),
-                    );
+                *in_window.lock() = Some(
+                    take_snapshot(&core, &mut no_witness())
+                        .expect("snapshot capture")
+                        .watermark
+                        .is_empty(),
+                );
             }
         }));
     }
@@ -620,7 +619,10 @@ fn the_witness_merges_per_stream_survives_passes_and_prunes_when_covered() {
 
     // Without a latch, publication decides: an uncovered shadowing version is
     // capped and a covered one is not.
-    gate.merge(&[(position(5, 1, file, version(9, 95)), version(9, 95))], &locations);
+    gate.merge(
+        &[(position(5, 1, file, version(9, 95)), version(9, 95))],
+        &locations,
+    );
     assert_eq!(
         gate.caps(None, version(9, 95), file).get(&(5, 1)),
         Some(&file),

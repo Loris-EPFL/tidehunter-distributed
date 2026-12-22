@@ -427,6 +427,20 @@ fn an_index_based_byte_limit_processes_only_the_reclaimable_prefix() {
                 ..Phase::default()
             },
         ),
+        (
+            "inflate_streams",
+            Phase {
+                batches: (0..120)
+                    .map(|_| {
+                        all[..4]
+                            .iter()
+                            .map(|key| Edit::Put(key.clone(), value(seed, key, 5)))
+                            .collect()
+                    })
+                    .collect(),
+                ..Phase::default()
+            },
+        ),
     ] {
         compare_phase(seed, name, &phase, &native, &hybrid, &mut model, &probes);
     }
@@ -545,9 +559,9 @@ fn parity_shape() -> KeyShape {
     builder.build()
 }
 
-/// `(removed, kept, padding)` keys of one filtered run. The removed keys are
-/// written first, the padding second and the kept keys last, so every stream's
-/// removed bytes sit in its first whole files.
+/// `(removed, kept, padding)` keys of one filtered run. Removed and kept root
+/// keys are written before the padding, so every stream's root keys sit in its
+/// first whole files while repeated padding fills the later files.
 fn removal_plan() -> (KeySet, KeySet, KeySet) {
     let all = keys();
     let removed: KeySet = all
@@ -595,6 +609,25 @@ fn rows(seed: u64, keys: &[Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> {
     keys.iter()
         .map(|key| (key.clone(), value(seed, key, 0)))
         .collect()
+}
+
+/// Write the filtered plan. Removed and kept root keys stay in the first
+/// whole files; repeated padding fills later files in every owner stream so
+/// every stream has whole files to reclaim.
+fn write_filtered_run(
+    db: &Arc<SuiDb>,
+    ks: KeySpace,
+    pad_ks: KeySpace,
+    seed: u64,
+    removed: &[Vec<u8>],
+    kept: &[Vec<u8>],
+    pad: &[Vec<u8>],
+) {
+    puts(db, ks, &rows(seed, removed));
+    puts(db, ks, &rows(seed, kept));
+    for _ in 0..3 {
+        puts(db, pad_ks, &rows(seed, pad));
+    }
 }
 
 /// Compare the filtered keyspace and the padding keyspace on both arms with
@@ -649,9 +682,7 @@ fn index_based_removals_of_a_filtered_keyspace_match_native() {
         model.insert(key.clone(), value(seed, key, 0));
     }
     for arm in [&native, &hybrid] {
-        puts(arm, ks, &rows(seed, &removed));
-        puts(arm, pad_ks, &rows(seed, &pad));
-        puts(arm, ks, &rows(seed, &kept));
+        write_filtered_run(arm, ks, pad_ks, seed, &removed, &kept, &pad);
     }
     let mut root_probes = removed.clone();
     root_probes.extend(kept.iter().cloned());
@@ -786,6 +817,13 @@ fn a_stop_keeps_every_skipped_value_readable() {
         model.insert(key.clone(), value(seed, key, 0));
     }
     puts(&hybrid, ks, &rows(seed, &all));
+    // Fill every owner stream with whole files while keeping the first key
+    // (the Stop entry) in its first file.
+    let hot = &all[all.len() - 4..];
+    let hot_rows = rows(seed, hot);
+    for _ in 0..100 {
+        puts(&hybrid, ks, &hot_rows);
+    }
     hybrid.flush().expect("flush before the pass");
 
     let files_before: usize = (0..fixture.nodes.len())
@@ -845,11 +883,18 @@ fn a_write_between_the_copy_and_the_re_point_survives_an_index_based_pass() {
     let hybrid = open_hybrid(&fixture);
     let ks = hybrid.ks(KS_NAME);
     let all = keys();
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = all
+    let initial_rows: Vec<(Vec<u8>, Vec<u8>)> = all
         .iter()
         .map(|key| (key.clone(), value(seed, key, 0)))
         .collect();
-    puts(&hybrid, ks, &rows);
+    puts(&hybrid, ks, &initial_rows);
+    // Fill every owner stream with whole files while keeping the first key
+    // of `all` in its first file, where the pass will copy it.
+    let hot = &all[all.len() - 4..];
+    let hot_rows = rows(seed, hot);
+    for _ in 0..100 {
+        puts(&hybrid, ks, &hot_rows);
+    }
     hybrid.flush().expect("flush before the pass");
 
     let core = hybrid.remote_for_test().write_core();
@@ -925,6 +970,12 @@ fn a_write_between_the_copy_and_the_re_point_survives_an_index_based_pass() {
             hex(key)
         );
     }
+    // Fill new whole files above the adopted start so the next pass has
+    // survivors to copy, while leaving the rewritten key untouched.
+    let live_rows = rows(seed, &all[1..]);
+    for _ in 0..8 {
+        puts(&hybrid, ks, &live_rows);
+    }
     hybrid.flush().expect("flush before the second pass");
     let report = hybrid_pass(&hybrid, "hybrid/after-rewrite");
     assert!(report.copied_survivors > 0, "{report:?}");
@@ -953,9 +1004,7 @@ fn a_remove_that_loses_the_compare_and_set_keeps_the_newer_write() {
     let ks = hybrid.ks(KS_NAME);
     let pad_ks = hybrid.ks(PAD_KS);
     let (removed, kept, pad) = removal_plan();
-    puts(&hybrid, ks, &rows(seed, &removed));
-    puts(&hybrid, pad_ks, &rows(seed, &pad));
-    puts(&hybrid, ks, &rows(seed, &kept));
+    write_filtered_run(&hybrid, ks, pad_ks, seed, &removed, &kept, &pad);
     hybrid.flush().expect("flush before the pass");
 
     // The first removed key is the first frame of its stream and below every
@@ -1078,9 +1127,7 @@ fn a_crash_after_an_index_based_capture_keeps_the_model_on_reopen() {
     for key in removed.iter().chain(pad.iter()).chain(kept.iter()) {
         model.insert(key.clone(), value(seed, key, 0));
     }
-    puts(&hybrid, ks, &rows(seed, &removed));
-    puts(&hybrid, pad_ks, &rows(seed, &pad));
-    puts(&hybrid, ks, &rows(seed, &kept));
+    write_filtered_run(&hybrid, ks, pad_ks, seed, &removed, &kept, &pad);
     hybrid.flush().expect("flush before the pass");
 
     let files_before: Vec<Vec<std::path::PathBuf>> = (0..fixture.nodes.len())
@@ -1135,17 +1182,26 @@ fn a_crash_after_an_index_based_capture_keeps_the_model_on_reopen() {
             hex(key)
         );
     }
-    // The next pass retires the files the crash left behind.
+    // The next pass retires the files the crash left behind. New serving
+    // generation files can replace a retired file in the total count, so
+    // check that old files from before the crash are gone from every owner.
     hybrid.flush().expect("flush after reopen");
     let report = hybrid_pass(&hybrid, "hybrid/after-crash");
     assert_eq!(report.gate, RelocationGate::DidWork, "{report:?}");
-    let files_retired: Vec<usize> = (0..fixture.nodes.len())
-        .map(|owner| owner_wal_files(&fixture, owner))
+    let paths_retired: Vec<Vec<std::path::PathBuf>> = (0..fixture.nodes.len())
+        .map(|owner| owner_wal_paths(&fixture, owner))
         .collect();
+    let files_retired: Vec<usize> = paths_retired.iter().map(Vec::len).collect();
     assert!(
-        files_retired.iter().sum::<usize>() < files_after.iter().sum::<usize>(),
-        "the pass after the crash must retire the old generation: {files_after:?} -> \
-         {files_retired:?}"
+        files_before
+            .iter()
+            .zip(&paths_retired)
+            .all(|(before, after)| before.iter().any(|path| !after.contains(path))),
+        "the pass after the crash must retire the old generation: before={:?} after={:?} \
+         retired={:?} report={report:?}",
+        files_before.iter().map(Vec::len).collect::<Vec<_>>(),
+        files_after,
+        files_retired,
     );
     hybrid.wait_for_background_threads_to_finish().unwrap();
 }

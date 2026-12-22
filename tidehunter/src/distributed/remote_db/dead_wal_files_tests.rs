@@ -775,6 +775,11 @@ fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
         0,
         "premise: the pinned cut names WAL file 0"
     );
+    // This test exercises the owner resolve-vs-retire race, not the held
+    // checkpoint rule: on the extras branch a held checkpoint caps retirement
+    // so file 0 would never be a victim. Release the checkpoint pin and read
+    // the captured file-0 position directly after the pass.
+    drop(pin);
     // Rewrite every key so file 0 is dead and the pass proposes it.
     churn(&db, KEYS, 7 * KEYS);
     let busy_before = fixture.node().file_maintenance_stats().busy_retirements;
@@ -805,7 +810,15 @@ fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
             // The retirement is parked before it closes the counters. Now
             // resolve a victim and park before its pin is published.
             let (read_entered, read_resume) = fixture.node().pause_before_publish_live_leases();
-            let read = scope.spawn(|| pipeline_tests::read_at_cut(&db, KeySpace(0), &key(0), cut));
+            let read = scope.spawn(|| {
+                db.value_reader()
+                    .read_entry_with_resolve(KeySpace(0), &key(0), stale, || {
+                        Ok(Some(
+                            crate::distributed::hybrid::table::ResolvedValue::Position(stale),
+                        ))
+                    })
+                    .map(|entry| entry.map(|(_, value)| value))
+            });
             read_entered
                 .recv_timeout(Duration::from_secs(30))
                 .expect("the resolve never reached its publish pause");
@@ -844,7 +857,6 @@ fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
         checked,
         "no serving retirement reached its pre-reserve pause (wrote {written})"
     );
-    drop(pin);
     db.shutdown().unwrap();
 }
 
@@ -918,16 +930,11 @@ fn a_closed_counter_makes_the_value_path_retry_to_the_relocated_value() {
             let table = db.hybrid_table();
             let resolved = db
                 .value_reader()
-                .read_with_resolve(
-                    KeySpace(0),
-                    &key(0),
-                    stale,
-                    || {
-                        Ok(table
-                            .get(KeySpace(0), &key(0), table.live_cut())?
-                            .map(crate::distributed::hybrid::table::ResolvedValue::Position))
-                    },
-                )
+                .read_with_resolve(KeySpace(0), &key(0), stale, || {
+                    Ok(table
+                        .get(KeySpace(0), &key(0), table.live_cut())?
+                        .map(crate::distributed::hybrid::table::ResolvedValue::Position))
+                })
                 .unwrap()
                 .expect("the re-resolve names the relocated value");
             assert_eq!(

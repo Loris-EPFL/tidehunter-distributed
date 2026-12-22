@@ -655,8 +655,7 @@ impl HybridIterSource {
                                 reader.read_entry_with_resolve(ks, &key, position, resolve)
                             };
                             #[cfg(not(test))]
-                            let row =
-                                reader.read_entry_with_resolve(ks, &key, position, resolve);
+                            let row = reader.read_entry_with_resolve(ks, &key, position, resolve);
                             timing.fetch_ns =
                                 timing.fetch_ns.saturating_add(nanos_since(read_started));
                             match row {

@@ -3273,13 +3273,7 @@ impl RemoteDatabase {
                             continue;
                         }
                         if let Some(epoch) = epoch {
-                            table.refill_value(
-                                ks,
-                                reduced.clone(),
-                                full_key,
-                                value.clone(),
-                                epoch,
-                            );
+                            table.refill_value(ks, reduced.clone(), full_key, value.clone(), epoch);
                         }
                         results[slot] = Ok(Some(value));
                     }
@@ -3321,11 +3315,8 @@ impl RemoteDatabase {
                     if (repair_retired || descriptor.need_check_index_key())
                         && pending_read::member_read_is_retired(&error) =>
                 {
-                    for ((slot, (_, position)), epoch) in slots
-                        .iter()
-                        .copied()
-                        .zip(&rows)
-                        .zip(epochs.iter().copied())
+                    for ((slot, (_, position)), epoch) in
+                        slots.iter().copied().zip(&rows).zip(epochs.iter().copied())
                     {
                         results[slot] = self.read_value(
                             ks,
