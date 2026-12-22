@@ -1615,14 +1615,71 @@ fn publication_panic_fail_stops_and_reopen_recovers() {
     let operation = fixture.operation(0, 1);
     let published = version(&core, 0);
     core.test_hooks.lock().panic_publication = Some(0);
-    let error = core.write(operation, vec![put(1, 1)], None).unwrap_err();
-    assert_eq!(error.uncertain_version, Some(published), "{error}");
-    assert_eq!(
-        core.sequencer.resolution(0),
-        Some(Resolution::Unknown),
-        "a panicking publisher must leave the claimed slot Unknown"
-    );
+    assert_eq!(core.submit(operation, vec![put(1, 1)]).unwrap(), published);
+    wait_for("the worker publication panic settles Unknown", || {
+        core.sequencer.resolution(0) == Some(Resolution::Unknown)
+    });
+    assert!(core.ensure_healthy().is_err());
     assert!(core.concurrent_failure.load(Ordering::Acquire));
+    assert!(core.shutdown().is_err());
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 1), Some(vec![1; 32]));
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn handoff_failure_sweep_consumes_once_and_clears_count() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let operation = fixture.operation(0, 1);
+    let expected = version(&core, 0);
+    let (hook, entered, resume) = gate();
+    core.test_hooks.lock().before_handoff_claim = Some(hook);
+    let writer = spawn_write(&core, operation, vec![put(1, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        core.publisher.handoffs_in_flight(),
+        1,
+        "the handoff is counted before the caller claims"
+    );
+    let error = LocalDbError::unknown(expected, "injected failure under handoff");
+    core.begin_failure(&error);
+    core.finish_failure();
+    assert_eq!(
+        core.publisher.handoffs_in_flight(),
+        1,
+        "the failure sweep must not clear the caller's handoff bit"
+    );
+    resume.send(()).unwrap();
+    let result = writer.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(result.uncertain_version, Some(expected), "{result}");
+    assert_eq!(
+        core.publisher.handoffs_in_flight(),
+        0,
+        "the owning caller consumes the handoff once"
+    );
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Unknown));
+    assert!(core.shutdown().is_err());
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn caller_publication_panic_fail_stops_and_reopen_recovers() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let operation = fixture.operation(0, 1);
+    core.test_hooks.lock().panic_publication = Some(0);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        core.write(operation, vec![put(1, 1)], None)
+    }));
+    assert!(panic.is_err(), "a caller publication panic must unwind");
+    assert!(core.concurrent_failure.load(Ordering::Acquire));
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Unknown));
     assert!(core.ensure_healthy().is_err());
     assert!(core.shutdown().is_err());
     drop(core);
