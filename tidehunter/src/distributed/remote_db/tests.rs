@@ -743,6 +743,7 @@ fn submit_many_answers_retries_and_deduplicates_the_window() {
     assert_eq!(db.core.next_sequence(), 4);
     drop(active_held);
     db.drain().unwrap();
+    super::pipeline_tests::wait_publication_tails(&db.core, 4);
     assert_eq!(
         db.core.with_publisher(|state| state.recent.len()).unwrap(),
         4
