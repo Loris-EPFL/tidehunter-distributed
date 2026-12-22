@@ -759,6 +759,14 @@ fn wait_unpublished(db: &RemoteDatabase, batches: usize) {
     );
 }
 
+/// `OwnerQueue::snapshot` is stable only while the worker cannot drain the
+/// queue, so this holds the owner's client lock.
+fn queue_snapshot(db: &RemoteDatabase, owner: usize) -> (u64, u64, Vec<(u64, u64, usize)>) {
+    let worker = &db.core.clients[owner];
+    let _client = worker.client.lock();
+    worker.queue.snapshot()
+}
+
 fn worker_groups(db: &RemoteDatabase, owner: usize) -> usize {
     db.core.clients[owner]
         .accounting
@@ -1144,7 +1152,7 @@ fn conflicting_and_transitive_batches_wait_for_their_whole_predecessors() {
             // Force owner 1's real receipts to be processed before the next
             // submit; its worker has consumed both READY queue entries.
             settle_publication(&db, &[second.sequence, second.sequence + 2]);
-            assert!(db.core.clients[1].queue.snapshot().2.is_empty());
+            assert!(queue_snapshot(&db, 1).2.is_empty());
         }
         db.submit(fixture.operation(2, 14), vec![put(11, 11)])
             .unwrap();
@@ -1473,7 +1481,7 @@ fn lone_worker_append_keeps_durability_and_unknown_response_recovery_rules() {
     assert_eq!(db.core.published_next(), 1);
     // UNKNOWN retains publication/admission charges; the worker has consumed
     // owner generation 1 into its failed frame.
-    assert_eq!(db.core.clients[1].queue.snapshot(), (2, 2, vec![]));
+    assert_eq!(queue_snapshot(&db, 1), (2, 2, vec![]));
     let charges = db.core.admission.charges();
     assert!(charges.slots > 0);
     let hits = db.read_cache_stats().hits;
@@ -1863,13 +1871,15 @@ fn same_shard_window_appends_successor_before_prefix_is_durable() {
     for sequence in [2u64, 3] {
         settle_publication_sequence(&db, epoch, sequence);
     }
+    // Takes the client lock, so the worker turn that published those batches
+    // has ended and dropped their group charge.
+    wait_for_flights(&db, 0, 2);
     assert_eq!(
         worker_groups(&db, 0),
         1,
         "the later group released; only the held front group remains charged"
     );
-    wait_for_flights(&db, 0, 2);
-    assert_eq!(db.core.clients[0].queue.snapshot(), (5, 5, vec![]));
+    assert_eq!(queue_snapshot(&db, 0), (5, 5, vec![]));
     assert_worker_bytes(&db, 0, 1, &[0, 1]);
     assert_eq!(db.core.published_next(), 0);
     assert!(
@@ -1964,9 +1974,11 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
     for sequence in [1u64, 2] {
         settle_publication_sequence(&db, epoch, sequence);
     }
+    // Takes the client lock, so the worker turn that published those batches
+    // has ended and dropped their group charge.
+    wait_for_flights(&db, 0, 3);
     let active_groups = worker_groups(&db, 0);
     let formed_groups = db.core.clients[0].accounting.formed_groups.lock().len();
-    wait_for_flights(&db, 0, 3);
     assert_worker_bytes(&db, 0, 1, &[0]);
     let held_unconfirmed = db.core.durable_receipt(0).is_none();
     let later_confirmed =
@@ -2030,7 +2042,7 @@ fn tail_flush_respects_bounded_leased_frame_window() {
         .lock()
         .leased_test_write_submissions()
         .len();
-    let (_, next, _) = db.core.clients[0].queue.snapshot();
+    let (_, next, _) = queue_snapshot(&db, 0);
     assert_eq!(submitted, WINDOW, "only the leased frame window submits");
     assert_eq!(next, count as u64 + 1);
     let epoch = db.epoch();
@@ -2271,7 +2283,7 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
     // coverage; in single-writer mode the actor has already crossed them.
     db.core.wait_settled().unwrap();
     assert_eq!(visible_prefix(&db), 11);
-    assert_eq!(db.core.clients[0].queue.snapshot(), (12, 12, vec![]));
+    assert_eq!(queue_snapshot(&db, 0), (12, 12, vec![]));
     assert_eq!(
         db.core.clients[0].accounting.formed.load(Ordering::Relaxed),
         3

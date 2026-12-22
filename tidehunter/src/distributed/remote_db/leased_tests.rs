@@ -1448,6 +1448,21 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
     for sequence in 8..12 {
         replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
     }
+    // The worker holds the client lock for its whole turn: an empty queue seen
+    // under that lock means a turn took the cohort and made its seal decision.
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        let client = worker.client.lock();
+        if worker.queue.snapshot().2.is_empty() {
+            break;
+        }
+        drop(client);
+        assert!(
+            Instant::now() < deadline,
+            "the worker never took the third cohort"
+        );
+        thread::yield_now();
+    }
     worker.client.lock().leased_test_release_held();
     for (sequence, reply) in replies.into_iter().enumerate() {
         let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
