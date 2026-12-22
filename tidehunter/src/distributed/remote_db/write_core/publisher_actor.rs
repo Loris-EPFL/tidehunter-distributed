@@ -138,8 +138,8 @@ pub(in crate::distributed::remote_db) struct CaptureView {
     pub(in crate::distributed::remote_db) callback_starts: BTreeMap<(u32, u64), u64>,
     pub(in crate::distributed::remote_db) manifest: AuthorityManifest,
     pub(in crate::distributed::remote_db) retained_epochs: Vec<Vec<u64>>,
-    /// The published prefix the view names: every batch below it is published
-    /// or aborted, and every position in the view covers it.
+    /// The published prefix the view names: every batch below it is published,
+    /// and every position in the view covers it.
     pub(in crate::distributed::remote_db) published_next: u64,
 }
 
@@ -185,13 +185,6 @@ pub(in crate::distributed::remote_db) enum ControlMsg {
     ClearTrimIntent {
         generation: u64,
         reply: mpsc::SyncSender<Result<AuthorityManifest, LocalDbError>>,
-    },
-    /// An allocation that never became owner READY: abort it under
-    /// writer→publisher, release a range barrier it owns, requeue dependents.
-    Abort {
-        allocation: AbortedAllocation,
-        error: LocalDbError,
-        reply: mpsc::SyncSender<Result<(), LocalDbError>>,
     },
     /// Run `finish_failure` here, so one thread installs slot outcomes.
     Fail { reply: mpsc::SyncSender<()> },
@@ -1201,22 +1194,6 @@ impl Drop for PublisherHandle {
     }
 }
 
-/// Grant-time dimensions for an allocation that never became owner READY.
-pub(in crate::distributed::remote_db) struct AbortedAllocation {
-    pub(super) sequence: u64,
-    pub(super) owner_sequence: u64,
-    pub(super) owner: usize,
-    /// The operation id whose in-flight ownership this abort releases.
-    pub(super) operation: [u8; 16],
-    pub(super) records: usize,
-}
-
-struct AbortRequest {
-    allocation: AbortedAllocation,
-    error: LocalDbError,
-    reply: mpsc::SyncSender<Result<(), LocalDbError>>,
-}
-
 struct Published {
     batch: CompleteBatch,
     address: PhysicalValueAddress,
@@ -1263,7 +1240,6 @@ impl PublisherActor {
             }
             let mut stop = None;
             let mut failed = None;
-            let mut aborts: SmallVec<[AbortRequest; 2]> = SmallVec::new();
             let mut capture_replies = Vec::new();
             for message in drained {
                 match message {
@@ -1308,18 +1284,6 @@ impl PublisherActor {
                     ControlMsg::ClearTrimIntent { generation, reply } => {
                         let _ = reply.send(clear_trim_intent(&mut state, generation));
                     }
-                    ControlMsg::Abort {
-                        allocation,
-                        error,
-                        reply,
-                    } => {
-                        // Applied by the pass below; its reply follows it.
-                        aborts.push(AbortRequest {
-                            allocation,
-                            error,
-                            reply,
-                        });
-                    }
                     ControlMsg::Fail { reply } => {
                         failed = Some(reply);
                     }
@@ -1351,16 +1315,8 @@ impl PublisherActor {
             }
             // A sticky failure is serviced here and nowhere else: between
             // passes, never inside one, so exactly one thread writes outcomes.
-            // An abort drained in this turn has not been applied: answer it
-            // with the failure instead of dropping its reply channel, so the
-            // caller reads the cause rather than a bare disconnect.
             if self.shared.fail_requested.swap(false, Ordering::AcqRel) {
                 self.finish_failure();
-                for request in aborts.drain(..) {
-                    let _ = request.reply.send(Err(LocalDbError::new(
-                        "publication authority failed before the abort was applied",
-                    )));
-                }
                 continue;
             }
             // The harvesters published on their own threads and woke this
@@ -1380,7 +1336,7 @@ impl PublisherActor {
                     result,
                     credits,
                     partitions,
-                } = tracker_pass(&self.shared, &core, &mut state, aborts);
+                } = tracker_pass(&self.shared, &core, &mut state);
                 // The end-of-pass order: the durable cut, the applied cut,
                 // then the floor. Release: a caller that observes the floor
                 // with `Acquire` returns without any lock, so the state writes
@@ -1712,66 +1668,6 @@ fn apply_crossed_extent(
     Ok(())
 }
 
-/// Parallel-mode abort: the transition and outcome install of an allocated
-/// generation that never became owner READY, with the released dependents
-/// taken from the aborted
-/// slot's `SlotData.dependents` (parallel mode tracks them per slot; the
-/// state map stays empty) and run through the harvester worklist. The
-/// aborted generation is NOT finalized here: the tracker's cursor calls
-/// `complete_resolve` at its crossing, which is also what returns its slot
-/// credits. The allocation's partition charge is accumulated for the
-/// caller's `release_publication`.
-fn abort_allocation_parallel(
-    shared: &PublisherShared,
-    core: &WriteCore,
-    request: &AbortRequest,
-    work: &mut SmallVec<[u64; 16]>,
-    charges: &mut [(usize, usize)],
-) -> Result<(), LocalDbError> {
-    let sequence = request.allocation.sequence;
-    if core.sequencer.resolution(sequence) != Some(Resolution::Allocated) {
-        return Err(LocalDbError::new("abort has no allocated generation"));
-    }
-    let slot = core.sequencer.slot(sequence);
-    let mut data = slot.data.lock();
-    if data.receipt.is_some() || data.publication.is_some() || data.outcome.is_some() {
-        return Err(LocalDbError::new(
-            "allocated abort already has write effects",
-        ));
-    }
-    core.sequencer
-        .transition(sequence, Resolution::Allocated, Resolution::Aborted)?;
-    data.outcome = Some(Err(LocalDbError::new(request.error.message())));
-    slot.mark_outcome_installed();
-    debug_assert!(
-        data.outcome.as_ref().is_some_and(|outcome| outcome
-            .as_ref()
-            .is_err_and(|error| error.uncertain_version.is_none())),
-        "an abort must install a definite outcome with no uncertain version",
-    );
-    // Wake the waiting caller and clean the generation's dependency keys,
-    // as the default pass does in `finalize_slot`; here it happens before
-    // the guard drops, so the last slot touches stay in one hold. The
-    // tracker's cursor finalizes the generation (FINALIZED and its slot
-    // credits) when it crosses.
-    slot.done.notify_all();
-    let keys = std::mem::take(&mut data.keys);
-    let dependents = std::mem::take(&mut data.dependents);
-    drop(data);
-    core.dependencies.remove(&keys, sequence);
-    work.extend(dependents);
-    if let Some(entry) = charges.get_mut(request.allocation.owner) {
-        entry.0 += 1;
-        entry.1 += request.allocation.records;
-    }
-    // A DropCells slot aborted before READY has no WAL effect: release its
-    // barrier and requeue the deferred suffix.
-    if let Some(deferred) = shared.range.release_if(sequence) {
-        work.extend(deferred);
-    }
-    Ok(())
-}
-
 /// The off-path tracker's pass over the resolved prefix (parallel
 /// publication), under the publication lock. Scans from `published_next`,
 /// bounded by the sequencer capacity: a `Published` sequence is crossed under
@@ -1779,10 +1675,8 @@ fn abort_allocation_parallel(
 /// dependents and wrote `pending` before the Release CAS, and the guard
 /// hand-off orders the crossing after all of it — then the generation is
 /// finalized with `complete_resolve`, whose returned credits go to `credits`
-/// for the caller's `return_slots`. An `Aborted` sequence is crossed and
-/// finalized without a payload: the abort path installed its outcome. The
-/// scan stops at the first unresolved sequence; `Inserting` and holes wait
-/// for their harvesters.
+/// for the caller's `return_slots`. The scan stops at the first unresolved
+/// sequence; `Inserting` and holes wait for their harvesters.
 ///
 /// Finalizing here — and only here, in parallel mode — is what gates ring
 /// reuse behind the cursor (advisory 2026-12-08, Option 1): `advance()`
@@ -1826,12 +1720,8 @@ fn advance_cursor(
                 apply_crossed_extent(state, sequence, last, pending)?;
                 *credits += core.sequencer.complete_resolve(sequence);
                 // The crossing retired this published generation: one fewer
-                // backlog entry. The Aborted branch never incremented it.
+                // backlog entry.
                 backlog.fetch_sub(1, Ordering::AcqRel);
-            }
-            Some(Resolution::Aborted) => {
-                state.published_next = sequence + 1;
-                *credits += core.sequencer.complete_resolve(sequence);
             }
             _ => break,
         }
@@ -1841,36 +1731,28 @@ fn advance_cursor(
 
 /// What one tracker pass owes its caller: the pass result, the slot credits
 /// (`return_slots`) and the accumulated partition charges
-/// (`release_publication`). The pass answers the abort requests itself, as
-/// the default pass does.
+/// (`release_publication`).
 struct TrackerOutcome {
     result: Result<(), LocalDbError>,
     credits: usize,
     partitions: SmallVec<[(usize, usize); 4]>,
 }
 
-/// One off-path tracker pass, under the publication lock: apply the collected
-/// aborts, advance the cursor over the resolved prefix, honor the `DropCells`
-/// barrier (release + re-run of the deferred suffix, re-arm of the range's own
-/// sequence), and run released dependents through the harvester worklist.
-/// Bounded: at most three barrier passes, each bounded by the sequencer
-/// capacity.
+/// One off-path tracker pass, under the publication lock: advance the cursor
+/// over the resolved prefix, honor the `DropCells` barrier (release + re-run
+/// of the deferred suffix, re-arm of the range's own sequence), and run
+/// released dependents through the harvester worklist. Bounded: at most three
+/// barrier passes, each bounded by the sequencer capacity.
 fn tracker_pass(
     shared: &PublisherShared,
     core: &WriteCore,
     state: &mut PublisherState,
-    aborts: SmallVec<[AbortRequest; 2]>,
 ) -> TrackerOutcome {
     let mut partitions: SmallVec<[(usize, usize); 4]> = SmallVec::new();
     partitions.resize(core.partition_indexes.len(), (0, 0));
     let mut credits = 0usize;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut work: SmallVec<[u64; 16]> = SmallVec::new();
-        // Aborts under the state: outcome install, released dependents and
-        // any deferred suffix onto the worklist.
-        for request in &aborts {
-            abort_allocation_parallel(shared, core, request, &mut work, &mut partitions)?;
-        }
         for _pass in 0..3 {
             advance_cursor(core, state, &mut credits, &shared.cursor_backlog)?;
             // Publishing the range does not cross it: the cursor must advance
@@ -1912,13 +1794,6 @@ fn tracker_pass(
         Ok(())
     }))
     .unwrap_or_else(|_| Err(LocalDbError::new("native publication callback panicked")));
-    // Answer the aborts with the pass outcome, as the default pass does.
-    for request in aborts {
-        let _ = request.reply.send(match &result {
-            Ok(()) => Ok(()),
-            Err(error) => Err(LocalDbError::new(error.message())),
-        });
-    }
     TrackerOutcome {
         result,
         credits,
@@ -2016,46 +1891,13 @@ impl WriteCore {
             "owner_append",
             &error,
         );
-        // An uncertain append can already have changed WAL bytes. It is never an
-        // abort: fail finalization marks every unresolved generation UNKNOWN,
-        // poisons value delivery and closes/wakes all admissions.
+        // An uncertain append can already have changed WAL bytes. Fail
+        // finalization marks every unresolved generation UNKNOWN, poisons
+        // value delivery and closes/wakes all admissions.
         self.fail(match version {
             Some(version) => LocalDbError::unknown(version, error),
             None => error,
         });
-    }
-
-    pub(super) fn abort_allocated(
-        self: &Arc<Self>,
-        queue: &super::owner_queue::OwnerQueue,
-        allocation: AbortedAllocation,
-        error: LocalDbError,
-    ) -> Result<(), LocalDbError> {
-        let result = (|| {
-            let sequence = allocation.sequence;
-            if self.sequencer.resolution(sequence) != Some(Resolution::Allocated) {
-                return Err(LocalDbError::new("abort has no allocated generation"));
-            }
-            // Remove ownership before ABORTED becomes visible to the contiguous
-            // floor, so a racing retry cannot be left waiting on a dead slot: it
-            // re-looks up outside this lock and allocates a fresh generation.
-            self.in_flight.retire(allocation.operation, sequence);
-            // D6: the generation becomes ABORTED before writer→publisher can
-            // expose it to the contiguous floor, so no later publication pass
-            // waits on it and no retry observes it as in flight.
-            if queue.abort(allocation.owner_sequence) {
-                self.wake_owner(allocation.owner)?;
-            }
-            self.publisher.request(|reply| ControlMsg::Abort {
-                allocation,
-                error,
-                reply,
-            })?
-        })();
-        if let Err(error) = &result {
-            self.fail(LocalDbError::new(error.message()));
-        }
-        result
     }
 
     /// Serialised fail-stop: publish the atomic failure state here, then let the

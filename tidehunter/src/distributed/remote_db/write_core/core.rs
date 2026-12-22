@@ -765,9 +765,6 @@ impl WriteCore {
             let Some(resolution) = self.sequencer.resolution(sequence) else {
                 continue;
             };
-            if resolution == Resolution::Aborted {
-                continue;
-            }
             if matches!(
                 resolution,
                 Resolution::Allocated
@@ -837,8 +834,7 @@ impl WriteCore {
 #[cfg(test)]
 impl WriteCore {
     /// True when this epoch's version is published in its live slot, or has
-    /// left the ring below the published floor (aborts are not distinguished
-    /// after reuse; tests that abort inspect the slot before reuse).
+    /// left the ring below the published floor.
     pub(in crate::distributed::remote_db) fn is_published(
         &self,
         version: crate::distributed::types::BatchVersion,
@@ -907,7 +903,7 @@ impl WriteCore {
         self.dependencies.capacity()
     }
 
-    /// Retained generations that are neither PUBLISHED nor ABORTED.
+    /// Retained generations that are not yet PUBLISHED.
     pub(in crate::distributed::remote_db) fn unresolved_slots(&self) -> usize {
         (self.sequencer.reuse_next()..self.sequencer.next())
             .filter(|&sequence| !self.sequencer.resolved(sequence))
@@ -957,8 +953,8 @@ impl WriteCore {
     }
 
     /// True once the owner worker has fully processed this generation under
-    /// writer→publisher: PUBLISHED or ABORTED, or DURABLE and parked behind an
-    /// unresolved predecessor. Dependents park on their predecessor's slot
+    /// writer→publisher: PUBLISHED, or DURABLE and parked behind an unresolved
+    /// predecessor. Dependents park on their predecessor's slot
     /// (each predecessor guard is a leaf lock, taken one at a time).
     pub(in crate::distributed::remote_db) fn publication_settled(&self, sequence: u64) -> bool {
         if self.sequencer.resolved(sequence) {

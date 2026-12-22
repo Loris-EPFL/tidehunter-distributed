@@ -7,8 +7,7 @@
 //! publication. This map is that ownership record and nothing else: no class,
 //! no retained version, no admission credit. It is bounded by the number of
 //! admitted writes (one entry per unresolved generation), and an entry is
-//! removed when the batch publishes (its receipt enters the retry window) or
-//! aborts.
+//! removed when the batch publishes (its receipt enters the retry window).
 //!
 //! Sharded by operation id so independent writers never share a lock. The
 //! allocation critical section takes every shard of its window in ascending

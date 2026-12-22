@@ -13,6 +13,7 @@ mod visibility;
 use super::core::WriteCore;
 use super::sequencer::Resolution;
 use super::write::Retried;
+use crate::cell::CellId;
 use crate::distributed::codec::Mutation;
 use crate::distributed::remote_db::RemoteDatabase;
 use crate::distributed::remote_db::concurrent::AdmissionCharges;
@@ -640,12 +641,11 @@ fn a_reused_slot_answers_from_the_window_or_reapplies() {
     db.shutdown().unwrap();
 }
 
-/// A retry already waiting when its original aborts must become a fresh write,
-/// never inherit the abort. The deleted identity test covered this through the
-/// class table; class-free ownership keeps the property through the abort's
-/// in-flight retirement plus `validate_retry`'s replan, and this is its cover.
+/// A retry waiting on an original whose encoding fails after allocation sees
+/// an uncertain outcome and fail-stops with it; no fresh version is allocated
+/// and no retry path re-applies a generation that may own a version.
 #[test]
-fn a_retry_waiting_on_an_aborted_original_reapplies_as_a_fresh_write() {
+fn an_encoding_failure_after_allocation_fail_stops_the_waiting_retry() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -665,24 +665,34 @@ fn a_retry_waiting_on_an_aborted_original_reapplies_as_a_fresh_write() {
         core.admission.charges().requests == 2
     });
     resume.send(()).unwrap();
-    let error = first.recv_timeout(WAIT).unwrap().unwrap_err();
+    let first_error = first.recv_timeout(WAIT).unwrap().unwrap_err();
     assert!(
-        error.message().contains("injected caller encoding failure"),
-        "{error}"
+        first_error
+            .message()
+            .contains("injected caller encoding failure"),
+        "{first_error}"
     );
-    // The abort had no effect, so the retry is a fresh write with a new version.
-    let reapplied = retry.recv_timeout(WAIT).unwrap().unwrap();
-    assert_eq!(reapplied, version(&core, 1));
-    assert_eq!(value(&mut db, 4), Some(vec![1; 32]));
-    // From now on the id is answered by the retry window, not by a new version.
+    assert_eq!(first_error.uncertain_version, Some(version(&core, 0)));
+    let retry_error = retry.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert!(
+        retry_error
+            .message()
+            .contains("injected caller encoding failure"),
+        "the retry sees the failed authority instead of re-applying: {retry_error}"
+    );
     assert_eq!(
-        core.write(operation, vec![put(4, 1)], None).unwrap(),
-        reapplied
+        retry_error.uncertain_version,
+        Some(version(&core, 0)),
+        "the retry reports the uncertain generation, not a fresh version: {retry_error}"
     );
-    assert_eq!(core.in_flight.len(), 0);
+    assert_eq!(core.next_sequence(), 1);
+    assert!(core.ensure_healthy().is_err());
+    assert!(
+        db.get(KeySpace(0), &4u32.to_be_bytes()).is_err(),
+        "reads stay poisoned after fail-stop"
+    );
     drop(core);
-    db.flush_index().unwrap();
-    db.shutdown().unwrap();
+    assert!(db.shutdown().is_err());
 }
 
 #[test]
@@ -1509,4 +1519,75 @@ fn paused_insert_does_not_block_same_key_gate_or_worker_turn() {
     core.wait_settled().unwrap();
     drop(core);
     db.shutdown().unwrap();
+}
+
+/// A held lower write blocks its `DropCells` and every higher write through
+/// the range barrier; the drop publishes only after the lower prefix and the
+/// higher writes publish only after the drop, with no abort escape.
+#[test]
+fn held_lower_write_orders_drop_cells_and_later_writers() {
+    for no_linger in [false, true] {
+        let fixture = if no_linger {
+            Fixture::new().no_linger()
+        } else {
+            Fixture::new()
+        };
+        let mut db = fixture.open();
+        let core = Arc::clone(&db.core);
+        let (entered, resume) = core.table.pause_after_member(0);
+        let lower = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(11, 1)]);
+        entered.recv_timeout(WAIT).unwrap();
+        let drop_mutation = Mutation::DropCells {
+            keyspace: KeySpace(0),
+            first_cell: CellId::Integer(0),
+            last_cell: CellId::Integer(0),
+        };
+        let dropping = spawn(&core, move |core| {
+            core.write_drop_cells([0xd0; 16], drop_mutation)
+        });
+        wait_for(
+            "the drop is allocated and durable behind the lower write",
+            || core.sequencer.resolution(1) == Some(Resolution::Durable),
+        );
+        let later = spawn_write(&core, fixture.operation(2, 2), vec![put(2, 2)]);
+        wait_for(
+            "the later write is durable behind the range barrier",
+            || core.sequencer.resolution(2) == Some(Resolution::Durable),
+        );
+        assert!(
+            matches!(lower.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "no_linger={no_linger}: the lower write stays held at its insert"
+        );
+        assert!(
+            matches!(dropping.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "no_linger={no_linger}: the drop waits for the lower prefix"
+        );
+        assert!(
+            matches!(later.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "no_linger={no_linger}: the higher write waits for the drop"
+        );
+        resume.send(()).unwrap();
+        assert_eq!(
+            lower.recv_timeout(WAIT).unwrap().unwrap(),
+            version(&core, 0)
+        );
+        assert_eq!(
+            dropping.recv_timeout(WAIT).unwrap().unwrap(),
+            version(&core, 1)
+        );
+        assert_eq!(
+            later.recv_timeout(WAIT).unwrap().unwrap(),
+            version(&core, 2)
+        );
+        assert_eq!(value(&mut db, 1), None, "the drop cleared the lower put");
+        assert_eq!(value(&mut db, 11), None, "the drop cleared both cells");
+        assert_eq!(
+            value(&mut db, 2),
+            Some(vec![2; 32]),
+            "the higher write survives the drop"
+        );
+        core.wait_settled().unwrap();
+        drop(core);
+        db.shutdown().unwrap();
+    }
 }

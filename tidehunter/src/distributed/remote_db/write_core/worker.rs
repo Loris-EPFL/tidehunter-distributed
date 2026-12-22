@@ -261,8 +261,8 @@ impl ClientWorker {
                                 queued.push_back(group);
                             }
                             Ok(GroupDrain::Empty) => {
-                                // Skipping ABORTED entries may have reached the
-                                // fence without forming another append group.
+                                // An empty drain may have reached the fence
+                                // without forming another append group.
                                 if controls.front().is_some_and(|control| {
                                     worker_queue.head() >= control.before_owner_seq
                                 }) {

@@ -1,6 +1,34 @@
 use super::*;
+use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::test_bounds::PROGRESS_CAP;
+use crate::distributed::types::{BatchId, BatchVersion};
+use crate::key_shape::{KeyShape, KeySpace, KeyType};
+use minibytes::Bytes;
 use std::thread;
+
+fn batch() -> CompleteBatch {
+    CompleteBatch::new(
+        &KeyShape::new_single(8, 1, KeyType::uniform(1)),
+        BatchId {
+            database: [1; 16],
+            operation: [2; 16],
+        },
+        BatchVersion {
+            epoch: 1,
+            sequence: 1,
+        },
+        vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: Bytes::from_static(b"12345678"),
+            value: Bytes::from_static(b"value"),
+        }],
+        BatchLimits {
+            max_operations: 8,
+            max_encoded_bytes: 4096,
+        },
+    )
+    .unwrap()
+}
 
 #[test]
 fn full_control_wait_releases_order_and_recaptures_its_fence() {
@@ -32,11 +60,13 @@ fn full_control_wait_releases_order_and_recaptures_its_fence() {
             .take_ready_before(control.before_owner_seq, |_| true)
             .is_none()
     );
-    queue.abort(earlier);
-    assert!(
+    queue.ready(earlier, 1, batch(), false);
+    assert_eq!(
         queue
             .take_ready_before(control.before_owner_seq, |_| true)
-            .is_none()
+            .expect("the earlier ready entry drains before its fence")
+            .0,
+        1
     );
     assert_eq!(queue.head(), control.before_owner_seq);
     let Command::Stats(reply) = control.command else {

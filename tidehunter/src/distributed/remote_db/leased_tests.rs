@@ -489,9 +489,17 @@ fn full_local_controls_keep_driving_pending_adoption() {
     };
     let pending_after = worker.client.lock().leased_adoption_pending();
     let control_fenced = matches!(control.try_recv(), Err(mpsc::TryRecvError::Empty));
-    // Abort the fence before any assertion, so a failure cannot leave the
-    // control (and worker teardown) behind an entry that never resolves.
-    worker.queue.abort(fence);
+    let drain_batch = fixture.batch(1);
+    let completion = worker.test_completion.as_ref().unwrap();
+    let drained = completion
+        .register(std::slice::from_ref(&drain_batch))
+        .unwrap();
+    worker.queue.ready(
+        fence,
+        drain_batch.version().sequence,
+        drain_batch.clone(),
+        false,
+    );
     let _ = sender.try_send(Command::QueueReady);
     parked_full.unwrap();
     released.unwrap();
@@ -503,6 +511,10 @@ fn full_local_controls_keep_driving_pending_adoption() {
     assert!(!pending_after);
     assert!(control_fenced, "the control must wait behind its fence");
     control.recv_timeout(Duration::from_secs(5)).unwrap();
+    drained
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
     drop(worker);
     assert!(!failure.load(Ordering::Acquire));
 }
