@@ -141,7 +141,7 @@ impl ReadSetup {
                     &config,
                     &shape,
                     &tls_config,
-                    config.effective_read_lanes() + 1,
+                    super::RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER,
                     pool,
                     metrics,
                     #[cfg(any(test, feature = "test-utils"))]

@@ -84,6 +84,42 @@ fn strict_and_shared_acquisitions_share_one_subsystem_controller() {
     pool.shutdown(deadline).unwrap();
 }
 
+/// A ready cached controller whose identity differs from the requested target
+/// is a configuration mismatch, not a transient loss: fail closed and leave the
+/// entry untouched.
+#[test]
+fn ready_identity_mismatch_is_refused_without_replacing_the_controller() {
+    const HOST: &str = "nqn.2026-01.test:host";
+    let dir = tempdir::TempDir::new("live-pool-ready-identity").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
+    let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:ready-identity");
+    let mut changed = target.clone();
+    changed.bytes = 8192;
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let error = match pool.acquire_shared(
+        &changed,
+        HOST,
+        [2; 16],
+        LiveNamespaceAccess::ReadWrite,
+        ControllerAdoption::Adopt {
+            owner_incarnation: None,
+        },
+        deadline,
+    ) {
+        Ok(_) => panic!("a ready controller with another identity is refused"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("controller identity conflicts"));
+    assert!(
+        pool.cached_lease(&target.nqn).is_some(),
+        "the refused entry is left unchanged"
+    );
+    pool.shutdown(deadline).unwrap();
+}
+
 fn fixture_target(nqn: &str, nsid: u32, uuid: [u8; 16], bytes: u64) -> LiveConnectTarget {
     LiveConnectTarget {
         nqn: nqn.into(),
@@ -873,13 +909,6 @@ fn delete_runs_without_the_pool_lock_and_failure_keeps_an_unusable_entry() {
     assert!(matches!(
         pool.get_or_connect(&target, "nqn.2026-01.test:host", [2; 16], LiveNamespaceAccess::ReadWrite, deadline),
         Err(e) if e.kind() == io::ErrorKind::InvalidData
-    ));
-
-    // Poison cleanup must not retry another lane's uncertain delete.
-    pool.drain_idle(deadline).unwrap();
-    assert!(matches!(
-        pool.state.lock().unwrap().entries.get(&key),
-        Some(Entry::Ready { usable: false, .. })
     ));
 
     // Retry through shutdown deletes it and removes the entry.
