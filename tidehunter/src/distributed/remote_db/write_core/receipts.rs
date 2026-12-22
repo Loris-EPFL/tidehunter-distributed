@@ -22,6 +22,12 @@
 //! displaced, so a later push of the same slot finds both in place. An index
 //! shard is a **leaf**: nothing is taken while one is held.
 //!
+//! The window is ordered by push ordinal, not by slot lock. A publisher that
+//! stalls between drawing its ordinal and locking its slot while `capacity`
+//! newer push calls draw theirs can find its slot taken: its receipt never
+//! enters the window, and a retry re-applies the write, as for any receipt
+//! older than the window.
+//!
 //! What a probe sees during a push: the index changes one whole entry at a
 //! time, so it never returns a torn or a foreign receipt. Between the slot
 //! write and the index write it misses the receipt being pushed. The retry
