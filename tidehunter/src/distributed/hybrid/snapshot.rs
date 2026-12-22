@@ -464,9 +464,9 @@ pub(crate) fn rebuild_control_region(
 
 /// Sum of `replay_from` over the serving rows of a store.
 fn serving_replay_from(serving: &[StreamFront]) -> u64 {
-    serving.iter().fold(0u64, |sum, row| {
-        sum.saturating_add(row.replay_from)
-    })
+    serving
+        .iter()
+        .fold(0u64, |sum, row| sum.saturating_add(row.replay_from))
 }
 
 /// Sum of `replay_from` for the current serving streams in the stored region.
@@ -476,9 +476,7 @@ fn matched_serving_replay_from(stored: &[StreamFront], serving: &[StreamFront]) 
     serving.iter().fold(0u64, |sum, front| {
         let replay_from = stored
             .iter()
-            .find(|row| {
-                row.partition == front.partition && row.generation == front.generation
-            })
+            .find(|row| row.partition == front.partition && row.generation == front.generation)
             .map_or(0, |row| row.replay_from);
         sum.saturating_add(replay_from)
     })

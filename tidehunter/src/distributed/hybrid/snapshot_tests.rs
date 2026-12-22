@@ -1055,7 +1055,11 @@ fn stored_replay_from_matches_the_serving_rows_and_starts_a_new_generation_at_ze
         fixture.table.index_value_bytes()
     );
     assert!(
-        snapshot_due(fixture.table.owner_stream_tail_bytes(), pass.replay_from, 4096),
+        snapshot_due(
+            fixture.table.owner_stream_tail_bytes(),
+            pass.replay_from,
+            4096
+        ),
         "padded owner offsets must trigger the cadence even with tiny value bytes"
     );
 
