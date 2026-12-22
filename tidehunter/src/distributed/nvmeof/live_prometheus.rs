@@ -315,24 +315,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Control request seconds waiting for a pending adoption: closing-extent wait plus adoption round",
         ),
         (
-            "wait_readable_seconds_total",
-            c.wait_readable_ns,
-            false,
-            "Acknowledged write to readable published prefix seconds",
-        ),
-        (
-            "wait_readable_samples_total",
-            c.wait_readable_samples,
-            false,
-            "Acknowledged writes that waited for the published prefix",
-        ),
-        (
-            "native_ack_waits_avoided_total",
-            c.native_ack_waits_avoided,
-            false,
-            "Acknowledged writes that skipped the published-floor wait in native visibility",
-        ),
-        (
             "publication_lag_seconds_total",
             c.publication_lag_ns,
             false,
@@ -378,67 +360,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "inline_installs_total",
             c.inline_installs,
             false,
-            "Frames published inline by the owner worker without a receipt message",
-        ),
-        (
-            "inline_fallback_queue_nonempty_total",
-            c.inline_fallback_queue_nonempty,
-            false,
-            "Inline publication attempts refused because a receipt was queued",
-        ),
-        (
-            "inline_fallback_actor_draining_total",
-            c.inline_fallback_actor_draining,
-            false,
-            "Inline publication attempts refused because the actor held the publication lock for its turn",
-        ),
-        (
-            "inline_fallback_lock_busy_total",
-            c.inline_fallback_lock_busy,
-            false,
-            "Inline publication attempts refused because another inline pass held the publication lock",
-        ),
-        (
-            "inline_fallback_not_frontier_total",
-            c.inline_fallback_not_frontier,
-            false,
-            "Inline publication attempts refused because the frame was not at the publication frontier",
-        ),
-        (
-            "publication_combine_hits_total",
-            c.publication_combine_hits,
-            false,
-            "Flat-combining retries that took the publication lock and ran the combined drain",
-        ),
-        (
-            "publication_combine_gives_up_total",
-            c.publication_combine_gives_up,
-            false,
-            "Flat-combining retries that found the publication lock held at their budget and left the burst to the actor",
-        ),
-        (
-            "publication_queue_depth_max",
-            c.max_publication_queue_depth,
-            true,
-            "Deepest per-owner receipt inbox backlog observed at a hand-off",
-        ),
-        (
-            "floor_wait_seconds_total",
-            c.floor_wait_ns,
-            false,
-            "Caller seconds waiting on the published floor",
-        ),
-        (
-            "floor_wait_samples_total",
-            c.floor_wait_samples,
-            false,
-            "Caller waits on the published floor",
-        ),
-        (
-            "floor_wait_parks_total",
-            c.floor_wait_parks,
-            false,
-            "Floor waits that parked on a shard instead of finding the watermark covering them",
+            "Frames published by the owner worker on its own thread",
         ),
         (
             "leased_ack_spin_hits_total",
@@ -709,19 +631,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         "leased_put_ack",
         leased_put_ack_ns,
         leased_put_ack_samples,
-        "Sampled leased put caller acknowledgement: wait for the published prefix to cover it, after its frame completed and published",
-    );
-    stage!(
-        "leased_put_readable_own",
-        leased_put_readable_own_ns,
-        leased_put_readable_own_samples,
-        "Sampled leased put readable ack until its own batch published; zero means it was already published when the wait began",
-    );
-    stage!(
-        "leased_put_readable_prefix",
-        leased_put_readable_prefix_ns,
-        leased_put_readable_prefix_samples,
-        "Sampled leased put readable ack after its own batch published, waiting for an earlier unresolved batch; own plus prefix is the readable wait",
+        "Sampled leased put caller acknowledgement at return after publication",
     );
     stage!(
         "extent_switch",

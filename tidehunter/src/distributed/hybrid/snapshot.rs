@@ -232,10 +232,16 @@ pub(crate) fn rebuild_control_region(
         ));
     }
     // A frontier above the head would flush cells past the cut the region stores,
-    // so the stored region would name positions its own head excludes. A
-    // checkpoint latch can be visible during the head read while the promotion
-    // frontier was read before it; defer the forced store instead of failing the
-    // relocation pass. The previous region and files remain authoritative.
+    // so the stored region would name positions its own head excludes. Above the
+    // published floor it is a caller defect and is refused. At or below it, only a
+    // checkpoint latch visible during the head read can hold the head back:
+    // defer the forced store instead of failing the relocation pass. The
+    // previous region and files remain authoritative.
+    if flush_frontier > head && flush_frontier > table.current() {
+        return Err(LocalDbError::new(
+            "forced promotion cut above the stored target",
+        ));
+    }
     if flush_frontier > head {
         return Ok(StoredSnapshot {
             cut: stored,
