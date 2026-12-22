@@ -128,21 +128,21 @@ only when the key is unchanged since its cut, and never refills it (native
 does; a latched iterator does not. Otherwise the value
 reader (`hybrid/read.rs`) checks the coordinator value cache
 (`remote_db/read_cache.rs`). On a miss it
-fetches the member frame and nothing else. The fetch uses a bounded live read
-lane (`remote_db/pending_read.rs`). The lane obtains an authenticated owner
-mapping, opens the verified namespace and issues aligned block reads through
-the buffered live kernel target. The reader checks the CRC-32, decodes the
-native entry and caches the value bytes. The current extent and historical
+fetches the member frame and nothing else. The fetch runs on the calling
+thread's private ring from a bounded pool (`remote_db/pending_read/direct.rs`)
+and resolves the member through an immutable snapshot of the owner's grants.
+One control actor per owner opens the verified namespace, pins the file and
+publishes the snapshot; the calling thread issues the aligned block reads
+through the buffered live kernel target. The reader checks the CRC-32, decodes
+the native entry and caches the value bytes. The current extent and historical
 sealed WAL files read the same way, through grants and pins with revoke/drain
 (`nvmeof/live_namespace.rs`, `tcp/live_read.rs`).
 
 The owner keys a grant by the position's address. A read that finds its file
 retired re-resolves once through the index. A second failure returns the typed
-error "value evicted during read". The registry (`pending_read.rs`
-`FlightRegistry`) merges equal flights. An inline path serves a scalar read on
-the caller thread when its lane is idle and its grant is healthy and free
-(`pending_read/live_inline.rs`). Scans are native live iterators over the
-index.
+error "value evicted during read". A read larger than the pending byte credit
+is split at member boundaries and preserves input order. Scans are native live
+iterators over the index.
 
 A key length or shape that the store cannot hold returns `Ok(None)`, as native
 does: there is no read-side key-length rule, and the hybrid read path adds
@@ -515,13 +515,14 @@ or `tail_bytes`. Only batches at or above the cut reach the index.
 Lock-order chain on the owner: control gate → `LifecycleGate` → `NodeInventory`
 → `readers` (`tcp/control.rs:68`, `tcp/inventory.rs:117,224`, `tcp.rs:714`).
 The lifecycle writer releases the inventory around every I/O step; no I/O
-under the inventory lock. Read lanes: `driver` before `client`, callers
-`try_lock` both (`remote_db/pending_read.rs:943`). Every channel names its
-owner, capacity, full-queue policy and shutdown; see
-`tcp/control.rs:27` (`MAX_COMMANDS`, `MAX_COMMAND_BYTES`),
-`tcp/durable_progress.rs:22,27` (`HUB_COMMANDS`, `MAX_WAITERS`),
-`remote_db/durable_cut.rs:605` (capacity `owners + 8`), `pending_read.rs:831`
-(lane inbox bounded by flight credits). No unbounded channel exists. Findings
+under the inventory lock. Direct reads take a ring from the bounded pool and
+load the owner's published grant snapshot; grant mutations run only on the
+owner control actor. Every channel names its owner, capacity, full-queue
+policy and shutdown; see `tcp/control.rs:27` (`MAX_COMMANDS`,
+`MAX_COMMAND_BYTES`), `tcp/durable_progress.rs:22,27` (`HUB_COMMANDS`,
+`MAX_WAITERS`), `remote_db/durable_cut.rs:605` (capacity `owners + 8`), and
+`remote_db/pending_read/direct.rs` (owner control mailbox bounded by
+`max_pending_reads + CONTROL_SLACK`). No unbounded channel exists. Findings
 that need a design decision: `REFACTOR-FINDINGS.md`.
 
 ## 10. Non-goals / removed designs
@@ -574,7 +575,7 @@ Accepted weakenings against the Exact index (owner decision, 2026-11-20):
   (`large_table.rs`, `flusher.rs`, `control.rs`, `wal_replay.rs`) and is
   generic over the position type.
 - Coordinator: `remote_db.rs` + `remote_db/` (`write_core/` write path,
-  `pending_read/` read lanes, `durable_cut.rs` version B,
+  `pending_read/` direct reads, `durable_cut.rs` version B,
   `fencing_generations.rs` L1, `stream_positions.rs` stream bound,
   `authority_lifecycle/` L2 drop, `coordinator_lease.rs` the renewers,
   `relocation.rs` and `dead_wal_files.rs`

@@ -474,9 +474,10 @@ impl WriteCore {
                     })
                 })
                 .ok_or_else(|| LocalDbError::new("dependency key reservation overflow"))?;
-            // Two complete-batch metadata vectors (slot and owner), one routing
-            // vector, key/registry bucket slack, and bounded predecessor storage.
-            // Values have only the caller input and one canonical encoding.
+            // Two complete-batch metadata vectors (slot and owner, each with
+            // the member CRCs), one routing vector, key/registry bucket slack,
+            // and bounded predecessor storage. Values have only the caller input
+            // and one canonical encoding.
             let credit = validated
                 .encoded_len()
                 .checked_mul(2)
@@ -485,7 +486,8 @@ impl WriteCore {
                 .and_then(|n| {
                     n.checked_add(mutations.len().checked_mul(
                         2 * (std::mem::size_of::<Mutation>()
-                            + std::mem::size_of::<crate::distributed::types::RecordDescriptor>())
+                            + std::mem::size_of::<crate::distributed::types::RecordDescriptor>()
+                            + std::mem::size_of::<u32>())
                             + 4 * std::mem::size_of::<(DependencyKey, u64)>()
                             + 2 * std::mem::size_of::<u64>(),
                     )?)

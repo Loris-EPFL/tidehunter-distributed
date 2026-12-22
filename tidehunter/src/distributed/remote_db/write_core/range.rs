@@ -14,6 +14,11 @@
 //! and parks under the guard the clearer takes, which is what makes the wait
 //! lost-wakeup free.
 //!
+//! Publications read a [`RangeFlag`] first and take the mutex only while it is
+//! raised. The flag is raised by [`RangeGate::allocate`], so before the range
+//! draws its sequence; the ordering proof is at [`RangeFlag`] and its
+//! shuttle model.
+//!
 //! Lock order: this gate is taken by a fresh `DropCells` caller before its key
 //! shards and owner order (the allocate transaction), and by the actor *alone*,
 //! never while it holds a key shard, an owner order or a slot. So no cycle can
@@ -21,8 +26,8 @@
 
 use super::super::LocalDbError;
 use parking_lot::{Condvar, Mutex, MutexGuard};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use tidehunter_sync_core::range_flag::RangeFlag;
 
 #[derive(Default)]
 struct BarrierState {
@@ -38,10 +43,9 @@ pub(in crate::distributed::remote_db) struct RangeGate {
     state: Mutex<BarrierState>,
     /// Paired with `state`: the clearer takes `state` and notifies under it.
     cleared: Condvar,
-    /// Whether an unresolved range exists. A hint for metrics only; no
-    /// decision reads it (the same lost-install race as the floor's withdrawn
-    /// outside-the-gate waiter check applies to a decision).
-    installed: AtomicBool,
+    /// Raised while a range allocation holds the gate or a range is unresolved.
+    /// Written only under `state`.
+    pending: RangeFlag,
     /// Bound of `deferred`.
     capacity: usize,
 }
@@ -59,7 +63,7 @@ impl RangeGate {
         Self {
             state: Mutex::new(BarrierState::default()),
             cleared: Condvar::new(),
-            installed: AtomicBool::new(false),
+            pending: RangeFlag::new(),
             capacity,
         }
     }
@@ -70,17 +74,22 @@ impl RangeGate {
     /// for that section is what stops a higher sequence from publishing between
     /// the range's allocation and its barrier.
     pub(super) fn allocate(&self) -> RangeAllocation<'_> {
-        RangeAllocation {
-            gate: self,
-            state: self.state.lock(),
-        }
+        let state = self.state.lock();
+        // Before the caller draws the range's sequence, which is what lets
+        // `sequence` answer `None` without the mutex.
+        self.pending.raise();
+        RangeAllocation { gate: self, state }
     }
 
-    /// The unresolved range's sequence, copied under the gate. The actor takes
-    /// this at the top of every publication pass: a sequence installed after
-    /// the copy was allocated inside the gate, so it is greater than every
-    /// sequence the pass can publish, and the next pass sees it.
+    /// The unresolved range's sequence, copied under the gate. A publication of
+    /// a sequence above a range always sees the flag raised, so it takes the
+    /// mutex and waits for the install; without a pending range it takes no
+    /// lock. A sequence installed after this call is greater than every
+    /// sequence the caller can publish.
     pub(super) fn sequence(&self) -> Option<u64> {
+        if !self.pending.raised() {
+            return None;
+        }
         self.state.lock().sequence
     }
 
@@ -106,8 +115,8 @@ impl RangeGate {
         let mut state = self.state.lock();
         state.sequence?;
         state.sequence = None;
-        // Release: metrics only; the notify below is the real signal.
-        self.installed.store(false, Ordering::Release);
+        // The range published before the tracker releases it.
+        self.pending.lower();
         let deferred = std::mem::take(&mut state.deferred);
         drop(state);
         self.cleared.notify_all();
@@ -154,15 +163,23 @@ impl RangeAllocation<'_> {
     /// Records the barrier for the sequence just allocated. `false` when another
     /// range already installed one (the caller found [`Self::busy`] false but
     /// must still handle a racing owner of the gate): the installed barrier is
-    /// kept. Release on the hint: metrics may observe the install, and no
-    /// decision reads it.
+    /// kept.
     pub(super) fn install(&mut self, sequence: u64) -> bool {
         if self.state.sequence.is_some() {
             return false;
         }
         self.state.sequence = Some(sequence);
-        self.gate.installed.store(true, Ordering::Release);
         true
+    }
+}
+
+impl Drop for RangeAllocation<'_> {
+    fn drop(&mut self) {
+        // No range is installed and none was before: publications need no
+        // barrier. Runs before the guard field releases the mutex.
+        if self.state.sequence.is_none() {
+            self.gate.pending.lower();
+        }
     }
 }
 
