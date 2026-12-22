@@ -93,7 +93,10 @@ pub(crate) fn spawn_snapshot_thread(
     // Native initialises the distance at the WAL position current when the
     // thread starts, so the first root after a restart comes a full window
     // later. Owner stream tails are the hybrid analogue and use the same bytes
-    // as the stored rows' `replay_from`.
+    // as the stored rows' `replay_from`. This initial seed is the current
+    // stream-tail sum, matching native's start position, not the stored
+    // region's `replay_from`; every completed pass resets it to that pass's
+    // `replay_from`.
     let mut stored = db.upgrade().map_or(0, |db| db.owner_stream_tail_bytes());
     thread::Builder::new()
         .name("hybrid-snapshot".to_owned())
