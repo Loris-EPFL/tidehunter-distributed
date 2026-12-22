@@ -226,12 +226,17 @@ impl RecoveryReason {
 
 /// The open-time recovery decision.
 pub(super) struct RecoveryResult {
-    /// The record to persist when open changed its entries.
-    pub record: Option<CutRecord>,
+    /// The resulting cut record, whether or not open changed it. Trim needs it
+    /// to forget a retired generation even when this open changed nothing.
+    pub record: CutRecord,
+    /// True when the resulting entries differ from the loaded record and must
+    /// be persisted before this epoch serves.
+    pub changed: bool,
     /// One entry per recovered epoch (including newer epochs stopped globally).
     pub recovered: Vec<RecoveredCut>,
     /// The recovered state's cut for the stored-head check: the global stop,
-    /// else the latest served epoch's recovered end.
+    /// else the latest served epoch's recovered end, never below the region
+    /// cut that the stored index already covers.
     pub recovered_state_cut: BatchVersion,
 }
 
@@ -256,6 +261,9 @@ pub(super) struct RecoveryPlan {
     /// Batches at or after this version are rejected after an older retained
     /// epoch ended below its recorded end.
     global_stop: Option<BatchVersion>,
+    /// Epoch whose cross-epoch check already ran. Versions arrive in ascending
+    /// order, so no earlier epoch's end can change after a newer one starts.
+    checked_epoch: Option<u64>,
     pub discarded: u64,
 }
 
@@ -275,6 +283,7 @@ impl RecoveryPlan {
             recorded,
             epochs: BTreeMap::new(),
             global_stop: None,
+            checked_epoch: None,
             discarded: 0,
         };
         // Seed every epoch the record names at or above the cut with its start.
@@ -311,24 +320,31 @@ impl RecoveryPlan {
     /// already below that end. Returns true when a batch of `epoch` must be
     /// rejected for that reason.
     fn stop_from_older_epoch(&mut self, epoch: u64) -> bool {
-        let earlier: Vec<(u64, u64)> = self
+        let cut_epoch = self.cut.epoch;
+        let cut_sequence = self.cut.sequence;
+        let epochs = &self.epochs;
+        let found = self
             .recorded
-            .iter()
-            .filter(|entry| *entry.0 >= self.cut.epoch && *entry.0 < epoch)
-            .map(|(&earlier, &next)| (earlier, next))
-            .collect();
-        for (earlier, next) in earlier {
-            let expected = self
-                .epochs
-                .get(&earlier)
-                .map_or_else(|| self.start(earlier), |progress| progress.expected);
-            if expected < next {
-                self.global_stop = Some(BatchVersion {
-                    epoch: earlier,
-                    sequence: expected,
-                });
-                return true;
-            }
+            .range(cut_epoch..epoch)
+            .find_map(|(&earlier, &next)| {
+                let expected = epochs.get(&earlier).map_or_else(
+                    || {
+                        if earlier == cut_epoch {
+                            cut_sequence
+                        } else {
+                            0
+                        }
+                    },
+                    |progress| progress.expected,
+                );
+                (expected < next).then_some((earlier, expected))
+            });
+        if let Some((earlier, expected)) = found {
+            self.global_stop = Some(BatchVersion {
+                epoch: earlier,
+                sequence: expected,
+            });
+            return true;
         }
         false
     }
@@ -348,10 +364,13 @@ impl RecoveryPlan {
             self.discarded += 1;
             return false;
         }
-        if self.global_stop.is_none() && self.stop_from_older_epoch(version.epoch) {
-            self.touch(version.epoch);
-            self.discarded += 1;
-            return false;
+        if self.global_stop.is_none() && self.checked_epoch != Some(version.epoch) {
+            self.checked_epoch = Some(version.epoch);
+            if self.stop_from_older_epoch(version.epoch) {
+                self.touch(version.epoch);
+                self.discarded += 1;
+                return false;
+            }
         }
         let recorded = self.recorded.get(&version.epoch).copied();
         let progress = self.touch(version.epoch);
@@ -477,11 +496,12 @@ impl RecoveryPlan {
             .into_iter()
             .map(|(epoch, next)| EpochCut { epoch, next })
             .collect();
-        let record = (truncations != self.truncations).then(|| CutRecord {
+        let changed = truncations != self.truncations;
+        let record = CutRecord {
             format: FORMAT,
             database: self.database,
-            truncations: truncations.clone(),
-        });
+            truncations,
+        };
         let last_served = retained
             .iter()
             .copied()
@@ -489,19 +509,22 @@ impl RecoveryPlan {
             .max();
         let recovered_state_cut = match stop {
             Some(stop) => stop,
-            None => last_served.map_or_else(
-                || BatchVersion {
-                    epoch: 0,
-                    sequence: 0,
-                },
-                |served| BatchVersion {
-                    epoch: served,
-                    sequence: next_by_epoch.get(&served).copied().unwrap_or(0),
-                },
-            ),
+            None => last_served
+                .map_or_else(
+                    || BatchVersion {
+                        epoch: 0,
+                        sequence: 0,
+                    },
+                    |served| BatchVersion {
+                        epoch: served,
+                        sequence: next_by_epoch.get(&served).copied().unwrap_or(0),
+                    },
+                )
+                .max(self.cut),
         };
         RecoveryResult {
             record,
+            changed,
             recovered,
             recovered_state_cut,
         }
