@@ -474,6 +474,100 @@ fn owner_shape_crash_between_two_streams_converges_without_new_incarnation() {
 }
 
 #[test]
+fn owner_restart_after_mixed_stream_adoption_converges() {
+    let initial = shape(&[("alpha", fixed(), 1)]);
+    let mut fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let database = fixture.config.storage.database;
+    let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open first generation");
+    first
+        .write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
+        .expect("write the old table");
+    first.shutdown().expect("close first generation");
+    drop(first);
+    let second = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("second generation");
+    second.shutdown().expect("close second generation");
+    drop(second);
+
+    let node = fixture.hosts[0]
+        .database(&database)
+        .expect("owner route after two generations");
+    node.fail_next_shape_adopt_after_for_test(1);
+    let extended = shape(&[("alpha", fixed(), 1), ("gamma", fixed(), 1)]);
+    let crashed = RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone());
+    node.clear_shape_adopt_fail_for_test();
+    assert!(
+        crashed.is_err(),
+        "the first owner stops between its two streams"
+    );
+    fixture.stop_owners();
+    fixture
+        .restart_owners()
+        .expect("restart owners with mixed stream registrations");
+
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone())
+            .expect("restarted owners converge with the appended table");
+    assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
+    reopened
+        .write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+        .expect("write the appended table");
+    assert_eq!(read_remote(&mut reopened, 1, 2), Some(22));
+    reopened.shutdown().expect("close");
+}
+
+#[test]
+fn failed_shape_adopt_manifest_install_retries() {
+    let initial = shape(&[("alpha", fixed(), 1)]);
+    let old_yaml = initial.to_yaml().expect("initial shape yaml");
+    let fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let database = fixture.config.storage.database;
+    let db = open(&fixture, initial);
+    write(&db, db.ks("alpha"), 1, 11);
+    close(db);
+    let node = fixture.hosts[0]
+        .database(&database)
+        .expect("owner route before adoption");
+    let owner_manifest = fixture.owner_database_root(0).join("tcp-node-inventory-v1");
+    let before = std::fs::read(&owner_manifest).expect("read owner manifest");
+    node.fail_next_shape_adopt_install_for_test();
+    let extended = shape(&[("alpha", fixed(), 1), ("gamma", fixed(), 1)]);
+    let error = RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone())
+        .err()
+        .expect("the injected owner manifest install failure stops open");
+    assert!(
+        error
+            .to_string()
+            .contains("injected owner manifest install failure"),
+        "{error}"
+    );
+    assert_eq!(
+        node.status()
+            .expect("status after failed install")
+            .shape_yaml,
+        old_yaml
+    );
+    assert_eq!(
+        std::fs::read(&owner_manifest).expect("read owner manifest after failure"),
+        before,
+        "a failed install leaves the old owner manifest on disk"
+    );
+
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone())
+            .expect("retry installs the extended manifest");
+    assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
+    reopened
+        .write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+        .expect("write the appended table after retry");
+    assert_eq!(read_remote(&mut reopened, 1, 2), Some(22));
+    reopened.shutdown().expect("close");
+}
+
+#[test]
 fn reopen_recovers_after_a_control_region_crash() {
     let initial = shape(&[("alpha", fixed(), 1)]);
     let fixture = fixture(initial.clone());

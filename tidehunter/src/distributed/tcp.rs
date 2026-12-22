@@ -1452,6 +1452,11 @@ impl StorageNode {
     }
 
     #[cfg(test)]
+    pub(crate) fn fail_next_shape_adopt_install_for_test(&self) {
+        self.inventory.lock().shape_adopt_install_fail = true;
+    }
+
+    #[cfg(test)]
     pub(crate) fn stream_count_for_test(&self) -> usize {
         let _lifecycle = self.control_context.lifecycle.lock();
         self.inventory.lock().stream_count()

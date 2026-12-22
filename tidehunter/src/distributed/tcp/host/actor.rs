@@ -305,13 +305,13 @@ impl Actor {
                         "ProvisionDatabase {hex}: provision spec differs"
                     )));
                 }
-                let extends = shape_compat::prefix_extension(&stored_shape, &requested_shape)
+                let changed = shape_compat::prefix_extension(&stored_shape, &requested_shape)
                     .map_err(|error| {
                         invalid_input(format!(
                             "ProvisionDatabase {hex}: provision spec differs: {error}"
                         ))
                     })?;
-                if extends {
+                if changed {
                     let mut next = self.catalog.clone();
                     next.entry_mut(&request.database)
                         .ok_or_else(|| {
@@ -320,7 +320,7 @@ impl Actor {
                         .spec = request.spec.clone();
                     self.persist(next)?;
                 }
-                let entry = if extends {
+                let entry = if changed {
                     self.catalog
                         .entry(&request.database)
                         .cloned()
@@ -354,7 +354,7 @@ impl Actor {
                     HostState::Dropping { .. } => {
                         return Err(invalid_input(format!("database {hex} is dropping")));
                     }
-                    // Retry the same reservation, never a second slot.
+                    // Retry the same reservation with the persisted spec.
                     HostState::Preparing => entry,
                 }
             }

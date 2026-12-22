@@ -310,6 +310,8 @@ pub struct NodeInventory {
     #[cfg(test)]
     pub(super) shape_adopt_fail_after: usize,
     #[cfg(test)]
+    pub(super) shape_adopt_install_fail: bool,
+    #[cfg(test)]
     trim_crash: Option<super::generation_control::OwnerTrimCrash>,
     #[cfg(test)]
     trim_detach_pause: Option<generations::TrimPause>,
@@ -771,6 +773,8 @@ impl NodeInventory {
             revision: 0,
             #[cfg(test)]
             shape_adopt_fail_after: 0,
+            #[cfg(test)]
+            shape_adopt_install_fail: false,
             #[cfg(test)]
             trim_crash: None,
             #[cfg(test)]
@@ -1235,6 +1239,11 @@ impl NodeInventory {
             .revision
             .checked_add(1)
             .ok_or_else(|| TcpError::new("owner inventory revision exhausted"))?;
+        #[cfg(test)]
+        if inventory.shape_adopt_install_fail {
+            inventory.shape_adopt_install_fail = false;
+            return Err(TcpError::new("injected owner manifest install failure"));
+        }
         let root = inventory.config.root.clone();
         inventory
             .released(|| install_metadata(&root, MANIFEST, &bytes))

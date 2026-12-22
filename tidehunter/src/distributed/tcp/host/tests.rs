@@ -259,6 +259,56 @@ fn catalogue_slots_and_pool_bounds() {
 }
 
 #[test]
+fn tombstone_shape_change_persists_catalogue_and_reopens_after_restart() {
+    let temp = tempdir::TempDir::new("host-tombstone-shape").unwrap();
+    let served = Served::open(temp.path(), 1);
+    let id = database(1);
+    let mut client = served.client();
+    client.provision(id, &spec(id)).unwrap();
+    let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
+    shape
+        .iter_ks()
+        .next()
+        .expect("one key space")
+        .mark_destroyed();
+    let mut tombstone = spec(id);
+    tombstone.shape_yaml = shape.to_yaml().expect("tombstone shape yaml");
+    client.provision(id, &tombstone).unwrap();
+    let catalog = HostCatalog::load(&served.host.core.root)
+        .expect("load host catalogue")
+        .expect("catalogue exists");
+    assert_eq!(
+        catalog.entry(&id).expect("catalogue entry").spec.shape_yaml,
+        tombstone.shape_yaml,
+        "the catalogue persists a tombstone-only shape change"
+    );
+    assert_eq!(
+        served
+            .host
+            .database(&id)
+            .expect("owner route")
+            .status()
+            .expect("owner status")
+            .shape_yaml,
+        tombstone.shape_yaml
+    );
+    served.crash();
+
+    let restarted = Served::open(temp.path(), 1);
+    assert_eq!(
+        restarted
+            .host
+            .database(&id)
+            .expect("restart opens the tombstoned catalogue shape")
+            .status()
+            .expect("restarted owner status")
+            .shape_yaml,
+        tombstone.shape_yaml
+    );
+    restarted.crash();
+}
+
+#[test]
 fn provision_is_idempotent_bounded_and_a_drop_frees_the_slot() {
     let temp = tempdir::TempDir::new("host-provision").unwrap();
     let served = Served::open(temp.path(), 2);

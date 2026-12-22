@@ -170,8 +170,9 @@ pub(crate) fn same_compatible(
     Ok(())
 }
 
-/// The requested shape may be the stored shape or append new keyspaces after
-/// it. Returns `true` when entries were appended.
+/// The requested shape may be the stored shape, tombstone a live entry at the
+/// same position, or append new keyspaces after it. Returns `true` when an
+/// entry was appended or became a tombstone.
 pub(crate) fn prefix_extension(
     stored: &KeyShape,
     requested: &KeyShape,
@@ -185,10 +186,12 @@ pub(crate) fn prefix_extension(
             requested.num_ks()
         )));
     }
+    let mut changed = false;
     for (position, (stored, requested)) in stored.iter_ks().zip(requested.iter_ks()).enumerate() {
         compare_entry(stored, requested, position, true)?;
+        changed |= !stored.destroyed() && requested.destroyed();
     }
-    Ok(requested.num_ks() > stored.num_ks())
+    Ok(changed || requested.num_ks() > stored.num_ks())
 }
 
 /// The reconciled canonical shape and the declared keyspace handles.
