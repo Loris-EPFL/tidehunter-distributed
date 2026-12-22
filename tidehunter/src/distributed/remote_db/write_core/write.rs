@@ -507,6 +507,14 @@ impl WriteCore {
             } else {
                 owner
             };
+            #[cfg(test)]
+            let owner = owner_pin::pinned().map_or(owner, |(first, second)| {
+                if inputs.len() == 1 && self.admission.unfinished_of(second) < self.admission.unfinished_of(first) {
+                    second
+                } else {
+                    first
+                }
+            });
             let routing = UnboundNativePublicationRouting::prepare(&self.shape, &validated)
                 .map_err(LocalDbError::component)?;
             // Two complete-batch metadata vectors (slot and owner, each with
@@ -1423,6 +1431,47 @@ pub(super) enum Retried {
     /// The generation ended without publishing: the caller re-applies as a
     /// fresh write instead of reporting a success that never happened.
     Reapply,
+}
+
+/// Test-only owner choice for the batches the current thread plans.
+#[cfg(test)]
+pub(in crate::distributed::remote_db) mod owner_pin {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PIN: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    /// Runs `write` with `first` and `second` as the candidate owners of every
+    /// batch it plans on this thread.
+    pub(in crate::distributed::remote_db) fn on_candidates<T>(
+        first: usize,
+        second: usize,
+        write: impl FnOnce() -> T,
+    ) -> T {
+        let _restore = Restore(PIN.replace(Some((first, second))));
+        write()
+    }
+
+    /// Runs `write` with every batch it plans on this thread on `owner`.
+    pub(in crate::distributed::remote_db) fn on_owner<T>(
+        owner: usize,
+        write: impl FnOnce() -> T,
+    ) -> T {
+        on_candidates(owner, owner, write)
+    }
+
+    pub(super) fn pinned() -> Option<(usize, usize)> {
+        PIN.get()
+    }
+
+    struct Restore(Option<(usize, usize)>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PIN.set(self.0);
+        }
+    }
 }
 
 /// Preserve the exact message and uncertain version of a fail-stop cause.
