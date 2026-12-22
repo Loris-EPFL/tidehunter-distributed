@@ -325,6 +325,9 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
                               if entry["selection"] in minted_by],
                     "pins": {entry["selection"]: pin_map[entry["selection"]]
                              for entry in entries if entry["selection"] in pin_map},
+                    # A window that launches before its source pins the receipt
+                    # that source minted in round 1.
+                    **({"from_round": 1} if round_number % 2 == 0 else {}),
                 },
             })
         receipt_pinning_order = []
