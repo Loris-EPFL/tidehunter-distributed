@@ -46,17 +46,53 @@ impl Scenario {
         bytes
     }
 
+    /// The closing frames and the marker are separate writes with no order
+    /// between them, so the marker can land first.
+    fn closing_extent_landed(&self) -> bool {
+        let marker = crate::crc::CrcFrame::skip_marker();
+        if self.marker_bytes().get(..8) != Some(marker.as_ref()) {
+            return false;
+        }
+        // A packed roll-over settles every closing write before the marker.
+        if self.client.frame_packing.is_pack() {
+            return true;
+        }
+        let start = self
+            .client
+            .live_leased
+            .closing
+            .as_ref()
+            .expect("a closing extent")
+            .lease
+            .extent
+            .start;
+        let mut bytes = vec![0u8; usize::try_from(self.marker - start).expect("bounded extent")];
+        std::fs::File::open(&self.closing_path)
+            .expect("owner WAL file")
+            .read_exact_at(&mut bytes, start % self.segment_bytes)
+            .expect("read the closing frames");
+        let mut offset = 0;
+        while offset < bytes.len() {
+            // Unwritten blocks are zero, which parses as an empty frame.
+            match crate::crc::CrcFrame::read_from_slice(&bytes, offset) {
+                Ok(payload) if !payload.is_empty() => {
+                    offset = (offset + 8 + payload.len()).next_multiple_of(4096);
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn wait_marker_landed(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let marker = crate::crc::CrcFrame::skip_marker();
         loop {
-            let bytes = self.marker_bytes();
-            if bytes.get(..8) == Some(marker.as_ref()) {
+            if self.closing_extent_landed() {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
-                "the marker write never reached the owner file"
+                "the closing frames and marker never reached the owner file"
             );
             // Enter the ring without harvesting the marker's completion: the
             // bytes land while the slot remains owed its CQE.
@@ -312,6 +348,116 @@ fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scena
     scenario.batches.push(next.clone());
     submit_batch(&mut scenario.client, next);
     scenario
+}
+
+/// A frame of the next extent is reachable only through the tail marker of the
+/// previous one, so it is not confirmed before that marker completed, while
+/// the frames of the closing extent are. A client death while the marker is
+/// lost therefore loses no confirmed write.
+#[test]
+fn next_extent_frame_is_not_confirmed_before_the_tail_marker() {
+    for client_dies in [false, true] {
+        let mut scenario =
+            rollover_state_with(Fixture::new(6 * 4096), FramePacking::Off, |client| {
+                // The switch submits the marker first: it takes the next id.
+                let marker = client.live_leased.next_flight_id + 1;
+                client.leased_test_hold_completions(&[marker]);
+            });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while scenario
+            .client
+            .live_leased
+            .slots
+            .iter()
+            .any(|slot| slot.frame_len != 0 && !slot.completed)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the frame writes never completed"
+            );
+            scenario
+                .client
+                .wait_leased_flights()
+                .expect("wait for the frame writes");
+            scenario
+                .client
+                .progress_leased_flights(&mut scenario.released, None)
+                .expect("harvest the frame writes");
+        }
+        assert_eq!(
+            scenario.receipts().into_keys().collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "only the closing extent's frames are confirmed"
+        );
+
+        if !client_dies {
+            scenario.client.leased_test_release_held();
+            scenario
+                .client
+                .close_leased_extent(&mut scenario.released, None)
+                .expect("the close succeeds once the marker completed");
+            scenario.assert_all_readable();
+            continue;
+        }
+        // The marker never lands: tear it and drop the client.
+        scenario.wait_marker_landed();
+        write_file_bytes(
+            &scenario.closing_path,
+            scenario.marker % scenario.segment_bytes,
+            &vec![0u8; 4096],
+        );
+        let confirmed = scenario.receipts();
+        let Scenario {
+            fixture,
+            client,
+            batches,
+            ..
+        } = scenario;
+        drop(client);
+        let mut recovery = fixture.client();
+        recovery.fence_to(2).expect("fence the dead coordinator");
+        let log = fixture
+            .node
+            .inventory
+            .lock()
+            .live_recovery_log(2, 1)
+            .expect("recover the owner log")
+            .expect("a recovered log");
+        for (sequence, receipt) in confirmed {
+            let batch = &batches[usize::try_from(sequence).expect("bounded batch count")];
+            let reference = batch
+                .record_reference(receipt.appended().address(), 0)
+                .expect("record reference");
+            assert_eq!(
+                log.read_record(&reference)
+                    .expect("a confirmed write survives"),
+                batch.mutations()[0],
+                "batch {sequence}"
+            );
+        }
+    }
+}
+
+/// A packed roll-over reaps its marker before it submits a frame of the next
+/// extent, so no such frame is ever in flight beside an incomplete marker.
+#[test]
+fn packed_rollover_completes_the_marker_before_the_next_extent() {
+    let mut scenario = rollover_state(Fixture::new(6 * 4096), FramePacking::Pack);
+    assert_eq!(scenario.counters().leased_skip_markers, 1);
+    assert!(
+        scenario
+            .client
+            .live_leased
+            .slots
+            .iter()
+            .all(|slot| slot.frame_len != 0),
+        "the marker is still in flight after the switch"
+    );
+    scenario
+        .client
+        .close_leased_extent(&mut scenario.released, None)
+        .expect("the close succeeds");
+    scenario.assert_all_readable();
 }
 
 /// (a) A data break during a roll-over with a lost marker and next-extent

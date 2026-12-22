@@ -1686,22 +1686,32 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
             thread::yield_now();
         }
         worker.client.lock().leased_test_release_held();
-        let mut released_prefix = 0;
+        let mut confirmed_frames = 0u64;
+        let mut middle_unknown = false;
         for (sequence, reply) in replies.into_iter().enumerate() {
             let result = reply.recv_timeout(Duration::from_secs(5)).unwrap();
-            if sequence == 0
-                && let Ok(receipts) = &result
-            {
-                // Frame 1 may release before frame 2's failed CQE is observed.
-                assert_eq!(receipts.len(), 1);
-                assert_eq!(receipts[0].appended().version(), fixture.batch(0).version());
-                released_prefix = 1;
-            } else {
-                let error = result.unwrap_err();
-                assert!(error.to_string().contains("unknown"), "{error}");
+            match result {
+                Ok(receipts) => {
+                    assert_ne!(sequence, 1, "the failed middle frame must not confirm");
+                    assert_eq!(receipts.len(), 1);
+                    assert_eq!(
+                        receipts[0].appended().version(),
+                        fixture.batch(sequence as u64).version()
+                    );
+                    confirmed_frames += 1;
+                }
+                Err(error) => {
+                    assert!(error.to_string().contains("unknown"), "{error}");
+                    if sequence == 1 {
+                        middle_unknown = true;
+                    }
+                }
             }
         }
+        assert!(middle_unknown, "the failed middle frame reports unknown");
         assert!(failure.load(Ordering::Acquire));
+        let released_before_stop = fixture.metrics.snapshot().counts.leased_frames;
+        assert!(confirmed_frames <= released_before_stop);
         let client = Arc::clone(&worker.client);
         drop(worker);
         assert!(
@@ -1717,7 +1727,8 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
         );
         assert_eq!(
             fixture.metrics.snapshot().counts.leased_frames,
-            released_prefix
+            released_before_stop,
+            "no frame releases after the failed submit"
         );
     }
 }

@@ -125,7 +125,7 @@ fn recovery_stops_at_the_first_missing_version() {
             reason: RecoveryReason::Gap,
         }]
     );
-    let record = result.record.unwrap();
+    let record = result.record;
     assert_eq!(record.truncations, [EpochCut { epoch: 2, next: 5 }]);
     assert_eq!(
         result.recovered_state_cut,
@@ -143,10 +143,7 @@ fn recovery_from_nothing_requires_sequence_zero() {
     assert!(!plan.keep(version(2, 2)));
     let result = plan.finish(3, &[2]);
     assert_eq!(result.recovered[0].recovered_end, 0);
-    assert_eq!(
-        result.record.unwrap().truncations,
-        [EpochCut { epoch: 2, next: 0 }]
-    );
+    assert_eq!(result.record.truncations, [EpochCut { epoch: 2, next: 0 }]);
 }
 
 #[test]
@@ -160,10 +157,7 @@ fn the_region_cut_sets_the_first_epoch_start() {
     assert!(!plan.keep(version(2, 6)));
     let result = plan.finish(3, &[]);
     assert_eq!(result.recovered[0].recovered_end, 5);
-    assert_eq!(
-        result.record.unwrap().truncations,
-        [EpochCut { epoch: 2, next: 5 }]
-    );
+    assert_eq!(result.record.truncations, [EpochCut { epoch: 2, next: 5 }]);
 }
 
 #[test]
@@ -172,8 +166,10 @@ fn recorded_truncations_are_always_honoured() {
     let mut plan = RecoveryPlan::new(Some(record(truncations.clone())), DB, version(0, 0));
     assert_eq!(replay(&mut plan), [0, 1, 2]);
     let result = plan.finish(4, &[2]);
-    // The entry is unchanged at the observed end.
-    assert_eq!(result.record, None);
+    // The entry is unchanged at the observed end; the record is still
+    // returned for trim, but open must not rewrite it.
+    assert!(!result.changed);
+    assert_eq!(result.record.truncations, truncations);
     assert_eq!(result.recovered[0].recovered_end, 3);
     assert_eq!(result.recovered[0].reason, RecoveryReason::None);
 }
@@ -183,7 +179,7 @@ fn finish_writes_every_served_retained_epoch_at_its_start() {
     let plan = RecoveryPlan::new(None, DB, version(0, 0));
     let result = plan.finish(3, &[1, 2]);
     assert_eq!(
-        result.record.unwrap().truncations,
+        result.record.truncations,
         [
             EpochCut { epoch: 1, next: 0 },
             EpochCut { epoch: 2, next: 0 }
@@ -219,7 +215,7 @@ fn equal_old_end_keeps_newer_epochs() {
     }
     let result = plan.finish(3, &[1, 2]);
     assert_eq!(
-        result.record.unwrap().truncations,
+        result.record.truncations,
         [
             EpochCut { epoch: 1, next: 3 },
             EpochCut { epoch: 2, next: 2 }
@@ -250,7 +246,7 @@ fn a_missing_tail_rejects_every_newer_epoch_and_records_its_start() {
     assert!(!plan.keep(version(3, 0)));
     let result = plan.finish(4, &[1, 2, 3]);
     assert_eq!(
-        result.record.unwrap().truncations,
+        result.record.truncations,
         [
             EpochCut { epoch: 1, next: 2 },
             EpochCut { epoch: 2, next: 0 },
@@ -281,7 +277,7 @@ fn an_old_epoch_with_no_surviving_batch_stops_newer_epochs() {
     assert!(!plan.keep(version(2, 0)));
     let result = plan.finish(3, &[1, 2]);
     assert_eq!(
-        result.record.unwrap().truncations,
+        result.record.truncations,
         [
             EpochCut { epoch: 1, next: 0 },
             EpochCut { epoch: 2, next: 0 }
@@ -299,7 +295,7 @@ fn finish_applies_the_cross_epoch_check_without_newer_batches() {
     );
     let result = plan.finish(3, &[1, 2]);
     assert_eq!(
-        result.record.unwrap().truncations,
+        result.record.truncations,
         [
             EpochCut { epoch: 1, next: 0 },
             EpochCut { epoch: 2, next: 0 }
@@ -313,7 +309,8 @@ fn finish_applies_the_cross_epoch_check_without_newer_batches() {
 fn no_record_and_no_tracked_epoch_writes_nothing() {
     let plan = RecoveryPlan::new(None, DB, version(0, 0));
     let result = plan.finish(3, &[]);
-    assert_eq!(result.record, None);
+    assert!(!result.changed);
+    assert!(result.record.truncations.is_empty());
     assert!(result.recovered.is_empty());
     assert_eq!(
         result.recovered_state_cut,
@@ -322,6 +319,86 @@ fn no_record_and_no_tracked_epoch_writes_nothing() {
             sequence: 0
         }
     );
+}
+
+#[test]
+fn two_damaged_epochs_stop_at_the_lower_epoch() {
+    let mut plan = RecoveryPlan::new(
+        Some(record(vec![
+            EpochCut { epoch: 1, next: 3 },
+            EpochCut { epoch: 2, next: 3 },
+        ])),
+        DB,
+        version(0, 0),
+    );
+    assert!(plan.keep(version(1, 0)));
+    assert!(!plan.keep(version(2, 0)));
+    let result = plan.finish(3, &[1, 2]);
+    assert_eq!(
+        result.record.truncations,
+        [
+            EpochCut { epoch: 1, next: 1 },
+            EpochCut { epoch: 2, next: 0 }
+        ]
+    );
+    assert_eq!(result.recovered[0].recovered_end, 1);
+    assert_eq!(result.recovered[0].reason, RecoveryReason::Gap);
+    assert_eq!(result.recovered[1].recovered_end, 0);
+    assert_eq!(result.recovered[1].reason, RecoveryReason::OlderEpoch);
+    assert_eq!(
+        result.recovered_state_cut,
+        BatchVersion {
+            epoch: 1,
+            sequence: 1
+        }
+    );
+}
+
+#[test]
+fn finish_record_is_idempotent_on_replay() {
+    let batches = [version(1, 0), version(1, 1), version(2, 0), version(2, 1)];
+    let mut first = RecoveryPlan::new(
+        Some(record(vec![EpochCut { epoch: 1, next: 3 }])),
+        DB,
+        version(0, 0),
+    );
+    let first_kept: Vec<_> = batches
+        .into_iter()
+        .filter(|&version| first.keep(version))
+        .collect();
+    let first_result = first.finish(3, &[1, 2]);
+    assert!(first_result.changed);
+
+    let mut second = RecoveryPlan::new(Some(first_result.record.clone()), DB, version(0, 0));
+    let second_kept: Vec<_> = batches
+        .into_iter()
+        .filter(|&version| second.keep(version))
+        .collect();
+    let second_result = second.finish(3, &[1, 2]);
+    assert_eq!(second_kept, first_kept);
+    assert_eq!(second_result.record, first_result.record);
+    assert!(!second_result.changed);
+}
+
+#[test]
+fn recovered_state_cut_is_never_below_the_region_cut() {
+    let no_served = RecoveryPlan::new(None, DB, version(2, 4)).finish(3, &[]);
+    assert_eq!(
+        no_served.recovered_state_cut,
+        BatchVersion {
+            epoch: 2,
+            sequence: 4
+        }
+    );
+    let older_served = RecoveryPlan::new(None, DB, version(2, 4)).finish(3, &[1]);
+    assert_eq!(
+        older_served.recovered_state_cut,
+        BatchVersion {
+            epoch: 2,
+            sequence: 4
+        }
+    );
+    assert!(!older_served.changed);
 }
 
 fn evaluate(

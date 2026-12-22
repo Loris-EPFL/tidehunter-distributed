@@ -167,6 +167,14 @@ impl WriteCore {
                 .versions
                 .first()
                 .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
+            #[cfg(test)]
+            {
+                let hook = self.test_hooks.lock().before_wait.take();
+                if let Some((entered, resume)) = hook {
+                    let _ = entered.try_send(());
+                    let _ = resume.recv();
+                }
+            }
             let result = if queued.owned.contains(&version.sequence) && version.epoch == self.epoch
             {
                 self.publisher.wait_owning_caller(
@@ -208,11 +216,8 @@ impl WriteCore {
         // stages come from the frame that carries this put's batch, so all of
         // them describe the same put.
         let ack_started = staged.map(|_| Instant::now());
-        let result = result.and_then(|version| {
-            self.ensure_healthy()
-                .map(|()| version)
-                .map_err(|error| LocalDbError::unknown(version, error))
-        });
+        // The installed slot outcome wins: a fail-stop after Published must
+        // not turn this caller's own Ok version into a second error.
         if let (Some(started), Some(counters)) = (ack_started, staged) {
             counters.record_timing(LiveTimingStage::LeasedPutAck, elapsed(started), 1);
         }
@@ -248,7 +253,7 @@ impl WriteCore {
             .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
         let deadline = Instant::now() + self.outcome_timeout;
         let _cold = ColdWaiterGuard::new(&self.publisher.shared);
-        let result = if queued.owned.contains(&version.sequence) && version.epoch == self.epoch {
+        if queued.owned.contains(&version.sequence) && version.epoch == self.epoch {
             self.sequencer.wait(version, deadline)
         } else {
             match self.wait_retry(operation, version, deadline)? {
@@ -259,12 +264,7 @@ impl WriteCore {
                     "drop-cells retry observed an unpublished generation; submit again",
                 )),
             }
-        };
-        result.and_then(|version| {
-            self.ensure_healthy()
-                .map(|()| version)
-                .map_err(|error| LocalDbError::unknown(version, error))
-        })
+        }
     }
 
     /// Submits one batch of relocated copies and waits for its publication,
@@ -305,6 +305,8 @@ impl WriteCore {
             .durable_receipt(version.sequence)
             .map(|receipt| receipt.appended().address())
             .ok_or_else(|| LocalDbError::unknown(version, "relocation copy lost its receipt"))?;
+        // Relocation is maintenance, not an acknowledgement: it must not
+        // re-point after a fail-stop.
         self.ensure_healthy()
             .map_err(|error| LocalDbError::unknown(version, error))?;
         Ok((version, address))
@@ -884,6 +886,7 @@ impl WriteCore {
                                 data.partition = Some(plan.owner);
                                 data.batches = 1;
                                 data.records = plan.validated.mutations().len();
+                                data.unfinished = 1;
                                 plan.allocation = Some(Allocation {
                                     sequence,
                                     owner_sequence,
@@ -977,6 +980,14 @@ impl WriteCore {
             let encoding_started = Instant::now();
             let block_started = self.write_timeline.block_started();
             let encoding = (|| {
+                // Every caller-caused encoding rejection (operation count,
+                // encoded size, unknown or destroyed keyspace, key length,
+                // routing shape, DropCells singleton) was checked by
+                // `validated_mutations`/`validated_relocated` and
+                // `routing.prepare` before allocation above. Remaining
+                // encode/bind errors are internal contract violations on an
+                // already-validated batch and fail-stop rather than leaving an
+                // allocated hole.
                 // Encode the whole validated window before any owner READY.
                 for plan in plans.iter_mut() {
                     let Some(allocation) = &plan.allocation else {
@@ -1286,9 +1297,13 @@ impl WriteCore {
                 .generation(version.sequence)
                 .is_some_and(|generation| generation > version.sequence)
             {
-                // A reused slot means the original is at or beyond the window
-                // edge, so re-applying is the documented out-of-window
-                // behaviour, not a new one.
+                // Proof that `Reapply` can only follow a `Published` version:
+                // `Sequencer::advance` moves `reuse_next` only when the slot is
+                // resolved (Published) and RELEASED+FINALIZED, and the health
+                // check above rejects every failed/Unknown state before this
+                // branch. Thus the slot cannot be reused after an Unknown or
+                // in-flight failure; only a Published version whose receipt
+                // was evicted by 4096 later publications reaches this branch.
                 let published = self
                     .receipts
                     .get(&operation)
@@ -1327,7 +1342,15 @@ impl WriteCore {
                     "write outcome not resolved before deadline",
                 ));
             }
+            #[cfg(test)]
+            {
+                self.test_hooks.lock().retry_parks += 1;
+            }
             slot.done.wait_until(&mut data, deadline);
+            #[cfg(test)]
+            {
+                self.test_hooks.lock().retry_wakes += 1;
+            }
         }
     }
 }

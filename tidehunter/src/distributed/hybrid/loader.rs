@@ -9,7 +9,7 @@
 //! same fact with three independent cut fronts (plan invariant I2):
 //!
 //! * [`CutFront`] — the Version B durable cut: every batch below it is owner
-//!   synced (or aborted).
+//!   synced.
 //! * [`AppliedFront`] — the contiguous index-applied cut, advanced only after
 //!   every member of the batch below it has been inserted into `LargeTable`.
 //! * [`PublishedFront`] — the publication watermark (`current`).
@@ -351,7 +351,7 @@ macro_rules! cut_front {
 }
 
 cut_front! {
-    /// Version B durable cut: every batch below it is owner synced or aborted.
+    /// Version B durable cut: every batch below it is owner synced.
     CutFront
 }
 cut_front! {

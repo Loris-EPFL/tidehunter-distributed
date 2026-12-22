@@ -83,7 +83,15 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
     if let Some(sample) = next_sample {
         core.write_timeline.operation(sample, next_operation);
     }
-    let next = spawn_traced(&core, next_operation, vec![put(2, 12)], next_sample);
+    // Same-key successor: the dependency gate parks it behind the first
+    // batch, so it is applied only after the publication failure is recorded
+    // and must return an unknown error, never Ok.
+    let next = spawn_traced(
+        &core,
+        next_operation,
+        vec![put(1, 12), put(2, 12)],
+        next_sample,
+    );
     wait_for("the second batch reached the worker's local queue", || {
         core.clients[0].accounting.formed_groups.lock().len() == formed + 1
     });
@@ -94,6 +102,7 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
         Some(version(&core, base)),
         "{error}"
     );
+    assert!(core.ensure_healthy().is_err());
     let error = next.recv_timeout(WAIT).unwrap().unwrap_err();
     assert_eq!(
         error.uncertain_version,
@@ -154,7 +163,7 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
         "the warm-up, the unpublished batch and the submitted successor replay once each under epoch {epoch}"
     );
     assert_eq!(value(&mut reopened, 90), Some(vec![0; 32]));
-    assert_eq!(value(&mut reopened, 1), Some(vec![11; 32]));
+    assert_eq!(value(&mut reopened, 1), Some(vec![12; 32]));
     assert_eq!(value(&mut reopened, 2), Some(vec![12; 32]));
     reopened.shutdown().unwrap();
 }

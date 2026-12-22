@@ -2059,12 +2059,24 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
                 .all(|flight| flight.completed)
                 && client.live_writer.as_ref().unwrap().io.outstanding() == 0
         });
-        assert_eq!(released.len(), 1);
-        assert_eq!(released[0].0, 1);
-        let first = released[0].1[0];
+        let mut sequences: Vec<u64> = released
+            .iter()
+            .map(|(_, receipts)| receipts[0].appended().version().sequence)
+            .collect();
+        sequences.sort_unstable();
+        assert_eq!(
+            sequences,
+            vec![0, 2, 3],
+            "every completed frame behind the held failed frame releases"
+        );
+        let first = released
+            .iter()
+            .find(|(_, receipts)| receipts[0].appended().version().sequence == 0)
+            .expect("frame 0 releases")
+            .1[0];
         let current = client.live_leased.current.as_ref().unwrap();
         assert_eq!(current.written_end, 4096);
-        // The injected failed CQE does not alter real DMA. Tear the retired frame's CRC.
+        // The injected failed CQE does not alter real DMA. Tear the failed frame's CRC.
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&current.lease.extent.segment.path)
@@ -2072,7 +2084,7 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
         file.write_all_at(&[0xff; 4], 4100).unwrap();
         file.sync_data().unwrap();
         drop(file);
-        drop(client); // No adoption, close, or receipt release for frames 2..4.
+        drop(client); // No adoption or close; frames 1..3 remain unadopted.
         let mut recovery = fixture.client();
         recovery.fence_to(2).unwrap();
         let log = fixture
@@ -2167,12 +2179,15 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
         let log = fixture.node.log_for_test(1);
         assert_eq!(log.receipt_count(), 10);
         assert!(fixture.metrics.snapshot().counts.leased_skip_markers > 0);
-        for (sequence, (_, receipts)) in released.into_iter().enumerate() {
+        for (_, receipts) in &released {
+            let version = receipts[0].appended().version();
+            let sequence = version.sequence;
             let batch = if sequence < 5 {
-                fixture.batch(sequence as u64)
+                fixture.batch(sequence)
             } else {
-                fixture.big_batch(sequence as u64)
+                fixture.big_batch(sequence)
             };
+            assert_eq!(batch.version(), version);
             let reference = batch
                 .record_reference(receipts[0].appended().address(), 0)
                 .unwrap();

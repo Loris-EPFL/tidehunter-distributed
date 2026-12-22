@@ -355,10 +355,17 @@ fn a_nudge_wakes_an_idle_poller_out_of_its_lag_park() {
         stats.persisted_next > last.sequence,
         "the cut covers the batch: {stats:?}",
     );
-    assert!(
-        core.durable_cut_park_samples(0) > parked,
-        "the poller left its idle park before the cut covered the batch: {stats:?}",
-    );
+    // The poller re-enters its idle park after it sent the report that advanced
+    // the cut. The in-memory wait can return before that re-park; wait on the
+    // observed sample, bounded by the test cap.
+    let deadline = Instant::now() + WAIT;
+    while core.durable_cut_park_samples(0) <= parked {
+        assert!(
+            Instant::now() < deadline,
+            "the poller did not re-park after the nudge: {stats:?}",
+        );
+        std::thread::yield_now();
+    }
     db.wait_for_background_threads_to_finish().unwrap();
 }
 

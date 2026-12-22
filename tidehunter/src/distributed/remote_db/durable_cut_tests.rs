@@ -282,6 +282,25 @@ fn zero_wal_range(fixture: &Fixture, owner: usize, epoch: u64, offset: u64, len:
     std::os::unix::fs::FileExt::write_all_at(&file, &zeros, offset).expect("zero WAL frame");
 }
 
+fn arm_owner_persist_failure(fixture: &Fixture, owner: usize, epoch: u64) {
+    fixture.nodes[owner].log_for_test(epoch).fail_next_persist();
+}
+
+fn assert_owner_persist_failure(fixture: &Fixture, owner: usize, epoch: u64) {
+    let log = fixture.nodes[owner].log_for_test(epoch);
+    // Leased frames enter the log frontier only when the extent is adopted.
+    log.self_adopt_live_extent()
+        .expect("adopt the unsynced live extent");
+    let frontier = log.frontier().expect("live owner frontier").clone();
+    let failed = crate::distributed::durability::frontier::flush_all(&[frontier], None)
+        .into_synced()
+        .is_err();
+    assert!(
+        failed,
+        "the injected owner persist failure must fire before the unsynced frames are lost"
+    );
+}
+
 fn write_record(fixture: &Fixture, entries: &[(u64, u64)]) {
     let mut document = serde_yaml::Mapping::new();
     document.insert("format".into(), 3u32.into());
@@ -332,6 +351,7 @@ fn lost_owner_tail_stops_at_the_first_missing_batch() {
             .log_for_test(epoch)
             .durable_progress()
             .synced_end;
+        arm_owner_persist_failure(&fixture, lost, epoch);
         let v1 = db
             .write_batch(fixture.operation(lost as u32, 2), vec![put(2, 2)])
             .unwrap();
@@ -340,6 +360,7 @@ fn lost_owner_tail_stops_at_the_first_missing_batch() {
             .write_batch(fixture.operation((1 - lost) as u32, 3), vec![put(3, 3)])
             .unwrap();
         assert_eq!(ahead.sequence, 2);
+        assert_owner_persist_failure(&fixture, lost, epoch);
         super::tests::fail_stop_without_checkpoint(db);
         fixture.stop_owners();
         lose_wal_bytes_above(&fixture, lost, epoch, synced);
@@ -391,12 +412,14 @@ fn a_missing_batch_drops_later_batches_on_several_owners() {
         .log_for_test(epoch)
         .durable_progress()
         .synced_end;
+    arm_owner_persist_failure(&fixture, 1, epoch);
     db.write_batch(fixture.operation(1, 2), vec![put(2, 2)])
         .unwrap();
     db.write_batch(fixture.operation(2, 3), vec![put(3, 3)])
         .unwrap();
     db.write_batch(fixture.operation(0, 4), vec![put(4, 4)])
         .unwrap();
+    assert_owner_persist_failure(&fixture, 1, epoch);
     super::tests::fail_stop_without_checkpoint(db);
     fixture.stop_owners();
     lose_wal_bytes_above(&fixture, 1, epoch, synced);
@@ -432,6 +455,7 @@ fn same_owner_middle_frame_gap_stops_at_the_missing_batch() {
     db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
         .unwrap();
     db.core.flush_durable().unwrap();
+    arm_owner_persist_failure(&fixture, 0, epoch);
     db.write_batch(fixture.operation(0, 2), vec![put(2, 2)])
         .unwrap();
     let damaged = receipt_range(&db, 1);
@@ -439,6 +463,7 @@ fn same_owner_middle_frame_gap_stops_at_the_missing_batch() {
         .write_batch(fixture.operation(0, 3), vec![put(3, 3)])
         .unwrap();
     assert_eq!(later.sequence, 2);
+    assert_owner_persist_failure(&fixture, 0, epoch);
     super::tests::fail_stop_without_checkpoint(db);
     fixture.stop_owners();
     zero_wal_range(&fixture, 0, epoch, damaged.0, damaged.1);
@@ -652,10 +677,19 @@ fn crash_during_recovery_repeats_the_same_prefix() {
 
 #[test]
 fn a_range_drop_above_the_first_missing_batch_does_not_apply() {
-    let fixture = wide_fixture(1, quiet());
+    let mut fixture = wide_fixture(2, quiet());
     let db = fixture.open();
     let epoch = db.epoch();
     db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.core.flush_durable().unwrap();
+    db.core.wait_settled().unwrap();
+    let synced = fixture.nodes[1]
+        .log_for_test(epoch)
+        .durable_progress()
+        .synced_end;
+    arm_owner_persist_failure(&fixture, 1, epoch);
+    db.write_batch(fixture.operation(1, 2), vec![put(20, 2)])
         .unwrap();
     let ks = fixture.shape.iter_ks().next().expect("one keyspace");
     let keyspace = ks.id();
@@ -663,7 +697,7 @@ fn a_range_drop_above_the_first_missing_batch_does_not_apply() {
     let dropped = db
         .core
         .write_drop_cells(
-            fixture.operation(0, 2),
+            fixture.operation(0, 3),
             Mutation::DropCells {
                 keyspace,
                 first_cell: cell.clone(),
@@ -671,11 +705,12 @@ fn a_range_drop_above_the_first_missing_batch_does_not_apply() {
             },
         )
         .unwrap();
-    assert_eq!(dropped.sequence, 1);
-    crash(db);
-    // The recovered cut is 1: the DropCells batch above it stays in the
-    // owner WAL but is rejected, so the key it cleared remains.
-    write_record(&fixture, &[(epoch, 1)]);
+    assert_eq!(dropped.sequence, 2);
+    assert_owner_persist_failure(&fixture, 1, epoch);
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    lose_wal_bytes_above(&fixture, 1, epoch, synced);
+    fixture.restart_owners().unwrap();
     let mut db = fixture.open();
     let stats = db.recovery_stats();
     assert_eq!(stats.cut_discarded_batches, 1);
@@ -684,18 +719,119 @@ fn a_range_drop_above_the_first_missing_batch_does_not_apply() {
         RecoveredCut {
             epoch,
             recovered_end: 1,
-            last_persisted_cut: Some(1),
+            last_persisted_cut: None,
             recovered_below_last: false,
-            reason: RecoveryReason::None,
+            reason: RecoveryReason::Gap,
         }
     );
     assert_eq!(record_entries(&fixture), [(epoch, 1)]);
     assert_eq!(
         value(&mut db, 10),
         Some(1),
-        "the drop above the recovered cut is rejected"
+        "the drop above the gap is rejected"
     );
+    assert_eq!(value(&mut db, 20), None);
     db.shutdown().unwrap();
+}
+
+/// Stores a region, then acknowledges `keys[1]` on owner `lost` and `keys[2]`
+/// on the other owner, and loses `lost`'s unsynced bytes with the coordinator.
+fn lose_tail_after_a_stored_region(
+    fixture: &mut Fixture,
+    db: RemoteDatabase,
+    lost: usize,
+    keys: [u8; 3],
+) {
+    let epoch = db.epoch();
+    let other = (1 - lost) as u32;
+    let lost_u32 = lost as u32;
+    db.write_batch(
+        fixture.operation(0, keys[0].into()),
+        vec![put(keys[0].into(), keys[0])],
+    )
+    .unwrap();
+    db.core.flush_durable().unwrap();
+    db.core.flush_index().unwrap();
+    let synced = fixture.nodes[lost]
+        .log_for_test(epoch)
+        .durable_progress()
+        .synced_end;
+    arm_owner_persist_failure(fixture, lost, epoch);
+    db.write_batch(
+        fixture.operation(lost_u32, keys[1].into()),
+        vec![put(keys[1].into(), keys[1])],
+    )
+    .unwrap();
+    db.write_batch(
+        fixture.operation(other, keys[2].into()),
+        vec![put(keys[2].into(), keys[2])],
+    )
+    .unwrap();
+    assert_owner_persist_failure(fixture, lost, epoch);
+    // A pass may defer or fail; it must not store the unsynced rows.
+    let _ = db.core.snapshot_table();
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    lose_wal_bytes_above(fixture, lost, epoch, synced);
+    fixture.restart_owners().unwrap();
+}
+
+/// A loss before each of two opens, each after a stored region: every open
+/// serves one prefix, and no stored head refuses it.
+#[test]
+fn two_lost_tails_over_two_opens_keep_one_prefix() {
+    let mut fixture = wide_fixture(2, quiet());
+    let db = fixture.open();
+    let first = db.epoch();
+    lose_tail_after_a_stored_region(&mut fixture, db, 1, [1, 2, 3]);
+    let db = fixture.open();
+    let second = db.epoch();
+    lose_tail_after_a_stored_region(&mut fixture, db, 0, [4, 5, 6]);
+    let expected = [Some(1), None, None, Some(4), None, None];
+    let mut db = fixture.open();
+    assert_eq!([1, 2, 3, 4, 5, 6].map(|key| value(&mut db, key)), expected);
+    assert_eq!(record_entries(&fixture), [(first, 1), (second, 1)]);
+    crash(db);
+    let mut db = fixture.open();
+    assert_eq!([1, 2, 3, 4, 5, 6].map(|key| value(&mut db, key)), expected);
+    db.shutdown().unwrap();
+}
+
+/// A crash at any step of the open after a lost owner tail keeps the same
+/// prefix, also after the new epoch stored its first region.
+#[test]
+fn a_crash_at_any_open_step_after_a_lost_tail_keeps_the_same_prefix() {
+    for interruption in [
+        OpenInterruption::AfterReservation,
+        OpenInterruption::AfterFences(1),
+        OpenInterruption::DuringReplay,
+        OpenInterruption::AfterReadSetup,
+        OpenInterruption::AfterCutRecord,
+        OpenInterruption::AfterServed,
+    ] {
+        let mut fixture = wide_fixture(2, quiet());
+        let db = fixture.open();
+        let first = db.epoch();
+        lose_tail_after_a_stored_region(&mut fixture, db, 1, [1, 2, 3]);
+        let root = fixture.temp.path().join("authority");
+        RemoteDatabase::open_inner_local_fixture(
+            &root,
+            &fixture.shape,
+            fixture.config.clone(),
+            Some(interruption),
+        )
+        .err()
+        .expect("the injected interruption fails the open");
+        let mut db = fixture.open();
+        let expected = [Some(1), None, None];
+        assert_eq!([1, 2, 3].map(|key| value(&mut db, key)), expected);
+        assert_eq!(record_entries(&fixture).first(), Some(&(first, 1)));
+        db.core.flush_index().unwrap();
+        crash(db);
+        let mut db = fixture.open();
+        assert_eq!([1, 2, 3].map(|key| value(&mut db, key)), expected);
+        db.shutdown().unwrap();
+    }
 }
 
 #[test]
@@ -794,11 +930,13 @@ fn several_clients_in_sequence_share_the_recovered_prefix() {
             [Some(1), Some(2), Some(3), Some(4)],
             "client 3 sees the earlier clients' prefix"
         );
+        arm_owner_persist_failure(&fixture, 0, third);
         db.write_batch(fixture.operation(0, 5), vec![put(5, 5)])
             .unwrap();
         db.write_batch(fixture.operation(0, 6), vec![put(6, 6)])
             .unwrap();
         let range = receipt_range(&db, 1);
+        assert_owner_persist_failure(&fixture, 0, third);
         super::tests::fail_stop_without_checkpoint(db);
         range
     };

@@ -2513,7 +2513,8 @@ impl RemoteDatabase {
                 recovered_state_cut.sequence
             )));
         }
-        let mut cut_record = recovery_result.record;
+        let cut_record_changed = recovery_result.changed;
+        let mut cut_record = Some(recovery_result.record);
         recovery_stats.tail_replay_ns = elapsed(replay_started);
         // W1: one thread per database retires a queue a resume detached. It
         // starts before the workers so no resume can find the channel closed.
@@ -2624,7 +2625,7 @@ impl RemoteDatabase {
         }
         // The truncation decided above and the tracked epoch are durable before
         // any caller can observe this epoch: a discarded batch never returns.
-        if let Some(record) = &cut_record {
+        if cut_record_changed && let Some(record) = &cut_record {
             durable_cut::persist_open_record(&path, record)?;
         }
         #[cfg(test)]
@@ -3743,9 +3744,11 @@ fn release_leased_replies(
     members: Vec<(u64, LeasedMembers)>,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
-    let mut members: std::collections::HashMap<u64, LeasedMembers> = members.into_iter().collect();
+    // One release walk fills both lists, so their frame ids are in the same
+    // order; `members` may also name frames whose receipts went elsewhere.
+    let mut members = members.into_iter();
     for (id, receipts) in released.drain(..) {
-        let Some(mut frame_members) = members.remove(&id) else {
+        let Some((_, mut frame_members)) = members.find(|(member, _)| *member == id) else {
             return Err(std::io::Error::other(
                 "leased release exported no caller groups for a frame",
             )

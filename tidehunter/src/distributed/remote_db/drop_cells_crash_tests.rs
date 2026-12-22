@@ -422,6 +422,13 @@ fn run(case: &DropCase) {
     let mut calls = history(&directory, values);
     let report: RecoveryReport =
         serde_json::from_slice(&fs::read(directory.join("recovered-cut.json")).unwrap()).unwrap();
+    if let Some((version, index)) = report.first_missing_acknowledged(&calls) {
+        panic!(
+            "durable cut dropped acknowledged batch {version:?} as the first missing batch \
+             (call {index}) {case:?} artifacts={}",
+            directory.display()
+        );
+    }
     let lost = report.lost(&calls);
     report
         .assert_lost_is_suffix(

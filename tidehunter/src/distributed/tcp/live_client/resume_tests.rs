@@ -135,6 +135,24 @@ fn counters(fixture: &Fixture) -> crate::distributed::nvmeof::live_metrics::Live
     fixture.metrics.snapshot().counts
 }
 
+/// Frames release on their own completion, so pair each released receipt with
+/// its batch by version: the sequences are `0..released.len()`, each once.
+fn assert_released_read_back(
+    fixture: &Fixture,
+    released: &[(u64, Vec<crate::distributed::tcp::DurableBatch>)],
+) {
+    let mut receipts: Vec<_> = released.iter().map(|(_, receipts)| receipts[0]).collect();
+    receipts.sort_unstable_by_key(|receipt| receipt.appended().version().sequence);
+    for (sequence, receipt) in (0u64..).zip(&receipts) {
+        assert_eq!(
+            receipt.appended().version().sequence,
+            sequence,
+            "each frame releases once"
+        );
+        assert_reads_back(fixture, &fixture.batch(sequence), receipt);
+    }
+}
+
 fn assert_reads_back(
     fixture: &Fixture,
     batch: &crate::distributed::tcp::CompleteBatch,
@@ -183,9 +201,7 @@ fn session_reset_mid_flight_resumes_without_a_rewrite() {
         "a session break rewrites nothing"
     );
     assert_eq!(counts.resume_refused, 0, "the resume was not refused");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A lost data queue rewrites exactly the frames the owner could not adopt, at
@@ -324,9 +340,7 @@ fn data_break_rewrites_only_the_unadopted_suffix() {
         clean,
         "the rewrite is byte-identical at identical offsets"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A Session resume on a kept queue must not settle the zero-length skip
@@ -475,9 +489,7 @@ fn data_break_settles_owner_adopted_flights_without_their_cqes() {
         clean,
         "settling an adopted window changes no byte"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// The episode budget bounds every step, not only the reconnect: a spent
@@ -650,9 +662,7 @@ fn a_fast_first_attempt_with_budget_left_retries_once() {
         clean,
         "the retry writes the retained bytes byte-identically"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// When both attempts run and fail differently, the record names each cause
@@ -1059,9 +1069,7 @@ fn eio_from_a_deleting_controller_resumes_with_identical_bytes() {
         "the written prefix is byte-identical after the rewrite"
     );
     assert_eq!(released.len(), 3, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// The same `EIO`, but the pinned controller is still live: it is the device's
@@ -1161,9 +1169,7 @@ fn enospc_from_a_deleting_controller_resumes() {
     );
     assert_eq!(counts.resume_refused, 0, "the resume was not refused");
     assert_eq!(released.len(), 2, "both frames were released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// The same `-ENOSPC` with a live controller is the filesystem's verdict: the
@@ -2150,10 +2156,20 @@ fn rollover_with_current_frames(
 /// both extents reach the frontier their cursor proves.
 #[test]
 fn closing_extent_is_resumed_then_current() {
+    use crate::distributed::storage::LivePausePoint;
+    use crate::distributed::test_bounds::PROGRESS_CAP;
     let fixture = Fixture::new(16384);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
+    let log = fixture.node.log_for_test(1);
+    // Closing the first extent requests a sync; the owner syncer's
+    // opportunistic scan of the closing extent must not adopt it between the
+    // frontier probe and the tear below. Park that round before it reads.
+    let (scan_entered, release_scan) = log.pause_live(LivePausePoint::ScanSnapshot);
     let (closing, current) = rollover_with_current_frames(&fixture, &mut client, &mut released, 2);
+    scan_entered
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the owner syncer parks before its opportunistic scan");
     assert_eq!(
         current.start, closing.end,
         "the new extent starts where the closing one ends"
@@ -2213,6 +2229,17 @@ fn closing_extent_is_resumed_then_current() {
         current.segment_bytes,
         &vec![0u8; owed_current_bytes],
     );
+    release_scan
+        .send(())
+        .expect("release the parked owner scan");
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while log.durable_progress().synced_end < closing.start {
+        assert!(
+            Instant::now() < deadline,
+            "the owner syncer round did not finish after the tear"
+        );
+        std::thread::yield_now();
+    }
     client.leased_test_fail_submit(libc::ENODEV);
     submit(&mut client, &fixture, 11);
     client
@@ -2322,9 +2349,7 @@ fn closing_extent_is_resumed_then_current() {
         );
     }
     assert_eq!(released.len(), 12, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// The same resume when the owner applied the closing extent's close and its
@@ -2469,9 +2494,7 @@ fn closing_extent_with_a_lost_close_reply_is_resumed_then_current() {
         );
     }
     assert_eq!(released.len(), 12, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// The owner answers a no-op probe of the extent it preleased for the switch,
@@ -2765,9 +2788,7 @@ fn lost_adoption_reply_is_idempotent() {
         );
     }
     assert_eq!(released.len(), 7, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A break whose declaration lands inside the owner's close of the previous
@@ -2939,9 +2960,7 @@ fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
         );
     }
     assert_eq!(released.len(), 12, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A lapsed lease stops a rewrite between two frames: the first resend is
@@ -3100,9 +3119,7 @@ fn lost_prelease_reply_is_answered_with_the_same_reservation() {
         .settle_leased_extent(&mut released, None)
         .expect("the owner adopts the frame");
     assert_eq!(released.len(), 5, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A namespace open that reports the deleting controller is the first evidence
@@ -3156,9 +3173,7 @@ fn a_verify_report_of_a_dead_controller_resumes_before_any_eio() {
         clean,
         "the rewritten suffix is byte-identical"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A sampled group takes the extra `submit_pending_write` syscall. A controller
@@ -3288,9 +3303,7 @@ fn a_lost_acquire_resumes_the_write() {
         clean,
         "the rewritten suffix is byte-identical"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
     client.live_writer = None;
     client.live_pool = None;
     pool.shutdown(Instant::now() + std::time::Duration::from_secs(1))
@@ -3402,9 +3415,7 @@ fn a_definitive_acquire_rejection_resumes_the_write() {
             clean,
             "the rewritten suffix is byte-identical"
         );
-        for (sequence, (_, receipts)) in released.iter().enumerate() {
-            assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-        }
+        assert_released_read_back(&fixture, &released);
         client.live_writer = None;
         client.live_pool = None;
         pool.shutdown(Instant::now() + std::time::Duration::from_secs(1))
@@ -3721,9 +3732,7 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
         clean,
         "the rewrite is byte-identical at identical offsets"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A dead owner never answers the adoption probe. The probe is capped by the
