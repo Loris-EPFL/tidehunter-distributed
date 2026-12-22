@@ -411,11 +411,11 @@ Gauges of the capacity path (exported by `sui.rs`, with `snapshot_latch_deferral
   It is a count, not a database failure.
 - `retirement_busy_replies`: retirement requests the owner answered `Busy`
   because another lifecycle operation held the gate. The coordinator retries.
-- `deferred_retirements` (`FileMaintenanceStats` in `tcp/inventory.rs`):
-  retirement deferrals of the idle window. A file that became dead together
-  with the last rolled file waits for the next retirement request after a lease
-  adoption, or for the next open. The engine does not export this counter to
-  the Sui metrics (open owner item).
+- `deferred_retirements` (`FileMaintenanceStats` in `tcp/inventory.rs`,
+  exported through `StorageNode::file_maintenance_stats`): retirement finish
+  passes deferred because the allocator had not passed a victim. A sealed
+  victim is always past the allocator, so an idle owner unlinks dead files
+  without waiting for a new allocation.
 
 These counters mean "non-zero = defect or operator-visible state". The first
 two use the dynamic `stat` label of the `tidehunter_adapter` metric in the Sui

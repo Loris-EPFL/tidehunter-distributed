@@ -13,9 +13,9 @@ pub struct FileMaintenanceStats {
     /// Retirement requests that made no durable decision.
     pub busy_retirements: u64,
     /// Finish passes that unlinked nothing although cleanups were pending:
-    /// a victim was still the writer's open fragment map (`WouldBlock` from
-    /// the mapper). The next pass repeats the work once the next fragment's
-    /// first allocation finalizes that map.
+    /// the allocator had not passed a victim (`WouldBlock` from the mapper).
+    /// Sealed victims are always passed, so an idle owner retires them without
+    /// a later allocation; a later pass repeats any remaining cleanup.
     pub deferred_retirements: u64,
     /// Grants answered from an already published binding: no lifecycle gate.
     pub ready_binding_grants: u64,

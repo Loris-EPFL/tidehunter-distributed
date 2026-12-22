@@ -49,7 +49,7 @@ pub(crate) enum WalMapperMessage {
     /// Remove retired distributed files from the maps and the file registry
     /// and return their handles; no I/O. The caller unlinks and syncs.
     #[cfg(feature = "experimental-distributed")]
-    DetachRetiredFiles(Vec<WalFileId>, mpsc::SyncSender<DetachReply>),
+    DetachRetiredFiles(Vec<WalFileId>, WalFileId, mpsc::SyncSender<DetachReply>),
 }
 
 pub(crate) struct WalMapper {
@@ -130,15 +130,17 @@ impl ExternalFilePreparer {
     /// Detach durably retired files (sorted, at most 256, all below the
     /// current file) from this live mapper. The mapper is the only publisher
     /// of maps and files, so detaching here cannot lose a concurrently created
-    /// successor or restore a stale handle. A file that still has a writable
-    /// map is refused with `WouldBlock`; nothing is detached then.
+    /// successor or restore a stale handle. `passed` is the allocator file:
+    /// files below it may drop their stale writable maps; a file at or above
+    /// it is refused with `WouldBlock`, and nothing is detached then.
     pub(crate) fn detach_retired_files(
         &self,
         ids: Vec<WalFileId>,
+        passed: WalFileId,
     ) -> std::io::Result<Vec<(WalFileId, Arc<File>)>> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.sender
-            .send(WalMapperMessage::DetachRetiredFiles(ids, tx))
+            .send(WalMapperMessage::DetachRetiredFiles(ids, passed, tx))
             .map_err(|_| std::io::Error::other("WAL mapper stopped"))?;
         rx.recv()
             .map_err(|_| std::io::Error::other("WAL mapper stopped"))?
@@ -568,8 +570,20 @@ impl WalMapperThread {
                     let _ = ack.send(());
                 }
                 #[cfg(feature = "experimental-distributed")]
-                WalMapperMessage::DetachRetiredFiles(ids, reply) => {
-                    let result = self.detach_retired_files(&ids);
+                WalMapperMessage::DetachRetiredFiles(ids, passed, reply) => {
+                    let (result, dropped_writable) = self.detach_retired_files(&ids, passed);
+                    for _ in 0..dropped_writable {
+                        if result.is_err() {
+                            break;
+                        }
+                        map_id = map_id.next_map();
+                        if let Err(error) = self.make_map(map_id) {
+                            let _ = reply.send(Err(error));
+                            return Err(std::io::Error::other(
+                                "WAL mapper failed to replace a detached lookahead map",
+                            ));
+                        }
+                    }
                     let _ = reply.send(result);
                 }
             }
@@ -630,10 +644,16 @@ impl WalMapperThread {
     }
 
     /// See `ExternalFilePreparer::detach_retired_files`. Read-only maps over a
-    /// victim are dropped (in-flight readers keep their own clones); the
-    /// removed file handles go back to the caller, never to the unlink worker.
+    /// victim are dropped (in-flight readers keep their own clones); a victim
+    /// below `passed` also drops its stale writable map. The run loop replaces
+    /// one lookahead map per dropped writable map. The removed file handles go
+    /// back to the caller, never to the unlink worker.
     #[cfg(feature = "experimental-distributed")]
-    fn detach_retired_files(&mut self, ids: &[WalFileId]) -> DetachReply {
+    fn detach_retired_files(
+        &mut self,
+        ids: &[WalFileId],
+        passed: WalFileId,
+    ) -> (DetachReply, usize) {
         let files = self.files.load_full();
         let current = files.current_file_id();
         if ids.is_empty()
@@ -641,24 +661,31 @@ impl WalMapperThread {
             || ids.windows(2).any(|pair| pair[0] >= pair[1])
             || ids.iter().any(|id| *id >= current)
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid retired WAL detach request",
-            ));
+            return (
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid retired WAL detach request",
+                )),
+                0,
+            );
+        }
+        if ids.iter().any(|id| *id >= passed) {
+            return (
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "retired WAL file is not past the allocator",
+                )),
+                0,
+            );
         }
         let layout = &self.layout;
         let victim = |map_id: &MapId| ids.binary_search(&layout.file_for_map(*map_id)).is_ok();
-        if self
+        let dropped_writable = self
             .maps
             .maps
             .iter()
-            .any(|(map_id, map)| map.writeable && victim(map_id))
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "retired WAL file still has a writable map",
-            ));
-        }
+            .filter(|(map_id, map)| map.writeable && victim(map_id))
+            .count();
         let before = self.maps.maps.len();
         self.maps.maps.retain(|map_id, _| !victim(map_id));
         if self.maps.maps.len() != before {
@@ -666,7 +693,7 @@ impl WalMapperThread {
         }
         let (remaining, removed) = files.without_files(ids);
         self.files.store(Arc::new(remaining));
-        Ok(removed)
+        (Ok(removed), dropped_writable)
     }
 
     /// Delete files forming a prefix below `watermark`.
