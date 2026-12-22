@@ -546,10 +546,10 @@ impl RelocationDriver {
         loop {
             let entry = wal_iterator.next();
             if let Err(error @ (WalError::Crc(_) | WalError::EndOfWal)) = &entry {
-                // The scan read every frame below the processed frontier, and
-                // nothing is written at the frontier: the processed prefix is
-                // complete. A stop below the frontier, or a torn or corrupt
-                // frame at it, leaves the terminal at zero.
+                // The processed prefix is complete only when the scan ends
+                // exactly at the frontier on EndOfWal or a zeroed header. A
+                // stop below the frontier sets its own terminal in the loop;
+                // a torn or corrupt frame at the frontier leaves it at zero.
                 if wal_iterator.position() == upper_limit
                     && (matches!(error, WalError::EndOfWal) || wal_iterator.is_zeroed_header())
                 {
