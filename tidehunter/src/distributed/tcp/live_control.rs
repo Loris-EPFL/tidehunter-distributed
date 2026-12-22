@@ -98,20 +98,6 @@ impl ClientLiveArchive {
     pub(crate) fn map_revision(&self) -> u64 {
         self.map_revision
     }
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        epoch: u64,
-        shards: BTreeMap<u32, LiveArchiveShard>,
-        entries: BTreeMap<(u64, u64), LiveArchiveEntry>,
-    ) -> Self {
-        Self {
-            epoch,
-            map_revision: 1,
-            shards,
-            entries,
-            pages: 1,
-        }
-    }
 }
 
 impl Client {
@@ -237,10 +223,7 @@ impl Client {
         };
         Ok(deleted)
     }
-    #[cfg(test)]
-    pub(crate) fn set_live_archive_for_test(&mut self, archive: ClientLiveArchive) {
-        self.live_archive = Some(archive);
-    }
+
     pub(crate) fn set_archive_plan(
         &mut self,
         plan: crate::distributed::tcp::live_archive::ArchiveOpenPlan,
@@ -434,15 +417,6 @@ impl Client {
         });
         Ok(())
     }
-    /// Runs on the live lane owner after its CQEs and grant leases retire.
-    pub(crate) fn drain_poisoned_live_pool(&self) -> Result<(), TcpError> {
-        if let Some(pool) = &self.live_pool {
-            pool.drain_idle(Instant::now() + self.timeout)
-                .map_err(TcpError::component)?;
-        }
-        Ok(())
-    }
-
     #[cfg(test)]
     pub(crate) fn live_config_for_test(&self) -> Option<LiveClientConfig> {
         self.live_config.clone()

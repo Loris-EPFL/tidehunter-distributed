@@ -877,7 +877,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 config.owner_append_occupancy = 1;
                 config.read_cache_bytes = 0;
                 config.read_memory_allowance_bytes = 64 * 1024 * 1024;
-                config.read_lanes = Some(1);
                 config.max_pending_reads = 4;
                 config.max_pending_read_bytes = 128 * 1024;
                 config.live_nvme.leased_write_window = Some(1);
@@ -1045,7 +1044,6 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
             config.owner_append_occupancy = 1;
             config.read_cache_bytes = 0;
             config.read_memory_allowance_bytes = 64 * 1024 * 1024;
-            config.read_lanes = Some(1);
             config.max_pending_reads = 4;
             config.max_pending_read_bytes = 128 * 1024;
             config.live_nvme.leased_write_window = Some(1);

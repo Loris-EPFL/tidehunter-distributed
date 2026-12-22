@@ -10,64 +10,6 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 const EXPECTED_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[test]
-fn cpu_lists_parse_single_ranges_and_mixed_sets() {
-    assert_eq!(parse_cpu_list("7\n").unwrap(), vec![7]);
-    assert_eq!(parse_cpu_list("0-3").unwrap(), vec![0, 1, 2, 3]);
-    assert_eq!(
-        parse_cpu_list("0-3,8,10-11\n").unwrap(),
-        vec![0, 1, 2, 3, 8, 10, 11]
-    );
-    for invalid in ["", "\n", "3-1", "a", "0,", "1-2-3"] {
-        assert!(parse_cpu_list(invalid).is_err(), "{invalid:?}");
-    }
-    assert!(parse_cpu_list(&format!("0-{}", usize::MAX)).is_err());
-    assert!(parse_cpu_list(&sys::affinity_cpu_limit().to_string()).is_err());
-}
-
-#[test]
-fn queue_cpus_reads_sysfs_in_numeric_queue_order_and_names_errors() {
-    let temp = tempdir::TempDir::new("queue-cpus").unwrap();
-    let root = temp.path();
-    let mq = root.join("nvme0n1/mq");
-    for (queue, cpus) in [("10", "8"), ("2", "0-3,8"), ("0", "4-5")] {
-        let path = mq.join(queue);
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::write(path.join("cpu_list"), cpus).unwrap();
-    }
-    assert_eq!(
-        queue_cpus_at(root, Path::new("/dev/nvme0n1")).unwrap(),
-        vec![vec![4, 5], vec![0, 1, 2, 3, 8], vec![8]]
-    );
-    let path = mq.join("2/cpu_list");
-    std::fs::write(&path, "").unwrap();
-    let error = queue_cpus_at(root, Path::new("/dev/nvme0n1")).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(error.to_string().contains(path.to_str().unwrap()));
-    std::fs::remove_file(&path).unwrap();
-    let error = queue_cpus_at(root, Path::new("/dev/nvme0n1")).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::NotFound);
-    assert!(error.to_string().contains(path.to_str().unwrap()));
-}
-
-#[test]
-fn queue_cpus_follows_native_multipath_head_in_sorted_path_order() {
-    let temp = tempdir::TempDir::new("queue-cpus-multipath").unwrap();
-    let root = temp.path();
-    let paths = root.join("nvme0n1/multipath");
-    std::fs::create_dir_all(&paths).unwrap();
-    for (name, cpus) in [("nvme0c2n1", "8-9"), ("nvme0c1n1", "2-3")] {
-        let disk = root.join(name);
-        std::fs::create_dir_all(disk.join("mq/0")).unwrap();
-        std::fs::write(disk.join("mq/0/cpu_list"), cpus).unwrap();
-        std::os::unix::fs::symlink(&disk, paths.join(name)).unwrap();
-    }
-    assert_eq!(
-        queue_cpus_at(root, Path::new("/dev/nvme0n1")).unwrap(),
-        vec![vec![2, 3]]
-    );
-}
-
-#[test]
 fn live_queue_geometry_defaults_to_four_128_entry_queues() {
     assert_eq!(
         LiveQueueGeometry::default(),

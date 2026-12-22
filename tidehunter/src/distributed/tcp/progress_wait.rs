@@ -352,8 +352,18 @@ impl TcpError {
     }
 
     /// The owner's close notice, classified by its stable prefix.
+    ///
+    /// A request that outlived the owner's deadline is a timeout at its
+    /// caller too. Treating the notice as an untyped failure would let a late
+    /// read control request poison the read authority for every member.
     pub(super) fn owner_closed(reason: &str) -> Self {
-        let mut error = Self::new(format!("owner closed the session: {reason}"));
+        let timed_out = reason.starts_with("owner request deadline expired:");
+        let kind = if timed_out {
+            std::io::ErrorKind::TimedOut
+        } else {
+            std::io::ErrorKind::Other
+        };
+        let mut error = Self::with_kind(kind, format!("owner closed the session: {reason}"));
         error.wait_unavailable = reason.starts_with(WAIT_UNAVAILABLE);
         error
     }

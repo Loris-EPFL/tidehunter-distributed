@@ -314,6 +314,8 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// the next stripe copies: the crash boundary between two completed
     /// stripes.
     pub relocation_stripe_interruption: bool,
+    /// Makes retirement treat every serving-stream inventory page as unstable.
+    pub retirement_unstable_inventory: bool,
 }
 
 /// Lock order for the final engine: fresh-range gate → ascending key shards →
