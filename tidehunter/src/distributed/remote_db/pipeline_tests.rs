@@ -15,8 +15,8 @@ use crate::distributed::codec::BatchLimits;
 use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::tcp::{
-    LiveClientConfig, LiveTargetPool, NodeConfig, OwnerHost, OwnerHostConfig, ServeShutdown,
-    StorageNode, TcpError, TcpLimits,
+    CompletionHold, HeldWrite, LiveClientConfig, LiveTargetPool, NodeConfig, OwnerHost,
+    OwnerHostConfig, ServeShutdown, StorageNode, TcpError, TcpLimits,
 };
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::index::index_format::IndexIterCaches;
@@ -1800,7 +1800,7 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
 
 /// Room for several frames in one leased extent: frames in flight together
 /// must share an extent, and the default 4 KiB fragment holds a single frame.
-/// Block layout, so one held completion id names one frame.
+/// Block layout, so one frame is one write.
 fn frame_room(config: &mut RemoteDatabaseConfig) {
     config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
     config.storage.fragment_bytes = 64 * 1024;
@@ -1810,10 +1810,10 @@ fn frame_room(config: &mut RemoteDatabaseConfig) {
 /// Hold owner `owner`'s first leased frame completion, so its prefix (and,
 /// in frame order, every later receipt) stays unacknowledged; returns the
 /// write CQEs reaped before any test frame.
-fn hold_first_frame(db: &RemoteDatabase, owner: usize) -> u64 {
+fn hold_first_frame(db: &RemoteDatabase, owner: usize) -> (CompletionHold, u64) {
     let mut client = db.core.clients[owner].client.lock();
-    client.leased_test_hold_completions(&[1]);
-    client.leased_test_reaped_writes()
+    let hold = client.leased_test_hold(HeldWrite::Frame(0));
+    (hold, client.leased_test_reaped_writes())
 }
 
 /// Wait until `frames` more write CQEs were reaped on `owner`: those frames
@@ -1849,7 +1849,7 @@ fn same_shard_window_appends_successor_before_prefix_is_durable() {
     let fixture = Fixture::new_with_config(128, shape, 2, frame_room);
     let mut db = fixture.open();
     // The first frame's completion is held: its prefix is not durable.
-    let reaped = hold_first_frame(&db, 0);
+    let (_hold, reaped) = hold_first_frame(&db, 0);
     let operations: Vec<_> = (0..4u64).map(|seed| fixture.operation(0, seed)).collect();
     let connection = Arc::clone(&db.core.clients[0].client);
     let first_guard = connection.lock();
@@ -1931,7 +1931,7 @@ fn held_owner_frame_does_not_block_later_or_cross_owner_confirmation() {
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let fixture = Fixture::new_with_config(128, shape, 2, frame_room);
     let mut db = fixture.open();
-    let reaped = hold_first_frame(&db, 0);
+    let (_hold, reaped) = hold_first_frame(&db, 0);
     let held = db
         .submit(fixture.operation(0, 1), vec![put(10, 1)])
         .unwrap();
@@ -1965,7 +1965,7 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let fixture = Fixture::new_with_config(128, shape, 1, frame_room);
     let mut db = fixture.open();
-    let reaped = hold_first_frame(&db, 0);
+    let (_hold, reaped) = hold_first_frame(&db, 0);
     let operations: Vec<_> = (0..3u64)
         .map(|seed| fixture.operation(0, 800 + seed))
         .collect();
@@ -2028,7 +2028,7 @@ fn tail_flush_respects_bounded_leased_frame_window() {
     fixture.config.owner_append_occupancy = WINDOW;
     fixture.config.live_nvme.leased_write_window = Some(WINDOW);
     let db = fixture.open();
-    let reaped = hold_first_frame(&db, 0);
+    let (_hold, reaped) = hold_first_frame(&db, 0);
     let count = WINDOW + 4;
     db.submit(fixture.operation(0, 900), vec![put(900, 0)])
         .unwrap();

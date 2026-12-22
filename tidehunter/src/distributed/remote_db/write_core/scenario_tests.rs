@@ -20,6 +20,7 @@ use crate::distributed::remote_db::concurrent::AdmissionCharges;
 use crate::distributed::remote_db::pipeline_tests::Fixture;
 use crate::distributed::remote_db::pipeline_tests::wait_publication_tails;
 use crate::distributed::storage::LocalDbError;
+use crate::distributed::tcp::HeldWrite;
 use crate::distributed::types::{BatchId, BatchVersion};
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use std::collections::HashSet;
@@ -992,7 +993,7 @@ fn uncertain_append_fail_stops_with_unknown_everywhere() {
 
 /// Owner 0's worker fail-stops on group A's publication while its successor
 /// group B is appended at the owner. The leased queue holds the CQEs of both
-/// frames (A = flight 1, B = flight 2: owner 0 has written nothing before)
+/// frame writes (A, then B)
 /// until both writes are reaped, so B is in the owner WAL before A can
 /// publish. B's completion is then either delivered first (its receipt still
 /// waits behind A: leased receipts release in frame order) or withheld, so
@@ -1006,8 +1007,7 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 128 * 1024;
-            // This holds frame completion ids and counts reaped frame writes;
-            // packed pages add their own page-write ids.
+            // This counts reaped frame writes; packed frames share page writes.
             config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
         });
         let db = fixture.open();
@@ -1027,7 +1027,8 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         // the two-batch group limit form A = [1, 2] and B = [3, 4].
         let connection = Arc::clone(&core.clients[0].client);
         let mut held = connection.lock();
-        held.leased_test_hold_completions(&[1, 2]);
+        let held_a = held.leased_test_hold(HeldWrite::Frame(0));
+        let held_b = held.leased_test_hold(HeldWrite::Frame(1));
         let reaped = held.leased_test_reaped_writes();
         let mut callers = Vec::new();
         for value in 1..=4u8 {
@@ -1061,12 +1062,12 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         if successor_first {
             // Deliver B's completion while A stays held. Leased receipts
             // release in frame order, so B is not accepted before A.
-            connection.lock().leased_test_hold_completions(&[1]);
+            connection.lock().leased_test_release(held_b);
             assert!(core.durable_receipt(4).is_none());
-            connection.lock().leased_test_release_held();
+            connection.lock().leased_test_release(held_a);
         } else {
             // Deliver A; B stays held through the fail-stop.
-            connection.lock().leased_test_hold_completions(&[2]);
+            connection.lock().leased_test_release(held_a);
         }
 
         // Fail-stop: every caller gets an unknown outcome, never an abort.
@@ -1726,10 +1727,10 @@ fn caller_wait_panic_after_handoff_applies_on_drop() {
     let fixture = hold_owner_fixture();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     core.test_hooks.lock().panic_before_handoff_claim = true;
     let operation = fixture.operation(0, 1);
     let first = spawn(&core, move |core| {
@@ -2191,10 +2192,10 @@ fn sixty_four_callers_with_one_slow_owner() {
     });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let slow = spawn_write(&core, fixture.operation(0, 1), vec![put(1000, 1)]);
     wait_for("the slow owner frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
@@ -2237,10 +2238,10 @@ fn a_held_owner_does_not_stop_writes_to_other_owners() {
     let fixture = hold_owner_fixture();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let slow = spawn_write(&core, fixture.operation(0, 1), vec![put(1000, 1)]);
     wait_for("the slow owner frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
@@ -2289,15 +2290,17 @@ fn a_window_above_one_owners_share_is_admitted_in_segments() {
     db.shutdown().unwrap();
 }
 
-/// Holds owner 0's next completion and starts one write on it.
+/// Holds owner 0's next completion and starts one write on it. The hold checks
+/// here, once the frame is in flight, that it matched; it lasts until
+/// `release_held`.
 fn hold_a_write(
     core: &Arc<WriteCore>,
     fixture: &Fixture,
 ) -> mpsc::Receiver<Result<BatchVersion, LocalDbError>> {
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let held = spawn_write(core, fixture.operation(0, 1), vec![put(1000, 1)]);
     wait_for("the held owner frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
@@ -2387,10 +2390,10 @@ fn one_owner_admits_every_pending_batch() {
     );
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let writers: Vec<_> = (0..128u32)
         .map(|key| {
             spawn_write(
@@ -2613,10 +2616,10 @@ fn a_retry_waiter_wakes_twice_and_the_owner_once() {
     let fixture = hold_owner_fixture();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let (hook, claimed, resume) = gate();
     core.test_hooks.lock().pause_after_claim = Some(hook);
     let operation = fixture.operation(0, 1);
