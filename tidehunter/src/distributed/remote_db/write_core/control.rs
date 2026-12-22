@@ -668,9 +668,9 @@ impl WriteCore {
                 let previous = std::mem::replace(&mut result, Ok(()));
                 result = Err(match previous {
                     Ok(()) => error,
-                    Err(primary) => LocalDbError::new(format!(
-                        "{primary}; live writer drain failed: {error}"
-                    )),
+                    Err(primary) => {
+                        LocalDbError::new(format!("{primary}; live writer drain failed: {error}"))
+                    }
                 });
             }
             drained.push(control);
