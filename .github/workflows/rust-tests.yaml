@@ -106,7 +106,7 @@ jobs:
     name: Mainnet replay
     needs: mainnet-fixture
     runs-on: ubuntu-24.04
-    # Bound cold native compilation, correctness, informational replay and upload.
+    # Bound cold native compilation, correctness and upload.
     timeout-minutes: 15
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/mainnet-replay
@@ -156,21 +156,6 @@ jobs:
           python3 -B .github/scripts/mainnet_replay_ci.py correctness \
             --binary "$CARGO_TARGET_DIR/release/kv-research" \
             --output "$RUNNER_TEMP/mainnet-replay/correctness"
-
-      - name: Informational finite replay (not sustained/30 s, not decision data)
-        continue-on-error: true
-        # 120-second case deadline + 10-second grace; 180-second supervisor also
-        # bounds cold admission/preload. No performance value gates correctness.
-        timeout-minutes: 4
-        # R=512/native_default keeps production table shapes and geometry checks.
-        # Measured admission: 1,702,560,768 B disk (1.586 GiB) and 473,329,664 B
-        # RAM (0.441 GiB), within ~14-GB disk/16-GB RAM runner resources.
-        # Disk model: empirical 2x key/value payload + six open WAL fragments;
-        # not a universal amplification bound. Runtime checks actual free space.
-        run: |
-          python3 -B .github/scripts/mainnet_replay_ci.py benchmark \
-            --binary "$CARGO_TARGET_DIR/release/kv-research" \
-            --output "$RUNNER_TEMP/mainnet-replay/benchmark"
 
       - name: Retain replay summaries and diagnostics
         if: always()
