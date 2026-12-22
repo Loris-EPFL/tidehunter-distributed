@@ -67,15 +67,13 @@ fn batches(sizes: &[usize]) -> Vec<CompleteBatch> {
 }
 
 fn frame(sizes: &[usize]) -> LiveFrame {
-    let shape = shape();
-    let (batch_limits, group_limits) = limits();
-    LiveFrame::new(&shape, batches(sizes), batch_limits, group_limits).unwrap()
+    let (_, group_limits) = limits();
+    LiveFrame::new(batches(sizes), group_limits).unwrap()
 }
 
 fn exact_frame(sizes: &[usize]) -> LiveFrame {
-    let shape = shape();
-    let (batch_limits, group_limits) = limits();
-    LiveFrame::new_exact(&shape, batches(sizes), batch_limits, group_limits).unwrap()
+    let (_, group_limits) = limits();
+    LiveFrame::new_exact(batches(sizes), group_limits).unwrap()
 }
 
 fn deadline() -> Instant {

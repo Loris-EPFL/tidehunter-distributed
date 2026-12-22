@@ -299,21 +299,17 @@ fn off_mode_keeps_every_frame_block_aligned() {
 struct ScriptedPages {
     pages: PackedPages,
     lanes: LeasedLanes,
-    shape: crate::key_shape::KeyShape,
     fixture: Fixture,
     appended: u64,
 }
 
 impl ScriptedPages {
     fn new(fixture: Fixture) -> Self {
-        let shape =
-            crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
         let mut pages = PackedPages::default();
         pages.reset([1; 16], 0);
         Self {
             pages,
             lanes: LeasedLanes::default(),
-            shape,
             fixture,
             appended: 0,
         }
@@ -321,9 +317,7 @@ impl ScriptedPages {
 
     fn frame(&self, sequence: u64) -> crate::distributed::group::LiveFrame {
         crate::distributed::group::LiveFrame::new_exact(
-            &self.shape,
             vec![self.fixture.batch(sequence)],
-            self.fixture.config.partition.batch_limits,
             self.fixture.config.partition.group_limits,
         )
         .expect("exact frame")
@@ -352,9 +346,7 @@ impl ScriptedPages {
     /// Append one already-built batch as an exact packed frame.
     fn push_batch(&mut self, batch: CompleteBatch) -> (u64, u64) {
         let frame = crate::distributed::group::LiveFrame::new_exact(
-            &self.shape,
             vec![batch],
-            self.fixture.config.partition.batch_limits,
             self.fixture.config.partition.group_limits,
         )
         .expect("exact frame");

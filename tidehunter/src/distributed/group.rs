@@ -107,22 +107,19 @@ pub(crate) struct LiveFrame {
 }
 
 impl LiveFrame {
+    /// The members are not validated again: every `CompleteBatch` constructor
+    /// checks its mutations, and the caller built them under this partition's
+    /// schema and batch limits. The owner checks them once more at decode.
     pub(crate) fn new(
-        shape: &KeyShape,
         batches: impl IntoFrameBatches,
-        batch_limits: BatchLimits,
         limits: GroupLimits,
     ) -> Result<Self, GroupError> {
         let batches = batches.into_frame_batches();
         limits.validate()?;
-        batch_limits.validate()?;
         check_count(batches.len(), limits)?;
         let encoded_len = CompleteGroup::encoded_len_for_batches(&batches)?;
         if encoded_len > limits.max_encoded_bytes {
             return Err(GroupError::TooLarge);
-        }
-        for batch in &batches {
-            batch.validate_for(shape, batch_limits)?;
         }
         check_members(&batches)?;
         let len = live_frame_len(encoded_len)?;
@@ -136,21 +133,15 @@ impl LiveFrame {
     /// Construct a frame whose physical length is exact, not block-rounded:
     /// the packed layout of design `local://ParLeased.md` §15.1.
     pub(crate) fn new_exact(
-        shape: &KeyShape,
         batches: impl IntoFrameBatches,
-        batch_limits: BatchLimits,
         limits: GroupLimits,
     ) -> Result<Self, GroupError> {
         let batches = batches.into_frame_batches();
         limits.validate()?;
-        batch_limits.validate()?;
         check_count(batches.len(), limits)?;
         let encoded_len = CompleteGroup::encoded_len_for_batches(&batches)?;
         if encoded_len > limits.max_encoded_bytes {
             return Err(GroupError::TooLarge);
-        }
-        for batch in &batches {
-            batch.validate_for(shape, batch_limits)?;
         }
         check_members(&batches)?;
         let len = exact_frame_len(encoded_len)?;

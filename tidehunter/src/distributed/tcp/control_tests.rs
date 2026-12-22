@@ -2116,9 +2116,7 @@ pub(super) mod live_fencing {
             let mut fill = 0usize;
             for _ in 0..2 {
                 let frame = LiveFrame::new_exact(
-                    &shape,
                     vec![batch(&config, 1, sequence)],
-                    config.partition.batch_limits,
                     config.partition.group_limits,
                 )
                 .unwrap();

@@ -47,7 +47,7 @@ fn live_in_place_encoder_matches_canonical_frames_for_group_shapes() {
                 })
                 .collect();
             let canonical = CompleteGroup::new_live(&shape, batches.clone(), bl, gl).unwrap();
-            let frame = LiveFrame::new(&shape, batches, bl, gl).unwrap();
+            let frame = LiveFrame::new(batches, gl).unwrap();
             let mut encoded = vec![0xa5; frame.len()];
             frame.encode_into(&mut encoded).unwrap();
             assert_eq!(
@@ -69,22 +69,19 @@ fn live_in_place_encoder_matches_canonical_frames_for_group_shapes() {
 
 #[test]
 fn live_in_place_validates_without_taking_an_encoding_buffer() {
-    let (bl, gl) = limits();
-    let shape = shape();
+    let (_, gl) = limits();
     let a = batch(1, 1);
     assert!(matches!(
-        LiveFrame::new(&shape, vec![a.clone(), a.clone()], bl, gl),
+        LiveFrame::new(vec![a.clone(), a.clone()], gl),
         Err(GroupError::DuplicateIdentity)
     ));
     assert!(matches!(
-        LiveFrame::new(&shape, vec![a.clone(), batch(2, 1)], bl, gl),
+        LiveFrame::new(vec![a.clone(), batch(2, 1)], gl),
         Err(GroupError::DuplicateVersion)
     ));
     assert!(matches!(
         LiveFrame::new(
-            &shape,
             vec![a.clone()],
-            bl,
             GroupLimits {
                 max_encoded_bytes: GROUP_HEADER_LEN + 16,
                 ..gl
@@ -92,7 +89,7 @@ fn live_in_place_validates_without_taking_an_encoding_buffer() {
         ),
         Err(GroupError::TooLarge)
     ));
-    let frame = LiveFrame::new(&shape, vec![a], bl, gl).unwrap();
+    let frame = LiveFrame::new(vec![a], gl).unwrap();
     assert_eq!(frame.encode_into(&mut []), Err(GroupError::InvalidFormat));
 }
 
@@ -223,9 +220,9 @@ fn golden_batches_and_frames_keep_their_bytes() {
         for exact in [false, true] {
             let group = batches[range.clone()].to_vec();
             let frame = if exact {
-                LiveFrame::new_exact(&shape, group, batch_limits, group_limits)
+                LiveFrame::new_exact(group, group_limits)
             } else {
-                LiveFrame::new(&shape, group, batch_limits, group_limits)
+                LiveFrame::new(group, group_limits)
             }
             .unwrap();
             let mut encoded = vec![0xa5; frame.len()];

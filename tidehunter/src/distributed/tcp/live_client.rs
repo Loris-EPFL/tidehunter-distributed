@@ -4906,19 +4906,9 @@ impl super::Client {
         // Packed mode uses the exact length; the block layout keeps the
         // block-rounded frame it has always written.
         let group = if self.frame_packing.is_pack() {
-            LiveFrame::new_exact(
-                &self.shape,
-                batches,
-                self.expected.batch_limits,
-                self.expected.group_limits,
-            )
+            LiveFrame::new_exact(batches, self.expected.group_limits)
         } else {
-            LiveFrame::new(
-                &self.shape,
-                batches,
-                self.expected.batch_limits,
-                self.expected.group_limits,
-            )
+            LiveFrame::new(batches, self.expected.group_limits)
         }
         .map_err(super::TcpError::component)?;
         let frame_len = group.len();
