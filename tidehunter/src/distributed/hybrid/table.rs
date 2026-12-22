@@ -1537,7 +1537,7 @@ impl TableInner {
     ///
     /// A `Put` carries the value the batch wrote, so the native per-cell LRU is
     /// filled at the visibility point and only there: a batch that never
-    /// published (an uncertain or aborted write) never reaches this call and
+    /// published (an uncertain write) never reaches this call and
     /// leaves no resident value behind.
     pub(crate) fn insert_published(
         &self,
