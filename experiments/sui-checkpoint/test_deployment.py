@@ -50,10 +50,12 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
         candidate = os.environ.get('KV_RESEARCH_BIN')
         if candidate:
             path = Path(candidate)
-        else:
-            path = Path(__file__).resolve().parents[3] / 'target/release/kv-research'
+            if not path.is_file():
+                self.fail(f'KV_RESEARCH_BIN names a missing file: {path}')
+            return path
+        path = Path(__file__).resolve().parents[3] / 'target/release/kv-research'
         if not path.is_file():
-            self.fail(f'build kv-research (or set KV_RESEARCH_BIN); {path} is missing')
+            self.skipTest(f'build kv-research (or set KV_RESEARCH_BIN); {path} is missing')
         return path
 
     def assert_documents(self, directory, config, nodes, *, transport, owners, wal):
