@@ -124,7 +124,7 @@ fn unbound_routing_rejects_count_order_and_value_mismatches() {
     )
     .unwrap();
     let routing = UnboundNativePublicationRouting::prepare(&shape, &validated).unwrap();
-    assert_eq!(routing.keys().count(), expected.mutations().len());
+    assert_eq!(routing.routes.len(), expected.mutations().len());
     assert!(routing.owned_bytes(&shape).is_some());
     assert!(routing.bind(&expected).is_ok());
     let mut variants = Vec::with_capacity(3);

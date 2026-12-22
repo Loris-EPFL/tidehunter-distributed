@@ -3,6 +3,7 @@
 use super::super::pipeline_tests::Fixture;
 use super::*;
 use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
+use crate::distributed::tcp::HeldWrite;
 use crate::metrics::get_histogram_sum_count;
 use std::time::{Duration, Instant};
 
@@ -736,12 +737,12 @@ fn confirmed_frame_behind_held_frame_reads_through_public_api_in_both_extents() 
             config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
         });
         let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
-        let before = {
+        let (_hold, before) = {
             let mut client = db.core_for_test().clients[0].client.lock();
-            client.leased_test_hold_completions(&[1]);
+            let hold = client.leased_test_hold(HeldWrite::Frame(0));
             let reaped = client.leased_test_reaped_writes();
             let initial_start = client.leased_test_extent_ends().expect("a leased extent").0;
-            (reaped, initial_start)
+            (hold, (reaped, initial_start))
         };
         db.database
             .submit(fixture.operation(0, 1), vec![put(10, 1)])

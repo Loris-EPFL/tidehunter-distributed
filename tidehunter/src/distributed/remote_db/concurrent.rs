@@ -762,7 +762,7 @@ pub struct LiveFinalShutdownEvidence {
 
 /// Shared read facade over the caller-allocated, owner-published write engine.
 /// A write acknowledgement includes the configured durability contract and
-/// atomic publication after every native-index predecessor.
+/// atomic publication of its own batch.
 pub struct ConcurrentRemoteDatabase {
     database: Arc<RemoteDatabase>,
     admission: Arc<Admission>,
@@ -1161,6 +1161,9 @@ impl ConcurrentRemoteDatabase {
     }
 
     /// Submit one complete batch and wait for synced, ordered publication.
+    ///
+    /// `operation` comes from the caller's own counter or generator, never from
+    /// untrusted input: the maps keyed by it do not resist chosen collisions.
     ///
     /// # Errors
     /// Returns validation, admission-budget, storage, publication, or owner errors.

@@ -788,7 +788,12 @@ def adapter_means(stats):
                  () if stage == 'write_gate_wait' else ('remote_timing_available',))
         if stage in ('scalar_read', 'read_index'):
             flags += (stage + '_ns_available',)
-        result[stage] = mean_span(stats, stage + '_ns', stage + '_calls', flags)
+        # `write_commit_calls` counts every commit; only those under an armed
+        # write sample are timed. Older scrapes timed all and lack the count.
+        calls = stage + '_calls'
+        if stage + '_timed_calls' in stats:
+            calls = stage + '_timed_calls'
+        result[stage] = mean_span(stats, stage + '_ns', calls, flags)
     for stage, denominator in (('inline', 'inline_completed'),
                                ('nvme_flight', 'nvme_flight_count')):
         result['read_profile_' + stage] = mean_span(

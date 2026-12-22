@@ -574,6 +574,9 @@ impl<'a> ActiveCall<'a> {
     /// dropped here; submitted operations go to the reaper, which waits for
     /// their completions only. The failure belongs to this read.
     fn fail_after_enter(mut self, error: &io::Error) -> LocalDbError {
+        self.direct
+            .state
+            .note_read_error(self.files.first().map_or(0, |(_, node)| *node));
         let kind = error.kind();
         let message = format!("live read ring enter: {error}");
         if self.ring_mut().abandon_unsubmitted() {
@@ -1026,7 +1029,8 @@ impl DirectReads {
         LocalDbError::new(message)
     }
 
-    fn ring_error(&self, error: &LiveIoError) -> LocalDbError {
+    fn ring_error(&self, error: &LiveIoError, node: usize) -> LocalDbError {
+        self.state.note_read_error(node);
         // A syscall/transport error fails only this read; only a ring,
         // protocol or accounting defect stops the authority.
         if let LiveIoError::Io(io_error) = error {
@@ -1044,6 +1048,14 @@ impl DirectReads {
         );
         self.state.poison();
         LocalDbError::new(format!("live read ring failed: {error}"))
+    }
+
+    /// The owners of the reads still in flight on `ring`.
+    fn late_owners(ring: &LiveIo, files: &[(Arc<FileSlot>, usize)]) -> SmallVec<[usize; 2]> {
+        ring.pending_fds()
+            .filter_map(|fd| files.iter().find(|(slot, _)| slot.fd() == fd))
+            .map(|(_, node)| *node)
+            .collect()
     }
 
     /// Check whether a failed direct read lost its controller, with the same
@@ -1162,7 +1174,18 @@ impl DirectReads {
             }
             let mut resolved: Vec<(Arc<FileSlot>, usize)> = Vec::with_capacity(unique.len());
             for (node, position) in &unique {
-                resolved.push((self.resolve_one(*node, *position, deadline)?, *node));
+                let slot = self
+                    .resolve_one(*node, *position, deadline)
+                    .map_err(|error| {
+                        // Name the owner waited for, so that a multi-get does
+                        // not wait for it again.
+                        if error.kind() == io::ErrorKind::TimedOut {
+                            error.with_late_owners([*node])
+                        } else {
+                            error
+                        }
+                    })?;
+                resolved.push((slot, *node));
             }
             // One active reference per distinct file slot, not per member.
             let mut distinct: SmallVec<[(Arc<FileSlot>, usize); 4]> = SmallVec::new();
@@ -1376,7 +1399,8 @@ impl DirectReads {
                 }
                 Err(other) => {
                     let outstanding = call.ring().outstanding();
-                    let error = self.ring_error(&other);
+                    let error =
+                        self.ring_error(&other, resolved.first().map_or(0, |(_, node)| *node));
                     if outstanding > 0 {
                         call.quarantine();
                     } else {
@@ -1408,12 +1432,15 @@ impl DirectReads {
                     if let Some(error) = call.ring().submit_failure() {
                         return Err(call.fail_after_enter(&error));
                     }
+                    let late = Self::late_owners(call.ring(), &distinct);
                     if call.ring().outstanding() > 0 {
                         call.quarantine();
                     } else {
                         let _ = call.finish();
                     }
-                    return Err(deadline_error("remote read I/O deadline expired"));
+                    return Err(
+                        deadline_error("remote read I/O deadline expired").with_late_owners(late)
+                    );
                 }
                 // `progress` flushes queued entries and keeps a failure of
                 // that enter on the ring.
@@ -1471,7 +1498,7 @@ impl DirectReads {
                         return Err(call.fail_after_enter(&error));
                     }
                     let outstanding = call.ring().outstanding();
-                    let local = self.ring_error(&other);
+                    let local = self.ring_error(&other, node);
                     if outstanding > 0 {
                         call.quarantine();
                     } else {
@@ -1497,7 +1524,7 @@ impl DirectReads {
                     return Err(call.fail_after_enter(&failure));
                 }
                 let outstanding = call.ring().outstanding();
-                let local = self.ring_error(&error);
+                let local = self.ring_error(&error, resolved.first().map_or(0, |(_, node)| *node));
                 if outstanding > 0 {
                     call.quarantine();
                 } else {
@@ -1586,7 +1613,7 @@ impl DirectReads {
                     return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
                 }
                 Err(other) => {
-                    let error = self.ring_error(&other);
+                    let error = self.ring_error(&other, node);
                     let _ = call.finish();
                     return Err(error);
                 }

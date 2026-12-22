@@ -41,9 +41,10 @@
 //! them at every instant.
 
 use super::super::{RecentReceipt, WAL_REPLAY_WINDOW_BATCHES};
+use super::operation_hash::OperationState;
 use super::shard_count;
 use parking_lot::Mutex;
-use std::collections::{HashMap, hash_map::RandomState};
+use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -92,7 +93,7 @@ struct ReceiptRing {
 }
 
 /// One shard of the receipt probe: operation id to its recent receipt.
-type ReceiptShard = Mutex<HashMap<[u8; 16], Pushed>>;
+type ReceiptShard = Mutex<HashMap<[u8; 16], Pushed, OperationState>>;
 
 /// Sharded operation → receipt probe. Written by the publishing threads, read
 /// by every write admission.
@@ -104,7 +105,7 @@ type ReceiptShard = Mutex<HashMap<[u8; 16], Pushed>>;
 /// calls out under a shard would create the cycle.
 pub(in crate::distributed::remote_db) struct ReceiptIndex {
     shards: Box<[ReceiptShard]>,
-    hash: RandomState,
+    hash: OperationState,
     /// Bytes of the window's ring and of every shard table, kept up to date by
     /// each capacity change so that no reader takes a lock. `Relaxed`:
     /// diagnostic only, no data is published through it.
@@ -121,8 +122,10 @@ impl ReceiptIndex {
             "receipt index shard count {shards} is not a power of two",
         );
         Self {
-            shards: (0..shards).map(|_| Mutex::new(HashMap::new())).collect(),
-            hash: RandomState::new(),
+            shards: (0..shards)
+                .map(|_| Mutex::new(HashMap::with_hasher(OperationState::new())))
+                .collect(),
+            hash: OperationState::new(),
             resident: AtomicUsize::new(0),
         }
     }

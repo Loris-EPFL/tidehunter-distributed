@@ -1,10 +1,10 @@
 //! Publication: harvesters publish their own frames and one off-path tracker
 //! thread advances the global state.
 //!
-//! A harvested frame validates its receipts, checks the range barrier and the
-//! dependency gate, claims each sequence (`Durable -> Inserting`), inserts its
-//! index rows and releases the slot (`Inserting -> Published`) with the caller
-//! outcome. The tracker scans the resolved prefix under the publication lock
+//! A harvested frame validates its receipts, checks the range barrier, claims
+//! each sequence (`Durable -> Inserting`), inserts its index rows and releases
+//! the slot (`Inserting -> Published`) with the caller outcome. Writes of one
+//! key may apply in any order: the index keeps the greatest version live. The tracker scans the resolved prefix under the publication lock
 //! and advances the contiguous prefix, floor, durable cut and checkpoint state;
 //! callers observe the result through [`PublishedFloor`](super::floor::PublishedFloor),
 //! and cold paths (checkpoint capture, relocation freeze, trim, callback
@@ -126,8 +126,8 @@ pub(in crate::distributed::remote_db) struct HarvestContext {
 /// installs; this is a success signal for the harvester's own bookkeeping,
 /// never a second reply.
 pub(crate) enum PublishOutcome {
-    /// Every receipt published or registered as a dependent; the acknowledgements
-    /// settle as each sequence publishes.
+    /// Every receipt published or held for its range or caller; the
+    /// acknowledgements settle as each sequence publishes.
     Published,
     /// The authority failed or the publisher is gone; every unresolved outcome
     /// is already installed unknown by the failure path.
@@ -202,7 +202,7 @@ pub(in crate::distributed::remote_db) enum ControlMsg {
 
 /// What one publication returned to the owner worker.
 pub(crate) enum Offered {
-    /// Every receipt published or registered as a dependent; the
+    /// Every receipt published or held for its range or caller; the
     /// acknowledgements settle as each sequence publishes.
     Accepted,
     /// The authority failed or the publisher is gone: every unresolved outcome
@@ -214,7 +214,7 @@ pub(crate) enum Offered {
 /// thread.
 ///
 /// Lock order at the types: a harvester takes only leaf locks (the sequencer
-/// slot guard, the dependency shards, one retry-window slot with its index
+/// slot guard, one retry-window slot with its index
 /// shards, and the row shards). The tracker holds `state` and takes only leaf
 /// locks relative to it. No holder of `state` may take a `Client` mutex or an
 /// owner-queue/flight
@@ -256,9 +256,6 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// outcome (or gave the handoff up). `drain_and_stop` waits for this and
     /// `harvesters_in_flight`, so a caller inside its insert is never missed.
     handoff_in_flight: CacheLine<AtomicUsize>,
-    /// Dependents without a waiting caller that a caller handed to the
-    /// tracker, which publishes each once. At most one entry per dispatch.
-    dispatch: Mutex<Vec<u64>>,
     /// Published generations the tracker's cursor has crossed, written by
     /// `advance_cursor` only. The backlog is `published_seq` minus this. The
     /// coalescing wake fires only when the backlog reaches `cursor_wake_k`,
@@ -355,86 +352,6 @@ impl Drop for ColdWaiterGuard<'_> {
             shared.cold_waiters.fetch_sub(1, Ordering::Release);
         }
     }
-}
-
-/// Most non-publishing pops allowed between two publications: a re-park walks
-/// one dependency edge, and every generation in the window is re-parked at most
-/// once before another generation publishes.
-fn publication_stall_bound(core: &WriteCore) -> usize {
-    // One non-publishing pop walks one dependency edge of one generation. A
-    // generation records at most one edge per predecessor representation
-    // (`park_on_predecessor`), and every generation in the window is re-parked
-    // at most once before another generation publishes, so a stall is bounded
-    // by the window. The bound is tight: a livelock, not slow progress, trips it.
-    core.sequencer.capacity().saturating_add(1)
-}
-
-/// Parks `sequence` on its first unresolved predecessor and returns `true`;
-/// `false` means every predecessor already resolved.
-///
-/// The claim cannot precede this gate. `Durable -> Inserting` means "this
-/// publisher owns the generation's progress", and the tracker's cursor skips
-/// `Inserting` until `Published`; a generation that claimed and then waited for
-/// a predecessor would park a slot the prefix can no longer cross. The gate
-/// must also take lower-numbered slot guards and release them before the claim
-/// takes this generation's guard, which is what keeps slot guards ascending.
-///
-/// Every re-check under the predecessor's guard must use the generation-aware
-/// [`Sequencer::resolved`], not [`Sequencer::resolution`]: a slot whose
-/// generation was recycled returns `None` from `resolution` even though the
-/// sequence itself resolved before the recycle. The fast check above the guard
-/// already uses `resolved`, so the two must agree; a generation-blind re-check
-/// would park this dependent on the new generation that now owns the recycled
-/// slot, record an edge no predecessor resolution consumes, and push the
-/// dependent on an unrelated generation.
-///
-/// One edge per predecessor per generation: the tracker and the owning worker
-/// both run this gate before the claim arbitrates, so the second attempt must
-/// not append a second edge.
-fn park_on_predecessor(
-    counters: Option<&LiveNvmeCounters>,
-    core: &WriteCore,
-    sequence: u64,
-) -> Result<bool, LocalDbError> {
-    let predecessors: SmallVec<[u64; 8]> = core
-        .sequencer
-        .slot(sequence)
-        .data
-        .lock()
-        .predecessors
-        .iter()
-        .copied()
-        .collect();
-    for predecessor in predecessors {
-        loop {
-            if core.sequencer.resolved(predecessor) {
-                break;
-            }
-            let mut pred_data = core.sequencer.slot(predecessor).data.lock();
-            // Generation aware: a recycled slot proves the sequence resolved
-            // even though `resolution` cannot name a state for it.
-            if core.sequencer.resolved(predecessor) {
-                drop(pred_data);
-                continue;
-            }
-            // One edge per predecessor per generation: the tracker and the
-            // owning worker both run this gate before the claim arbitrates, so
-            // the second attempt must not append a second edge. The check is
-            // under the predecessor's guard, so the other append is either
-            // visible here or ordered after this one.
-            if pred_data.dependents.contains(&sequence) {
-                return Ok(true);
-            }
-            pred_data.dependents.push(sequence);
-            // Mailbox depth evidence (design §5.10): the per-slot dependent
-            // list this registration grew. Gauge peak.
-            if let Some(counters) = counters {
-                counters.record_dependent_mailbox(pred_data.dependents.len() as u64);
-            }
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 impl PublisherShared {
@@ -690,7 +607,6 @@ impl PublisherHandle {
             exited: AtomicBool::new(false),
             harvesters_in_flight: ShardedCounter::new(),
             handoff_in_flight: CacheLine(AtomicUsize::new(0)),
-            dispatch: Mutex::new(Vec::new()),
             crossed: CacheLine(AtomicU64::new(0)),
             cursor_wake_k: wake_k,
             park_state: CacheLine(AtomicUsize::new(PARK_STATE_LINGERING)),
@@ -721,14 +637,15 @@ impl PublisherHandle {
         self.shared.harvesters_in_flight.load(Ordering::Acquire) as usize
     }
 
-    /// Test-only: publishes one sequence and its chain on the calling thread,
-    /// as `publish_one` does; also a duplicate or racing dispatch.
+    /// Test-only: publishes one sequence on the calling thread, as
+    /// `publish_one` does; also a duplicate or racing dispatch.
     #[cfg(test)]
-    pub(super) fn redispatch(&self, core: &WriteCore, sequence: u64) -> Result<bool, LocalDbError> {
-        let mut work = SmallVec::new();
-        let applied = self.publish_sequence(core, sequence, &mut work, false, true)?;
-        self.drain_work(core, &mut work)?;
-        Ok(applied)
+    pub(in crate::distributed::remote_db) fn redispatch(
+        &self,
+        core: &WriteCore,
+        sequence: u64,
+    ) -> Result<bool, LocalDbError> {
+        self.publish_sequence(core, sequence, false)
     }
 
     /// The retry window's probe index.
@@ -738,20 +655,19 @@ impl PublisherHandle {
 
     /// Publishes one harvested frame on the calling thread (parallel mode):
     /// the design's harvester, steps 1-9 per sequence. Each receipt is
-    /// validated (Ready->Durable), the dependency gate registers the sequence
-    /// on any unresolved predecessor, fencing admission runs against the cold
+    /// validated (Ready->Durable), fencing admission runs against the cold
     /// ArcSwap snapshot, a bounded CAS claims the generation
     /// (Durable->Inserting), the row inserts, a second CAS releases it
     /// (Inserting->Published), the outcome installs and wakes under the slot
-    /// guard, the retry window pushes and the in-flight entry retires, and
-    /// resolved dependents go onto a bounded worklist. Each sequence publishes
-    /// exactly once: the claim CAS has one winner and the losers do nothing.
+    /// guard, and the retry window pushes and the in-flight entry retires.
+    /// Each sequence publishes exactly once: the claim CAS has one winner and
+    /// the losers do nothing.
     ///
     /// Lock order: the caller may hold its `Client` mutex and the sealer
-    /// token; this takes only leaf locks — the sequencer slot guard, the
-    /// dependency shards, one retry-window slot with its index shards and the
-    /// row shards — and never the publication lock or the owner `Client`. The
-    /// off-path tracker advances the global prefix, floor and cut on its own
+    /// token; this takes only leaf locks — the sequencer slot guard, one
+    /// retry-window slot with its index shards and the row shards — and never
+    /// the publication lock or the owner `Client`. The off-path tracker
+    /// advances the global prefix, floor and cut on its own
     /// thread.
     pub(in crate::distributed::remote_db) fn publish_one(
         &self,
@@ -799,7 +715,6 @@ impl PublisherHandle {
             core.finish_failure();
             return PublishOutcome::Discarded;
         }
-        let mut work: SmallVec<[u64; 16]> = SmallVec::new();
         let mut worker_applied = false;
         for (sequence, durable) in receipts {
             if let Err(error) = self.validate_one(core, owner, sequence, durable) {
@@ -807,21 +722,13 @@ impl PublisherHandle {
                 core.finish_failure();
                 return PublishOutcome::Discarded;
             }
-            match self.publish_sequence(core, sequence, &mut work, false, true) {
+            match self.publish_sequence(core, sequence, false) {
                 Ok(applied) => worker_applied |= applied,
                 Err(error) => {
                     core.begin_failure(&error);
                     core.finish_failure();
                     return PublishOutcome::Discarded;
                 }
-            }
-        }
-        match self.drain_work(core, &mut work) {
-            Ok(applied) => worker_applied |= applied,
-            Err(error) => {
-                core.begin_failure(&error);
-                core.finish_failure();
-                return PublishOutcome::Discarded;
             }
         }
         if worker_applied && let Some(counters) = &self.shared.counters {
@@ -878,20 +785,17 @@ impl PublisherHandle {
         Ok(())
     }
 
-    /// Publishes one durable sequence: `DropCells` barrier check, dependency
-    /// gate, fencing admission, claim, insert, release CAS, outcome install
-    /// and wake, retry-window push and in-flight retire. Resolved dependents
-    /// are pushed onto `work` for the caller's bounded worklist, so a
-    /// dependency chain is iterative, not recursive. `Ok(())` covers "published
-    /// now", "registered as a dependent", "deferred behind the barrier",
-    /// "held back for the tracker's range re-arm" and "lost the claim" alike.
+    /// Publishes one durable sequence: `DropCells` barrier check, fencing
+    /// admission, claim, insert, release CAS, outcome install and wake,
+    /// retry-window push and in-flight retire. A waiting caller receives a
+    /// handoff and applies it itself. `Ok(false)` covers "handed off",
+    /// "deferred behind the barrier", "held back for the tracker's range
+    /// re-arm" and "lost the claim" alike.
     ///
     /// Parallel publication does not finalize the generation here: the
     /// tracker's cursor calls `complete_resolve` at its crossing, so the
     /// FINALIZED bit — and with it ring-slot reuse — stays behind the cursor
-    /// (advisory 2026-12-08). This function's last slot touch is the
-    /// dependent claim under the first guard hold, before the tracker can
-    /// observe `Published` and finalize.
+    /// (advisory 2026-12-08).
     ///
     /// `at_barrier` is true only for the tracker's re-arm of a fresh
     /// `DropCells` barrier's own sequence: the contiguous prefix has reached
@@ -900,9 +804,7 @@ impl PublisherHandle {
         &self,
         core: &WriteCore,
         sequence: u64,
-        work: &mut SmallVec<[u64; 16]>,
         at_barrier: bool,
-        allow_inline: bool,
     ) -> Result<bool, LocalDbError> {
         // (1) `DropCells` barrier, read as `publish_pass` reads it: a
         // sequence above a fresh range is deferred to the tracker, which
@@ -924,15 +826,16 @@ impl PublisherHandle {
                 return Ok(false);
             }
         }
-        // (2) Dependency gate: same-key order. A sequence publishes only after
-        // every predecessor resolves; otherwise it registers on the first
-        // unresolved predecessor and stops.
-        if self.gate_dependencies(core, sequence)? {
-            return Ok(false);
-        }
         #[cfg(test)]
-        if core.test_hooks.lock().hold_publication == Some(sequence) {
-            return Ok(false);
+        {
+            let hooks = core.test_hooks.lock();
+            if hooks.hold_publication == Some(sequence)
+                || hooks
+                    .hold_publication_above
+                    .is_some_and(|floor| sequence > floor)
+            {
+                return Ok(false);
+            }
         }
         let slot = core.sequencer.slot(sequence);
         // Declared before the slot lock: see `claim_payload`.
@@ -953,13 +856,6 @@ impl PublisherHandle {
                 Ok(None)
             } else if data.handoff {
                 Ok(None)
-            } else if !allow_inline {
-                // The caller's dispatch may not apply another generation.
-                // The tracker applies this generation (or hands it to a
-                // waiting caller) itself.
-                self.shared.dispatch.lock().push(sequence);
-                self.wake();
-                Ok(None)
             } else {
                 self.claim_payload(core, sequence, &mut data, &mut apply_guard)
             }
@@ -972,15 +868,7 @@ impl PublisherHandle {
                 "claimed publication lost its apply guard",
             ));
         };
-        self.apply_claimed(
-            core,
-            sequence,
-            durable,
-            publication,
-            apply_guard,
-            work,
-            false,
-        )?;
+        self.apply_claimed(core, sequence, durable, publication, apply_guard)?;
         Ok(true)
     }
 
@@ -1034,9 +922,8 @@ impl PublisherHandle {
     }
 
     /// Applies one generation whose claim this thread won. The armed guard is
-    /// released only after the outcome, retry window, cache warm and dependent
-    /// dispatch finish; any error releases the slot guard first and fail-stops.
-    #[allow(clippy::too_many_arguments)] // The claimed payload and its guard are moved, not copied.
+    /// released only after the outcome, retry window and cache warm finish;
+    /// any error releases the slot guard first and fail-stops.
     fn apply_claimed(
         &self,
         core: &WriteCore,
@@ -1044,8 +931,6 @@ impl PublisherHandle {
         durable: DurableBatch,
         publication: SlotPublication,
         mut guard: ApplyGuard<'_>,
-        work: &mut SmallVec<[u64; 16]>,
-        caller_mode: bool,
     ) -> Result<BatchVersion, LocalDbError> {
         let version = BatchVersion {
             epoch: core.epoch,
@@ -1059,20 +944,8 @@ impl PublisherHandle {
                 let _ = resume.recv();
             }
         }
-        let result = self.apply_claimed_inner(core, sequence, durable, publication, work);
-        match result {
+        match self.apply_claimed_inner(core, sequence, durable, publication) {
             Ok(version) => {
-                // A caller dispatches its dependents while the guard stays
-                // armed, but never applies another batch: a waiting caller
-                // receives a handoff, every other dependent goes to the
-                // tracker. Its installed outcome wins even if the dispatch
-                // fails and fail-stops the database. The worker and the
-                // tracker drain `work` in their own loop, under fail-stop, so
-                // no chain recurses here.
-                if caller_mode && let Err(error) = self.dispatch_dependents(core, work) {
-                    guard.fail(&LocalDbError::unknown(version, error));
-                    return Ok(version);
-                }
                 guard.disarm();
                 Ok(version)
             }
@@ -1106,51 +979,12 @@ impl PublisherHandle {
         })
     }
 
-    /// Dispatches resolved dependents from a caller's publication without
-    /// applying any of them. A dependent with a waiting caller receives a
-    /// handoff through `publish_sequence`; a dependent without one is left for
-    /// the tracker, which `publish_sequence` wakes through the shared request
-    /// flag.
-    fn dispatch_dependents(
-        &self,
-        core: &WriteCore,
-        work: &mut SmallVec<[u64; 16]>,
-    ) -> Result<(), LocalDbError> {
-        let mut discarded: SmallVec<[u64; 16]> = SmallVec::new();
-        while let Some(sequence) = work.pop() {
-            #[cfg(test)]
-            {
-                let (fail, panic_here) = {
-                    let mut hooks = core.test_hooks.lock();
-                    let fail = hooks.fail_dependent_dispatch == Some(sequence);
-                    if fail {
-                        hooks.fail_dependent_dispatch = None;
-                    }
-                    let panic_here = hooks.panic_dependent_dispatch == Some(sequence);
-                    if panic_here {
-                        hooks.panic_dependent_dispatch = None;
-                    }
-                    (fail, panic_here)
-                };
-                if panic_here {
-                    panic!("injected dependent dispatch panic");
-                }
-                if fail {
-                    return Err(LocalDbError::new("injected dependent dispatch failure"));
-                }
-            }
-            self.publish_sequence(core, sequence, &mut discarded, false, false)?;
-        }
-        Ok(())
-    }
-
     fn apply_claimed_inner(
         &self,
         core: &WriteCore,
         sequence: u64,
         durable: DurableBatch,
         SlotPublication { batch, routing, .. }: SlotPublication,
-        work: &mut SmallVec<[u64; 16]>,
     ) -> Result<BatchVersion, LocalDbError> {
         let _timer = self
             .shared
@@ -1189,7 +1023,7 @@ impl PublisherHandle {
         crate::failpoints::write_model::boundary("publication_after");
         let slot = core.sequencer.slot(sequence);
         let version = batch.version();
-        let (keys, dependents, charge, published) = {
+        let (charge, published) = {
             let mut data = slot.data.lock();
             if core.sequencer.generation(sequence) != Some(sequence) || data.outcome.is_some() {
                 return Err(LocalDbError::new(
@@ -1243,17 +1077,8 @@ impl PublisherHandle {
             let charge = data.capture_terminal();
             let published = self.shared.published_seq.fetch_add(1, Ordering::SeqCst) + 1;
             slot.done.notify_all();
-            (
-                std::mem::take(&mut data.keys),
-                std::mem::take(&mut data.dependents),
-                charge,
-                published,
-            )
+            (charge, published)
         };
-        // Move the dependents out before cache warm: a post-publication warm
-        // failure fail-stops the database, and the worklist/memory must still
-        // own the list until the failure sweep installs Unknown outcomes.
-        work.extend(dependents);
         let token = charge.map(|charge| ChargeToken::new(core, charge));
         #[cfg(test)]
         {
@@ -1308,7 +1133,6 @@ impl PublisherHandle {
         {
             self.wake();
         }
-        core.dependencies.remove(&keys, sequence);
         self.shared.recent.push(super::super::RecentReceipt {
             id: batch.id(),
             version,
@@ -1357,7 +1181,6 @@ impl PublisherHandle {
                 }
             }
         }
-        let mut work: SmallVec<[u64; 16]> = SmallVec::new();
         loop {
             #[cfg(test)]
             if slot.turn_ready.load(Ordering::Acquire) {
@@ -1447,15 +1270,7 @@ impl PublisherHandle {
                     else {
                         return Err(LocalDbError::unknown(version, "claim lost its payload"));
                     };
-                    self.apply_claimed(
-                        core,
-                        version.sequence,
-                        durable,
-                        publication,
-                        guard,
-                        &mut work,
-                        true,
-                    )?;
+                    self.apply_claimed(core, version.sequence, durable, publication, guard)?;
                     return Ok(version);
                 }
                 CallerWaitStep::Failed(error) => {
@@ -1513,16 +1328,7 @@ impl PublisherHandle {
         };
         match (claimed, apply_guard) {
             (Ok(Some((durable, publication))), Some(guard)) => {
-                let mut work = SmallVec::new();
-                let _ = self.apply_claimed(
-                    core,
-                    sequence,
-                    durable,
-                    publication,
-                    guard,
-                    &mut work,
-                    true,
-                );
+                let _ = self.apply_claimed(core, sequence, durable, publication, guard);
             }
             (Err(error), _) => {
                 let failure = LocalDbError::unknown(
@@ -1539,64 +1345,6 @@ impl PublisherHandle {
         }
     }
 
-    /// The dependency gate: `true` when `sequence` registered itself as a
-    /// dependent of an unresolved predecessor (same-key order) and must stop.
-    /// Registration takes the predecessor's slot guard and rechecks the
-    /// predecessor's state under it, so a predecessor that resolves between the
-    /// fast check and the registration is never missed: the resolver claims
-    /// dependents under the same guard. The predecessor list is copied to the
-    /// stack so the gate takes predecessor guards without nesting them inside
-    /// this sequence's own slot guard.
-    fn gate_dependencies(&self, core: &WriteCore, sequence: u64) -> Result<bool, LocalDbError> {
-        park_on_predecessor(self.shared.counters.as_deref(), core, sequence)
-    }
-
-    /// Drains the dependent worklist. Each entry re-runs the dependency gate,
-    /// so a dependent whose other predecessors are still unresolved registers
-    /// on them instead of publishing. A run of pops that publish nothing walks
-    /// dependency edges; one longer than the stall bound is an invariant
-    /// violation and fail-stops, as in the default pass.
-    fn drain_work(
-        &self,
-        core: &WriteCore,
-        work: &mut SmallVec<[u64; 16]>,
-    ) -> Result<bool, LocalDbError> {
-        let bound = publication_stall_bound(core);
-        let mut pops = 0usize;
-        let mut published = 0usize;
-        let mut since_publish = 0usize;
-        let mut stalled_high = 0usize;
-        while let Some(sequence) = work.pop() {
-            // A pop publishes nothing when the durable generation is still
-            // parked on another predecessor: each time an earlier same-key
-            // predecessor resolves, the generation is pushed again and the gate
-            // parks it on the next unresolved one. One generation can be popped
-            // at most once per member key before it publishes, so a stall that
-            // never publishes is bounded by the dependency edges in the window.
-            // A pass over a stream of admitted generations may publish without
-            // limit, which is why the guard counts pops since the last
-            // publication, not pops in total.
-            if since_publish >= bound {
-                return Err(LocalDbError::new(format!(
-                    "publication dependency work exceeded the admitted window: \
-                     pops={pops} published={published} since_publish={since_publish} \
-                     bound={bound} capacity={}",
-                    core.sequencer.capacity()
-                )));
-            }
-            pops += 1;
-            if self.publish_sequence(core, sequence, work, false, true)? {
-                published += 1;
-                since_publish = 0;
-            } else {
-                since_publish += 1;
-                stalled_high = stalled_high.max(since_publish);
-            }
-        }
-        #[cfg(test)]
-        core.note_publication_pops(pops, published, stalled_high);
-        Ok(published > 0)
-    }
     /// Moves the recovered state into a dedicated thread. Runs once, before
     /// open returns; a spawn failure fails the open instead of leaving writes
     /// without a publisher.
@@ -2207,8 +1955,8 @@ fn apply_crossed_extent(
 /// The off-path tracker's pass over the resolved prefix (parallel
 /// publication), under the publication lock. Scans from `published_next`,
 /// bounded by the sequencer capacity: a `Published` sequence is crossed under
-/// its slot guard — the harvester installed its outcome, claimed its
-/// dependents and wrote `pending` before the Release CAS, and the guard
+/// its slot guard — the harvester installed its outcome and wrote `pending`
+/// before the Release CAS, and the guard
 /// hand-off orders the crossing after all of it — then the generation is
 /// finalized with `complete_resolve`, whose returned credits go to `credits`
 /// for the caller's `return_slots`. The scan stops at the first unresolved
@@ -2272,10 +2020,9 @@ struct TrackerOutcome {
 }
 
 /// One off-path tracker pass, under the publication lock: advance the cursor
-/// over the resolved prefix, honor the `DropCells` barrier (release + re-run
-/// of the deferred suffix, re-arm of the range's own sequence), and run
-/// released dependents through the harvester worklist. Bounded: at most three
-/// barrier passes, each bounded by the sequencer capacity.
+/// over the resolved prefix and honor the `DropCells` barrier (release and
+/// publish the deferred suffix, re-arm of the range's own sequence). Bounded:
+/// at most three barrier passes, each bounded by the sequencer capacity.
 fn tracker_pass(
     shared: &PublisherShared,
     core: &WriteCore,
@@ -2283,28 +2030,21 @@ fn tracker_pass(
 ) -> TrackerOutcome {
     let mut credits = 0usize;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut work: SmallVec<[u64; 16]> = SmallVec::new();
         for _pass in 0..3 {
             advance_cursor(core, state, &mut credits, &shared.crossed)?;
-            // A caller dispatches its resolved dependents without applying
-            // them: dependents with waiting callers receive a handoff in that
-            // dispatch, and the rest are published here on the tracker.
-            let handed = std::mem::take(&mut *shared.dispatch.lock());
-            for sequence in handed {
-                core.publisher
-                    .publish_sequence(core, sequence, &mut work, false, true)?;
-            }
             // Publishing the range does not cross it: the cursor must advance
-            // past the range on one more pass to release the deferred suffix,
-            // and the worklist can be empty when the range has no dependents.
+            // past the range on one more pass to release the deferred suffix.
             // Force that pass so a suffix cannot strand behind the armed range
             // with no wake source left.
-            let mut range_published = false;
             match shared.range.sequence() {
-                // The range published: release it and requeue its suffix.
+                // The range published: release it and publish its suffix.
                 Some(range) if state.published_next > range => {
-                    if let Some(deferred) = shared.range.release() {
-                        work.extend(deferred);
+                    let deferred = shared.range.release().unwrap_or_default();
+                    if deferred.is_empty() {
+                        break;
+                    }
+                    for sequence in deferred {
+                        core.publisher.publish_sequence(core, sequence, false)?;
                     }
                 }
                 // The lower prefix became contiguous with the range
@@ -2313,16 +2053,10 @@ fn tracker_pass(
                     if state.published_next == range
                         && core.sequencer.resolution(range) == Some(Resolution::Durable) =>
                 {
-                    core.publisher
-                        .publish_sequence(core, range, &mut work, true, true)?;
-                    range_published = true;
+                    core.publisher.publish_sequence(core, range, true)?;
                 }
-                _ => {}
+                _ => break,
             }
-            if work.is_empty() && !range_published {
-                break;
-            }
-            let _ = core.publisher.drain_work(core, &mut work)?;
         }
         Ok(())
     }))

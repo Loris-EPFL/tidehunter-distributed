@@ -57,6 +57,8 @@ pub struct LocalDbError {
     /// Set only by [`LocalDbError::defer_relocation`]: a relocation filter
     /// read failed on a deadline or a refused request.
     defers_relocation: bool,
+    /// The owner nodes a read deadline was waiting for; empty otherwise.
+    late_owners: Vec<usize>,
 }
 
 impl LocalDbError {
@@ -73,6 +75,7 @@ impl LocalDbError {
             exact_era_manifest: false,
             cut_failed: false,
             defers_relocation: false,
+            late_owners: Vec::new(),
         }
     }
 
@@ -86,6 +89,17 @@ impl LocalDbError {
     /// True after [`Self::defer_relocation`].
     pub(crate) fn defers_relocation(&self) -> bool {
         self.defers_relocation
+    }
+
+    /// Name the owners a read deadline was waiting for.
+    pub(crate) fn with_late_owners(mut self, owners: impl IntoIterator<Item = usize>) -> Self {
+        self.late_owners.extend(owners);
+        self
+    }
+
+    /// The owners of [`Self::with_late_owners`].
+    pub(crate) fn late_owners(&self) -> &[usize] {
+        &self.late_owners
     }
     pub(crate) fn kind(&self) -> io::ErrorKind {
         self.kind
@@ -161,6 +175,7 @@ impl LocalDbError {
             exact_era_manifest: false,
             cut_failed: false,
             defers_relocation: false,
+            late_owners: Vec::new(),
         }
     }
 

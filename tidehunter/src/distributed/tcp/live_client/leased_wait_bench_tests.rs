@@ -76,7 +76,7 @@ fn leased_wait_no_wake_reaction() {
     let fixture = Fixture::new(4 * 1024 * 1024);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     client.leased_test_skip_wait_spin(true);
     let timeline = WriteTimeline::default();

@@ -12,6 +12,8 @@ pub(super) struct ReadDiagnostics {
     pub(super) read_retries: AtomicU64,
     /// Reads failed by a device error, a short read or a control error.
     pub(super) read_errors: AtomicU64,
+    /// Relocation passes deferred by a filter read.
+    pub(super) relocation_deferrals: AtomicU64,
     pub(super) live_exports_prefetched: AtomicU64,
     pub(super) live_exports_prefetch_failures: AtomicU64,
     pub(super) admission_wakes: AtomicU64,
@@ -41,6 +43,10 @@ impl ReadDiagnostics {
         set(
             "read_profile_read_errors",
             self.read_errors.load(Ordering::Relaxed),
+        );
+        set(
+            "read_profile_relocation_deferrals",
+            self.relocation_deferrals.load(Ordering::Relaxed),
         );
         set(
             "read_profile_live_exports_prefetched",
