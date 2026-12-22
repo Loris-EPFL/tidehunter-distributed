@@ -1336,28 +1336,6 @@ impl<P: IndexPosition> LargeTable<P> {
         Ok(())
     }
 
-    /// Promotes one `(keyspace, mutex)` shard for the hybrid's dirty queue.
-    /// The hybrid owns the queue and its wakeups; native promotion continues
-    /// to use [`Self::promote_dirty_pending`] unchanged.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn promote_pending_shard<L: Loader<Position = P>>(
-        &self,
-        loader: &L,
-        ks_idx: usize,
-        mutex_idx: usize,
-    ) -> Result<(), L::Error> {
-        let Some(ks_table) = self.table.get(ks_idx) else {
-            return Ok(());
-        };
-        let mut row = ks_table
-            .rows
-            .lock(mutex_idx, &ks_table.context.large_table_contention);
-        for entry in row.entries.iter_mut() {
-            entry.promote_pending_and_check_flush(loader, &self.flusher)?;
-        }
-        Ok(())
-    }
-
     /// Compacts BTreeMap index entries into flat sorted arrays for all cells in all keyspaces.
     /// Also reports remaining pending entry counts per keyspace to metrics.
     /// Runs on a 10-second polling cadence, independently of the pending-promotion thread.
