@@ -48,16 +48,22 @@ fn point_batch(table: &HybridTable, ks: KeySpace, key: &[u8; 4]) -> Option<u64> 
     }
 }
 
-fn assert_frontier_at_most_4(table: &HybridTable, cell: &CellId) {
+fn assert_upper_promoted_with_anchor_4(table: &HybridTable, cell: &CellId, lower: usize) {
     let ks = single_ks(table);
     let context = table.contexts().ks_context(ks);
+    assert_eq!(
+        context.pending_table_len.get(),
+        lower as i64,
+        "the operation promotes the committed upper batch and leaves the lower pending",
+    );
     let frontier = table
         .large_table()
         .last_processed_for_test(context, cell)
         .expect("cell exists after the upper batch promoted");
-    assert!(
-        frontier <= version(4),
-        "the upper batch must not anchor the cell above the lower uncommitted v4: {frontier:?}",
+    assert_eq!(
+        frontier,
+        version(4),
+        "the upper batch anchors the empty cell at the lower uncommitted v4: {frontier:?}",
     );
 }
 
@@ -158,7 +164,7 @@ fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
 
 fn finish_anchor(setup: AnchorSetup) {
     let AnchorSetup {
-        _dir: _dir,
+        _dir,
         table,
         ks,
         resume,
@@ -193,7 +199,12 @@ fn anchor_bound_holds_through_relocation_view() {
         .relocation_view(setup.ks, &setup.cell, version(6))
         .expect("relocation view promotes the upper batch");
     drop(view);
-    assert_frontier_at_most_4(&setup.table, &setup.cell);
+    assert_upper_promoted_with_anchor_4(&setup.table, &setup.cell, setup.lower_keys.len());
+    assert_eq!(
+        point_batch(&setup.table, setup.ks, &setup.upper_keys[0]),
+        Some(5),
+        "relocation view promotes the upper entry into view",
+    );
     for key in &setup.lower_keys {
         assert_eq!(
             point_batch(&setup.table, setup.ks, key),
@@ -211,7 +222,12 @@ fn anchor_bound_holds_through_relocation_apply() {
         .table
         .relocation_apply(setup.ks, &setup.cell, RelocationApply::Repoint(&[]), &[])
         .expect("relocation apply promotes the upper batch");
-    assert_frontier_at_most_4(&setup.table, &setup.cell);
+    assert_upper_promoted_with_anchor_4(&setup.table, &setup.cell, setup.lower_keys.len());
+    assert_eq!(
+        point_batch(&setup.table, setup.ks, &setup.upper_keys[0]),
+        Some(5),
+        "relocation apply promotes the upper entry into view",
+    );
     for key in &setup.lower_keys {
         assert_eq!(
             point_batch(&setup.table, setup.ks, key),
@@ -233,7 +249,24 @@ fn anchor_bound_holds_through_refill_lru() {
         Bytes::copy_from_slice(&key),
         Bytes::from_static(b"v"),
     );
-    assert_frontier_at_most_4(&setup.table, &setup.cell);
+    assert_upper_promoted_with_anchor_4(&setup.table, &setup.cell, setup.lower_keys.len());
+    match setup
+        .table
+        .get_value(setup.ks, &key, setup.table.live_cut())
+        .expect("resident lookup succeeds")
+    {
+        Some(ResolvedValue::Resident { full_key, value }) => {
+            assert_eq!(
+                full_key.as_ref(),
+                key.as_slice(),
+                "the LRU holds the upper key"
+            );
+            assert_eq!(value.as_ref(), b"v", "the LRU holds the upper value");
+        }
+        other => panic!(
+            "refill_lru must promote the upper batch and make its value resident, got {other:?}"
+        ),
+    }
     for key in &setup.lower_keys {
         assert_eq!(
             point_batch(&setup.table, setup.ks, key),
@@ -618,16 +651,6 @@ fn two_pending_batches_to_the_same_key_stay_in_version_order() {
         .expect("the upper batch pauses after staging");
 
     assert_eq!(point_batch(&table, ks, &target), None);
-    resume_lower.send(()).expect("resume lower batch");
-    lower
-        .join()
-        .expect("lower writer joins")
-        .expect("lower batch commits");
-    assert_eq!(
-        point_batch(&table, ks, &target),
-        Some(4),
-        "the committed lower batch is visible while the upper batch stays pending",
-    );
     resume_upper.send(()).expect("resume upper batch");
     upper
         .join()
@@ -636,8 +659,22 @@ fn two_pending_batches_to_the_same_key_stay_in_version_order() {
     assert_eq!(
         point_batch(&table, ks, &target),
         Some(5),
-        "the higher version wins after both batches commit",
+        "the upper version is visible while the lower batch stays pending",
     );
+    assert_eq!(point_batch(&table, ks, &companion_upper), Some(5));
+    assert_eq!(point_batch(&table, ks, &companion_lower), None);
+    resume_lower.send(()).expect("resume lower batch");
+    lower
+        .join()
+        .expect("lower writer joins")
+        .expect("lower batch commits");
+    assert_eq!(
+        point_batch(&table, ks, &target),
+        Some(5),
+        "the higher version wins when the lower batch commits after it",
+    );
+    assert_eq!(point_batch(&table, ks, &companion_lower), Some(4));
+    assert_eq!(point_batch(&table, ks, &companion_upper), Some(5));
 }
 
 #[test]
@@ -749,7 +786,7 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
         for ks in &ks_ids {
             let mut per_ks = Vec::new();
             for mutex in 0..MUTEXES {
-                let keys = keys_for_mutex(&table, ks, mutex, WRITERS * KEYS_PER_BATCH);
+                let keys = keys_for_mutex(&table, *ks, mutex, WRITERS * KEYS_PER_BATCH);
                 per_ks.extend_from_slice(
                     &keys[writer * KEYS_PER_BATCH..(writer + 1) * KEYS_PER_BATCH],
                 );
@@ -808,9 +845,15 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
         let table = table.clone();
         let ks_ids = ks_ids.clone();
         let unique_keys = unique_keys.clone();
+        let shared_keys = shared_keys.clone();
         let done = Arc::clone(&done);
         std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
             while !done.load(Ordering::Relaxed) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the concurrent whole-batch reader must finish within its deadline",
+                );
                 for writer in 0..WRITERS {
                     let cut = version(100 + writer as u64 + 1);
                     let mut observed_any = false;
@@ -848,10 +891,22 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
                                 );
                                 rechecked += 1;
                             }
+                            let found = table
+                                .get_value(ks, &shared_keys[ks_idx], cut)
+                                .expect("reader shared recheck succeeds");
+                            let Some(ResolvedValue::Position(pos)) = found else {
+                                panic!("the shared key of a visible batch must already be visible");
+                            };
+                            assert_eq!(
+                                pos.batch().sequence,
+                                100 + writer as u64,
+                                "the shared key must carry its batch version at this cut",
+                            );
+                            rechecked += 1;
                         }
                         assert_eq!(
                             rechecked,
-                            ks_ids.len() * MUTEXES * KEYS_PER_BATCH,
+                            ks_ids.len() * (MUTEXES * KEYS_PER_BATCH + 1),
                             "one observed key means the whole batch is present",
                         );
                     }
@@ -868,6 +923,10 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
     }
     done.store(true, Ordering::Relaxed);
     reader.join().expect("reader joins");
+    assert!(
+        table.commit_pool_task_count() >= WRITERS * ks_ids.len() * MUTEXES,
+        "the size-8 commit pool must run every shard-group task",
+    );
 
     let max_sequence = 100 + WRITERS as u64 - 1;
     let cut = version(max_sequence + 1);
@@ -957,6 +1016,69 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
 }
 
 #[test]
+fn commit_pool_batch_is_invisible_until_transaction_commit() {
+    let shape = Arc::new(KeyShape::new_single(4, 2, KeyType::uniform(1)));
+    let config = HybridIndexConfig {
+        commit_pool_size: 8,
+        ..HybridIndexConfig::default()
+    };
+    let (_dir, table, _cuts) = open("hybrid-pool-whole-batch", shape, config);
+    let ks = single_ks(&table);
+    let first = keys_for_mutex(&table, ks, 0, 2);
+    let second = keys_for_mutex(&table, ks, 1, 2);
+    let keys: Vec<[u8; 4]> = first.iter().chain(second.iter()).copied().collect();
+    let (entered, resume) = table.pause_after_member(0);
+    let writer = {
+        let table = table.clone();
+        let keys = keys.clone();
+        std::thread::spawn(move || {
+            let value = Bytes::from_static(b"v");
+            let mutations: Vec<PublishedMutation<'_>> = keys
+                .iter()
+                .map(|key| PublishedMutation {
+                    keyspace: ks,
+                    key,
+                    kind: RecordKind::Put,
+                    position: position(14, 300),
+                    value: Some(&value),
+                })
+                .collect();
+            table.insert_published(&mutations, 64)
+        })
+    };
+    entered
+        .recv_timeout(WAIT)
+        .expect("a pooled shard-group task pauses after staging");
+    assert!(
+        table.commit_pool_task_count() >= 1,
+        "the size-8 commit pool must run the paused group task",
+    );
+    for key in &keys {
+        assert_eq!(
+            point_batch(&table, ks, key),
+            None,
+            "no member of a pooled batch is visible before Transaction::commit for key {key:?}",
+        );
+    }
+    resume.send(()).expect("resume the pooled batch");
+    writer
+        .join()
+        .expect("pooled writer joins")
+        .expect("pooled batch commits");
+    assert!(
+        table.commit_pool_task_count() >= 2,
+        "the size-8 commit pool must run both shard-group tasks",
+    );
+    for key in &keys {
+        assert_eq!(
+            point_batch(&table, ks, key),
+            Some(14),
+            "every member becomes visible after the pooled Transaction::commit for key {key:?}",
+        );
+    }
+}
+
+#[test]
 fn commit_pool_failure_in_a_later_group_exposes_nothing() {
     let shape = Arc::new(KeyShape::new_single(4, 2, KeyType::uniform(1)));
     let config = HybridIndexConfig {
@@ -992,6 +1114,10 @@ fn commit_pool_failure_in_a_later_group_exposes_nothing() {
         gauge.get(),
         keys.len() as i64,
         "the pool stages both shard groups before the later group fails",
+    );
+    assert!(
+        table.commit_pool_task_count() >= 2,
+        "the size-8 commit pool must run both failing and sibling group tasks",
     );
     assert_eq!(
         table.current().sequence,
@@ -1043,6 +1169,10 @@ fn commit_pool_panic_stops_the_publisher_without_a_committed_part() {
     assert!(
         writer.join().is_err(),
         "a pool task panic propagates and stops the publishing thread",
+    );
+    assert!(
+        table.commit_pool_task_count() >= 1,
+        "the panicking batch must have run through the size-8 commit pool",
     );
     assert_eq!(
         table.current().sequence,

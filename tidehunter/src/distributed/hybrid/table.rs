@@ -92,7 +92,7 @@ use std::ops::Deref;
 use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use tidehunter_sync_core::pending::{DirtyFlag, DirtyQueue};
@@ -266,6 +266,9 @@ pub(crate) struct TableInner {
     /// this staged member index (0-based), before `Transaction::commit`.
     #[cfg(test)]
     panic_insert_member: AtomicU64,
+    /// Test-only: number of shard-group tasks executed through `commit_pool`.
+    #[cfg(test)]
+    commit_pool_tasks: AtomicUsize,
 }
 
 /// RAII decrement of [`TableInner::native_commits_in_flight`].
@@ -498,6 +501,8 @@ impl HybridTable {
             fail_insert_member: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             panic_insert_member: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            commit_pool_tasks: AtomicUsize::new(0),
         });
         inner.seed_cell_bytes(&stored_cell_bytes);
         // The threads hold only a `Weak`; dropping the handles detaches them and
@@ -689,6 +694,11 @@ impl TableInner {
     pub(crate) fn panic_insert_at_member(&self, member: usize) {
         self.panic_insert_member
             .store(member as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_pool_task_count(&self) -> usize {
+        self.commit_pool_tasks.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -1578,16 +1588,23 @@ impl TableInner {
             #[cfg(test)]
             let failed = AtomicBool::new(false);
             pool.install(|| {
-                ranges.par_iter().with_min_len(1).for_each(|&range| {
-                    #[cfg(test)]
-                    {
-                        if apply_range(range).is_err() {
-                            failed.store(true, Ordering::Relaxed);
+                ranges
+                    .par_iter()
+                    .enumerate()
+                    .with_min_len(1)
+                    .for_each(|(group, &range)| {
+                        #[cfg(test)]
+                        {
+                            let _: usize = self.commit_pool_tasks.fetch_add(1, Ordering::Relaxed);
+                            if apply_range(range).is_err() {
+                                failed.store(true, Ordering::Relaxed);
+                            } else {
+                                self.run_insert_member_pause(group);
+                            }
                         }
-                    }
-                    #[cfg(not(test))]
-                    let _ = apply_range(range);
-                });
+                        #[cfg(not(test))]
+                        let _ = apply_range(range);
+                    });
             });
             #[cfg(test)]
             if failed.load(Ordering::Relaxed) {
