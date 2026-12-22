@@ -512,7 +512,10 @@ impl ClientWorker {
                                     since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
                                 })
                             };
+                            let frame_len = payload
+                                .saturating_add(crate::distributed::group::FRAME_HEADER_LEN);
                             let seal_now = take != 0
+                                && !client.leased_packed_seal_withheld(frame_len)
                                 && client.leased_seal_now(
                                     k_target,
                                     policy.seal.max_wait_us,

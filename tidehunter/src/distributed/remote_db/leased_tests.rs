@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod failed_merged_frame;
 mod sync_tier;
+mod write_window;
 
 pub(super) fn worker(fixture: &Fixture, client: Client) -> (ClientWorker, Arc<AtomicBool>) {
     worker_with_capacity(fixture, client, 16)

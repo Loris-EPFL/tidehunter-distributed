@@ -920,14 +920,31 @@ impl PackedPages {
         self.flushed_through = start;
     }
 
-    /// Records a submitted page write of `[base, through]` for deferral
-    /// attribution. The content frontier advances only when the write starts at
-    /// or below the previous frontier, so a hole covered by an in-flight page
-    /// write never counts its bytes as submitted.
-    fn record_submitted(&mut self, base: u64, through: u64) {
-        if base <= self.flushed_through {
-            self.flushed_through = self.flushed_through.max(through);
+    /// Highest appended byte covered by submitted page writes with no
+    /// unsubmitted hole below it. A submitted write copies its bytes at
+    /// submission, so an in-flight write closes a wait before its CQE. A write
+    /// above an uncovered hole does not advance the frontier past it.
+    fn submitted_frontier(&self) -> u64 {
+        let mut frontier = self.written_end;
+        for _ in 0..=self.done.len() + self.inflight.len() {
+            let mut advanced = false;
+            for &(start, end) in &self.done {
+                if start <= frontier && end > frontier {
+                    frontier = end;
+                    advanced = true;
+                }
+            }
+            for write in &self.inflight {
+                if write.start <= frontier && write.through > frontier {
+                    frontier = write.through;
+                    advanced = true;
+                }
+            }
+            if !advanced {
+                break;
+            }
         }
+        frontier.min(self.appended_end)
     }
 
     /// Absolute offset at which the next frame starts.
@@ -974,43 +991,94 @@ impl PackedPages {
         Ok(())
     }
 
-    /// The page range the next flush writes: whole pages, starting strictly
-    /// above the last page of every in-flight write of this extent and covering
-    /// whole pages through the last appended byte, capped by the queue's write
-    /// bound. `None` when nothing appended above that page awaits a write, or
-    /// when the in-flight bound is reached.
+    /// The page range the next flush writes: whole pages covering the lowest
+    /// appended byte not covered by a completed write, capped by the queue's
+    /// write bound. `None` when nothing is uncovered or every such page
+    /// overlaps an in-flight write, so a page is never written twice at the
+    /// same time (design §17.2).
     ///
-    /// Starting above every in-flight write is what makes two in-flight writes
-    /// disjoint by construction: a new write whose first page is above the last
-    /// page of another can never cover that other's pages, so a page is never
-    /// written twice at the same time (design §17.2). Bytes appended into a page
-    /// an in-flight write covers wait for that write's completion and go into
-    /// its next rewrite.
+    /// A range above a covered interval may be written while a lower hole is
+    /// blocked by an in-flight write; the two are disjoint pages. A hole below
+    /// a higher in-flight write is writable as soon as its own page is free,
+    /// even while that higher write still covers the appended frontier.
     fn flush_range(&self, limit: usize, max_write: u64) -> Option<(u64, u64)> {
-        if self.inflight.len() >= limit {
+        if self.inflight.len() >= limit || self.written_end >= self.appended_end {
             return None;
         }
-        // Nothing appended above every submitted fill point: the frontier's
-        // page prefix is already on disk, so a rewrite would only add device
-        // bytes and keep a page write in flight for no new frame.
-        if self.unwritten_bytes() == 0 {
+        let page = crate::distributed::group::packed::PACKED_PAGE_BYTES;
+        let max_write = max_write / page * page;
+        if max_write == 0 {
             return None;
         }
-        // Writes are submitted in increasing page order, so the highest
-        // in-flight write end is the first page a new write may start at.
-        let base = self
-            .inflight
-            .iter()
-            .map(|write| write.end)
-            .max()
-            .unwrap_or(self.start)
-            .max(self.start);
-        if base >= self.appended_end {
+        let mut cursor = self.written_end;
+        for &(done_start, done_end) in &self.done {
+            if done_end <= cursor {
+                continue;
+            }
+            if done_start > cursor {
+                let gap_end = done_start.min(self.appended_end);
+                if gap_end > cursor
+                    && let Some(range) = self.writable_pages(
+                        crate::distributed::group::packed::page_floor(cursor),
+                        crate::distributed::group::packed::page_ceil(gap_end),
+                        max_write,
+                    )
+                {
+                    return Some(range);
+                }
+                if gap_end >= self.appended_end {
+                    return None;
+                }
+            }
+            cursor = cursor.max(done_end);
+            if cursor >= self.appended_end {
+                return None;
+            }
+        }
+        if cursor < self.appended_end {
+            return self.writable_pages(
+                crate::distributed::group::packed::page_floor(cursor),
+                crate::distributed::group::packed::page_ceil(self.appended_end),
+                max_write,
+            );
+        }
+        None
+    }
+
+    /// The lowest whole-page range inside `[start, end)` that overlaps no
+    /// in-flight page write, capped at `max_write` bytes.
+    fn writable_pages(&self, mut start: u64, end: u64, max_write: u64) -> Option<(u64, u64)> {
+        if start >= end {
             return None;
         }
-        let end = crate::distributed::group::packed::page_ceil(self.appended_end)
-            .min(base.saturating_add(max_write));
-        (end > base).then_some((base, end))
+        for _ in 0..=self.inflight.len() {
+            if start >= end {
+                return None;
+            }
+            let mut blocking: Option<(u64, u64)> = None;
+            for write in &self.inflight {
+                if write.start < end
+                    && write.end > start
+                    && blocking.is_none_or(|(low, _)| write.start < low)
+                {
+                    blocking = Some((write.start, write.end));
+                }
+            }
+            let Some((blocked_start, blocked_end)) = blocking else {
+                let limit = start.saturating_add(max_write).min(end);
+                return (limit > start).then_some((start, limit));
+            };
+            if blocked_start > start {
+                let limit = blocked_start
+                    .min(end)
+                    .min(start.saturating_add(max_write));
+                if limit > start {
+                    return Some((start, limit));
+                }
+            }
+            start = start.max(blocked_end);
+        }
+        None
     }
 
     /// Whether a flush can run now.
@@ -1277,6 +1345,10 @@ pub(super) struct LeasedWriter {
     /// The last failure of this client came from a resume that refused or
     /// failed, so the worker names that stage instead of the operation's own.
     resume_failed: bool,
+    /// Test-only count of packed frames the seal gate withheld. Lets a worker
+    /// test observe the decision without waiting on elapsed time.
+    #[cfg(test)]
+    packed_seal_withhelds: u64,
     /// Test-only: fail the next retained skip-marker rewrite once, so a test
     /// covers a second break while the marker is being resent.
     #[cfg(test)]
@@ -3682,6 +3754,39 @@ impl super::Client {
     /// floor), or when the device has room below the adaptive `K_target`. A
     /// non-zero `max_wait_us` also seals at that deadline; zero never adds a
     /// timer, so the default path keeps today's latency.
+    pub(crate) fn leased_packed_seal_withheld(&mut self, frame_len: usize) -> bool {
+        let withheld = if !self.frame_packing.is_pack()
+            || self.live_leased.packed.inflight.is_empty()
+        {
+            false
+        } else if self.live_leased.packed.inflight.len() >= self.packed_page_inflight {
+            true
+        } else if let Some(current) = self.live_leased.current.as_ref() {
+            let cursor = current.cursor();
+            let highest_end = self
+                .live_leased
+                .packed
+                .inflight
+                .iter()
+                .map(|write| write.end)
+                .max()
+                .unwrap_or(0);
+            let frame_end = u64::try_from(frame_len)
+                .ok()
+                .and_then(|len| cursor.checked_add(len))
+                .unwrap_or(u64::MAX);
+            frame_end <= highest_end
+        } else {
+            false
+        };
+        #[cfg(test)]
+        if withheld {
+            self.live_leased.packed_seal_withhelds =
+                self.live_leased.packed_seal_withhelds.saturating_add(1);
+        }
+        withheld
+    }
+
     pub(crate) fn leased_seal_now(
         &self,
         k_target: usize,
@@ -5101,7 +5206,16 @@ impl super::Client {
             None,
         )?;
         let overlapped = !self.live_leased.packed.inflight.is_empty();
-        self.live_leased.packed.record_submitted(base, through);
+        self.live_leased.packed.inflight.push(PackedPendingWrite {
+            id,
+            start: base,
+            end: write_end,
+            through,
+            deadline,
+            submitted_at,
+        });
+        self.live_leased.packed.flushed_through =
+            self.live_leased.packed.submitted_frontier();
         let mut deferrals = 0u64;
         let mut deferral_ns = 0u64;
         let mut overlaps = 0u64;
@@ -5130,14 +5244,6 @@ impl super::Client {
                 false
             });
         }
-        self.live_leased.packed.inflight.push(PackedPendingWrite {
-            id,
-            start: base,
-            end: write_end,
-            through,
-            deadline,
-            submitted_at,
-        });
         if let Some(counters) = &self.live_counters {
             counters.record_leased_page(write_len as u64);
             if overlapped {
@@ -6053,8 +6159,23 @@ impl super::Client {
     pub(crate) fn leased_test_force_group_flush(&mut self) {
         self.live_leased.force_group_flush = true;
     }
+    pub(crate) fn leased_test_packed_seal_withhelds(&self) -> u64 {
+        self.live_leased.packed_seal_withhelds
+    }
     pub(crate) fn leased_test_fail_marker_rewrite_once(&mut self) {
         self.live_leased.fail_marker_rewrite_once = true;
+    }
+    pub(crate) fn leased_test_next_flight_id(&self) -> u64 {
+        self.live_leased.next_flight_id
+    }
+    pub(crate) fn leased_test_slots_len(&self) -> usize {
+        self.live_leased.slots.len()
+    }
+    pub(crate) fn leased_test_packed_inflight_len(&self) -> usize {
+        self.live_leased.packed.inflight.len()
+    }
+    pub(crate) fn leased_test_packed_waits_len(&self) -> usize {
+        self.live_leased.packed_waits.len()
     }
     pub(crate) fn leased_test_set_window(&mut self, window: usize) {
         self.live_config.as_mut().unwrap().leased_write_window = Some(window);
