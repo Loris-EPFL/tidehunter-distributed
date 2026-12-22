@@ -3630,8 +3630,9 @@ def make_owner_admission_config(config, owner_count):
     backend = copy.deepcopy(config["backend"])
     options = backend["options"]
     options["coordinator_read_cache_bytes"] = 0
-    options["external_remote_config"].update(read_cache_bytes=0, read_lanes=1,
-                                              pin_read_lanes=False)
+    options["external_remote_config"].update(read_cache_bytes=0)
+    options["external_remote_config"].pop("read_lanes", None)
+    options["external_remote_config"].pop("pin_read_lanes", None)
     return {"schema_version": 1, "backend": backend, "seed": 1775,
         "namespace": "owner-admission",
         "dataset": {"keys": keys, "value_size": 1024, "entropy": 1.0},
@@ -3915,8 +3916,9 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         options["value_cache_size"] = planned["value_cache_size"]
         remote["read_cache_bytes"] = planned["read_cache_bytes"]
         remote["read_memory_allowance_bytes"] = planned["read_memory_allowance_bytes"]
-        remote["read_lanes"] = planned["read_lanes"]
-        remote["pin_read_lanes"] = planned["pin_read_lanes"]
+        remote.pop("read_lanes", None)
+        remote.pop("pin_read_lanes", None)
+        remote["live_nvme"].pop("inline_reads", None)
         remote["live_nvme"]["queue_geometry"] = dict(planned["queue_geometry"])
         if job.get("batch_limits") is not None:
             limits = remote.get("storage", {}).get("batch_limits")

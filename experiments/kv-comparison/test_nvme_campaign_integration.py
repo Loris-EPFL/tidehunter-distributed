@@ -492,10 +492,10 @@ class CampaignModeTests(unittest.TestCase):
     def test_prepared_live_client_exact_contract(self):
         host_nqn = 'nqn.2014-08.org.nvmexpress:uuid:01234567-89ab-4def-8123-456789abcdef'
         for tier in ('native', 'synchronous'):
-            for inline in (False, True):
+            for _inline in (False,):
                 prep = {'max_inflight_requests': 32, 'max_inflight_bytes': 16777216,
                         'connect_timeout_ms': 30000, 'io_timeout_ms': 30000,
-                        'inline_reads': inline, 'export_mode': 'per_owner',
+                        'export_mode': 'per_owner',
                         'lease_ahead': True, 'polled_writes': False,
                         'queue_geometry': {'io_queues': 1, 'queue_size': 32, 'poll_queues': 0}}
                 client = {**prep, 'host_nqn': host_nqn, 'host_id': controller.live_host_identity(host_nqn),
@@ -846,7 +846,8 @@ class ControllerBoundaryTests(unittest.TestCase):
                'durability_tier': 'synchronous'}
         self.c.prepare_tide = Mock(side_effect=AssertionError('must reuse prepared dataset'))
         actual = self.c.prepared_tide_options(job, self.root / 'case')
-        self.assertEqual(actual['external_remote_config']['read_lanes'], 4)
+        self.assertNotIn('read_lanes', actual['external_remote_config'])
+        self.assertNotIn('pin_read_lanes', actual['external_remote_config'])
         self.assertEqual(actual['evidence'], str(self.root / 'case' / 'read-evidence'))
         self.assertEqual(self.c.shared_tide['options'], options)
         self.c.prepare_tide.assert_not_called()

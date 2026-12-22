@@ -170,14 +170,9 @@ W2N_JOB.update({
 
 
 def _read_lanes_allowance():
-    """The allowance covering either 16 lanes (poll 0) or 8 lanes with a poll."""
-    return max(
-        read_allowance.coordinator_read_allowance_bytes(
-            owners=5, read_lanes=16, coordinator_cpus=16, requests=32,
-            poll_queues=0, cache_bytes=0),
-        read_allowance.coordinator_read_allowance_bytes(
-            owners=5, read_lanes=8, coordinator_cpus=16, requests=32,
-            poll_queues=1, cache_bytes=0))
+    """The allowance covering the direct ring pool for five owners."""
+    return read_allowance.coordinator_read_allowance_bytes(
+        owners=5, cache_bytes=0, max_pending_reads=256, pending_read_bytes=64 * 1024**2)
 
 
 def _part_a_workloads(cluster, value_size):

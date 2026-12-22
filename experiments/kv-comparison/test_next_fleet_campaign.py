@@ -127,7 +127,7 @@ class NextFleetCampaignTest(unittest.TestCase):
             self.assertEqual(job["coordinator_cache_bytes"], 0)
             self.assertEqual(job["backend"], "tidehunter_nvme_rdma")
             self.assertEqual(job["owner_count"], 5)
-            self.assertEqual(job["coordinator_read_memory_allowance_bytes"], 10804527104)
+            self.assertEqual(job["coordinator_read_memory_allowance_bytes"], 512 * 1024**2)
             self.assertFalse(job.get("read_lanes"))
             self.assertFalse(job.get("live_poll_queues"))
         for job in (campaign.fleet_cells(campaign.W3A)

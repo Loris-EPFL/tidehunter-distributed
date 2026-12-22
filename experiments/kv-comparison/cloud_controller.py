@@ -2757,7 +2757,7 @@ def admit_prepared_live_client(live_client, prep, tier):
                 raise SafetyError("live owner UUID differs from its NQN")
         expected["owner_identities"] = identities
     expected.update(host_nqn=host_nqn, host_id=host_id, leased_durability=tier,
-                    inline_reads=prep["inline_reads"], queue_geometry=prep["queue_geometry"])
+                    queue_geometry=prep["queue_geometry"])
     if "export_mode" in prep:
         expected["export_mode"] = "per_owner"
     for key, default in (("lease_ahead", True), ("polled_writes", False), ("leased_write_window", None)):
@@ -2843,8 +2843,7 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
     if job.get("nvmeof_route") == "live":
         live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
         prep["live_nvmeof"] = live_nvme_preparation(config, case, live_transport)
-        prep["live_nvmeof"].update(inline_reads=job.get("live_inline_reads", True),
-                                   lease_ahead=job.get("live_lease_ahead", True),
+        prep["live_nvmeof"].update(lease_ahead=job.get("live_lease_ahead", True),
                                    polled_writes=job.get("live_polled_writes", False),
                                    leased_write_window=job.get("live_leased_write_window"),
                                    queue_geometry={"io_queues": job.get("live_io_queues", 4),
@@ -2866,17 +2865,6 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
             prep["max_index_bytes"] = 512 * 1024**2  # required by Exact-era archive binaries
             prep["live_nvmeof"] = archive_live_preparation(prep["live_nvmeof"])
             prep["live_nvmeof"].update(write_mode="leased", export_mode="per_owner")
-    if "live_pin_read_lanes" in job:
-        prep["pin_read_lanes"] = job["live_pin_read_lanes"]
-    if "read_lanes" in job:
-        prep["read_lanes"] = job["read_lanes"]
-    if job.get("perf_family") and prep.get("read_lanes") is None:
-        # A perf cell runs on the reviewed six-host layout. Name its automatic
-        # count in the prepared document so the engine validates the same
-        # count on any host; the RunConfig keeps the arm automatic.
-        prep["read_lanes"] = cloud_campaign.resolved_read_lanes(
-            None, cloud_campaign.PERF_COORDINATOR_VCPUS,
-            len(owner_hosts))
     if "coordinator_read_memory_allowance_bytes" in job:
         memory = job["coordinator_read_memory_allowance_bytes"]
         if (job.get("selection") in cloud_campaign.NVMEOF_PATH_SELECTIONS
@@ -2900,11 +2888,10 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
         elif type(cpus) is not int or cpus < 1:
             cpus = cloud_campaign.MAX_AUTO_READ_LANES * 2
         derived = cloud_campaign.coordinator_read_allowance_bytes(
-            owners=len(owner_hosts), read_lanes=prep.get("read_lanes"),
-            coordinator_cpus=cpus,
-            requests=live.get("max_inflight_requests",
-                              cloud_campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS),
-            poll_queues=(live.get("queue_geometry") or {}).get("poll_queues", 0),
+            owners=len(owner_hosts),
+            max_pending_reads=prep.get("max_pending_reads", 256),
+            read_grants_per_owner=prep.get("read_grants_per_owner", 32),
+            pending_read_bytes=prep.get("max_pending_read_bytes", 64 * 1024**2),
             cache_bytes=prep["coordinator_cache_bytes"])
         declared = prep.get("coordinator_read_memory_allowance_bytes")
         if declared is not None and declared < derived:
@@ -5716,11 +5703,6 @@ class Controller:
             owner_identities = remote["live_nvme"].get("owner_identities", {})
         elif remote.get("live_nvme") is not None:
             raise SafetyError("unexpected live client in non-live campaign case")
-        if "read_lanes" in job:
-            remote["read_lanes"] = job["read_lanes"]
-        if "live_pin_read_lanes" in job:
-            if remote.get("pin_read_lanes") != job["live_pin_read_lanes"]:
-                raise SafetyError("prepared coordinator read pinning differs from planned case")
         # The typed remote config references guest_root on the coordinator too.
         # Stage just its client identity there without rebasing engine serde.
         for field in ("ca", "cert", "key"):
@@ -6144,14 +6126,8 @@ class Controller:
                                 "options": options, "prepared": prepared, "ready": ready, "mirror_roots": mirrors}
         options = copy.deepcopy(self.shared_tide["options"])
         options["evidence"] = str(directory / "read-evidence")
-        if "read_lanes" in job:
-            options["external_remote_config"]["read_lanes"] = job["read_lanes"]
-        else:
-            options["external_remote_config"].pop("read_lanes", None)
-        if "live_pin_read_lanes" in job:
-            options["external_remote_config"]["pin_read_lanes"] = job["live_pin_read_lanes"]
-        else:
-            options["external_remote_config"].pop("pin_read_lanes", None)
+        options["external_remote_config"].pop("read_lanes", None)
+        options["external_remote_config"].pop("pin_read_lanes", None)
         return options
 
     def connect_nvme(self, job, directory):
