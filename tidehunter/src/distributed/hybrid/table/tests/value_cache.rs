@@ -24,7 +24,7 @@ use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceConfig, KeyType};
 use crate::metrics::Metrics;
 use crate::relocation::Decision;
-use minibytes::Bytes;
+use minibytes::{Bytes, BytesOwner};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -397,6 +397,77 @@ fn a_publish_without_a_resident_value_inserts_nothing() {
     assert!(
         fixture.lookup(2, version(3)).is_none(),
         "a refused publish inserted nothing",
+    );
+}
+
+/// A batch buffer whose `Arc` tells whether any slice still holds it.
+struct BatchBuffer {
+    bytes: Vec<u8>,
+    _held: Arc<()>,
+}
+
+impl AsRef<[u8]> for BatchBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl BytesOwner for BatchBuffer {}
+
+/// Values of a published batch are slices of its encoded buffer. The LRU keeps
+/// its own copy of each, so one small cached member does not keep the rest of
+/// the batch resident, and the charged bytes are the retained ones.
+#[test]
+fn a_cached_member_does_not_keep_its_batch_buffer() {
+    let fixture = Cached::new("hybrid-cache-retention", 16, 1);
+    let ks = fixture.ks();
+    let held = Arc::new(());
+    let buffer = Bytes::from_owner(BatchBuffer {
+        bytes: vec![7; 64 * 1024],
+        _held: held.clone(),
+    });
+    let small = buffer.slice(..3);
+    let large = buffer.slice(3..);
+    let member = |key: &'static [u8], offset: u64| PublishedMutation {
+        keyspace: ks,
+        key,
+        kind: RecordKind::Put,
+        position: position(2, offset),
+        value: None,
+    };
+    fixture
+        .table
+        .insert_published(
+            &[
+                PublishedMutation {
+                    value: Some(&small),
+                    ..member(&[1; 4], 1_000)
+                },
+                PublishedMutation {
+                    value: Some(&large),
+                    ..member(&[2; 4], 2_000)
+                },
+            ],
+            64,
+        )
+        .expect("publish");
+    fixture.table.advance_applied(version(3));
+    // The lookup promotes the pending batch; the delete evicts the large member.
+    assert_eq!(fixture.value_now(1).as_deref(), Some(&[7u8; 3][..]));
+    fixture.publish(RecordKind::Delete, 2, 4, b"");
+    fixture.table.advance_applied(version(5));
+    drop((small, large, buffer));
+    assert_eq!(Arc::strong_count(&held), 1, "the batch buffer is freed");
+    assert_eq!(fixture.value_now(1).as_deref(), Some(&[7u8; 3][..]));
+    let name = fixture.table.ks_desc(ks).name();
+    assert_eq!(
+        fixture
+            .metrics
+            .value_cache_size
+            .with_label_values(&[name])
+            .get(),
+        4 + 4 + 3,
+        "the cache charges the key, the full key and the value it holds",
     );
 }
 
