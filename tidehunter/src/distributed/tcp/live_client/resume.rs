@@ -1204,6 +1204,30 @@ impl Client {
                 )?;
                 (id, bytes.len())
             }
+            RetainedBytes::Skip => {
+                #[cfg(test)]
+                if std::mem::take(&mut self.live_leased.fail_marker_rewrite_once) {
+                    return Err(TcpError::with_kind(
+                        io::ErrorKind::ConnectionAborted,
+                        "injected marker rewrite break",
+                    ));
+                }
+                let id = self.next_live_io_id()?;
+                let offset = frame.start % extent.extent.segment.bytes;
+                self.write_frame(
+                    super::FrameWrite {
+                        id,
+                        offset,
+                        len: crate::distributed::group::LIVE_BLOCK_SIZE,
+                        sync,
+                        deadline: frame_deadline,
+                    },
+                    &mut super::FrameSeal::Skip,
+                    false,
+                    None,
+                )?;
+                (id, crate::distributed::group::LIVE_BLOCK_SIZE)
+            }
         };
         #[cfg(not(test))]
         let _ = rewrite_len;
@@ -1222,7 +1246,15 @@ impl Client {
         {
             validity.lapse_for_test();
         }
-        self.harvest_rewrite(id, frame_deadline)
+        self.harvest_rewrite(id, frame_deadline)?;
+        if matches!(frame.payload, RetainedBytes::Skip) {
+            for slot in self.live_leased.slots.iter_mut() {
+                if slot.token == frame.token && slot.frame_len == 0 {
+                    slot.completed = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rewrite the packed page bytes appended after the last flush. They have
@@ -1380,8 +1412,17 @@ impl Client {
             // written prefix, so a slot still in flight (submitted above
             // `written_end`) keeps the grant open; the worker closes it once
             // its last slot is released.
-            let close =
-                target == PendingTarget::Closing && !self.live_leased.slots.has_token(token);
+            // With `complete`, resume proved every slot's bytes on the target,
+            // so the close may retire the grant while those rewritten slots
+            // wait in the release deque; the extent stays until they release.
+            let close = target == PendingTarget::Closing
+                && (complete || !self.live_leased.slots.has_token(token));
+            let already_closed = target == PendingTarget::Closing
+                && self
+                    .live_leased
+                    .closing
+                    .as_ref()
+                    .is_some_and(|closing| closing.closed_at_owner);
             let Some(extent) = self.extent_mut(target) else {
                 continue;
             };
@@ -1400,7 +1441,7 @@ impl Client {
             // `declared_through` is the owner's validated frontier (the probe
             // set it), so a skip below it proves the same prefix the request
             // would have. A close never skips: nothing else retires the extent.
-            if declare > declared || close {
+            if !already_closed && (declare > declared || close) {
                 let pending = PendingAdoption {
                     through: declare,
                     close,
@@ -1428,7 +1469,15 @@ impl Client {
                     Ok(reply) => {
                         self.check_leased_adoption(pending, &reply)?;
                         if close {
-                            self.recycle_closing()?;
+                            if self.live_leased.slots.has_token(token) {
+                                if let Some(closing) = self.live_leased.closing.as_mut() {
+                                    closing.closed_at_owner = true;
+                                }
+                                self.live_leased
+                                    .clear_pending_close(PendingTarget::Closing, token);
+                            } else {
+                                self.recycle_closing()?;
+                            }
                         } else {
                             let Some(extent) = self.extent_mut(target) else {
                                 continue;
@@ -1464,11 +1513,11 @@ impl Client {
             };
             for slot in self.live_leased.slots.iter_mut() {
                 // A skip marker carries no frame bytes and sits exactly at
-                // `written_end`, so the range test matches it at equality. A
-                // kept queue still owes its own CQE; settling it would release
-                // the slot before its completion arrives.
-                if slot.start >= start && slot.end <= frontier && (complete || slot.frame_len != 0)
-                {
+                // `written_end`, so the range test matches it at equality. Its
+                // slot is settled only by its original CQE or by the marker's
+                // completed rewrite; adoption alone never proves the marker
+                // write landed.
+                if slot.start >= start && slot.end <= frontier && slot.frame_len != 0 {
                     slot.completed = true;
                 }
             }
@@ -1627,7 +1676,26 @@ impl Client {
     /// written prefix, so the same bookkeeping runs for either target.
     fn retire_closed(&mut self, target: PendingTarget) -> Result<(), TcpError> {
         match target {
-            PendingTarget::Closing => self.recycle_closing(),
+            PendingTarget::Closing => {
+                let owed = self.live_leased.closing.as_ref().map(|closing| {
+                    (
+                        closing.lease.extent.token,
+                        self.live_leased
+                            .slots
+                            .has_token(closing.lease.extent.token),
+                    )
+                });
+                if let Some((token, true)) = owed {
+                    if let Some(closing) = self.live_leased.closing.as_mut() {
+                        closing.closed_at_owner = true;
+                    }
+                    self.live_leased
+                        .clear_pending_close(PendingTarget::Closing, token);
+                    Ok(())
+                } else {
+                    self.recycle_closing()
+                }
+            }
             PendingTarget::Current => self.recycle_current(),
             PendingTarget::Prelease => Err(TcpError::new(
                 "a preleased extent cannot be closed by this resume",

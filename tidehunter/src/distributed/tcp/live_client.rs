@@ -709,6 +709,11 @@ struct Extent {
     /// never be treated as a `committed_end` bound that could exclude an
     /// acknowledged frame.
     contiguous: bool,
+    /// A resume closed this extent at the owner while its rewritten slots
+    /// still wait in the release deque. The slots are kept against this extent
+    /// until released; the owner already promoted the successor, so its frames
+    /// can be declared without another close.
+    closed_at_owner: bool,
     /// Highest end handed to the commit committer and not yet superseded. A
     /// record already handed off is never handed off again.
     sent: u64,
@@ -805,6 +810,10 @@ enum RetainedBytes {
         start: u64,
         bytes: Vec<u8>,
     },
+    /// The extent's fixed 4 KiB tail marker. It carries no frame bytes but is
+    /// a write like any other: a detached queue must resend it in stream order
+    /// before the next extent's frames are trusted.
+    Skip,
 }
 
 impl RetainedBytes {
@@ -812,6 +821,7 @@ impl RetainedBytes {
         match self {
             Self::Frame(frame) => frame.len(),
             Self::Packed { bytes, .. } => bytes.len(),
+            Self::Skip => crate::distributed::group::LIVE_BLOCK_SIZE,
         }
     }
 }
@@ -1267,6 +1277,10 @@ pub(super) struct LeasedWriter {
     /// The last failure of this client came from a resume that refused or
     /// failed, so the worker names that stage instead of the operation's own.
     resume_failed: bool,
+    /// Test-only: fail the next retained skip-marker rewrite once, so a test
+    /// covers a second break while the marker is being resent.
+    #[cfg(test)]
+    fail_marker_rewrite_once: bool,
     /// Set by the read-only resume probe when its entry lease check refused, so
     /// the step log can name the bound that applied. Cleared at the start of
     /// every probe step. Read by the step log; it changes no decision.
@@ -1783,6 +1797,7 @@ impl LeasedWriter {
                 digest: [0; 32],
             },
             contiguous: false,
+            closed_at_owner: false,
             sent: start,
             declared_through: start,
             rollover: false,
@@ -1910,7 +1925,7 @@ impl Extent {
             || (adoption.closed != pending.close && !rollover_completed)
             || (rollover_completed
                 && (pending.target != PendingTarget::Closing
-                    || adoption.adopted_end != self.written_end))
+                    || (adoption.adopted_end != self.written_end && !self.closed_at_owner)))
             || reply.next.is_some() != pending.lease_next
         {
             return Err(super::TcpError::new(
@@ -2444,6 +2459,20 @@ impl super::Client {
             PendingTarget::Current | PendingTarget::Prelease => self.live_leased.current.as_ref(),
         }
         .ok_or_else(|| super::TcpError::new("adoption work without an extent"))?;
+        let closing_done = target == PendingTarget::Closing
+            && self
+                .live_leased
+                .closing
+                .as_ref()
+                .is_some_and(|closing| closing.closed_at_owner);
+        if closing_done {
+            if self.live_leased.slots.has_token(extent.lease.extent.token) {
+                self.arm_adoption_intent();
+                return Ok(());
+            }
+            self.recycle_closing()?;
+            return Ok(());
+        }
         let close = target == PendingTarget::Closing;
         // I4 + I9: the owner is never asked to read a range the coordinator has
         // not proven. `written_end` never passes the witness, so this clamp is
@@ -4957,6 +4986,28 @@ impl super::Client {
         // the marker landed. The sink is safe because this is the only slot and
         // a skip carries no receipts. With frames in flight the marker takes
         // its place in the release order instead and is reaped by the worker.
+        //
+        // Retain the marker after the extent's frames and before any frame of
+        // the next extent: a detached queue loses its write and its CQE, and
+        // the resume must resend it in that order. Its end sits above the
+        // written prefix so adoption cannot prune it; closing the extent
+        // recycles the grant and drops it.
+        if self.resume_writes {
+            let retained = RetainedFrame {
+                token,
+                start: marker,
+                end: marker.saturating_add(
+                    crate::distributed::group::LIVE_BLOCK_SIZE as u64,
+                ),
+                durable_at_completion,
+                payload: RetainedBytes::Skip,
+            };
+            self.live_leased.retained_bytes = self
+                .live_leased
+                .retained_bytes
+                .saturating_add(retained.payload.byte_len());
+            self.live_leased.retained.push_back(retained);
+        }
         if self.live_leased.slots.len() == 1 {
             self.drain_leased_flights(&mut Vec::new(), None)?;
         }
@@ -5794,6 +5845,8 @@ mod recovery_contract_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
+mod write_marker_tests;
+#[cfg(test)]
 mod seal_policy_tests;
 #[cfg(test)]
 mod witness_tests;
@@ -5999,6 +6052,9 @@ impl super::Client {
     /// Force the covering flush even for a lone frame on an empty queue.
     pub(crate) fn leased_test_force_group_flush(&mut self) {
         self.live_leased.force_group_flush = true;
+    }
+    pub(crate) fn leased_test_fail_marker_rewrite_once(&mut self) {
+        self.live_leased.fail_marker_rewrite_once = true;
     }
     pub(crate) fn leased_test_set_window(&mut self, window: usize) {
         self.live_config.as_mut().unwrap().leased_write_window = Some(window);
