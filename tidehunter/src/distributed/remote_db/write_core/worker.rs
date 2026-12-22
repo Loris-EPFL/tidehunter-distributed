@@ -145,7 +145,7 @@ impl ClientWorker {
                 let mut controls: VecDeque<OrderedCommand> =
                     VecDeque::with_capacity(queue_capacity);
                 let mut disconnected = false;
-                let mut deferred: Option<(u64, Vec<CompleteBatch>, LeasedMembers)> = None;
+                let mut deferred: Option<(u64, Vec<Arc<CompleteBatch>>, LeasedMembers)> = None;
                 // First turn a ready stage found no free flight below
                 // `K_target`. Read only when `max_wait_us` is non-zero.
                 let mut seal_wait_since: Option<Instant> = None;

@@ -147,6 +147,28 @@ enum BatchDescriptors {
     ),
 }
 
+/// The point members of an encoded batch, as slices of `encoded`: construction
+/// already checked the descriptors, so rebasing needs no parsing.
+fn canonical_mutations(encoded: &Bytes, descriptors: &[RecordDescriptor]) -> Vec<Mutation> {
+    descriptors
+        .iter()
+        .map(|descriptor| {
+            let value_start = descriptor.offset as usize + descriptor.value_offset as usize;
+            let key_start = value_start - descriptor.key_len as usize;
+            let key = encoded.slice(key_start..value_start);
+            let keyspace = KeySpace(descriptor.keyspace);
+            match descriptor.kind {
+                RecordKind::Put => Mutation::Put {
+                    keyspace,
+                    key,
+                    value: encoded.slice(value_start..value_start + descriptor.value_len as usize),
+                },
+                RecordKind::Delete => Mutation::Delete { keyspace, key },
+            }
+        })
+        .collect()
+}
+
 /// A validated, immutable canonical record. Construction does not append or
 /// establish authority: storage must still authenticate, fence and admit it.
 #[derive(Clone, Debug)]
@@ -154,12 +176,10 @@ pub struct CompleteBatch {
     id: BatchId,
     version: BatchVersion,
     digest: PayloadDigest,
+    /// Point members slice `encoded`: no constructor retains caller buffers.
     mutations: Vec<Mutation>,
     descriptors: BatchDescriptors,
     encoded: Bytes,
-    // All constructors own encoded bytes before validation. `new` additionally
-    // needs to detach caller mutation owners before retaining a queued job.
-    canonical_owned: bool,
     /// CRC-32 of each point member's native entry, as construction hashed it.
     /// Empty for a decoded or `DropCells` batch.
     member_crcs: MemberCrcs,
@@ -331,17 +351,17 @@ impl CompleteBatch {
         limits: BatchLimits,
     ) -> Result<Self, CodecError> {
         let size = Self::encoded_len_for_mutations(shape, &mutations, limits)?;
-        Self::encode_validated(id, version, mutations, size, FORMAT_VERSION)
+        Self::encode_validated(id, version, &mutations, size, FORMAT_VERSION)
     }
 
     fn encode_validated(
         id: BatchId,
         version: BatchVersion,
-        mutations: Vec<Mutation>,
+        mutations: &[Mutation],
         size: usize,
         format: u16,
     ) -> Result<Self, CodecError> {
-        let range = match mutations.as_slice() {
+        let range = match mutations {
             [
                 Mutation::DropCells {
                     keyspace,
@@ -380,10 +400,10 @@ impl CompleteBatch {
                 id,
                 version,
                 digest,
-                mutations,
+                // A DropCells member owns its cell identities.
+                mutations: mutations.to_vec(),
                 descriptors: BatchDescriptors::DropCells(descriptor),
                 encoded: encoded.freeze().into(),
-                canonical_owned: false,
                 member_crcs: MemberCrcs::new(),
                 encoded_crc: None,
             });
@@ -445,14 +465,14 @@ impl CompleteBatch {
         let mut encoded_crc = Hasher::new();
         encoded_crc.update(&encoded[..HEADER_LEN]);
         append_bytes(&mut encoded_crc, &encoded[HEADER_LEN..], body_crc);
+        let encoded: Bytes = encoded.freeze().into();
         Ok(Self {
             id,
             version,
             digest,
-            mutations,
+            mutations: canonical_mutations(&encoded, &descriptors),
             descriptors: BatchDescriptors::Points(descriptors),
-            encoded: encoded.freeze().into(),
-            canonical_owned: false,
+            encoded,
             member_crcs,
             encoded_crc: Some(encoded_crc.finalize()),
         })
@@ -585,7 +605,6 @@ impl CompleteBatch {
                 mutations: vec![mutation],
                 descriptors: BatchDescriptors::DropCells(descriptor),
                 encoded,
-                canonical_owned: true,
                 member_crcs: MemberCrcs::new(),
                 encoded_crc: None,
             });
@@ -622,48 +641,9 @@ impl CompleteBatch {
             mutations,
             descriptors: BatchDescriptors::Points(descriptors),
             encoded,
-            canonical_owned: true,
             member_crcs: MemberCrcs::new(),
             encoded_crc: None,
         })
-    }
-
-    /// Keep only a bounded canonical payload plus exact-length metadata vectors.
-    /// Construction/decode already checked integrity and descriptors, so rebasing
-    /// slices needs neither native re-parsing nor another cryptographic pass.
-    /// This establishes memory ownership, not authority or storage-schema validity.
-    pub(crate) fn into_canonical_owned(mut self) -> Self {
-        if self.canonical_owned {
-            return self;
-        }
-        // A DropCells member owns its cell identities; nothing borrows input.
-        let BatchDescriptors::Points(descriptors) = self.descriptors else {
-            self.canonical_owned = true;
-            return self;
-        };
-        let mutations: Vec<_> = descriptors
-            .iter()
-            .map(|descriptor| {
-                let value_start = descriptor.offset as usize + descriptor.value_offset as usize;
-                let key_start = value_start - descriptor.key_len as usize;
-                let key = self.encoded.slice(key_start..value_start);
-                let keyspace = KeySpace(descriptor.keyspace);
-                match descriptor.kind {
-                    RecordKind::Put => Mutation::Put {
-                        keyspace,
-                        key,
-                        value: self
-                            .encoded
-                            .slice(value_start..value_start + descriptor.value_len as usize),
-                    },
-                    RecordKind::Delete => Mutation::Delete { keyspace, key },
-                }
-            })
-            .collect();
-        self.mutations = mutations.into_boxed_slice().into_vec();
-        self.descriptors = BatchDescriptors::Points(descriptors.into_boxed_slice().into_vec());
-        self.canonical_owned = true;
-        self
     }
 
     pub fn id(&self) -> BatchId {

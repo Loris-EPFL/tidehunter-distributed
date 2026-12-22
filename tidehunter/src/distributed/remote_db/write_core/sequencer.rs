@@ -5,6 +5,7 @@ use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
 use crate::lock_metrics::{CacheLine, LockClass, ProbedMutex};
 use parking_lot::Condvar;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -33,7 +34,8 @@ pub(super) enum Resolution {
 /// its own batch handle; this payload stays with the logical generation until its
 /// authenticated native-index publication.
 pub(super) struct SlotPublication {
-    pub(super) batch: CompleteBatch,
+    /// Shared with the owner queue and the frame that carries it.
+    pub(super) batch: Arc<CompleteBatch>,
     pub(super) routing: NativePublicationRouting,
     pub(super) last_mutation: MutationVersion,
 }

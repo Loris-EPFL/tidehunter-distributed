@@ -798,7 +798,7 @@ impl Extent {
 
 pub(crate) enum LeasedSubmit {
     Submitted(u64),
-    Deferred(Vec<super::CompleteBatch>),
+    Deferred(Vec<Arc<super::CompleteBatch>>),
 }
 
 /// One write of one encoded frame: the identity its CQE returns, where it lands,
@@ -3183,7 +3183,7 @@ impl super::Client {
     pub(crate) fn submit_and_drain_leased_group(
         &mut self,
         epoch: u64,
-        batches: Vec<super::CompleteBatch>,
+        batches: Vec<impl Into<Arc<super::CompleteBatch>>>,
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
     ) -> Result<Vec<super::DurableBatch>, super::TcpError> {
@@ -4857,12 +4857,14 @@ impl super::Client {
     pub(crate) fn submit_leased_group(
         &mut self,
         epoch: u64,
-        batches: Vec<super::CompleteBatch>,
+        batches: Vec<impl Into<Arc<super::CompleteBatch>>>,
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
         queue_empty: bool,
         sampled: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
+        // Collected in place when the input already holds `Arc`s.
+        let batches = batches.into_iter().map(Into::into).collect();
         let result =
             self.submit_leased_group_inner(epoch, batches, timeline, owner, queue_empty, sampled);
         if result.is_err() {
@@ -4874,7 +4876,7 @@ impl super::Client {
     fn submit_leased_group_inner(
         &mut self,
         epoch: u64,
-        batches: Vec<super::CompleteBatch>,
+        batches: Vec<Arc<super::CompleteBatch>>,
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
         queue_empty: bool,

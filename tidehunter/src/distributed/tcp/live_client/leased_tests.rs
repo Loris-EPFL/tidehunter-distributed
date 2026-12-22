@@ -1881,7 +1881,7 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
         let call = timeline.begin(1).unwrap();
         timeline.operation(call, batch.id().operation);
         timeline.batch(batch.id().operation, batch.version());
-        let mut batches = vec![batch];
+        let mut batches = vec![std::sync::Arc::new(batch)];
         for _ in 0..3 {
             let LeasedSubmit::Deferred(returned) = client
                 .submit_leased_group(1, batches, &timeline, 2, true, false)

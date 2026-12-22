@@ -1486,7 +1486,7 @@ impl Drop for PublisherHandle {
 }
 
 struct Published {
-    batch: CompleteBatch,
+    batch: Arc<CompleteBatch>,
     address: PhysicalValueAddress,
 }
 

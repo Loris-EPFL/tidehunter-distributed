@@ -1094,7 +1094,7 @@ impl WriteCore {
                     let publication = plan.publication.take().ok_or_else(|| {
                         LocalDbError::new("encoded allocation lost its publication payload")
                     })?;
-                    let batch = publication.batch.clone();
+                    let batch = Arc::clone(&publication.batch);
                     let slot = self.sequencer.slot(allocation.sequence);
                     {
                         let mut data = slot.data.lock();

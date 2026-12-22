@@ -3689,7 +3689,7 @@ enum Command {
 /// carries Command, which cannot carry a batch or a per-write reply channel.
 /// A group is nonempty and all its batches share one fencing generation.
 enum WorkerItem {
-    Append(Vec<CompleteBatch>, GroupCompletion),
+    Append(Vec<Arc<CompleteBatch>>, GroupCompletion),
     Control(Command),
 }
 fn trace_worker_dequeue(timeline: &WriteTimeline, partition: u32, command: &WorkerItem) {

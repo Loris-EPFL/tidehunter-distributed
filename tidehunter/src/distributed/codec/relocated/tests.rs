@@ -79,7 +79,7 @@ fn the_flag_survives_encode_decode_and_canonical_ownership() {
     assert!(decoded.is_relocated());
     assert_eq!(decoded.mutations(), mutations.as_slice());
     assert_eq!(decoded.digest(), copy.digest());
-    assert!(decoded.into_canonical_owned().is_relocated());
+    assert!(decoded.is_relocated());
     let owned = CompleteBatch::decode_owned(&shape(), copy.encoded().to_vec(), limits()).unwrap();
     assert!(owned.is_relocated());
     // The marker is part of the digest: the same members as a point batch differ.
