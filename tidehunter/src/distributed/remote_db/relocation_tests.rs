@@ -237,7 +237,13 @@ impl Fixture {
             recovery: Default::default(),
             visibility: Default::default(),
             frame_packing: Default::default(),
-            index: Default::default(),
+            // These fixtures exercise full-budget relocation against
+            // native_config's 100%; the production default of 5% is pinned
+            // by HybridIndexConfig's own tests.
+            index: HybridIndexConfig {
+                relocation_max_reclaim_pct: 100,
+                ..HybridIndexConfig::default()
+            },
         };
         let mut node_roots = Vec::new();
         let mut started = Vec::new();

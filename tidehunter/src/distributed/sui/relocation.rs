@@ -35,11 +35,12 @@ use std::time::Instant;
 ///
 /// The three outcomes of a pass, without a third gate value:
 /// * `NoWork` gate: nothing to do;
-/// * `DidWork`, `deferred == false`, `stored_target: Some`: starts adopted,
-///   files retired;
-/// * `DidWork`, `deferred == true`, `stored_target: None`: the pass may have
-///   mutated the index, persisted nothing and retired nothing (the routine
-///   outcome under a held checkpoint latch).
+/// * `DidWork`, `deferred == false`, `stored_target: Some`: every stripe
+///   stored, its starts adopted and its files retired;
+/// * `DidWork`, `deferred == true`, `stored_target: None`: the final stripe
+///   may have mutated the index and persisted nothing nor retired anything
+///   (the routine outcome under a held checkpoint latch). Earlier stripes of
+///   the same pass may already be stored and retired.
 ///
 /// Compared between runs of the same fixture: `deferred`, `stored_target`
 /// presence, `stored_forced`, `copied_survivors`, `rejected_survivors`.
@@ -48,7 +49,8 @@ use std::time::Instant;
 #[cfg(feature = "test_methods")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RelocationReceipt {
-    /// The pass may have mutated the index and did not persist that mutation.
+    /// The final stripe may have mutated the index and did not persist that
+    /// mutation. Earlier stripes of the pass may already be persisted.
     pub deferred: bool,
     /// The scan cut `Q` the pass copied against.
     pub scan_cut: BatchVersion,

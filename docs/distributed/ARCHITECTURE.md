@@ -50,12 +50,17 @@ on that branch. Open it there. The index settings are the `index` field
 (`HybridIndexConfig`). Sui fills it from its native configuration
 (`RemoteDatabaseConfig::with_native_index`).
 
-Two native index rows do not apply to the coordinator. `relocation_stripe_bytes`
-sizes the stripes of the single-node relocation pass, while one hybrid pass is
-bounded by one owner WAL file end (`remote_db/relocation.rs`), so the row is
-never read. `commit_pool_size` sizes the native value-batch commit pool, while
-the hybrid's value-commit parallelism is one worker per owner, so the
-coordinator sets it to 0 in `to_native_config`.
+`relocation_stripe_bytes` sizes relocation stripes in both modes. The
+single-node run strides one WAL; the hybrid run shares one stripe, a total byte
+count rounded down to whole owner WAL files and at least one file, across its
+owner streams in `(fencing generation, partition)` order. It never compares
+offsets of different streams. Each stripe stores its covering snapshot, adopts
+its callback starts and retires its files before the next stripe copies. Copy
+batches route to an owner by batch id, so one owner can hold up to one stripe
+of extra copies before that retirement. A crash between stripes keeps the
+completed stripes stored and retired. `commit_pool_size` sizes the native
+value-batch commit pool, while the hybrid's value-commit parallelism is one
+worker per owner, so the coordinator sets it to 0 in `to_native_config`.
 
 ## 3. Acknowledgement tiers
 

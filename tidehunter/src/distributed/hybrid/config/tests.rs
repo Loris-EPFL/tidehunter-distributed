@@ -20,7 +20,8 @@ fn defaults_are_suis_production_values() {
     assert_eq!(config.unload_jitter_pct, 30);
     assert_eq!(config.num_flusher_threads, 4);
     assert_eq!(config.wal_file_size, 10 * 1024 * 1024 * 1024);
-    assert_eq!(config.relocation_max_reclaim_pct, 100);
+    assert_eq!(config.relocation_max_reclaim_pct, 5);
+    assert_eq!(config.relocation_stripe_bytes, 64 * 1024 * 1024 * 1024);
     assert_eq!(config.index_min_occupancy_pct, 15);
     assert_eq!(config.open_lock_retry_timeout, Duration::from_secs(5));
     assert!(!config.direct_io);
@@ -63,6 +64,8 @@ fn from_native_preserves_index_fields_and_reports_compression() {
     native.batch_codec = Some(BatchCodec::Lz4);
     native.compressed_batch_cache_bytes = Some(1024);
     native.num_flusher_threads = 3;
+    native.relocation_max_reclaim_pct = 17;
+    native.relocation_stripe_bytes = 8 * 1024 * 1024;
 
     native.memory_gauge_interval_secs = 11;
     let hybrid = HybridIndexConfig::from_native(&native);
@@ -71,6 +74,9 @@ fn from_native_preserves_index_fields_and_reports_compression() {
     assert_eq!(hybrid.memory_gauge_interval_secs, 11);
     assert_eq!(hybrid.num_flusher_threads, 3);
     assert_eq!(hybrid.wal_file_size, native.wal_file_size);
+    assert_eq!(hybrid.relocation_max_reclaim_pct, 17);
+    assert_eq!(hybrid.relocation_stripe_bytes, 8 * 1024 * 1024);
+    assert_eq!(hybrid.to_native_config().relocation_stripe_bytes, 8 * 1024 * 1024);
     assert!(hybrid.batch_compression_requested());
     assert!(
         hybrid

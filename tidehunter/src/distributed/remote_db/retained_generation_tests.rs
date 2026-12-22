@@ -106,6 +106,9 @@ pub(super) fn fixture_eager() -> Fixture {
         32,
         |config| {
             config.index.snapshot_unload_threshold = 0;
+            // These fixtures expect budget-independent pass progress, as
+            // before the production default moved to native's 5%.
+            config.index.relocation_max_reclaim_pct = 100;
             config.durable_cut = DurableCutConfig {
                 lag_ms: QUIET_LAG_MS,
                 ..DurableCutConfig::default()

@@ -168,6 +168,89 @@ fn span_budget_never_passes_a_stream_end() {
 }
 
 #[test]
+fn stripe_range_rounds_down_to_whole_files_and_keeps_one_file() {
+    assert_eq!(stripe_range(0, FILE), FILE, "zero stripe is one file");
+    assert_eq!(
+        stripe_range(FILE - 1, FILE),
+        FILE,
+        "a partial file is one whole file"
+    );
+    assert_eq!(
+        stripe_range(3 * FILE + FILE / 2, FILE),
+        3 * FILE,
+        "a partial stripe rounds down to whole files"
+    );
+}
+
+#[test]
+fn stripe_plan_shares_one_stripe_over_owners_in_generation_order() {
+    let spans = [
+        StripeSpan {
+            partition: 1,
+            generation: 2,
+            start: 0,
+            target: 4 * FILE,
+        },
+        StripeSpan {
+            partition: 1,
+            generation: 1,
+            start: 0,
+            target: 2 * FILE,
+        },
+        StripeSpan {
+            partition: 0,
+            generation: 1,
+            start: FILE,
+            target: 3 * FILE,
+        },
+    ];
+    let plan = stripe_plan(&spans, 3 * FILE);
+    // The stripe is a total byte count: generation 1 partition 0 takes its
+    // two remaining files first, then generation 1 partition 1 takes one.
+    assert_eq!(
+        plan,
+        vec![(0, 1, 3 * FILE), (1, 1, FILE)],
+        "one stripe moves at most 3 files across all owners"
+    );
+    let moved: u64 = plan
+        .iter()
+        .map(|&(partition, generation, end)| {
+            let start = spans
+                .iter()
+                .find(|span| span.partition == partition && span.generation == generation)
+                .map_or(0, |span| span.start);
+            end - start
+        })
+        .sum();
+    assert_eq!(moved, 3 * FILE, "the stripe budget is shared, not per stream");
+}
+
+#[test]
+fn stripe_plan_never_passes_a_target_or_moves_an_exhausted_stream() {
+    let spans = [
+        StripeSpan {
+            partition: 0,
+            generation: 1,
+            start: 2 * FILE,
+            target: 2 * FILE,
+        },
+        StripeSpan {
+            partition: 1,
+            generation: 1,
+            start: FILE,
+            target: 2 * FILE,
+        },
+    ];
+    let plan = stripe_plan(&spans, 4 * FILE);
+    assert_eq!(
+        plan,
+        vec![(1, 1, 2 * FILE)],
+        "an exhausted stream is skipped and a target is never passed"
+    );
+    assert!(stripe_plan(&spans[..1], 4 * FILE).is_empty());
+}
+
+#[test]
 fn callback_starts_only_move_up() {
     let adopted = BTreeMap::from([((0, 1), 2 * FILE)]);
     let proposed = BTreeMap::from([((0, 1), FILE)]);

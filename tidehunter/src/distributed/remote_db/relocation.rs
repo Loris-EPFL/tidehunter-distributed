@@ -32,7 +32,15 @@
 //!    target the pass is `NoWork`: no copy, no start, no snapshot. It still
 //!    runs retirement when a stream has a non-zero whole-file target, as
 //!    native re-runs its gc against a target that did not advance.
-//! 4. `DidWork`: a filtered keyspace copies nothing and drops every entry
+//! 4. Stripe the target: each stripe is at most `relocation_stripe_bytes`
+//!    rounded down to one owner WAL file, shared across all streams in
+//!    `(fencing generation, partition)` order. Offsets of different streams
+//!    are never compared; only the byte count assigned to the stripe is. A
+//!    stripe ends with the covering store, the adopted callback starts and
+//!    retirement, then the next stripe runs until every stream reaches its
+//!    target. A crash between stripes keeps the completed stripes stored and
+//!    retired; the next pass resumes from the adopted starts.
+//! 5. `DidWork`: a filtered keyspace copies nothing and drops every entry
 //!    below its stream's TERMINAL unread, as native's cutoff
 //!    (`relocation/mod.rs` `relocate_stripe`, `RelocationFlush::Cutoff`) does;
 //!    entries from the target to the terminal go with them. Every other
@@ -42,11 +50,12 @@
 //!    dropped, I4b). A copy keeps the logical version and operation index of
 //!    the position it re-points and gets a new address and payload CRC, so the
 //!    winner never changes by version.
-//! 5. Make it durable: one snapshot stores the re-pointed index and the
-//!    control region (per-stream `replay_from`), one manifest replacement
-//!    raises the callback starts monotonically, then retirement runs under the
-//!    advanced watermark. Bytes below both terms hold no live value, so no
-//!    `Keep` survivor is ever unreachable and no reference walk is needed.
+//! 6. Make it durable after each stripe: one snapshot stores the re-pointed
+//!    index and the control region (per-stream `replay_from`), one manifest
+//!    replacement raises the callback starts monotonically, then retirement
+//!    runs under the advanced watermark. Bytes below both terms hold no live
+//!    value, so no `Keep` survivor is ever unreachable and no reference walk
+//!    is needed.
 //!
 //! A `NoWork` pass copies nothing, stores nothing and moves no start; only its
 //! retirement retry can delete retired files. Offsets of different streams are
@@ -137,9 +146,11 @@ pub(crate) struct RelocationReport {
     /// The scan cut `Q` this pass copied against.
     pub scan_cut: BatchVersion,
     /// The stored target that covers this pass's re-points, or `None` when the
-    /// store was a no-op or could not cover the scan cut: no start moved and no
-    /// file was retired. A forced store reports the previous target, which is
-    /// below `Q` by construction, and is still usable: see `stored_forced`.
+    /// final stripe's store was a no-op or could not cover the scan cut: no
+    /// start moved and no file was retired for that stripe. Earlier stripes of
+    /// the same pass may have stored, moved starts and retired files. A forced
+    /// store reports the previous target, which is below `Q` by construction,
+    /// and is still usable: see `stored_forced`.
     pub stored_target: Option<BatchVersion>,
     /// True when the covering store was the forced relocation path: the region
     /// was rewritten at the previous target after the dirty re-pointed cells
@@ -149,10 +160,11 @@ pub(crate) struct RelocationReport {
     /// the promotion clamp, for a non-forced one its own cut), or `None` when no
     /// store was attempted. Evidence for why a pass deferred.
     pub promotion_cut: Option<BatchVersion>,
-    /// The pass may have mutated the index (its copies, and its drops, since
-    /// `relocation_apply` returns no drop count) and did not persist that
-    /// mutation: nothing adopted, nothing retired, the copies stay in the
-    /// serving generation. It does not mean "nothing happened". Together with
+    /// The final stripe may have mutated the index (its copies, and its drops,
+    /// since `relocation_apply` returns no drop count) and did not persist that
+    /// mutation: that stripe's starts were not adopted and its files were not
+    /// retired, and the copies stay in the serving generation. Earlier stripes
+    /// of the same pass may already be stored and retired. Together with
     /// `NoWork` and `DidWork` with `stored_target: Some`, this receipts the
     /// three cases without a third gate value.
     pub deferred: bool,
@@ -246,6 +258,53 @@ fn below_target(position: &VersionPosition, targets: &[(u32, u64)]) -> bool {
     targets
         .iter()
         .any(|&(target_id, end)| location_id == target_id && offset < end)
+}
+
+/// Bytes one relocation stripe covers: `stripe_bytes` rounded down to whole
+/// owner WAL files and at least one file, as native `stripe_range`.
+pub(super) fn stripe_range(stripe_bytes: u64, wal_file_bytes: u64) -> u64 {
+    let file = wal_file_bytes.max(1);
+    (stripe_bytes / file).max(1).saturating_mul(file)
+}
+
+/// One stream's remaining range for stripe planning: exclusive `start` and
+/// `target`, both whole-file aligned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct StripeSpan {
+    pub partition: u32,
+    pub generation: u64,
+    pub start: u64,
+    pub target: u64,
+}
+
+/// Next whole-file end per stream for one stripe, `(partition, generation,
+/// end)`. The stripe is a total byte count shared across streams in
+/// `(generation, partition)` order (older generations first, then partition):
+/// offsets of different streams are never compared, only the bytes assigned.
+/// Every end is a multiple of the file size because `range`, `start` and
+/// `target` are. A stream with no bytes left in the stripe is absent.
+pub(super) fn stripe_plan(spans: &[StripeSpan], range: u64) -> Vec<(u32, u64, u64)> {
+    let mut ordered = spans.to_vec();
+    ordered.sort_unstable_by_key(|span| (span.generation, span.partition));
+    let mut remaining = range;
+    let mut ends = Vec::new();
+    for span in ordered {
+        if remaining == 0 {
+            break;
+        }
+        let available = span.target.saturating_sub(span.start);
+        let take = remaining.min(available);
+        if take == 0 {
+            continue;
+        }
+        ends.push((
+            span.partition,
+            span.generation,
+            span.start.saturating_add(take),
+        ));
+        remaining -= take;
+    }
+    ends
 }
 
 impl ConcurrentRemoteDatabase {
@@ -443,112 +502,196 @@ impl ConcurrentRemoteDatabase {
         // whole file before its target reclaims nothing, and native's early
         // return leaves its entries alone (`relocation/mod.rs`, the
         // `target_position < wal_file_size + min_wal_position` return).
-        let targeted: BTreeSet<(u32, u64)> = targets
+        let mut spans: Vec<StripeSpan> = targets
             .iter()
-            .map(|&(partition, generation, _)| (partition, generation))
+            .map(|&(partition, generation, target)| {
+                let lo = reports
+                    .iter()
+                    .find(|stream| {
+                        stream.partition == partition && stream.fencing_generation == generation
+                    })
+                    .map_or(0, |stream| stream.lo);
+                StripeSpan {
+                    partition,
+                    generation,
+                    start: lo,
+                    target,
+                }
+            })
             .collect();
-        let drop_targets: Vec<(u32, u64, u64)> = reports
+        spans.sort_unstable_by_key(|span| (span.generation, span.partition));
+        let cutoffs: BTreeMap<(u32, u64), u64> = reports
             .iter()
-            .filter(|stream| targeted.contains(&(stream.partition, stream.fencing_generation)))
             .map(|stream| {
                 (
-                    stream.partition,
-                    stream.fencing_generation,
+                    (stream.partition, stream.fencing_generation),
                     stream.terminal_position,
                 )
             })
             .collect();
-        let (copied, rejected, blocked) =
-            self.relocate_cells(q, &targets, &drop_targets, cancel)?;
-        // A survivor this pass could not verify or copy keeps its stream's
-        // start where it was: advancing it would let retirement reclaim bytes
-        // that still hold a live value. The copy of that key is not applied.
-        targets.retain(|&(partition, generation, _)| !blocked.contains(&(partition, generation)));
-        let callback_starts: BTreeMap<(u32, u64), u64> = targets
+        // A filtered keyspace drops below its terminal unread on the first
+        // stripe that moves its stream, as native applies its cutoff once in
+        // the first stripe of the run. Later stripes of the stream have no
+        // entry left below the terminal.
+        let mut pending_cutoff: BTreeSet<(u32, u64)> = spans
             .iter()
-            .map(|&(partition, generation, target)| ((partition, generation), target))
+            .map(|span| (span.partition, span.generation))
             .collect();
-        // The durable index, the control-region fronts and the allocation view
-        // the watermark reads, in one native snapshot. Under Amendment 11 the
-        // store is a no-op when its target does not advance, and the re-points
-        // of this pass live only in the overlay until a store covers them:
-        // a re-point keeps the old version, so nothing else persists it and
-        // recovery rebuilds every position from the batch's own address.
-        // A no-op store is the routine case for this pass: it re-points and
-        // drops *old* versions, while a held checkpoint latch freezes the
-        // target. The returned cut alone cannot tell a real store from a no-op
-        // (a no-op returns the previous target, wherever it sits relative to
-        // `Q`), so the store reports itself. `relocation_apply` returns no drop
-        // count, so a pass that copied nothing still counts as mutating when it
-        // had a target to drop against: deferring costs one pass and changes no
-        // state, while adopting early can lose data.
-        let first = core.snapshot_table()?;
-        // A real store needs its target to advance, but relocation re-points
-        // *old* versions: on an idle database or under a held latch the normal
-        // store is a no-op forever and nothing would ever be reclaimed. The
-        // forced path therefore runs whenever the normal store did not cover
-        // the scan cut. It is unconditional on mutation, which is unknowable
-        // until `relocation_apply` returns a drop count; a pass with a target
-        // may always have dropped. It force-flushes the dirty re-pointed cells,
-        // syncs the index WAL and rewrites the region at the previous cut,
-        // which is native's `rebuild_control_region_from(target)` before
-        // `wal.gc`.
-        let StoredSnapshot {
-            cut,
-            stored,
-            forced,
-            promotion_cut,
-        } = if first.stored && first.cut >= q {
-            first
-        } else {
-            core.snapshot_table_for_relocation(q)?
+        let range = stripe_range(core.config.index.relocation_stripe_bytes, file);
+        let mut copied = 0u64;
+        let mut rejected = 0u64;
+        let mut last_store: Option<(BatchVersion, bool, BatchVersion)> = None;
+        loop {
+            // Relaxed: a cancellation hint; shutdown joins the worker.
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            // The stripe is shared across all streams: offsets of different
+            // owner WALs are never compared, only the byte count assigned.
+            let plan = stripe_plan(&spans, range);
+            if plan.is_empty() {
+                break;
+            }
+            let drop_targets: Vec<(u32, u64, u64)> = plan
+                .iter()
+                .filter_map(|&(partition, generation, _)| {
+                    if !pending_cutoff.contains(&(partition, generation)) {
+                        return None;
+                    }
+                    Some(
+                        cutoffs
+                            .get(&(partition, generation))
+                            .copied()
+                            .map(|terminal| (partition, generation, terminal))
+                            .ok_or_else(|| {
+                                LocalDbError::new("relocation cutoff lost a stream")
+                            }),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (stripe_copied, stripe_rejected, blocked) =
+                self.relocate_cells(q, &plan, &drop_targets, cancel)?;
+            copied = copied.saturating_add(stripe_copied);
+            rejected = rejected.saturating_add(stripe_rejected);
+            // A survivor this stripe could not verify or copy keeps its
+            // stream's start where it was: advancing it would let retirement
+            // reclaim bytes that still hold a live value. The copy of that
+            // key is not applied.
+            let callback_starts: BTreeMap<(u32, u64), u64> = plan
+                .iter()
+                .filter(|&&(partition, generation, _)| {
+                    !blocked.contains(&(partition, generation))
+                })
+                .map(|&(partition, generation, end)| ((partition, generation), end))
+                .collect();
+            // The durable index, the control-region fronts and the allocation
+            // view the watermark reads, in one native snapshot. Under
+            // Amendment 11 the store is a no-op when its target does not
+            // advance, and the re-points of this stripe live only in the
+            // overlay until a store covers them: a re-point keeps the old
+            // version, so nothing else persists it and recovery rebuilds
+            // every position from the batch's own address.
+            // A no-op store is the routine case for this pass: it re-points
+            // and drops *old* versions, while a held checkpoint latch freezes
+            // the target. The returned cut alone cannot tell a real store from
+            // a no-op (a no-op returns the previous target, wherever it sits
+            // relative to `Q`), so the store reports itself.
+            // `relocation_apply` returns no drop count, so a stripe that
+            // copied nothing still counts as mutating when it had a target to
+            // drop against: deferring costs one pass and changes no state,
+            // while adopting early can lose data.
+            let first = core.snapshot_table()?;
+            // A real store needs its target to advance, but relocation
+            // re-points *old* versions: on an idle database or under a held
+            // latch the normal store is a no-op forever and nothing would
+            // ever be reclaimed. The forced path therefore runs whenever the
+            // normal store did not cover the scan cut. It is unconditional on
+            // mutation, which is unknowable until `relocation_apply` returns
+            // a drop count; a stripe with a target may always have dropped. It
+            // force-flushes the dirty re-pointed cells, syncs the index WAL
+            // and rewrites the region at the previous cut, which is native's
+            // `rebuild_control_region_from(target)` before `wal.gc`.
+            let StoredSnapshot {
+                cut,
+                stored,
+                forced,
+                promotion_cut,
+            } = if first.stored && first.cut >= q {
+                first
+            } else {
+                core.snapshot_table_for_relocation(q)?
+            };
+            // A forced store keeps the previous target and is bounded by its
+            // flush frontier instead: it returns `stored = true` only when
+            // `Q <= last_processed_at_capture`, so `retain_processed` kept
+            // nothing of `[Q, capture)` in the overlay. A non-forced store
+            // must actually cover the scan cut (Amendment 13a). Every
+            // re-pointed version is below `Q` (exclusive as-of view), so
+            // `cut >= Q` covers all of them. The forced branch's safety lives
+            // in the store's flush frontier, so the precondition is checked
+            // here instead of trusted: a forced store is usable only when the
+            // frontier it used reaches `Q`; a non-forced store must cover the
+            // scan cut itself (Amendment 13a).
+            let usable = usable_after_snapshot(stored, forced, cut, promotion_cut, q);
+            if !usable {
+                // The copies and in-memory re-points stay, unreferenced but
+                // present; this stripe's start must not move and no file may
+                // be retired, or a replay of the stored blobs would read
+                // deleted bytes.
+                return Ok(RelocationReport {
+                    gate: RelocationGate::DidWork,
+                    streams: reports,
+                    callbacks,
+                    copied_survivors: copied,
+                    rejected_survivors: rejected,
+                    scan_cut: q,
+                    stored_target: None,
+                    stored_forced: false,
+                    promotion_cut: Some(promotion_cut),
+                    deferred: true,
+                });
+            }
+            // Starts rise monotonically; a crash before this repeats the
+            // stripe and never retires a file the start does not cover.
+            core.adopt_callback_starts(&callback_starts)?;
+            last_store = Some((cut, forced, promotion_cut));
+            // Test hook: the crash boundary after the durable capture (the
+            // region store above and the adopted starts) and before any
+            // pruning. The pass fails with every side effect up to it in
+            // place, the way a process crash there leaves the files.
+            #[cfg(test)]
+            if std::mem::take(&mut core.test_hooks.lock().relocation_prune_interruption) {
+                return Err(LocalDbError::new("injected relocation prune interruption"));
+            }
+            // Retirement under the advanced watermark. Like native, a held
+            // checkpoint does not keep owner WAL files: the watermark is the
+            // two stored terms alone (`dead_wal_files::take_snapshot`).
+            {
+                let _retirement = core.retirement.lock();
+                core_retire_dead_wal_files(core)?;
+            }
+            core.table.metrics().relocation_stripes.inc();
+            for &(partition, generation, end) in &plan {
+                if blocked.contains(&(partition, generation)) {
+                    spans.retain(|span| {
+                        span.partition != partition || span.generation != generation
+                    });
+                    continue;
+                }
+                if let Some(span) = spans.iter_mut().find(|span| {
+                    span.partition == partition && span.generation == generation
+                }) {
+                    span.start = span.start.max(end);
+                }
+                pending_cutoff.remove(&(partition, generation));
+            }
+            spans.retain(|span| span.start < span.target);
+        }
+        let Some((cut, forced, promotion_cut)) = last_store else {
+            return Err(LocalDbError::new(
+                "relocation stripe loop made no progress",
+            ));
         };
-        // A forced store keeps the previous target and is bounded by its flush
-        // frontier instead: it returns `stored = true` only when
-        // `Q <= last_processed_at_capture`, so `retain_processed` kept nothing
-        // of `[Q, capture)` in the overlay. A non-forced store must actually
-        // cover the scan cut (Amendment 13a). Every re-pointed version is below
-        // `Q` (exclusive as-of view), so `cut >= Q` covers all of them.
-        // The forced branch's safety lives in the store's flush frontier, so the
-        // precondition is checked here instead of trusted: a forced store is
-        // usable only when the frontier it used reaches `Q`; a non-forced store
-        // must cover the scan cut itself (Amendment 13a).
-        let usable = usable_after_snapshot(stored, forced, cut, promotion_cut, q);
-        if !usable {
-            // The copies and in-memory re-points stay, unreferenced but
-            // present; the start must not move and no file may be retired, or
-            // a replay of the stored blobs would read deleted bytes.
-            return Ok(RelocationReport {
-                gate: RelocationGate::DidWork,
-                streams: reports,
-                callbacks,
-                copied_survivors: copied,
-                rejected_survivors: rejected,
-                scan_cut: q,
-                stored_target: None,
-                stored_forced: false,
-                promotion_cut: Some(promotion_cut),
-                deferred: true,
-            });
-        }
-        // Starts rise monotonically; a crash before this repeats the pass and
-        // never retires a file the start does not cover.
-        core.adopt_callback_starts(&callback_starts)?;
-        // Test hook: the crash boundary after the durable capture (the region
-        // store above and the adopted starts) and before any pruning. The
-        // pass fails with every side effect up to it in place, the way a
-        // process crash there leaves the files.
-        #[cfg(test)]
-        if std::mem::take(&mut core.test_hooks.lock().relocation_prune_interruption) {
-            return Err(LocalDbError::new("injected relocation prune interruption"));
-        }
-        // Retirement under the advanced watermark. Like native, a held
-        // checkpoint does not keep owner WAL files: the watermark is the two
-        // stored terms alone (`dead_wal_files::take_snapshot`).
-        {
-            let _retirement = core.retirement.lock();
-            core_retire_dead_wal_files(core)?;
-        }
         Ok(RelocationReport {
             gate: RelocationGate::DidWork,
             streams: reports,
@@ -599,6 +742,11 @@ impl ConcurrentRemoteDatabase {
                 continue;
             }
             let filtered = descriptor.relocation_filter().is_some();
+            if filtered && drop_targets.is_empty() {
+                // The cutoff ran in the first stripe that moved each stream;
+                // later stripes have no entry left below a terminal.
+                continue;
+            }
             let mut cell = descriptor.first_cell();
             loop {
                 if cancel.load(Ordering::Relaxed) {
