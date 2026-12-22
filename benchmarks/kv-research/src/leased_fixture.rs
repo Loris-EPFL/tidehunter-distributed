@@ -366,7 +366,6 @@ pub(crate) struct LeasedOwner {
     stop: Arc<ServeShutdown>,
     servers: Vec<JoinHandle<Result<(), TcpError>>>,
     config: RemoteDatabaseConfig,
-    pub tier: DurabilityTier,
 }
 
 impl LeasedOwner {
@@ -377,7 +376,6 @@ impl LeasedOwner {
             stop,
             servers: Vec::with_capacity(spec.owners.len()),
             config,
-            tier: spec.tier,
         };
         for fixture in &spec.owners {
             let host = spec.open_host(fixture.partition)?;

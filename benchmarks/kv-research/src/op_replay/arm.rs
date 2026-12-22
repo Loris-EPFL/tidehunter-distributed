@@ -251,11 +251,7 @@ const MAX_PENDING_BYTES: usize = 64 * MIB;
 /// One in-process owner host on the shared leased fixture route with the
 /// recorded native WAL geometry: owner fragment and file sizes equal the
 /// native `frag_size` and `wal_file_size`.
-pub(super) fn leased_owner(
-    dir: &Path,
-    native: &Config,
-    tier: DurabilityTier,
-) -> BackendResult<LeasedOwner> {
+pub(super) fn leased_owner(dir: &Path, native: &Config) -> BackendResult<LeasedOwner> {
     let fragment = usize::try_from(native.frag_size)?;
     if !fragment.is_multiple_of(PAGE) || !native.wal_file_size.is_multiple_of(native.frag_size) {
         return Err(format!(
@@ -271,7 +267,7 @@ pub(super) fn leased_owner(
         root: dir.to_path_buf(),
         host_id: fresh_host_id(),
         owners: fresh_owners(1)?,
-        tier,
+        tier: DurabilityTier::Native,
         host_nqn: "nqn.2026-11.test:op-replay".into(),
         fragment_bytes: native.frag_size,
         wal_file_bytes: native.wal_file_size,
@@ -373,22 +369,14 @@ impl Arm {
                 db
             }
             Kind::Leased => {
-                let tier = DurabilityTier::Native;
                 if owner.is_none() {
                     let dir = self
                         .path
                         .parent()
                         .ok_or("leased coordinator path has no parent")?;
-                    *owner = Some(leased_owner(dir, &config, tier)?);
+                    *owner = Some(leased_owner(dir, &config)?);
                 }
                 let owner = owner.as_ref().ok_or("leased owner missing")?;
-                if owner.tier != tier {
-                    return Err(format!(
-                        "durability changed across reopen: owner tier {:?}, requested {tier:?}",
-                        owner.tier
-                    )
-                    .into());
-                }
                 owner.open(&self.path, shape)?
             }
         };
