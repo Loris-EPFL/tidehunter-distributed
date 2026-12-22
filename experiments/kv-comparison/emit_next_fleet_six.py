@@ -129,6 +129,21 @@ def repeat_rows(campaign, repeat):
     return rows
 
 
+def _check_arms(campaign, rows):
+    """Refuse a launch whose two arms would not run the same rows and settings."""
+    import matched_settings
+
+    for distributed, native in ((campaign.W1A, campaign.W3A), (campaign.W1B, campaign.W3B)):
+        arms = [{cell["value_size"]: cell
+                 for cell in campaign.cells_for(sel, () if rows is None else rows[sel])}
+                if rows is None or sel in rows else {}
+                for sel in (distributed, native)]
+        if set(arms[0]) != set(arms[1]):
+            raise ValueError(f"{distributed} and {native} would not run the same cells")
+        for size, cell in arms[0].items():
+            matched_settings.compare_arm_jobs(arms[1][size], cell)
+
+
 def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
          round_number=1, repeat=None):
     """Emit one round on fresh fleets: the six windows, or with `repeat` (the
@@ -170,6 +185,7 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
 
     rows = None if repeat is None else repeat_rows(campaign, repeat)
     selections = tuple(sel for sel in campaign.SELECTIONS if rows is None or sel in rows)
+    _check_arms(campaign, rows)
     document = campaign.plan(spent_cents=0, rows=rows)
     windows = {row["fleet"]: row for row in document["windows"]}
     if set(windows) != set(selections):

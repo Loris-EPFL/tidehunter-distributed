@@ -193,6 +193,13 @@ class EmitNextFleetSixTest(unittest.TestCase):
             self.assertEqual(pair["launch_order"], [campaign.W3A, campaign.W1A])
             self.assertEqual(pair["receipt_pinning"]["from_round"], 1)
 
+    def test_a_repeat_of_one_arm_only_is_refused(self):
+        repeat = {"cells": [{"selection": campaign.W1A, "value_size": 4096,
+                             "phases": ["write-c8"]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "same cells"):
+                self._emit(tmp, round_number=2, repeat=repeat)
+
     def test_rejected_when_readmitted_engine_identity_differs_from_the_package(self):
         with tempfile.TemporaryDirectory() as tmp:
             revision = "b" * 40
