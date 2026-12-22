@@ -132,6 +132,31 @@ def verify_timing_result(result_dir, config, *, allow_partial=False, phase_windo
     return counts
 
 
+def admit_timing_rows(result_dir, config, manifest):
+    """Verify the raw timing rows and admit a duration-bound measurement.
+
+    A duration-bound case records the rows it observed plus its bound evidence:
+    drained raw rows, an exit at the wall-clock bound and at least the planned
+    exposure. A count-bound case keeps its exact planned row check. Returns the
+    per-phase row counts and the bound evidence (None for a count-bound case).
+    """
+    if not (config.get("phases") or {}).get("measurement_seconds"):
+        # The perpetual replay has no `phases`; it stays count-bound.
+        return verify_timing_result(result_dir, config), None
+    windows = {}
+    counts = verify_timing_result(result_dir, config, allow_partial=True, phase_windows=windows)
+    window = windows.get("measurement")
+    if window is None:
+        raise ValueError("duration-bound measurement has no raw rows")
+    planned, rows_complete, bound = analyze.measurement_row_accounting(
+        config, manifest, counts["measurement"], window["elapsed_ns"] / 1e9)
+    if planned is not None or rows_complete is not True:
+        raise ValueError("duration-bound measurement accounting reported a count bound")
+    return counts, {**bound, "elapsed_ns": window["elapsed_ns"],
+                    "measurement_rows": counts["measurement"],
+                    "scope": "raw measurement rows, min scheduled_ns to max completed_ns"}
+
+
 def finalize_run(run_dir, state_dir, external, reuse, receipt):
     failures = []
     if external and receipt.get("status") == "completed" and not (state_dir / "owner.json").exists():
@@ -569,13 +594,19 @@ def run_one(args, spec, base, job, index):
         if evidence.is_file():
             receipt["measurement_read_evidence"] = {"path": "result/measurement-read-evidence.json",
                                                      "sha256": digest(evidence)}
-        marker = json.loads((result_dir / "manifest.json").read_text()).get("run", {}).get("measurement_read_evidence_schema_version")
+        manifest = json.loads((result_dir / "manifest.json").read_text())
+        marker = manifest.get("run", {}).get("measurement_read_evidence_schema_version")
         if marker is not None and (type(marker) is not int or marker != 1):
             raise RuntimeError("unsupported measurement read evidence capability")
         if marker == 1 and not evidence.is_file():
             raise RuntimeError("advertised measurement read evidence artifact is missing")
         verify_run_identity(result_dir, receipt, config, fdb_identity)
-        receipt["validated_timing_rows_by_phase"] = verify_timing_result(result_dir, config)
+        timing_rows, bound = admit_timing_rows(result_dir, config, manifest)
+        receipt["validated_timing_rows_by_phase"] = timing_rows
+        if bound is not None:
+            receipt["measurement_bound"] = bound
+            receipt["planned_timing_rows_by_phase"] = dict(
+                planned_timing_rows(config), measurement=timing_rows["measurement"])
         if external:
             local.ready(state, 60)
         if (getattr(args, "mainnet_replay_resp", False)

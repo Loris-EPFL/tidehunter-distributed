@@ -425,6 +425,11 @@ fn lagging_owner_is_nudged_and_idle_owner_does_not_pin_the_cut() {
     let persisted = cut.persisted_events();
     db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
         .unwrap();
+    // Parallel publication advances the published floor only on tracker
+    // passes, and the durable cut is the minimum of that floor and the
+    // synced ends: settle so the crossing feeds the cut before the event
+    // is observed.
+    db.core.wait_settled().unwrap();
     assert_eq!(persisted.recv_timeout(PROGRESS_CAP).unwrap(), 1);
     let warm = db.durable_cut_stats();
     assert_eq!(warm.persisted_next, 1);
@@ -438,6 +443,9 @@ fn lagging_owner_is_nudged_and_idle_owner_does_not_pin_the_cut() {
     assert!(persisted.try_recv().is_err(), "cut moved before the sync");
     assert!(db.durable_cut_stats().nudges > warm.nudges);
     resume.send(()).unwrap();
+    // The resumed sync lifts the synced ends; settle so the second
+    // batch's floor crossing feeds the cut as well.
+    db.core.wait_settled().unwrap();
     assert_eq!(persisted.recv_timeout(PROGRESS_CAP).unwrap(), 2);
     let stats = db.durable_cut_stats();
     assert_eq!(stats.persisted_next, 2);

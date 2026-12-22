@@ -33,6 +33,15 @@ impl ConcurrentRemoteDatabase {
         self.reads.state.diagnostics.limit.load(Ordering::Relaxed) != 0
     }
 
+    /// True while the finite read-profile sample still selects reads.
+    ///
+    /// The per-read stage timers use this gate, so they disarm at the sample
+    /// limit instead of timing every later read. `read_profile_enabled` stays
+    /// the export's "a sample was requested" flag.
+    pub(crate) fn read_profile_timing(&self) -> bool {
+        self.reads.state.diagnostics.timing()
+    }
+
     /// Cumulative first-N sampled counters; never per-request means.
     pub fn read_profile_monitor(&self) -> ReadProfileMonitor {
         ReadProfileMonitor {

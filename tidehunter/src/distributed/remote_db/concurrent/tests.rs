@@ -2,6 +2,9 @@
 //! control stream mutex pauses append actors, not a mock storage implementation.
 use super::super::pipeline_tests::Fixture;
 use super::*;
+use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
+use crate::metrics::get_histogram_sum_count;
+use std::time::{Duration, Instant};
 
 /// Liveness guard for hook handshakes; never a latency bound.
 const WAIT: Duration = Duration::from_secs(30);
@@ -45,18 +48,27 @@ fn ordinary_reads_never_fail_on_load_and_explicit_deadlines_expire() {
         )
         .unwrap()
         .expect("the acknowledged put has an index position");
+    let partition = db
+        .hybrid_table()
+        .locations()
+        .resolve(position.location_id())
+        .expect("the position names a location")
+        .partition;
     let node = db
         .config
         .endpoints
         .iter()
-        .position(|endpoint| endpoint.partition == position.address.partition)
+        .position(|endpoint| endpoint.partition == partition)
         .expect("an endpoint owns the position");
     // The caller keeps the credit: it is released when this request is
     // consumed, whatever its lane does meanwhile. Hold the terminal completion
     // first, so the flight cannot retire and change the generation under the
     // waiter: the caller's credit is then the only admission change it can see.
     let (completed, completion) = db.reads.bench_hold_completion();
-    let held = db.reads.submit_positions(node, &[position], None).unwrap();
+    let address = position
+        .resolve_address(db.hybrid_table().locations())
+        .expect("the position resolves");
+    let held = db.reads.submit_positions(node, &[address], None).unwrap();
     completed
         .recv_timeout(WAIT)
         .expect("the held read reaches its terminal completion");
@@ -149,6 +161,11 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
             .unwrap()
             .is_some()
     );
+    // The cut sample below is the published floor, which a parallel tracker
+    // advances after the acknowledgement: settle so the baseline batch is
+    // covered before capturing it. The held appends stay unpublished, so the
+    // reader equality below still tests that the cut does not advance.
+    original.core.wait_settled().unwrap();
     let old_cut = original.core.table.current();
     let connections: Vec<_> = original
         .core
@@ -216,6 +233,10 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
         writer.join().unwrap();
     }
     reader.join().unwrap();
+    // The per-node reads below sample the published floor, which a parallel
+    // tracker advances after the acknowledgements: settle so every completed
+    // write is covered before the loop reads.
+    db.database.core.wait_settled().unwrap();
     let stats = dispatched.unwrap();
     assert_eq!(stats.concurrent_pending_peak, 2);
     // Exactly the baseline worker group exists: both new owners are held, so
@@ -239,7 +260,7 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
             .unwrap()
             .unwrap();
         // Both members of one batch carry the same batch version.
-        assert_eq!(a.batch, b.batch);
+        assert_eq!(a.batch(), b.batch());
         assert!(
             table
                 .get(KeySpace(0), &(1 + node * 2u32).to_be_bytes(), old_cut)
@@ -471,6 +492,9 @@ fn bulk_read_windows_preserve_mixed_duplicate_results_across_cache_chunks_and_cu
         ],
     )
     .unwrap();
+    // `latest` samples the published floor, which a parallel tracker advances
+    // after the acknowledgement: settle so the second write is covered.
+    db.database.core.wait_settled().unwrap();
     let latest = db.published_cut().unwrap();
     let keys: Vec<Vec<u8>> = (0..70)
         .map(|slot| match slot % 4 {
@@ -558,6 +582,11 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
 
     db.write_batch(fixture.operation(0, 90), vec![put(7, 1)])
         .unwrap();
+    // Settle first: a parallel tracker advances the published floor in batches,
+    // so the acknowledged write below may not be covered by the floor yet. The
+    // pinned checkpoint must see it, exactly as in the single-writer mode where
+    // the actor has already crossed.
+    db.database.core.wait_settled().unwrap();
     let (old_cut, old_pin) = db.hybrid_table().pin_checkpoint();
     let old_position = db
         .hybrid_table()
@@ -583,6 +612,9 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
 
     db.write_batch(fixture.operation(1, 91), vec![put(7, 2)])
         .unwrap();
+    // The pinned cut below must cover the acknowledged write: a parallel
+    // tracker advances the floor in batches, so settle before pinning.
+    db.database.core.wait_settled().unwrap();
     let (updated_cut, updated_pin) = db.hybrid_table().pin_checkpoint();
     let updated_position = db
         .hybrid_table()
@@ -598,6 +630,8 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
         }],
     )
     .unwrap();
+    // Same for the delete: settle so the sampled cut covers it.
+    db.database.core.wait_settled().unwrap();
     let deleted_cut = db.published_cut().unwrap();
     let before_reads = db.live_read_submission_count();
     let old = db
@@ -801,6 +835,52 @@ fn large_put(key: u32) -> Mutation {
         key: key.to_be_bytes().to_vec().into(),
         value: vec![key as u8; 64 * 1024].into(),
     }
+}
+
+#[test]
+fn hybrid_snapshot_thread_does_not_walk_the_memory_gauges() {
+    let mut fixture = Fixture::new();
+    fixture.config.index.memory_gauge_interval_secs = 30;
+    let db = Arc::new(fixture.open());
+    let metrics = db.core.table.metrics();
+    let before = get_histogram_sum_count(&metrics.rebuild_control_region_time_mcs)
+        .map_or(0, |(_, count)| count);
+    let handle = spawn_snapshot_thread(
+        Arc::downgrade(&db),
+        SnapshotConfig {
+            written_bytes: 0,
+            interval: Duration::ZERO,
+            poll: Duration::from_millis(1),
+            polls_per_check: 1,
+        },
+    )
+    .expect("spawn the hybrid snapshot thread");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let samples = get_histogram_sum_count(&metrics.rebuild_control_region_time_mcs)
+            .map_or(0, |(_, count)| count);
+        if samples > before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the snapshot thread never ran a snapshot pass: before={before}, samples={samples}"
+        );
+        std::thread::yield_now();
+    }
+    let samples = get_histogram_sum_count(&metrics.rebuild_control_region_time_mcs)
+        .map_or(0, |(_, count)| count);
+    let walks = db.core.table.large_table().memory_stats_walk_count();
+    drop(db);
+    handle.join().expect("join the hybrid snapshot thread");
+    assert!(
+        samples > before,
+        "the observed histogram sample proves a snapshot pass ran: before={before}, samples={samples}"
+    );
+    assert_eq!(
+        walks, 0,
+        "the hybrid snapshot thread must not walk the memory gauges: walks={walks}"
+    );
 }
 
 #[test]
@@ -1047,12 +1127,18 @@ fn duplicate_identity_admits_once() {
 
 fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
     Arc::new(Admission {
-        budget: Mutex::new(WriteBudget::default()),
+        budget: crate::lock_metrics::ProbedMutex::new(
+            WriteBudget::default(),
+            crate::lock_metrics::LockClass::AdmissionBudget,
+        ),
         drained: parking_lot::Condvar::new(),
         max_requests: requests,
         max_bytes: bytes,
         partition_batches: 1024,
         reference_bytes: 1024 * 1024,
+        // The ledger of this fixture has no partitions, exactly as before:
+        // the cached width equals `partition_batches.len()`.
+        partitions: 0,
         timeout: Duration::from_secs(30),
         first_failure: Arc::new(std::sync::OnceLock::new()),
     })

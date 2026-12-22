@@ -8,17 +8,17 @@
 //! older (owner-accepted weakening). This is deliberately not an identity
 //! table: it holds no in-flight generation, no class and no admission credit.
 //!
-//! Two structures, one truth. `order` is the ring itself and is mutated only
-//! under the publisher lock (publication pushes, eviction pops, open and the
-//! checkpoint capture replace or read it). `index` answers the write hot path's
-//! probe behind one per-shard `parking_lot::Mutex`; it **never** takes the
-//! publisher lock, so a put never waits behind index insertion or another
-//! owner's publication. The shard count is
+//! Two structures, one truth. `order` is the ring itself and is mutated only by
+//! the publication actor, which owns it as a field of `PublisherState`
+//! (publication pushes, eviction pops, open and the checkpoint capture replace
+//! or read it). `index` answers the write hot path's probe behind one per-shard
+//! `parking_lot::Mutex`; it is never taken by the actor, so a put never waits
+//! behind index insertion or another owner's publication. The shard count is
 //! `crate::distributed::remote_db::write_core::shard_count(parallelism)`, i.e.
 //! `parallelism * 8` clamped to `[64, 4096]` and rounded up to a power of two —
 //! the mask below requires exactly that. Every mutation of `order` performs its
-//! matching `index` mutation under the same publisher lock, so the two never
-//! disagree; only `get` reads the index alone.
+//! matching `index` mutation on the same thread, before it advances the
+//! watermark, so the two never disagree; only `get` reads the index alone.
 //!
 //! Ordering against in-flight ownership (write_core): a receipt enters `order`
 //! **before** the generation's in-flight entry is retired, so a retry that
@@ -44,8 +44,8 @@ pub(in crate::distributed::remote_db) struct ReceiptWindow {
 /// One shard of the receipt probe: operation id to its recent receipt.
 type ReceiptShard = Mutex<HashMap<[u8; 16], RecentReceipt>>;
 
-/// Sharded operation → receipt probe. Written only under the publisher lock, so
-/// each shard has a single logical writer; read without the publisher lock by
+/// Sharded operation → receipt probe. Written only by the publication actor, so
+/// each shard has a single logical writer; read without it by
 /// every write admission.
 ///
 /// Lock tree: a receipt shard is a **leaf**. Nothing is taken while one is held
@@ -156,7 +156,7 @@ impl ReceiptWindow {
     /// The published receipt of `operation`, when it is still in the window.
     ///
     /// Read on the write hot path, so it touches one index shard and never the
-    /// publisher lock.
+    /// publication actor's thread.
     #[cfg(test)]
     pub(in crate::distributed::remote_db) fn get(
         &self,
@@ -165,9 +165,9 @@ impl ReceiptWindow {
         self.index.get(operation)
     }
 
-    /// A handle that answers [`Self::get`] without the publisher lock. The
-    /// engine keeps one next to the publisher mutex; it is the same index, so a
-    /// push under the publisher lock is visible to every probe at once.
+    /// A handle that answers [`Self::get`] without the publication state. The
+    /// engine keeps one next to the publication actor's state; it is the same
+    /// index, so a push from the actor is visible to every probe at once.
     pub(in crate::distributed::remote_db) fn probe(&self) -> std::sync::Arc<ReceiptIndex> {
         std::sync::Arc::clone(&self.index)
     }
@@ -175,7 +175,7 @@ impl ReceiptWindow {
     /// Record one published batch. The oldest entry leaves once the window is
     /// full; a re-applied operation id replaces its older entry in place.
     ///
-    /// The caller holds the publisher lock, which is what serializes every
+    /// Only the publication actor calls this, which is what serializes every
     /// `order` mutation against `iter` and the checkpoint capture.
     pub(in crate::distributed::remote_db) fn push(&mut self, receipt: RecentReceipt) {
         if let Some(previous) = self.index.insert(receipt) {

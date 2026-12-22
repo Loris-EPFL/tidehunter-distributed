@@ -30,7 +30,8 @@
     "mode": "closed_loop",
     "concurrency": 16,
     "queue_capacity": 64,
-    "request_timeout_ms": 30000
+    "request_timeout_ms": 30000,
+    "caller_dispatch": false
   },
   "phases": {
     "preload": true,

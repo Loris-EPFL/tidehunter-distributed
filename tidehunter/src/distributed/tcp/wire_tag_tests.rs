@@ -1,8 +1,8 @@
 //! Frozen owner-protocol wire tags. Bincode encodes an enum variant as its
 //! declaration index, so the ordered variant list below *is* the tag table of
-//! protocol 37. Changing it requires a protocol bump.
+//! protocol 41. Changing it requires a protocol bump.
 
-use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, wire_codec};
+use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, TcpError, WireError, wire_codec};
 use bincode::Options;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
@@ -53,82 +53,96 @@ fn variants<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
 }
 
 #[test]
-fn protocol_37_request_tags_are_frozen() {
-    assert_eq!(PROTOCOL, 37);
+fn protocol_41_request_tags_are_frozen() {
+    assert_eq!(PROTOCOL, 41);
     assert_eq!(
         variants::<Request>(),
         [
-            "RetirementFiles",       // 0
-            "Status",                // 1
-            "Fence",                 // 2
-            "Seal",                  // 3
-            "Stats",                 // 4
-            "StatsDetailed",         // 5
-            "ConnectionProfile",     // 6
-            "OwnerTimelineArm",      // 7
-            "OwnerTimelineFetch",    // 8
-            "CheckpointPosition",    // 9
-            "RetireWalFiles",        // 10
-            "DurableProgress",       // 11
-            "PartitionStats",        // 12
-            "ReleaseLiveEpochPin",   // 13
-            "ResolveLiveRecords",    // 14
-            "LiveTargetStats",       // 15
-            "ShutdownLiveTarget",    // 16
-            "LeaseLiveExtent",       // 17
-            "AdoptLiveExtent",       // 18
-            "OpenLiveExports",       // 19
-            "PreleaseLiveExtent",    // 20
-            "ReplayLiveWal",         // 21
-            "ReadEvidence",          // 22
-            "ProcessResources",      // 23
-            "InventoryPage",         // 24
-            "CheckTrimGeneration",   // 25
-            "TrimGeneration",        // 26
-            "FileInventoryPage",     // 27
-            "RelocationPage",        // 28
-            "ProvisionDatabase",     // 29
-            "DropDatabase",          // 30
-            "RenewCoordinatorLease", // 31
+            "RetirementFiles",                 // 0
+            "Status",                          // 1
+            "Fence",                           // 2
+            "Seal",                            // 3
+            "Stats",                           // 4
+            "StatsDetailed",                   // 5
+            "ConnectionProfile",               // 6
+            "OwnerTimelineArm",                // 7
+            "OwnerTimelineFetch",              // 8
+            "CheckpointPosition",              // 9
+            "RetireWalFiles",                  // 10
+            "DurableProgress",                 // 11
+            "PartitionStats",                  // 12
+            "ReleaseLiveEpochPin",             // 13
+            "ResolveLiveRecords",              // 14
+            "LiveTargetStats",                 // 15
+            "ShutdownLiveTarget",              // 16
+            "LeaseLiveExtent",                 // 17
+            "AdoptLiveExtent",                 // 18
+            "OpenLiveExports",                 // 19
+            "PreleaseLiveExtent",              // 20
+            "ReplayLiveWal",                   // 21
+            "ReadEvidence",                    // 22
+            "ProcessResources",                // 23
+            "InventoryPage",                   // 24
+            "CheckTrimGeneration",             // 25
+            "TrimGeneration",                  // 26
+            "FileInventoryPage",               // 27
+            "RelocationPage",                  // 28
+            "ProvisionDatabase",               // 29
+            "DropDatabase",                    // 30
+            "RenewCoordinatorLease",           // 31
+            "SessionProbe",                    // 32
+            "OpenLiveArchive",                 // 33
+            "LiveArchiveMapPage",              // 34
+            "RetireArchiveFiles",              // 35
+            "LiveArchiveRetirementStatus",     // 36
+            "AckArchiveRetirement",            // 37
+            "DeleteArchiveShard",              // 38
+            "WaitLiveArchiveRetirementStatus", // 39
         ]
     );
 }
 
 #[test]
-fn protocol_37_response_tags_are_frozen() {
+fn protocol_41_response_tags_are_frozen() {
     assert_eq!(
         variants::<Response>(),
         [
-            "CheckpointPosition",  // 0
-            "RetirementFiles",     // 1
-            "Retired",             // 2
-            "Status",              // 3
-            "Sealed",              // 4
-            "Stats",               // 5
-            "Error",               // 6
-            "StatsDetailed",       // 7
-            "ConnectionProfile",   // 8
-            "OwnerTimelineArmed",  // 9
-            "OwnerTimelinePage",   // 10
-            "DurableProgress",     // 11
-            "PartitionStats",      // 12
-            "NvmeofEpochReleased", // 13
-            "LiveRecords",         // 14
-            "LiveRecovery",        // 15
-            "LiveTargetStats",     // 16
-            "LiveLeased",          // 17
-            "LiveAdopted",         // 18
-            "LiveExports",         // 19
-            "ReadEvidence",        // 20
-            "ProcessResources",    // 21
-            "InventoryPage",       // 22
-            "CheckTrimGeneration", // 23
-            "TrimGeneration",      // 24
-            "FileInventoryPage",   // 25
-            "RelocationPage",      // 26
-            "ProvisionDatabase",   // 27
-            "DropDatabase",        // 28
-            "CoordinatorLease",    // 29
+            "CheckpointPosition",          // 0
+            "RetirementFiles",             // 1
+            "Retired",                     // 2
+            "Status",                      // 3
+            "Sealed",                      // 4
+            "Stats",                       // 5
+            "Error",                       // 6
+            "StatsDetailed",               // 7
+            "ConnectionProfile",           // 8
+            "OwnerTimelineArmed",          // 9
+            "OwnerTimelinePage",           // 10
+            "DurableProgress",             // 11
+            "PartitionStats",              // 12
+            "NvmeofEpochReleased",         // 13
+            "LiveRecords",                 // 14
+            "LiveRecovery",                // 15
+            "LiveTargetStats",             // 16
+            "LiveLeased",                  // 17
+            "LiveAdopted",                 // 18
+            "LiveExports",                 // 19
+            "ReadEvidence",                // 20
+            "ProcessResources",            // 21
+            "InventoryPage",               // 22
+            "CheckTrimGeneration",         // 23
+            "TrimGeneration",              // 24
+            "FileInventoryPage",           // 25
+            "RelocationPage",              // 26
+            "ProvisionDatabase",           // 27
+            "DropDatabase",                // 28
+            "CoordinatorLease",            // 29
+            "LiveArchiveReady",            // 30
+            "LiveArchiveMap",              // 31
+            "RetireArchiveFilesAccepted",  // 32
+            "LiveArchiveRetirementStatus", // 33
+            "ArchiveRetirementAcked",      // 34
+            "ArchiveShardDeleted",         // 35
         ]
     );
 }
@@ -160,6 +174,13 @@ fn bincode_tag_is_the_declaration_index() {
                 duration_ms: 5_000,
             },
             31,
+        ),
+        (
+            Request::SessionProbe {
+                protocol: PROTOCOL,
+                database: Some([9; 16]),
+            },
+            32,
         ),
     ] {
         assert_eq!(encode(&request)[..4], tag.to_le_bytes());
@@ -215,5 +236,136 @@ fn resolve_live_records_carries_member_addresses() {
     assert!(matches!(
         decoded,
         Request::ResolveLiveRecords { authority_epoch: 5, members: decoded } if decoded == members
+    ));
+}
+
+/// The owner-failed error class survives the wire as code 8 and nothing else
+/// takes that code: a plain `Other` stays 0, and an unknown future code
+/// decodes as `Other` without the flag.
+#[test]
+fn owner_failed_error_class_round_trips_and_unknown_codes_stay_other() {
+    let stopped = TcpError::owner_stopped("owner stopped");
+    let wire = WireError::from(&stopped);
+    assert_eq!(
+        wire.code, 8,
+        "owner-stopped maps to the frozen owner-failed code: {wire:?}"
+    );
+    let decoded = TcpError::from(wire);
+    assert!(
+        decoded.is_owner_failed(),
+        "code 8 decodes to the owner-failed flag"
+    );
+    assert_eq!(
+        decoded.kind(),
+        std::io::ErrorKind::Other,
+        "code 8 carries no separate ErrorKind"
+    );
+
+    let plain = WireError::from(TcpError::new("other"));
+    assert_eq!(plain.code, 0, "a plain Other error keeps code 0: {plain:?}");
+    assert!(
+        !TcpError::from(plain).is_owner_failed(),
+        "code 0 is not owner-failed"
+    );
+
+    let budget = TcpError::from(WireError {
+        code: 9,
+        message: "controller budget exhausted".into(),
+    });
+    assert_eq!(
+        budget.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "code 9 decodes to the typed budget class"
+    );
+    assert!(
+        !budget.is_owner_failed(),
+        "code 9 does not set the owner-failed flag"
+    );
+
+    let future = TcpError::from(WireError {
+        code: 11,
+        message: "future".into(),
+    });
+    assert_eq!(
+        future.kind(),
+        std::io::ErrorKind::Other,
+        "an unknown code decodes as Other"
+    );
+    assert!(
+        !future.is_owner_failed(),
+        "an unknown code does not set the owner-failed flag"
+    );
+    assert!(
+        !future.is_current_file_cap_exhausted(),
+        "an unknown code does not set the current-file-cap flag"
+    );
+}
+
+/// The current-file-cap class survives the wire as code 10, distinct from the
+/// RDMA budget's `OutOfMemory` code 9, and restores the typed flag on decode.
+#[test]
+fn current_file_cap_error_class_round_trips_distinct_from_budget() {
+    let cap = TcpError::current_file_cap(crate::distributed::nvmeof::CurrentFileCapExhausted {
+        database: [7; 16],
+        partition: 3,
+        current_files: 2048,
+        cap: 2048,
+    });
+    let wire = WireError::from(&cap);
+    assert_eq!(wire.code, 10, "current-file-cap maps to code 10: {wire:?}");
+    let decoded = TcpError::from(wire);
+    assert!(
+        decoded.is_current_file_cap_exhausted(),
+        "code 10 restores the current-file-cap flag"
+    );
+    assert_eq!(
+        decoded.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "code 10 keeps the OutOfMemory kind"
+    );
+    assert!(!decoded.is_owner_failed(), "code 10 is not owner-failed");
+    assert!(
+        decoded
+            .to_string()
+            .starts_with("current file cap exhausted:"),
+        "the message survives the wire: {decoded}"
+    );
+
+    let budget = TcpError::from(WireError {
+        code: 9,
+        message: "controller budget exhausted".into(),
+    });
+    assert_eq!(
+        budget.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "code 9 keeps the budget OutOfMemory class"
+    );
+    assert!(
+        !budget.is_current_file_cap_exhausted(),
+        "code 9 is never confused with the current-file cap"
+    );
+}
+
+/// The probe is an additive tag: decode it back and keep its fields, so an old
+/// peer can only fail closed and a new peer binds the same database.
+#[test]
+fn session_probe_tag_round_trips() {
+    let probe = Request::SessionProbe {
+        protocol: PROTOCOL,
+        database: Some([3; 16]),
+    };
+    let bytes = wire_codec(HARD_FRAME_LIMIT)
+        .serialize(&probe)
+        .expect("encode session probe");
+    assert_eq!(bytes[..4], 32u32.to_le_bytes(), "the probe appends tag 32");
+    let decoded: Request = wire_codec(HARD_FRAME_LIMIT)
+        .deserialize(&bytes)
+        .expect("decode session probe");
+    assert!(matches!(
+        decoded,
+        Request::SessionProbe {
+            protocol: PROTOCOL,
+            database: Some(database),
+        } if database == [3; 16]
     ));
 }

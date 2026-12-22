@@ -4,10 +4,12 @@
 
 use super::*;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::AtomicU64;
 
 /// Serves one accepted session to completion. Called on a bounded worker.
 pub(super) type SessionHandler = Arc<
     dyn Fn(
+            u64,
             reactor::Session,
             Option<&dyn rustls::server::danger::ClientCertVerifier>,
             &AtomicBool,
@@ -39,6 +41,9 @@ pub(super) fn serve_listener(
         }
     }
     let connections = Arc::new(AtomicUsize::new(0));
+    // One identity per accepted connection. Owner read pins are recorded under
+    // it, so a disconnect can release them (`release_session_pins`).
+    let sessions = Arc::new(AtomicU64::new(1));
     let shutdown_wake = Arc::new(WakeFd::for_progress("listener shutdown wake")?);
     let (accepted, sockets) =
         std::sync::mpsc::sync_channel::<(TcpStream, ConnectionPermit)>(limits.max_connections);
@@ -64,6 +69,7 @@ pub(super) fn serve_listener(
                 if active >= threads.len() {
                     let handler = handler.clone();
                     let server = server.clone();
+                    let sessions = Arc::clone(&sessions);
                     let shutdown = shutdown.clone();
                     let shutdown_wake = Arc::clone(&shutdown_wake);
                     let sockets = sockets.clone();
@@ -82,10 +88,12 @@ pub(super) fn serve_listener(
                                 if shutdown.load(Ordering::Acquire) {
                                     continue;
                                 }
+                                let session_id = sessions.fetch_add(1, Ordering::Relaxed);
                                 let result =
                                     accept_session(socket, server.clone(), limits, &transport)
                                         .and_then(|(session, verifier)| {
                                             handler(
+                                                session_id,
                                                 session,
                                                 verifier.as_deref(),
                                                 &shutdown,

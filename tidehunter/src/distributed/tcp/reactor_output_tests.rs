@@ -879,6 +879,7 @@ fn ready_reply_deadline_and_retirement_follow_transport_fences() {
             TcpLimits::default(),
             None,
             &replay_page::ReplayStages::new(),
+            None,
         );
         if expired {
             assert!(queued.is_err());

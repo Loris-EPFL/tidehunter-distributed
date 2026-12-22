@@ -159,7 +159,9 @@ def ordered_jobs(spec, order):
     import cloud_campaign
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "gcp-rdma"))
     import risk_order
-    if spec.get("mode") == "focused":
+    if spec.get("mode") in ("focused", "native-twin"):
+        # The reviewed launch matrix (including its standalone floor cells) is
+        # authored in one place, so the order binds exactly what runs.
         import manual_campaign
         jobs = manual_campaign._reviewed_jobs(spec)
     else:

@@ -1,4 +1,5 @@
 """GCP runtime identities and immutable, source-bound guest mailbox."""
+import asyncio
 import copy
 import base64
 import hashlib
@@ -20,14 +21,72 @@ GUEST_PATH = '/opt/tidehunter-python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbi
 
 # Google automatically attaches these NVMe Local SSDs for the machine type.
 # https://docs.cloud.google.com/compute/docs/disks/local-ssd#performance
-LOCAL_SSD_COUNTS = {'z4m-highmem-16': 1, 'z4m-highmem-32': 2, 'h4d-highmem-192-lssd': 10}
+LOCAL_SSD_COUNTS = {'z4m-highmem-16': 1, 'z4m-highmem-32': 2,
+                    'z4m-highmem-48': 3, 'h4d-highmem-192-lssd': 10}
 # Conservative MiB floors from the published VM RAM, keyed by the admitted SKU.
 MACHINE_RAM_MIB = {'z4m-highmem-16': 122_000_000_000 // 2**20,
                    'z4m-highmem-32': 244_000_000_000 // 2**20,
+                   'z4m-highmem-48': 366_000_000_000 // 2**20,
                    'h4d-highmem-192-lssd': 1523712}
 REPLAY_HOST_RESERVE_MIB = 8 * 1024  # Kernel, services, and host page cache.
 REPLAY_OBSERVED_PEAK_MIB = 16 * 1024  # P13 peaked at its cap; the uncapped peak is unknown.
 REPLAY_CLIENT_TARGET_MIB = 32 * 1024
+# A guest stops itself after this much time with no mailbox request and no
+# coordinator driver. The value is recorded in runtime.json, bounded, and can be
+# shortened only for the free local rehearsal. Thirty minutes covers the 5-7
+# minute input staging of one dispatch plus an operator pause; the incident this
+# guard addresses idled for five hours.
+IDLE_STOP_SECONDS = 1800
+IDLE_MIN_SECONDS = 60
+IDLE_MAX_SECONDS = 3600
+# The one campaign data root per run. `gcp_worker.prepare_storage` formats the
+# guest's local NVMe SSD and mounts it at `/mnt/tidehunter-kv-comparison/<run>`
+# before the worker serves the first request; that file is frozen image code, so
+# the same literal lives there too. Campaign trees, owner WAL backing files and
+# cell databases live under this root; anything left on the boot disk fills the
+# 80 GB persistent disk.
+RUN_DATA_ROOT = '/mnt/tidehunter-kv-comparison'
+# The package and the mailbox gate live on the boot disk; campaign data roots
+# belong to the mounted SSD.
+GUEST_ROOT_PREFIXES = ('/mnt/tidehunter/', RUN_DATA_ROOT + '/')
+# Placement label hashed into every campaign cell identity. A cell that passed
+# while its data sat on the boot disk has another identity, so it reruns.
+DATA_DEVICE = 'local-ssd'
+RUN_ID_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
+
+
+def run_data_root(run_id):
+    """The one directory this run owns on every guest's local NVMe SSD."""
+    if (not isinstance(run_id, str) or not RUN_ID_PATTERN.match(run_id)
+            or '..' in run_id):
+        raise RuntimeSafetyError('invalid campaign run id')
+    return Path(RUN_DATA_ROOT) / run_id
+
+
+def fleet_run_id(fleet_state):
+    """The run id a `gcp_manual_compute.py` fleet state names, or None."""
+    if fleet_state is None:
+        return None
+    try:
+        state = json.loads(Path(fleet_state).read_text())
+    except (OSError, ValueError) as exc:
+        raise RuntimeSafetyError('fleet state is not readable') from exc
+    if not isinstance(state, dict):
+        raise RuntimeSafetyError('fleet state is not an object')
+    return state.get('run_id')
+
+
+def admit_data_root_path(path, run_id, label):
+    """Resolve one declared data path and prove it is inside the run's SSD root."""
+    root = run_data_root(run_id)
+    try:
+        resolved = Path(os.path.abspath(str(path)))
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        raise RuntimeSafetyError(
+            f'{label} {path} is outside the run data root {root}: the campaign '
+            'stores everything on the guest local NVMe SSD') from None
+    return resolved
 
 
 def replay_client_memory_mib(machine_type, requested=None):
@@ -116,8 +175,9 @@ def owner_host_counts():
     return OWNER_HOST_COUNTS
 
 
-def _fleet(fleet):
-    if not isinstance(fleet, list) or len(fleet) - 1 not in owner_host_counts():
+def _fleet(fleet, *, solo=False):
+    if not isinstance(fleet, list) or (len(fleet) - 1 not in owner_host_counts()
+                                       and not (solo and len(fleet) == 1)):
         raise RuntimeSafetyError('fleet must have one or five owner hosts')
     ids, names, addresses = set(), set(), set()
     for index, host in enumerate(fleet):
@@ -150,7 +210,10 @@ def validate_runtime(config):
     for name in ('project_id', 'bucket'):
         if not isinstance(config.get(name), str) or not config[name]:
             raise RuntimeSafetyError('missing ' + name)
-    _run(config.get('run_id')); _sha(config.get('source_sha256')); _fleet(config.get('fleet'))
+    spec = config.get('spec') if isinstance(config.get('spec'), dict) else {}
+    _run(config.get('run_id')); _sha(config.get('source_sha256'))
+    _fleet(config.get('fleet'), solo=(spec.get('mode') == 'native-twin'
+                                      or spec.get('native_twin') is not None))
     if _deadline(config.get('deadline_utc')) <= time.time():
         raise RuntimeSafetyError('runtime has expired')
     if not time.time() < _deadline(config.get('campaign_deadline_utc')) <= _deadline(config['deadline_utc']) - 60:
@@ -159,11 +222,16 @@ def validate_runtime(config):
         raise RuntimeSafetyError('numeric project number required')
     if not isinstance(config.get('package'), dict) or not isinstance(config.get('spec'), dict):
         raise RuntimeSafetyError('package and spec required')
+    if 'placement' in config:
+        _placement(config['placement'])
     grace = config.get('poweroff_grace_seconds', 600)
     hard_cap = config.get('poweroff_hard_cap_seconds', 3600)
     if (type(grace) is not int or type(hard_cap) is not int or grace < 0
             or hard_cap < grace or hard_cap > 21600):
         raise RuntimeSafetyError('invalid guest poweroff timing')
+    idle = config.get('idle_stop_seconds', IDLE_STOP_SECONDS)
+    if type(idle) is not int or not IDLE_MIN_SECONDS <= idle <= IDLE_MAX_SECONDS:
+        raise RuntimeSafetyError('invalid guest idle stop window')
     package = config['package']
     if (package.get('source_sha256') != config['source_sha256']
         or package.get('object_key') != 'runs/' + config['run_id'] + '/package.tar'
@@ -171,7 +239,8 @@ def validate_runtime(config):
         or not re.fullmatch(r'[0-9a-f]{40}', str(package.get('source_revision', '')))):
         raise RuntimeSafetyError('package source, revision or immutable object identity mismatch')
     _sha(package.get('sha256'))
-    if config['spec'].get('suite') != 'kv':
+    suite = config['spec'].get('suite')
+    if suite not in ('kv', 'sui'):
         raise RuntimeSafetyError('invalid campaign suite')
     import workflow_input
     backends = config['spec'].get('backends', [])
@@ -179,11 +248,27 @@ def validate_runtime(config):
             or any(not isinstance(backend, str) or backend not in workflow_input.BACKENDS for backend in backends)
             or len(set(backends)) != len(backends)):
         raise RuntimeSafetyError('invalid GCP backend selection')
+    sui = suite == 'sui'
     mode = config['spec'].get('mode', 'standard')
-    if mode not in {'standard', 'standard-with-live-nvmeof', 'focused'}:
+    admitted_modes = ({'sui'} if sui else
+                      {'standard', 'standard-with-live-nvmeof', 'focused', 'native-twin'})
+    if mode not in admitted_modes:
         raise RuntimeSafetyError('invalid matrix mode')
-    if len(config['fleet']) == 2:
-        if mode != 'focused' or config['spec'].get('suite') != 'kv':
+    if mode == 'native-twin' and (len(config['fleet']) != 1
+                                  or config['spec'].get('owner_hosts') != 0
+                                  or config['spec'].get('backends') != ['native']):
+        raise RuntimeSafetyError('native twin requires its one-host native fleet')
+    if sui:
+        # The Sui campaign owns its transport admission in its own drivers; this
+        # runtime only bounds the mailbox worker, so it must name the owner count.
+        owners = config['spec'].get('owners')
+        if type(owners) is not int or not 1 <= owners <= 16 or owners != len(config['fleet']) - 1:
+            raise RuntimeSafetyError('Sui owner count differs from the fleet')
+    if len(config['fleet']) == 2 and not sui:
+        fair_compact = (mode == 'standard-with-live-nvmeof'
+                        and isinstance(config['spec'].get('selection'), str)
+                        and config['spec']['selection'].startswith('fair_'))
+        if (mode != 'focused' and not fair_compact) or config['spec'].get('suite') != 'kv':
             raise RuntimeSafetyError('compact fleet requires a focused KV selection')
         forbidden = {'tikv', 'cassandra', 'foundationdb', 'valkey_tcp', 'garnet', 'kvrocks'}
         if config['spec'].get('selection') != 'valkey_rdma_reads':
@@ -258,7 +343,44 @@ def validate_runtime(config):
         raise RuntimeSafetyError('exact placement policy name and numeric ID required')
     if config.get('package_root') != '/mnt/tidehunter/' + config['run_id'] + '/package':
         raise RuntimeSafetyError('invalid installed package root')
+    roots = config.get('guest_roots', [])
+    package_root = config['package_root']
+    if (not isinstance(roots, list) or len(roots) > 8 or len(set(roots)) != len(roots)
+            or any(not isinstance(value, str)
+                   or not value.startswith(GUEST_ROOT_PREFIXES)
+                   or '..' in PurePosixPath(value).parts or value.endswith('/')
+                   or value == package_root or value.startswith(package_root + '/')
+                   for value in roots)):
+        raise RuntimeSafetyError(
+            'guest roots must be distinct directories under /mnt/tidehunter or '
+            + RUN_DATA_ROOT)
     return config
+
+
+def _placement(value):
+    """Validate the recorded physical placement of one admitted fleet."""
+    if not isinstance(value, dict) or set(value) != {'max_distance', 'policy', 'instances'}:
+        raise RuntimeSafetyError('placement requires max_distance, policy and instances')
+    distance = value['max_distance']
+    if type(distance) is not int or distance not in (1, 2, 3):
+        raise RuntimeSafetyError('placement max_distance must be 1, 2 or 3')
+    policy = value['policy']
+    if (not isinstance(policy, dict) or set(policy) != {'name', 'id'}
+            or any(item is not None and not isinstance(item, str) for item in policy.values())):
+        raise RuntimeSafetyError('invalid placement policy identity')
+    instances = value['instances']
+    if not isinstance(instances, dict):
+        raise RuntimeSafetyError('placement instances must be an object')
+    for name, record in instances.items():
+        if (not isinstance(name, str)
+                or not isinstance(record, dict)
+                or set(record) != {'instance_id', 'physical_host', 'physical_host_topology'}
+                or any(record[key] is not None and not isinstance(record[key], str)
+                       for key in ('instance_id', 'physical_host'))
+                or (record['physical_host_topology'] is not None
+                    and not isinstance(record['physical_host_topology'], dict))):
+            raise RuntimeSafetyError('invalid placement instance record')
+    return value
 
 
 def build_runtime_config(launch_config, fleet, package_receipt, spec, deadline_utc, **optional):
@@ -266,6 +388,8 @@ def build_runtime_config(launch_config, fleet, package_receipt, spec, deadline_u
     source_sha256 = package_receipt.get('source_sha256')
     campaign_deadline = optional.pop('campaign_deadline_utc', None)
     policy = optional.pop('placement_policy', None)
+    placement = optional.pop('placement', None)
+    guest_roots = optional.pop('guest_roots', None)
     if campaign_deadline is None:
         campaign_deadline = datetime.fromtimestamp(_deadline(deadline_utc) - 120, timezone.utc).isoformat()
     if optional:
@@ -279,10 +403,21 @@ def build_runtime_config(launch_config, fleet, package_receipt, spec, deadline_u
     for key in ('poweroff_grace_seconds', 'poweroff_hard_cap_seconds'):
         if key in launch_config:
             config[key] = launch_config[key]
+    if 'skip_case_ids' in launch_config:
+        # A relaunch argument, not a spec field: the reviewed spec and matrix
+        # digests stay unchanged when completed cases are skipped.
+        config['skip_case_ids'] = [str(item) for item in launch_config['skip_case_ids']]
+    # The guard runs on every guest, so its window is part of the immutable
+    # runtime, not a worker default that could drift from the launch record.
+    config['idle_stop_seconds'] = launch_config.get('idle_stop_seconds', IDLE_STOP_SECONDS)
     if 'live_qualification' in launch_config:
         config['live_qualification'] = launch_config['live_qualification']
     if policy is not None:
         config['placement_policy'] = dict(policy)
+    if guest_roots is not None:
+        config['guest_roots'] = list(guest_roots)
+    if placement is not None:
+        config['placement'] = _placement(placement)
     return validate_runtime(config)
 
 
@@ -359,12 +494,14 @@ class RemoteMailbox:
     def __init__(self, api, bucket, run_id, fleet, source_sha256, deadline_utc):
         self.store = api.objects(bucket)
         self.run_id = _run(run_id)
-        self.fleet = _fleet(fleet)
+        # A one-host list is admitted only after the native-twin runtime gate.
+        self.fleet = _fleet(fleet, solo=isinstance(fleet, list) and len(fleet) == 1)
         self.source_sha256 = _sha(source_sha256)
         self.deadline = _deadline(deadline_utc)
         self.deadline_utc = deadline_utc
 
-    def submit(self, index, argv, *, operation_id, timeout_seconds, env=None, cwd=None):
+    def submit(self, index, argv, *, operation_id, timeout_seconds, env=None, cwd=None,
+               stdin=None, stdout_object=None):
         if type(index) is not int or index not in range(len(self.fleet)):
             raise RuntimeSafetyError('invalid fleet index')
         if not isinstance(operation_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', operation_id):
@@ -377,23 +514,35 @@ class RemoteMailbox:
             raise RuntimeSafetyError('invalid environment')
         if cwd is not None and (not isinstance(cwd, str) or not PurePosixPath(cwd).is_absolute() or '..' in PurePosixPath(cwd).parts):
             raise RuntimeSafetyError('invalid working directory')
+        host = self.fleet[index]
+        prefix = f'runs/{self.run_id}/transfer/{host["id"]}/{operation_id}/'
+        if stdin is not None:
+            if (not isinstance(stdin, dict) or set(stdin) != {'object', 'sha256', 'size'}
+                    or stdin['object'] != prefix + 'stdin' or not _sha(str(stdin.get('sha256')))
+                    or type(stdin['size']) is not int or stdin['size'] < 0):
+                raise RuntimeSafetyError('invalid command stdin blob')
+        if stdout_object is not None and stdout_object != prefix + 'stdout':
+            raise RuntimeSafetyError('invalid command stdout blob')
         now = time.time()
         if now >= self.deadline:
             raise RuntimeSafetyError('run deadline reached')
-        host = self.fleet[index]
         request = {'schema_version': 1, 'run_id': self.run_id, 'source_sha256': self.source_sha256,
                    'instance_id': str(host['id']), 'index': index, 'operation_id': operation_id,
                    'deadline_utc': self.deadline_utc, 'timeout_seconds': timeout_seconds,
-                   'argv': argv, 'env': env or {}, 'cwd': cwd}
+                   'argv': argv, 'env': env or {}, 'cwd': cwd,
+                   **({'stdin': stdin} if stdin is not None else {}),
+                   **({'stdout_object': stdout_object} if stdout_object is not None else {})}
         raw = _encode(request)
         key = f'runs/{self.run_id}/mailbox/{host["id"]}/requests/{operation_id}.json'
         metadata = _put_once(self.store, key, raw)
         return {'key': key, 'generation': str(metadata['generation']), 'request_sha256': hashlib.sha256(raw).hexdigest(),
                 'instance_id': str(host['id']), 'index': index, 'operation_id': operation_id}
 
-    def wait(self, reference, *, timeout_seconds):
+    def wait(self, reference, *, timeout_seconds, cancel=None):
         if type(timeout_seconds) not in (int, float) or timeout_seconds <= 0:
             raise RuntimeSafetyError('positive wait timeout required')
+        if cancel is not None and not hasattr(cancel, 'is_set'):
+            raise RuntimeSafetyError('invalid wait cancellation event')
         index = reference.get('index')
         if type(index) is not int or index not in range(len(self.fleet)) or str(self.fleet[index]['id']) != reference.get('instance_id'):
             raise RuntimeSafetyError('reference host mismatch')
@@ -408,7 +557,17 @@ class RemoteMailbox:
         request_verified = False
         failures = 0
         backoff = 5
+        def pause(seconds):
+            """Sleep, but return control at once when the launcher is stopping."""
+            if cancel is not None:
+                if cancel.wait(max(0, seconds)):
+                    raise asyncio.CancelledError('campaign wait cancelled')
+            else:
+                time.sleep(max(0, seconds))
+
         while time.time() < end:
+            if cancel is not None and cancel.is_set():
+                raise asyncio.CancelledError('campaign wait cancelled')
             try:
                 if not request_verified:
                     request = _object_get(self.store, expected, generation=reference['generation'])
@@ -420,13 +579,13 @@ class RemoteMailbox:
             except CredentialUnavailable:
                 failures += 1
                 print(f'credential attempt {failures} failed; re-authenticate gcloud', file=sys.stderr)
-                time.sleep(min(backoff, max(0, end - time.time())))
+                pause(min(backoff, max(0, end - time.time())))
                 backoff = min(backoff * 2, 60)
                 continue
             except Exception as exc:
                 if getattr(exc, 'status', None) != 404:
                     raise
-                time.sleep(min(0.5, max(0, end - time.time())))
+                pause(min(0.5, max(0, end - time.time())))
                 continue
             if (not isinstance(receipt, dict) or receipt.get('request_sha256') != reference['request_sha256']
                 or receipt.get('instance_id') != reference['instance_id'] or receipt.get('operation_id') != op
@@ -548,6 +707,31 @@ def verify_fleet(config, clients, *, terminating=False, starting=False):
 def admit_nvmet_fix(runtime, host, package):
     """Load the selected sealed candidate only after local and fleet admission."""
     candidate = package.get('nvmet_fix')
+    rehearsal = runtime.get('rehearsal')
+    if rehearsal is not None:
+        import gcp_api
+        if gcp_api.rehearsal_api() is None:
+            # A runtime carrying the rehearsal profile must come from the
+            # explicit local control plane, never from a cloud launch.
+            raise RuntimeSafetyError(
+                'a rehearsal runtime requires ' + gcp_api.REHEARSAL_API)
+        # The rehearsal kernel already runs its own patched nvmet build. Record
+        # that exact local identity; never load the cloud candidate here.
+        srcversion = Path('/sys/module/nvmet/srcversion').read_text().strip()
+        if srcversion != rehearsal['nvmet_srcversion']:
+            raise RuntimeSafetyError('rehearsal kernel nvmet srcversion differs from the admitted build')
+        if candidate is None:
+            raise RuntimeSafetyError('rehearsal package carries no nvmet candidate')
+        loaded = {'candidate': candidate,
+                  'local_module': True,
+                  'loaded_nvmet': {'srcversion': srcversion,
+                                   'build_id': rehearsal.get('nvmet_build_id')},
+                  'guest': {'instance_name': host['name'], 'instance_id': str(host['id']),
+                            'run_id': runtime['run_id'],
+                            'owner_nonce': rehearsal.get('owner_nonce')},
+                  'policy': {'mode': 'rehearsal: local patched build, candidate recorded only'},
+                  'stock_modules': {}, 'provider_transports': {}, 'already_loaded': True}
+        return {'candidate': candidate, 'loaded': loaded}
     if candidate is None:
         return None
     if package.get('manifest_sha256') != runtime['package']['manifest_sha256']:
@@ -634,6 +818,80 @@ def prepare_transport(config, preparation):
     return result
 
 
+# The PCI sysfs ABI names each entry `<irq>` under msi_irqs and keeps the MSI
+# type (`msi`/`msix`) as the content, so the file name is the IRQ number.
+# irdma action names differ by kernel generation: bare `CEQ`/`AEQCEQ` (5.15),
+# indexed `irdma0-CEQ0`, and current `irdma-<PCI BDF>-CEQ-<n>` /
+# `irdma-<PCI BDF>-AEQCEQ-0`. The LAN driver next to it uses lowercase names, so
+# an uppercase CEQ token with an optional AEQ prefix and an optional `-<n>`
+# suffix is the RDMA completion vector; its admin `AEQ` vector does not match.
+CEQ_ACTION = re.compile(r'(?:^|[-_])(?:AEQ)?CEQ(?:-?\d+)?$')
+
+
+def irq_action_names(text):
+    """Map each IRQ number in /proc/interrupts to its action names."""
+    actions = {}
+    for line in text.splitlines():
+        label, separator, rest = line.partition(':')
+        label = label.strip()
+        if not separator or not label.isdigit():
+            continue
+        actions[int(label)] = [token for token in rest.replace(',', ' ').split()
+                               if not token.isdigit()]
+    return actions
+
+
+def pin_irdma_irqs(device, cpus, *, sysfs=Path('/sys'), proc=Path('/proc')):
+    """Pin every irdma completion vector of `device` to one CPU; return {irq: cpu}.
+
+    Round-robin over `cpus`, so vectors spread over independent CPUs. Only the
+    CEQ/AEQCEQ vectors of the device's PCI function are pinned, never its admin
+    vector or a colocated LAN queue. A missing directory, a device with no
+    completion vector, and a failed affinity write all raise RuntimeSafetyError
+    with the device or IRQ number; there is no fallback.
+    """
+    if not cpus:
+        raise RuntimeSafetyError('IRQ affinity needs at least one CPU')
+    vectors = sysfs / 'class' / 'infiniband' / device / 'device' / 'msi_irqs'
+    try:
+        irqs = sorted(int(entry.name) for entry in vectors.iterdir()
+                      if entry.name.isdigit())
+    except OSError as exc:
+        raise RuntimeSafetyError(f'IRQ discovery failed for RDMA device {device}: {exc}') from exc
+    if not irqs:
+        raise RuntimeSafetyError(f'RDMA device {device} has no MSI-X vector')
+    try:
+        actions = irq_action_names((proc / 'interrupts').read_text())
+    except OSError as exc:
+        raise RuntimeSafetyError(
+            f'IRQ action discovery failed for RDMA device {device}: {exc}') from exc
+    completions = [irq for irq in irqs
+                   if any(CEQ_ACTION.search(name) for name in actions.get(irq, ()))]
+    if not completions:
+        raise RuntimeSafetyError(f'RDMA device {device} has no CEQ completion IRQ')
+    mapping = {}
+    for position, irq in enumerate(completions):
+        cpu = cpus[position % len(cpus)]
+        try:
+            (proc / 'irq' / str(irq) / 'smp_affinity_list').write_text(f'{cpu}\n')
+        except OSError as exc:
+            raise RuntimeSafetyError(f'IRQ {irq} affinity write failed: {exc}') from exc
+        mapping[irq] = cpu
+    return mapping
+
+
+def pin_admitted_irqs(links, interface):
+    """Pin the admitted RDMA device of `interface`; return the evidence record."""
+    pattern = re.compile(r'\blink\s+([^/\s]+)/\d+\s+state\s+ACTIVE\b[^\n]*\bnetdev\s+'
+                         + re.escape(interface) + r'\b')
+    devices = sorted({match.group(1) for match in pattern.finditer(links)})
+    if len(devices) != 1:
+        raise RuntimeSafetyError('IRQ affinity needs one active RDMA device, got ' + repr(devices))
+    pins = pin_irdma_irqs(devices[0], sorted(os.sched_getaffinity(0)))
+    return {'device': devices[0],
+            'pins': [{'irq': irq, 'cpu': cpu} for irq, cpu in sorted(pins.items())]}
+
+
 def admit_fabrics(config, index, clients, root):
     import shutil
     import subprocess
@@ -645,6 +903,9 @@ def admit_fabrics(config, index, clients, root):
     valkey_requested = 'valkey_rdma' in backends
     requested = nvme_requested or valkey_requested or bool(
         backends & {'tidehunter_verbs', 'tidehunter_verbs_native'})
+    irq_affinity = config['spec'].get('irq_affinity', False)
+    if not isinstance(irq_affinity, bool):
+        raise RuntimeSafetyError('irq_affinity must be a boolean')
     evidence = {'provider': 'gcp', 'nvme_rdma_requested': nvme_requested,
                 'nvme_tcp_requested': nvme_tcp_requested,
                 'valkey_rdma_requested': valkey_requested, 'rdma_requested': requested}
@@ -684,6 +945,8 @@ def admit_fabrics(config, index, clients, root):
                            for line in links.splitlines())):
             raise RuntimeSafetyError('active RDMA device is not bound to the admitted IRDMA address')
         evidence.update(rdma_links=links, network_interface=names[0], address=host['rdma_ip'])
+        if irq_affinity:
+            evidence['irq_affinity'] = pin_admitted_irqs(links, names[0])
     return evidence
 
 
@@ -705,7 +968,8 @@ def bootstrap_controller(controller):
     proofs = controller.all_hosts({'action': 'bootstrap'}, timeout=300)
     cloud_controller.validate_physical_proofs(
         [proof['snapshot']['nvme'] for proof in proofs], provider='gcp',
-        expected_instance_ids=[str(host['id']) for host in controller.config['platform']['runtime']['fleet']])
+        expected_instance_ids=[str(host['id']) for host in controller.config['platform']['runtime']['fleet']],
+        solo=cloud_controller.native_twin_fleet(controller.config))
     cloud_controller.dump(controller.root / 'bootstrap-proofs.json', proofs)
     controller.persist('startup.json', {'status': 'admitted', 'identity': identity,
                                         'config': controller.config, 'package': controller.package,
@@ -812,8 +1076,9 @@ def _controller_spec(spec):
             if k not in ('suite', 'reservation_hours')}
 
 
-def _controller_config(runtime):
-    root = Path(runtime['package_root'])
+def _controller_config(runtime, *, package_root=None):
+    installed = Path(runtime['package_root'])
+    root = Path(package_root) if package_root is not None else installed
     manifest = json.loads((root / 'manifest.json').read_text())
     package = runtime['package']
     if manifest['source_sha256'] != runtime['source_sha256'] or manifest['revision'] != package['source_revision']:
@@ -845,21 +1110,34 @@ def _controller_config(runtime):
     nodes = [{**host(item), 'index': i} for i, item in enumerate(raw_hosts[1:])]
     region = raw_hosts[0]['zone'].rsplit('-', 1)[0]
     cpus = int(runtime['machine_type'].rsplit('-', 1)[-1])
+    # The W4 paper replica caps no host: an owner gets the host RAM minus the
+    # host reserve, not the 16 GiB campaign default. At 16 GiB every owner of
+    # the distributed 64 B fill reached its cap, re-read 24-43 GB from disk,
+    # and a write outcome missed its deadline at 470M of 1.56B entries. A fair
+    # family states its own cap, so one fleet size covers the 24 GiB point.
+    fleet_memory_mib = runtime['spec'].get('fleet_memory_mib', 16384)
+    server_memory_mib = (MACHINE_RAM_MIB[runtime['machine_type']] - REPLAY_HOST_RESERVE_MIB
+                         if str(runtime['spec'].get('selection', '')).startswith('campaign_b_w4_paper')
+                         else fleet_memory_mib)
     fleet = {'schema_version': 1, 'run_id': runtime['run_id'], 'provider': 'gcp', 'replication_factor': 1,
-             'qualification_only': False, 'data_root': '/mnt/tidehunter-kv-comparison/' + runtime['run_id'],
+             'qualification_only': False, 'data_root': RUN_DATA_ROOT + '/' + runtime['run_id'],
              'region': region, 'instance_type': runtime['machine_type'], 'coordinator': host(raw_hosts[0]), 'nodes': nodes,
-             'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': 16384, 'client_memory_mib': 16384}
+             'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': server_memory_mib,
+             'client_memory_mib': fleet_memory_mib}
     if 'valkey_rdma' in runtime['spec']['backends']:
         fleet['valkey_rdma_package'] = True
+    if runtime['spec'].get('native_twin') is not None:
+        fleet['native_twin'] = True
     spec = _controller_spec(runtime['spec'])
     return {'fleet': fleet, 'bucket': runtime['bucket'], 'bucket_region': region, 'prefix': runtime['run_id'],
             'account': runtime['project_number'], 'source_revision': manifest['revision'],
             'source_sha256': runtime['source_sha256'], 'binary_sha256': manifest['binary_sha256'],
-            'binary_blake2b512': manifest['binary_blake2b512'], 'repository_root': str(root / 'source'),
-            'binary': str(root / 'runtime/bin/kv-research'), 'fdb_library_dir': str(root / 'runtime/lib'),
+            'binary_blake2b512': manifest['binary_blake2b512'], 'repository_root': str(installed / 'source'),
+            'binary': str(installed / 'runtime/bin/kv-research'), 'fdb_library_dir': str(installed / 'runtime/lib'),
             'deadline_utc': runtime['deadline_utc'], 'spec': spec,
+            'skip_case_ids': tuple(runtime.get('skip_case_ids') or ()),
+            'placement': runtime.get('placement'),
             'platform': {'name': 'gcp', 'runtime': runtime}}
-
 
 def execute_campaign(runtime_config, *, api=None):
     import gcp_api
@@ -877,7 +1155,12 @@ def execute_campaign(runtime_config, *, api=None):
     config = _controller_config(runtime)
     clients = make_clients(config, guest=True, api=api)
     report = cloud_controller.Controller(config, clients).run()
-    results['kv'] = {key: report[key] for key in ('complete', 'planned_cases', 'completed_cases')}
+    # A failed report export carries only complete=False and its causal error.
+    results['kv'] = {key: report.get(key) for key in ('complete', 'planned_cases', 'completed_cases')}
+    if 'report_error' in report:
+        results['kv']['report_error'] = report['report_error']
+    results['kv']['failed_cases'] = report.get('failed_cases') or []
+    results['kv']['skipped_case_ids'] = report.get('skipped_case_ids') or []
     if runtime['spec'].get('valkey_reproduction_profiles'):
         results['kv']['native_valkey_reproduction'] = report['native_valkey_reproduction']
     return results

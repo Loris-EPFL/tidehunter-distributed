@@ -1000,3 +1000,151 @@ fn leased_repeated_prelease_answers_only_the_same_reservation() {
         Err(StorageError::Invalid("live extent already preleased"))
     ));
 }
+
+/// Native geometry (`native_default`): one 128 MiB fragment per leased extent
+/// and 10 GiB owner WAL files. A 32 x 64 KiB put batch frame is about 2 MiB, so
+/// one extent holds tens of frames and several fit before any switch.
+fn native_geometry() -> PartitionConfig {
+    let mut config = live_config();
+    config.batch_limits = BatchLimits {
+        max_operations: 32,
+        max_encoded_bytes: 2_200_000,
+    };
+    config.group_limits = GroupLimits {
+        max_batches: 1,
+        // The group carries its member's CRC header and alignment bytes.
+        max_encoded_bytes: 2_210_000,
+    };
+    config.fragment_bytes = 128 * 1024 * 1024;
+    config.wal_file_bytes = 10 * 1024 * 1024 * 1024;
+    config
+}
+
+/// One frame of a 32 x 64 KiB `put_batch`: the campaign's write unit.
+fn batch_64k(config: &PartitionConfig, sequence: u64) -> CompleteBatch {
+    let mutations = (0..32)
+        .map(|slot| Mutation::Put {
+            keyspace: KeySpace(0),
+            key: u32::try_from(slot)
+                .expect("32 slots fit u32")
+                .to_be_bytes()
+                .to_vec()
+                .into(),
+            value: vec![sequence as u8; 64 * 1024].into(),
+        })
+        .collect();
+    CompleteBatch::new(
+        &shape(),
+        id_for(config, sequence),
+        BatchVersion {
+            epoch: config.inventory.epoch,
+            sequence,
+        },
+        mutations,
+        config.batch_limits,
+    )
+    .expect("the 32 x 64 KiB batch fits its limits")
+}
+
+#[test]
+fn leased_native_geometry_adopts_several_64k_batch_frames_in_one_extent() {
+    let temp = tempdir::TempDir::new("live-native-geometry").unwrap();
+    let config = native_geometry();
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    assert_eq!(
+        extent.end - extent.start,
+        config.fragment_bytes,
+        "a fresh extent is one whole native fragment"
+    );
+    let (_, frame) = encoded(&config, vec![batch_64k(&config, 0)]);
+    let frame_bytes = frame.len() as u64;
+    assert!(
+        (2 * 1024 * 1024..3 * 1024 * 1024).contains(&frame_bytes),
+        "one 32 x 64 KiB frame is about 2 MiB, got {frame_bytes}"
+    );
+    assert!(
+        config.fragment_bytes / frame_bytes >= 60,
+        "a native fragment holds {frame_bytes}-byte frames, got {}",
+        config.fragment_bytes / frame_bytes
+    );
+    for sequence in 0..3 {
+        let (_, frame) = encoded(&config, vec![batch_64k(&config, sequence)]);
+        write(&extent, sequence * frame_bytes, &frame);
+    }
+    let through = 3 * frame_bytes;
+    let (adoption, _) = log
+        .adopt_live_extent(authority(&config), extent.token, through, false)
+        .unwrap();
+    assert_eq!(
+        adoption.adopted_end, through,
+        "three frames stay in one extent"
+    );
+    assert_eq!(adoption.receipt_count, 3);
+    assert!(log.state.lock().poison.is_none());
+    // The close after the last frame scans the remaining ~122 MiB tail.
+    skip(&extent, through);
+    let (closed, profile) = log
+        .adopt_live_extent(authority(&config), extent.token, through, true)
+        .unwrap();
+    assert!(closed.closed);
+    assert_eq!(profile.close_scan_bytes, extent.end - through);
+    let next = log.lease_live_extent(authority(&config)).unwrap().0;
+    assert_eq!(
+        next.start, extent.end,
+        "the switch lands at the fragment end"
+    );
+}
+
+#[test]
+fn leased_native_geometry_close_rejects_a_crash_style_tail() {
+    for damage in ["partial_frame", "deep_byte"] {
+        let temp = tempdir::TempDir::new("live-native-crash-tail").unwrap();
+        let config = native_geometry();
+        let log = PartitionLog::create_live(
+            &temp.path().join("stream"),
+            config.clone(),
+            &shape(),
+            metrics(),
+        )
+        .unwrap();
+        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let frame_bytes = encoded(&config, vec![batch_64k(&config, 0)]).1.len() as u64;
+        let mut frames = Vec::new();
+        for sequence in 0..2 {
+            let (_, frame) = encoded(&config, vec![batch_64k(&config, sequence)]);
+            write(&extent, sequence * frame_bytes, &frame);
+            frames.push(frame);
+        }
+        let through = 2 * frame_bytes;
+        if damage == "partial_frame" {
+            // A crash lands mid-frame: no marker, and the next frame header
+            // already sits in the page cache.
+            write(&extent, through, &frames[1][..8192]);
+        } else {
+            // The marker is present, but a stray byte lies far into the tail.
+            skip(&extent, through);
+            write(&extent, through + 64 * 1024 * 1024, &[1]);
+        }
+        let result = log.adopt_live_extent(authority(&config), extent.token, through, true);
+        assert!(
+            matches!(&result, Err(StorageError::IncompleteLiveFrame)),
+            "{damage}: the close must refuse a nonzero tail, got {:?}",
+            result.as_ref().err()
+        );
+        assert_eq!(log.receipt_count(), 2, "{damage}");
+        assert!(
+            matches!(
+                log.state.lock().poison,
+                Some(WriterPoison::IncompleteLiveFrame)
+            ),
+            "{damage}"
+        );
+    }
+}

@@ -3,13 +3,14 @@ use super::super::{
     WriteWait, elapsed,
 };
 use super::Dependency;
-use super::core::{RangeBarrier, WriteCore};
+use super::core::WriteCore;
 use super::inflight::InFlightEntry;
 use super::owner_queue::OwnerQueue;
-use super::publisher::AbortedAllocation;
+use super::publisher_actor::AbortedAllocation;
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::native_publication::UnboundNativePublicationRouting;
+use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::RecentReceipt;
 use crate::distributed::remote_db::concurrent::{WriteCredit, WriteGrant};
@@ -19,6 +20,7 @@ use smallvec::SmallVec;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 type Input = ([u8; 16], Vec<Mutation>);
@@ -42,7 +44,8 @@ struct Planned<'a> {
     routing: Option<UnboundNativePublicationRouting<'a>>,
     owner: usize,
     bytes: usize,
-    keys: Vec<Dependency>,
+    /// Inline for the scalar write: one key, no heap allocation on admission.
+    keys: SmallVec<[Dependency; 2]>,
     /// A receipt already in the retry window: the window answers with the
     /// original version and no owner byte is appended.
     retry: Option<RecentReceipt>,
@@ -111,20 +114,53 @@ impl WriteCore {
     ) -> Result<BatchVersion, LocalDbError> {
         let inputs = [(operation, mutations)];
         let started = Instant::now();
-        let deadline = started + self.config.timeout;
+        // Sampled leased put stages: the caller's admission (entry to the
+        // window READY) and its wait for the owner append and publication. The
+        // token is taken here, once, so exactly `limit` puts are timed and each
+        // holds its own decision for the whole call; a spent budget costs one
+        // relaxed load and records nothing.
+        let staged = self
+            .publication_counters
+            .as_deref()
+            .filter(|counters| counters.select_write_stage());
+        let mut admission_started = staged.map(|_| Instant::now());
         // One re-application is allowed: a retry whose observed generation
         // aborted before publishing must behave as a fresh write, which is what
         // the original caller asked for either way.
         let mut reapplied = false;
+        // The outcome deadline starts when the frame is submitted (the READY
+        // handoff inside enqueue_window), not at call start: admission time
+        // cannot eat the outcome budget. A re-application re-enqueues and
+        // re-bases it. It is the effective outcome timeout, which covers one
+        // live frame timeout: until that deadline the transport still owns the
+        // I/O, so the caller must not call the outcome unknown.
+        let mut deadline;
         let result = loop {
-            let queued = self.enqueue_window(&inputs, true, sample, WindowKind::Point)?;
+            let queued =
+                self.enqueue_window(&inputs, true, sample, WindowKind::Point, staged.is_some())?;
+            deadline = Instant::now() + self.outcome_timeout;
+            #[cfg(test)]
+            if std::mem::take(&mut self.test_hooks.lock().expire_next_write_deadline) {
+                // Already expired: the resolution wait below fails at its first
+                // predicate check, which is how a real deadline behaves once it
+                // passes. Tests use this to time a caller out without a delay.
+                deadline = started;
+            }
+            if let (Some(started), Some(counters)) = (admission_started.take(), staged) {
+                counters.record_timing(LiveTimingStage::LeasedPutAdmission, elapsed(started), 1);
+            }
             let version = *queued
                 .versions
                 .first()
                 .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
             let result = if queued.owned.contains(&version.sequence) && version.epoch == self.epoch
             {
-                self.sequencer.wait(version, deadline)
+                self.sequencer.wait_spinning(
+                    version,
+                    deadline,
+                    self.config.ack_spin(),
+                    self.publication_counters.as_deref(),
+                )
             } else {
                 match self.wait_retry(operation, version, deadline)? {
                     Retried::Published(version) => Ok(version),
@@ -152,12 +188,22 @@ impl WriteCore {
         };
         // The slot and credit are released (`queued` dropped with the loop
         // body): an acknowledged write is readable by its writer, so wait for
-        // the published prefix to cover it (`wait_readable`).
-        let result = result.and_then(|version| self.wait_readable(version, deadline));
+        // the published prefix to cover it (`wait_readable`). That caller-side
+        // wait is the sampled put's acknowledgement stage; the encode, submit
+        // and completion stages come from the frame that carries this put's
+        // batch, so all of them describe the same put. The readable wait also
+        // splits the acknowledgement into own-batch and earlier-prefix parts.
+        let ack_started = staged.map(|_| Instant::now());
+        let result = result.and_then(|version| self.wait_readable(version, deadline, staged));
+        if let (Some(started), Some(counters)) = (ack_started, staged) {
+            counters.record_timing(LiveTimingStage::LeasedPutAck, elapsed(started), 1);
+        }
         // No queued routing/value handle retains caller backing after bind.
         // Release even arbitrarily large source allocations before returning.
         drop(inputs);
-        self.stats.lock().database.storage_wait_ns += elapsed(started);
+        self.stats
+            .storage_wait_ns
+            .fetch_add(elapsed(started), Ordering::Relaxed);
         result.and_then(|version| {
             self.ensure_healthy()
                 .map(|()| version)
@@ -180,12 +226,12 @@ impl WriteCore {
             ));
         }
         let inputs = [(operation, vec![mutation])];
-        let queued = self.enqueue_window(&inputs, true, None, WindowKind::DropCells)?;
+        let queued = self.enqueue_window(&inputs, true, None, WindowKind::DropCells, false)?;
         let version = *queued
             .versions
             .first()
             .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
-        let deadline = Instant::now() + self.config.timeout;
+        let deadline = Instant::now() + self.outcome_timeout;
         let result = if queued.owned.contains(&version.sequence) && version.epoch == self.epoch {
             self.sequencer.wait(version, deadline)
         } else {
@@ -219,7 +265,7 @@ impl WriteCore {
         mutations: Vec<Mutation>,
     ) -> Result<(BatchVersion, PhysicalValueAddress), LocalDbError> {
         let inputs = [(operation, mutations)];
-        let queued = self.enqueue_window(&inputs, true, None, WindowKind::Relocated)?;
+        let queued = self.enqueue_window(&inputs, true, None, WindowKind::Relocated, false)?;
         let version = *queued
             .versions
             .first()
@@ -231,7 +277,7 @@ impl WriteCore {
         }
         let version = self
             .sequencer
-            .wait(version, Instant::now() + self.config.timeout)?;
+            .wait(version, Instant::now() + self.outcome_timeout)?;
         // The slot is owned until `queued` drops, so its durable receipt is
         // still the one this batch published under.
         let address = self
@@ -249,7 +295,7 @@ impl WriteCore {
         mutations: Vec<Mutation>,
     ) -> Result<BatchVersion, LocalDbError> {
         let inputs = [(operation, mutations)];
-        let queued = self.enqueue_window(&inputs, false, None, WindowKind::Point)?;
+        let queued = self.enqueue_window(&inputs, false, None, WindowKind::Point, false)?;
         queued
             .versions
             .first()
@@ -273,7 +319,7 @@ impl WriteCore {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut queued = self.enqueue_window(inputs, false, None, WindowKind::Point)?;
+        let mut queued = self.enqueue_window(inputs, false, None, WindowKind::Point, false)?;
         Ok(std::mem::take(&mut queued.versions).into_vec())
     }
 
@@ -283,10 +329,11 @@ impl WriteCore {
         block: bool,
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
+        sampled: bool,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let first_allocated = Cell::new(None);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.enqueue_window_inner(inputs, block, sample, kind, &first_allocated)
+            self.enqueue_window_inner(inputs, block, sample, kind, &first_allocated, sampled)
         })) {
             Ok(result) => result,
             Err(_) => {
@@ -309,6 +356,7 @@ impl WriteCore {
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
         first_allocated: &Cell<Option<BatchVersion>>,
+        sampled: bool,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let drop_cells = kind == WindowKind::DropCells;
         self.ensure_writable()?;
@@ -429,10 +477,14 @@ impl WriteCore {
         }
         let preparation_ns = elapsed(started);
         {
-            let mut stats = self.stats.lock();
-            stats.write.authority_windows += 1;
-            stats.write.authority_batches += inputs.len() as u64;
-            stats.write.authority_prepare_ns += preparation_ns;
+            // Relaxed: diagnostic counters, no decision reads them.
+            self.stats.authority_windows.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .authority_batches
+                .fetch_add(inputs.len() as u64, Ordering::Relaxed);
+            self.stats
+                .authority_prepare_ns
+                .fetch_add(preparation_ns, Ordering::Relaxed);
         }
         let segments = self.partition_segments(&plans, &aliases)?;
         if segments.len() > 1 {
@@ -469,6 +521,7 @@ impl WriteCore {
                 first_allocated,
                 preparation_ns.take().unwrap_or(0),
                 drop_cells,
+                sampled,
             );
             queued = Some(match (result, prefix) {
                 (Ok(segment), _) => segment,
@@ -577,12 +630,15 @@ impl WriteCore {
         first_allocated: &Cell<Option<BatchVersion>>,
         preparation_ns: u64,
         drop_cells: bool,
+        sampled: bool,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
-        let deadline = Instant::now() + self.config.timeout;
         // The absolute deadline bounds repeated contention with another fresh
-        // range. No retry race can restart this segment: a receipt that appears
-        // between preflight and grant just turns that plan into a retry, which
-        // re-returns the published version without an owner byte.
+        // range and the admission credit wait, on the admission budget: a slow
+        // owner parks callers here (backpressure) instead of failing their
+        // outcome wait. No retry race can restart this segment: a receipt that
+        // appears between preflight and grant just turns that plan into a
+        // retry, which re-returns the published version without an owner byte.
+        let deadline = Instant::now() + self.config.effective_admission_timeout();
         loop {
             self.ensure_writable()?;
             if Instant::now() >= deadline {
@@ -614,6 +670,20 @@ impl WriteCore {
             if let Some(sample) = sample {
                 self.write_timeline
                     .event(sample, WriteTimelineStage::AdmissionWaitStarted);
+            }
+            // Parallel publication: the admission slot budget returns only
+            // through the tracker's cursor crossings (return_slots). When
+            // the ring nears capacity, wake the tracker before the reserve
+            // can block: a writer at the gating cursor forces the pass that
+            // frees the slots instead of waiting on a sleeping tracker. Two
+            // atomic loads; it fires only in the last `cursor_wake_k` slots
+            // of the ring, never per write at low concurrency.
+            if self.config.parallel_publication {
+                let live = self.sequencer.next() - self.sequencer.reuse_next();
+                if live + self.publisher.cursor_wake_k() as u64 >= self.sequencer.capacity() as u64
+                {
+                    self.publisher.wake();
+                }
             }
             let block_started = self.write_timeline.block_started();
             let credit = self
@@ -678,12 +748,13 @@ impl WriteCore {
             }
             let allocate_started = Instant::now();
             let block_started = self.write_timeline.block_started();
-            // A DropCells allocation takes the publisher mutex outside its short
-            // allocate transaction and records the barrier before release, so
-            // no higher sequence can publish ahead of it. Order: publisher →
-            // key shards → owner order → slot; it never takes Admission while
-            // holding publisher.
-            let mut range_publisher = drop_cells.then(|| self.publisher.lock());
+            // A fresh DropCells allocation holds the range gate outside its
+            // short allocate transaction and installs the barrier before it
+            // releases, so no higher sequence can publish ahead of it. Order:
+            // range gate → key shards → owner order → slot; it never takes
+            // Admission while holding the gate, and the publication actor takes
+            // the gate alone, never while it holds an index, owner or slot lock.
+            let mut range_allocation = drop_cells.then(|| self.range.allocate());
             let owned_operations: SmallVec<[[u8; 16]; 1]> = plans
                 .iter()
                 .filter(|plan| plan.retry.is_none())
@@ -697,9 +768,9 @@ impl WriteCore {
                             if let Err(error) = self.ensure_writable() {
                                 return Ok(AllocationResult::Closed(error));
                             }
-                            if range_publisher
+                            if range_allocation
                                 .as_ref()
-                                .is_some_and(|publisher| publisher.range_barrier.is_some())
+                                .is_some_and(|allocation| allocation.busy())
                             {
                                 return Ok(AllocationResult::RangeBusy);
                             }
@@ -761,7 +832,7 @@ impl WriteCore {
                                     &mut data.predecessors,
                                     |prior| self.sequencer.resolved(prior),
                                 );
-                                data.keys.append(&mut plan.keys);
+                                data.keys.extend(plan.keys.drain(..));
                                 in_flight.insert(
                                     plan.operation,
                                     InFlightEntry {
@@ -777,24 +848,34 @@ impl WriteCore {
                                     sequence,
                                     owner_sequence,
                                 });
-                                if let Some(publisher) = range_publisher.as_mut() {
-                                    publisher.range_barrier = Some(RangeBarrier {
-                                        sequence,
-                                        deferred_ready: Vec::new(),
-                                    });
+                                if let Some(allocation) = range_allocation.as_mut() {
+                                    // The busy check above ran under the same
+                                    // gate, so this always installs. The call is
+                                    // unconditional: `debug_assert!` around a
+                                    // side effect would skip it entirely in a
+                                    // release build, leaving the range
+                                    // unbarriered and letting a higher sequence
+                                    // publish ahead of the drop.
+                                    let installed = allocation.install(sequence);
+                                    debug_assert!(
+                                        installed,
+                                        "a fresh range lost the barrier it reserved"
+                                    );
                                 }
                             }
                             Ok(AllocationResult::Allocated)
                         })
                     })
                 });
-            drop(range_publisher);
+            drop(range_allocation);
             self.write_timeline.block_finished(
                 WriteBlockStage::Allocate,
                 block_started,
                 plans.len(),
             );
-            self.stats.lock().write.authority_admit_ns += elapsed(allocate_started);
+            self.stats
+                .authority_admit_ns
+                .fetch_add(elapsed(allocate_started), Ordering::Relaxed);
             match allocated {
                 Ok(AllocationResult::Replan) => {
                     drop(queued);
@@ -821,9 +902,12 @@ impl WriteCore {
                 }
             }
             {
-                let mut stats = self.stats.lock();
-                stats.database.admitted_batches += queued.owned.len() as u64;
-                stats.pipeline.concurrent_admitted += requests as u64;
+                self.stats
+                    .admitted_batches
+                    .fetch_add(queued.owned.len() as u64, Ordering::Relaxed);
+                self.stats
+                    .concurrent_admitted
+                    .fetch_add(requests as u64, Ordering::Relaxed);
             }
             self.write_timeline
                 .wait_enter(WriteWait::AdmittedToAppendEnqueue, queued.owned.len());
@@ -844,9 +928,9 @@ impl WriteCore {
                         .recv_timeout(self.config.timeout)
                         .map_err(|_| LocalDbError::new("write encoding test pause disconnected"))?;
                 }
-                if panic_after
-                    .is_some_and(|limit| self.stats.lock().pipeline.concurrent_admitted >= limit)
-                {
+                if panic_after.is_some_and(|limit| {
+                    self.stats.concurrent_admitted.load(Ordering::Relaxed) >= limit
+                }) {
                     panic!("injected caller allocation panic");
                 }
             }
@@ -931,12 +1015,20 @@ impl WriteCore {
             );
             {
                 let encoded_ns = elapsed(encoding_started);
-                let mut stats = self.stats.lock();
-                stats.database.validation_ns += preparation_ns + encoded_ns;
-                stats.write.authority_prepare_ns += encoded_ns;
-                stats.pipeline.prepare_calls += 1;
-                stats.pipeline.prepare_wall_ns += encoded_ns;
-                stats.pipeline.prepare_task_ns += encoded_ns;
+                // Relaxed: diagnostic counters, no decision reads them.
+                self.stats
+                    .validation_ns
+                    .fetch_add(preparation_ns + encoded_ns, Ordering::Relaxed);
+                self.stats
+                    .authority_prepare_ns
+                    .fetch_add(encoded_ns, Ordering::Relaxed);
+                self.stats.prepare_calls.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .prepare_wall_ns
+                    .fetch_add(encoded_ns, Ordering::Relaxed);
+                self.stats
+                    .prepare_task_ns
+                    .fetch_add(encoded_ns, Ordering::Relaxed);
             }
             if let Err(error) = encoding {
                 self.write_timeline
@@ -993,6 +1085,7 @@ impl WriteCore {
                         allocation.owner_sequence,
                         allocation.sequence,
                         batch,
+                        sampled,
                     ) {
                         self.wake_owner(plan.owner)?
                     } else {
@@ -1072,7 +1165,7 @@ impl WriteCore {
         let expected = match (&plan.retry, &plan.in_flight) {
             (Some(receipt), _) => Some(receipt.digest),
             (None, Some(entry)) => {
-                match self.in_flight_digest(*entry, Instant::now() + self.config.timeout)? {
+                match self.in_flight_digest(*entry, Instant::now() + self.outcome_timeout)? {
                     Some(digest) => Some(digest),
                     None => {
                         plan.in_flight = None;
@@ -1099,14 +1192,23 @@ impl WriteCore {
         deadline: Instant,
     ) -> Result<Option<PayloadDigest>, LocalDbError> {
         let slot = self.sequencer.slot(entry.seq);
-        let mut data = slot.data.lock();
+        let mut data = slot.data.lock_parking();
         loop {
             self.ensure_writable()?;
             if self.sequencer.generation(entry.seq) != Some(entry.seq) {
                 return Ok(None);
             }
             match self.sequencer.resolution(entry.seq) {
-                Some(Resolution::Ready | Resolution::Durable | Resolution::Published) => {
+                Some(
+                    Resolution::Ready
+                    | Resolution::Durable
+                    | Resolution::Published
+                    // Parallel publication: a claimed generation being inserted
+                    // already carries its digest, so a retry compares against
+                    // it exactly as for a published one. Never reached in
+                    // default mode, which never claims.
+                    | Resolution::Inserting,
+                ) => {
                     return Ok(data.digest);
                 }
                 Some(Resolution::Aborted) => return Ok(None),
@@ -1165,7 +1267,7 @@ impl WriteCore {
             return Ok(Retried::Published(version));
         }
         let slot = self.sequencer.slot(version.sequence);
-        let mut data = slot.data.lock();
+        let mut data = slot.data.lock_parking();
         loop {
             self.ensure_healthy()?;
             if self

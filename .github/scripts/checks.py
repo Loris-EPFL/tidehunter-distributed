@@ -68,7 +68,11 @@ def cargo_test(env, target, shard):
     if shard is None:
         return cargo(env, "test", *target)
     prefix = ["cargo", f"+{TOOLCHAIN}", "test", "--locked", "--offline"]
-    return run_shard(prefix, list(target), shard[0], shard[1], env, ROOT)
+    code = run_shard(prefix, list(target), shard[0], shard[1], env, ROOT)
+    if code != 0:
+        raise RuntimeError(
+            f"shard {shard[0]}/{shard[1]} of {' '.join(target)} failed with exit code {code}")
+    return ""
 
 
 def fabric_environment(env):
@@ -126,6 +130,7 @@ RATCHET_ROOTS = (
     "tidehunter/benches",
     "benchmarks/kv-research/src",
     "tidehunter-fabric/src",
+    "tidehunter-sync-core/src",
 )
 TEST_LAYOUT_BASELINE = ROOT / ".github/scripts/test-layout-baseline.txt"
 TEST_LAYOUT_ATTRIBUTE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
@@ -305,6 +310,11 @@ def check(profile, env, shard=None):
         # never compiles it, and only a feature-gated job would see a warning.
         cargo(env, "clippy", "-p", "kv-research", "--all-targets", "--features", "test-utils",
               "--", "-D", "warnings")
+        # The sync core is built by tidehunter without the model feature; the
+        # shuttle pass compiles the models and the shuttle-typed core.
+        cargo(env, "clippy", "-p", "tidehunter-sync-core", "--all-targets", "--", "-D", "warnings")
+        cargo(env, "clippy", "-p", "tidehunter-sync-core", "--all-targets",
+              "--features", "shuttle", "--", "-D", "warnings")
         # The -p clippy runs above do not build every workspace member, for
         # example benchmarks/index_benchmark. The vendored third-party/minibytes
         # bench needs nightly #![feature(test)], so exclude it on stable.
@@ -323,6 +333,11 @@ def check(profile, env, shard=None):
         cargo_test(env, ("-p", "tidehunter", "--features",
                          "experimental-distributed,test-utils,test_methods"), shard)
         cargo_test(env, ("-p", "kv-research", "--features", "test-utils"), shard)
+        # Shuttle models run in seconds and do not need the service build.
+        cargo_test(env, ("-p", "tidehunter-sync-core", "--features", "shuttle"), None)
+        # The ordinary unit coverage (`slots`, `floor`, `committer`) is gated
+        # `not(shuttle)`, so the model pass above never runs it.
+        cargo_test(env, ("-p", "tidehunter-sync-core"), None)
     elif profile == "fabric":
         fabric = fabric_environment(env)
         cargo(fabric, "clippy", "-p", "tidehunter", "--all-targets", "--features",

@@ -41,6 +41,7 @@ use super::super::tcp::{
     Client, DURABLE_PROGRESS_MAX_WAIT, DurableProgressReport, TcpError, WakeFd,
 };
 use super::super::types::BatchVersion;
+use super::write_core::publisher_actor::{ColdWaiterGuard, PublisherShared};
 use crate::distributed::hybrid::loader::CutSources;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
@@ -382,6 +383,14 @@ pub(super) fn persist_open_record(path: &Path, record: &CutRecord) -> Result<(),
     record.persist(path)
 }
 
+/// The committed-prefix witness ledger of one owner stream. It lives next to
+/// the cut record in the authority directory because both are the coordinator's
+/// durable claim about what its owners hold: the cut bounds what is visible by
+/// sequence, the ledger bounds each owner stream by byte end.
+pub(super) fn live_commit_ledger_path(authority: &Path, partition: u32) -> PathBuf {
+    authority.join(format!("commit-{partition}.log"))
+}
+
 /// Test hook: edit the persisted owner marks (for example, to model an owner restart).
 #[cfg(test)]
 pub(super) fn rewrite_marks_for_test(path: &Path, edit: impl FnOnce(&mut [OwnerMark])) {
@@ -437,10 +446,12 @@ pub(super) struct Tracker {
 }
 
 impl Tracker {
-    pub(super) fn new(owners: usize, config: &DurableCutConfig) -> Self {
+    /// `fragment_bytes` is the owner WAL fragment size; it sets the default byte
+    /// trigger (`DurableCutConfig::lag_bytes_for`).
+    pub(super) fn new(owners: usize, config: &DurableCutConfig, fragment_bytes: u64) -> Self {
         Self {
             lag: Duration::from_millis(config.lag_ms),
-            lag_bytes: config.lag_bytes,
+            lag_bytes: config.lag_bytes_for(owners, fragment_bytes),
             owners: vec![Progress::default(); owners],
             target: 0,
             samples: VecDeque::with_capacity(MAX_SAMPLES),
@@ -556,7 +567,8 @@ struct Counters {
 
 struct Shared {
     epoch: u64,
-    /// The publisher's exclusive contiguous floor. Written under the publisher lock.
+    /// The publisher's exclusive contiguous floor. Written by the publication
+    /// actor after it advanced the applied cut.
     published: AtomicU64,
     /// Version B's consistent prefix (exclusive): every batch of `epoch` below
     /// it is synced on its owner or aborted. Written by the actor after it read
@@ -582,7 +594,17 @@ struct Shared {
     /// Wakes `wait_through`: notified by the actor after each cut advance.
     advanced: Mutex<()>,
     advanced_cv: Condvar,
+    /// Set once when an owner reports a terminal persistence failure: the cut
+    /// can never advance, so waiters fail closed instead of timing out. Read
+    /// and written under `advanced` with `advanced_cv`, so a waiter that
+    /// checked and parked cannot miss the wake.
+    failure: Mutex<Option<String>>,
     counters: Counters,
+    /// Parallel publication only: the publisher's shared state, so
+    /// `wait_through` registers a cold waiter and re-wakes the tracker on
+    /// each nudge tick. `None` when the cut was started without a publisher
+    /// (tests); the guard and wake are no-ops then.
+    publisher: Option<Arc<PublisherShared>>,
     /// Test hook: every persisted cut, sent with `try_send` (capacity 4096).
     #[cfg(test)]
     persisted_events: Mutex<Option<mpsc::SyncSender<u64>>>,
@@ -609,6 +631,15 @@ impl Shared {
     /// `DurableCut::stop`, before its wakes.
     fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
+    }
+
+    /// Mark the cut failed because an owner reported a terminal persistence
+    /// failure. The lock order is `advanced` then `failure`, the same as
+    /// `wait_through`, so the wake cannot race a waiter's predicate check.
+    fn fail_cut(&self, reason: String) {
+        let _guard = self.advanced.lock();
+        *self.failure.lock() = Some(reason);
+        self.advanced_cv.notify_all();
     }
 
     /// Park until a control wake, `wait`, or a stop. True when stopping. A
@@ -683,13 +714,19 @@ pub(super) struct PollTarget {
 impl DurableCut {
     /// Start the pollers and the actor of `epoch`. `record` is the record that
     /// open persisted; the actor rewrites only its `live` cut.
+    // Eight arguments, each a distinct input of the open step; `publisher`
+    // serves only `wait_through`'s cold-waiter registration and is `None`
+    // when the cut starts without a publisher (tests).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
         path: PathBuf,
         epoch: u64,
         config: DurableCutConfig,
+        fragment_bytes: u64,
         record: CutRecord,
         targets: Vec<PollTarget>,
         cuts: CutSources,
+        publisher: Option<Arc<PublisherShared>>,
     ) -> Result<Self, LocalDbError> {
         // Open every first session now, before open returns: the owner's Status
         // handshake flushes its logs, and here they hold nothing of this epoch,
@@ -724,7 +761,9 @@ impl DurableCut {
             stopping: AtomicBool::new(false),
             advanced: Mutex::new(()),
             advanced_cv: Condvar::new(),
+            failure: Mutex::new(None),
             counters: Counters::default(),
+            publisher,
             #[cfg(test)]
             persisted_events: Mutex::new(None),
             #[cfg(test)]
@@ -739,7 +778,7 @@ impl DurableCut {
                 run_actor(
                     &inbox,
                     &actor_shared,
-                    Tracker::new(owners, &config),
+                    Tracker::new(owners, &config, fragment_bytes),
                     record,
                     &path,
                     (wait / 4).max(Duration::from_millis(1)),
@@ -789,19 +828,23 @@ impl DurableCut {
     /// sequence of this receipt group.
     pub(super) fn receipted(&self, owner: usize, next: u64) {
         if let Some(state) = self.shared.owners.get(owner) {
-            // Release, before the worker takes the publisher lock: a cut reader
-            // that observes a floor covering this receipt also observes it.
+            // Release, before the worker hands these receipts to the
+            // publication actor: a cut reader that observes a floor covering
+            // this receipt also observes it.
             state.receipted.fetch_max(next, Ordering::Release);
         }
     }
 
-    /// Publisher, under the publisher lock, after the floor moved.
+    /// Publication actor, after its contiguous prefix advanced and before the
+    /// floor's `Release` store ([`super::floor::PublishedFloor::advance`] runs
+    /// after `publish_pass` returns, in the actor's `pass`).
     pub(super) fn published(&self, next: u64) {
-        // Release pairs with the actor's Acquire load. The receipt stores of
+        // Release pairs with a reader's Acquire load. The receipt stores of
         // every batch below `next` happen before this store: each was made
-        // before its worker took the publisher lock, and this store is made
-        // while the lock is held after them. The actor loads this first, then
-        // the receipted ends, so it never sees a floor without its receipts.
+        // before its worker handed the receipt to the actor, and the actor
+        // makes this store only after it received them. A reader loads this
+        // first, then the receipted ends, so it never sees a floor without its
+        // receipts.
         self.shared.published.fetch_max(next, Ordering::Release);
     }
 
@@ -843,8 +886,11 @@ impl DurableCut {
     /// sends after the advance.
     ///
     /// # Errors
-    /// `timeout` elapsed first. Nothing is rolled back; the caller skips its
-    /// re-points and the next pass retries.
+    /// [`LocalDbError::durable_cut_failed`] when an owner reported a terminal
+    /// persistence failure: the cut can never advance, so the caller must fail
+    /// closed. Otherwise `timeout` elapsed first and the error is retryable:
+    /// nothing is rolled back, the caller skips its re-points, and the next
+    /// pass retries.
     pub(super) fn wait_through(
         &self,
         next: u64,
@@ -852,10 +898,20 @@ impl DurableCut {
         renudge: Duration,
     ) -> Result<(), LocalDbError> {
         let shared = &self.shared;
+        // Parallel publication: the consistent cut advances only on tracker
+        // passes, and those wakes are batched behind the cursor backlog.
+        // Register as a cold waiter (harvesters wake the tracker on every
+        // publish meanwhile), wake on entry, and re-wake on each nudge tick:
+        // the nudge park is this waiter's slice, so a missed or coalesced-
+        // away wake can never strand the wait until the timeout.
+        let _cold = ColdWaiterGuard::option(shared.publisher.as_deref());
         let deadline = Instant::now() + timeout;
         let mut guard = shared.advanced.lock();
         let mut nudge_at = Instant::now();
         loop {
+            if let Some(reason) = shared.failure.lock().clone() {
+                return Err(LocalDbError::durable_cut_failed(reason));
+            }
             // Acquire pairs with the actor's Release store of the persisted cut.
             if shared.consistent.load(Ordering::Acquire) >= next {
                 return Ok(());
@@ -878,6 +934,11 @@ impl DurableCut {
                     shared.wake_poller(owner);
                 }
                 Shared::bump(&shared.counters.targeted_syncs);
+                // Re-wake the tracker on this slice tick; parallel-publication
+                // only, no-op in default mode.
+                if let Some(publisher) = &shared.publisher {
+                    publisher.wake_tracker();
+                }
                 nudge_at = now + renudge;
             }
             let wake = deadline.min(nudge_at);
@@ -1013,6 +1074,13 @@ fn poll_owner(
         if client.is_none() {
             match (target.connect)(wake.clone()) {
                 Ok(connection) => client = Some(connection),
+                Err(error) if error.is_owner_failed() => {
+                    shared.fail_cut(format!(
+                        "owner partition {} stopped: {error}",
+                        target.partition
+                    ));
+                    return;
+                }
                 Err(error) if error.is_wait_unavailable() => {
                     unavailable(&error);
                     return;
@@ -1035,6 +1103,16 @@ fn poll_owner(
             Ok(report) => Some(report).filter(|report| valid_report(report, epoch)),
             // The stop wake ended the wait; not a failed poll.
             Err(_) if shared.stopping() => return,
+            // The owner's control owner stopped after a persistence failure:
+            // its workers will never answer again, so fail the cut now instead
+            // of retrying to the waiter's timeout.
+            Err(error) if error.is_owner_failed() => {
+                shared.fail_cut(format!(
+                    "owner partition {} stopped: {error}",
+                    target.partition
+                ));
+                return;
+            }
             Err(error) if error.is_wait_unavailable() => {
                 unavailable(&error);
                 return;

@@ -11,6 +11,7 @@
 use super::super::pipeline_tests::Fixture;
 use super::super::tests::checkpoint_put;
 use super::*;
+use crate::distributed::hybrid::location::{LocationTable, StreamLocation};
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::types::BatchVersion;
 use crate::wal::position::IndexCut;
@@ -43,7 +44,7 @@ fn stored() -> (Fixture, super::super::RemoteDatabase) {
 #[test]
 fn a_stream_with_proof_gets_a_watermark() {
     let (_fixture, db) = stored();
-    let snapshot = take_snapshot(&db.core, &mut no_witness());
+    let snapshot = take_snapshot(&db.core, &mut no_witness()).expect("snapshot capture");
     assert!(
         !snapshot.watermark.is_empty(),
         "a stream with a position and a stored front is covered"
@@ -59,12 +60,9 @@ fn a_stream_with_proof_gets_a_watermark() {
 fn a_stream_without_a_position_gets_no_watermark() {
     let (_fixture, db) = stored();
     db.core
-        .publisher
-        .lock()
-        .checkpoint_state()
-        .positions
-        .clear();
-    let snapshot = take_snapshot(&db.core, &mut no_witness());
+        .with_publisher(|state| state.positions.clear())
+        .unwrap();
+    let snapshot = take_snapshot(&db.core, &mut no_witness()).expect("snapshot capture");
     assert!(
         snapshot.watermark.is_empty() && snapshot.durable_end.is_empty(),
         "no position is no proof: nothing may be proven dead"
@@ -76,6 +74,7 @@ fn a_reader_latch_below_the_stored_cut_defers_every_stream() {
     let (_fixture, db) = stored();
     assert!(
         !take_snapshot(&db.core, &mut no_witness())
+            .expect("snapshot capture")
             .watermark
             .is_empty()
     );
@@ -83,7 +82,7 @@ fn a_reader_latch_below_the_stored_cut_defers_every_stream() {
     // relocation pass never copied.
     let latch = db.core.table.pin_cut(<BatchVersion as IndexCut>::NONE);
     assert!(db.core.table.cuts().lowest_held() < Some(db.core.table.stored_cut()));
-    let held = take_snapshot(&db.core, &mut no_witness());
+    let held = take_snapshot(&db.core, &mut no_witness()).expect("snapshot capture");
     assert!(
         held.watermark.is_empty(),
         "no stream retires while a latch is below the stored cut"
@@ -91,6 +90,7 @@ fn a_reader_latch_below_the_stored_cut_defers_every_stream() {
     drop(latch);
     assert!(
         !take_snapshot(&db.core, &mut no_witness())
+            .expect("snapshot capture")
             .watermark
             .is_empty(),
         "the next pass after the latch drops proceeds"
@@ -136,7 +136,7 @@ fn a_held_checkpoint_across_stores_and_retirement_passes_never_trips_the_cap() {
             db.core.table.stored_cut() <= held,
             "the held checkpoint clamps every store"
         );
-        drop(take_snapshot(&db.core, &mut no_witness()));
+        drop(take_snapshot(&db.core, &mut no_witness()).expect("snapshot capture"));
         assert_eq!(
             caps(&db),
             0,
@@ -145,7 +145,7 @@ fn a_held_checkpoint_across_stores_and_retirement_passes_never_trips_the_cap() {
     }
     drop(latch);
     db.flush_index().expect("store after the latch drops");
-    drop(take_snapshot(&db.core, &mut no_witness()));
+    drop(take_snapshot(&db.core, &mut no_witness()).expect("snapshot capture"));
     assert_eq!(caps(&db), 0);
 }
 
@@ -173,7 +173,12 @@ fn the_none_window_fires_the_cap_once_and_the_next_pass_proceeds() {
             // Once: the hook stays installed for later passes.
             if !fired.swap(true, Ordering::AcqRel) {
                 *in_window.lock() =
-                    Some(take_snapshot(&core, &mut no_witness()).watermark.is_empty());
+                    Some(
+                        take_snapshot(&core, &mut no_witness())
+                            .expect("snapshot capture")
+                            .watermark
+                            .is_empty(),
+                    );
             }
         }));
     }
@@ -197,6 +202,7 @@ fn the_none_window_fires_the_cap_once_and_the_next_pass_proceeds() {
     assert_eq!(caps(&db), 1, "exactly one cap");
     assert!(
         !take_snapshot(&db.core, &mut no_witness())
+            .expect("snapshot capture")
             .watermark
             .is_empty(),
         "the next pass proceeds"
@@ -240,6 +246,7 @@ fn a_stale_q_relocation_latch_below_a_store_caps_retirement_until_it_drops() {
     assert_eq!(caps(&db), 0);
     assert!(
         take_snapshot(&db.core, &mut no_witness())
+            .expect("snapshot capture")
             .watermark
             .is_empty(),
         "a latch below the stored cut defers every stream"
@@ -253,6 +260,7 @@ fn a_stale_q_relocation_latch_below_a_store_caps_retirement_until_it_drops() {
     drop(latch);
     assert!(
         !take_snapshot(&db.core, &mut no_witness())
+            .expect("snapshot capture")
             .watermark
             .is_empty(),
         "the next pass after the drop proceeds"
@@ -441,7 +449,7 @@ fn a_generation_closed_before_any_region_store_gets_no_watermark_and_raises_no_a
         fronts.iter().all(|front| front.generation != first),
         "premise: no region names generation {first}: {fronts:?}"
     );
-    let snapshot = take_snapshot(&db.core, &mut no_witness());
+    let snapshot = take_snapshot(&db.core, &mut no_witness()).expect("snapshot capture");
     eprintln!(
         "snapshot: watermark {:?} durable_end {:?}",
         snapshot.watermark, snapshot.durable_end
@@ -494,7 +502,7 @@ fn after_the_first_store_every_retained_generation_has_a_watermark() {
         fronts.iter().any(|front| front.generation == db.epoch()),
         "premise: the stored region names the serving generation: {fronts:?}"
     );
-    let snapshot = take_snapshot(&db.core, &mut no_witness());
+    let snapshot = take_snapshot(&db.core, &mut no_witness()).expect("snapshot capture");
     eprintln!(
         "after the first store: fronts {fronts:?} watermark {:?}",
         snapshot.watermark
@@ -519,29 +527,49 @@ fn after_the_first_store_every_retained_generation_has_a_watermark() {
 fn the_witness_merges_per_stream_survives_passes_and_prunes_when_covered() {
     let file = 1024 * 1024u64;
     let version = |epoch: u64, sequence: u64| BatchVersion { epoch, sequence };
-    let position =
-        |partition: u32, generation: u64, offset: u64, batch: BatchVersion| VersionPosition {
-            batch,
-            operation_index: 0,
-            payload_crc: 7,
-            address: crate::distributed::types::PhysicalValueAddress {
-                partition,
-                segment_generation: generation,
-                offset,
-                len: 64,
+    let locations = LocationTable::from_stored(
+        &[
+            StreamLocation {
+                partition: 3,
+                generation: 1,
             },
-        };
+            StreamLocation {
+                partition: 3,
+                generation: 2,
+            },
+            StreamLocation {
+                partition: 4,
+                generation: 7,
+            },
+            StreamLocation {
+                partition: 5,
+                generation: 1,
+            },
+        ],
+        &[3, 4, 5],
+    )
+    .expect("location table");
+    let position = |partition: u32, generation: u64, offset: u64, batch: BatchVersion| {
+        let location_id = locations
+            .location_id(partition, generation)
+            .expect("stream in location table");
+        VersionPosition::from_parts(batch, location_id, offset, 64, 0, 7)
+            .expect("valid test position")
+    };
     let mut gate = RetirementGate::default();
-    gate.merge(&[
-        (
-            position(3, 1, 2 * file + 100, version(9, 40)),
-            version(9, 80),
-        ),
-        (position(3, 1, file + 100, version(9, 40)), version(9, 60)),
-        (position(3, 2, 4096, version(9, 30)), version(9, 50)),
-        // An older generation's position: a serving-epoch latch is above it.
-        (position(4, 7, 512, version(6, 5)), version(6, 500)),
-    ]);
+    gate.merge(
+        &[
+            (
+                position(3, 1, 2 * file + 100, version(9, 40)),
+                version(9, 80),
+            ),
+            (position(3, 1, file + 100, version(9, 40)), version(9, 60)),
+            (position(3, 2, 4096, version(9, 30)), version(9, 50)),
+            // An older generation's position: a serving-epoch latch is above it.
+            (position(4, 7, 512, version(6, 5)), version(6, 500)),
+        ],
+        &locations,
+    );
 
     // Under a latch at the lower shadowing version both streams are capped at
     // their own file: 0 for stream (3, 2). The lowest floor wins over the higher
@@ -592,7 +620,7 @@ fn the_witness_merges_per_stream_survives_passes_and_prunes_when_covered() {
 
     // Without a latch, publication decides: an uncovered shadowing version is
     // capped and a covered one is not.
-    gate.merge(&[(position(5, 1, file, version(9, 95)), version(9, 95))]);
+    gate.merge(&[(position(5, 1, file, version(9, 95)), version(9, 95))], &locations);
     assert_eq!(
         gate.caps(None, version(9, 95), file).get(&(5, 1)),
         Some(&file),

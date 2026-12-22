@@ -12,6 +12,8 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod archive;
+mod archive_retirement;
 mod capacity;
 mod file_maintenance;
 pub(super) mod lease;
@@ -24,6 +26,17 @@ pub use file_maintenance::FileMaintenanceStats;
 
 pub(super) const MANIFEST: &str = "tcp-node-inventory-v1";
 pub(super) const LIVE_TARGET_CONFIG: &str = "tcp-node-live-target-v1";
+/// Durable identities of archive retirements whose cleanup the owner must
+/// finish after a restart. The WAL root's `cleanup_pending` remains the
+/// durable retirement root; this ledger only marks which pending entries are
+/// archive retirements so owner restart cleanup does not touch current-
+/// generation retirement tombstones.
+pub(super) const ARCHIVE_RETIREMENT_PENDING: &str = "tcp-node-archive-retirement-v1";
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct ArchiveRetirementLedger {
+    pub(super) victims: Vec<(u64, u64)>,
+}
 /// Registry of the removed sealed-export route; see `reject_legacy_owner_state`.
 const LEGACY_EXPORT_LEASES: &str = "nvmeof-export-leases-v1";
 
@@ -262,6 +275,22 @@ fn revoke_bindings<'a>(
     Ok(())
 }
 
+/// Test-only: the owner's half of a serving-retirement park, between its
+/// revoke and its root: it signals "entered", then waits for "resume".
+#[cfg(test)]
+type RevokeParkOwner = (
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+/// Test-only: the test's half of the same park: wait for "entered", then send
+/// "resume".
+#[cfg(test)]
+pub(crate) type RevokeParkTest = (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+);
+
 pub struct NodeInventory {
     pub(super) config: NodeConfig,
     pub(super) shape: KeyShape,
@@ -284,6 +313,18 @@ pub struct NodeInventory {
     trim_detach_pause: Option<generations::TrimPause>,
     #[cfg(test)]
     trim_delete_pause: Option<generations::TrimPause>,
+    /// Test hook: parks a serving retirement between its revoke and its root,
+    /// the window in which a victim's binding is gone but its file still exists.
+    #[cfg(test)]
+    after_revoke: Option<RevokeParkOwner>,
+    /// Test hook: parks a serving retirement after its proofs are validated and
+    /// before it closes the victims' counters.
+    #[cfg(test)]
+    before_serving_reserve: Option<RevokeParkOwner>,
+    /// Test hook: parks a serving retirement after it closes the victims'
+    /// counters and before it checks pins and revokes their bindings.
+    #[cfg(test)]
+    after_serving_reserve: Option<RevokeParkOwner>,
     /// Value WAL files passed to a successful retirement unlink step by this
     /// process. Read by the R0 inventory page; R0 asserts it does not move.
     value_wal_unlinks: u64,
@@ -313,18 +354,21 @@ pub struct NodeInventory {
             bool,
         ),
     >,
+    live_archive: Option<archive::LiveArchiveState>,
+    /// Old archive shard NQNs unpublished at the last archive open whose
+    /// namespace teardown is deferred until after the new archive serves.
+    pub(super) pending_archive_revoke: Vec<String>,
+    /// Injectable owner archive MR/QP budget; defaults to the recorded target
+    /// accounting.
+    archive_budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget,
+    /// Write geometry reported by the coordinator at the last archive open.
+    write_geometry: Option<super::super::nvmeof::LiveQueueGeometry>,
     /// Test-only `(epoch, start)` victims whose retirement revoke step reports
     /// nothing revoked, as if their binding were already gone. The revoke
     /// itself runs: a live file without a binding breaks `OpenLiveExports`.
     #[cfg(test)]
     retirement_revoke_report_skips: Vec<(u64, u64)>,
-    pub(super) live_pins: BTreeMap<
-        [u8; 16],
-        (
-            u64,
-            Vec<super::super::nvmeof::live_storage::LiveRecordLease>,
-        ),
-    >,
+    pub(super) live_pins: BTreeMap<[u8; 16], super::super::nvmeof::live_storage::LiveEpochPin>,
     lock: Arc<DbLock>,
 }
 
@@ -656,6 +700,46 @@ impl NodeInventory {
         // Restart always seals the old authority, even if it previously shut
         // down cleanly. It never resumes an old logical counter/writer epoch.
         persist(&config.root, &manifest)?;
+        // Finish any durable archive retirement cleanup left by a previous
+        // owner. The live target reconcile above already removed every owned
+        // namespace, so namespace removal is durable; unlink the pending files,
+        // remove their sealed markers, and clear cleanup_pending. The ledger
+        // limits this to archive retirements so current-generation retirement
+        // tombstones remain for the trim path.
+        let ledger_path = config.root.join(ARCHIVE_RETIREMENT_PENDING);
+        let ledger = match fs::symlink_metadata(&ledger_path) {
+            Ok(_) => Some(
+                read_metadata::<ArchiveRetirementLedger>(&ledger_path)
+                    .map_err(TcpError::component)?,
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(TcpError::component(error)),
+        };
+        if let Some(ledger) = ledger {
+            for log in logs.values() {
+                let generation = log.config().inventory.epoch;
+                let pending: Vec<_> = log
+                    .pending_file_retirements()
+                    .into_iter()
+                    .filter(|entry| {
+                        let file_index = entry.start / config.partition.wal_file_bytes;
+                        ledger.victims.contains(&(generation, file_index))
+                    })
+                    .collect();
+                if pending.is_empty() {
+                    continue;
+                }
+                log.unlink_pending_retirements(&pending)
+                    .map_err(TcpError::component)?;
+                if let Some(target) = live_target.as_mut() {
+                    retirement::finish_tombstones(target, log, &pending, |_| {})?;
+                }
+                log.clear_retirement_cleanup(&pending)
+                    .map_err(TcpError::component)?;
+            }
+            fs::remove_file(&ledger_path).map_err(TcpError::component)?;
+            File::open(&config.root)?.sync_all()?;
+        }
         let readers = Arc::new(RwLock::new(ReaderAuthority {
             partition: config.partition.partition,
             ..ReaderAuthority::default()
@@ -678,6 +762,12 @@ impl NodeInventory {
             trim_detach_pause: None,
             #[cfg(test)]
             trim_delete_pause: None,
+            #[cfg(test)]
+            after_revoke: None,
+            #[cfg(test)]
+            before_serving_reserve: None,
+            #[cfg(test)]
+            after_serving_reserve: None,
             value_wal_unlinks: 0,
             file_maintenance: FileMaintenanceStats::default(),
             r1_events: None,
@@ -689,12 +779,30 @@ impl NodeInventory {
             retired_prewrite_files: 0,
             inline_exports: LiveInlineExportStats::default(),
             live_bindings: BTreeMap::new(),
+            live_archive: None,
+            pending_archive_revoke: Vec::new(),
+            archive_budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget::default(),
+            write_geometry: None,
             #[cfg(test)]
             retirement_revoke_report_skips: Vec::new(),
             live_pins: BTreeMap::new(),
             lock,
         })
     }
+
+    /// Test-only: file indexes with an installed live binding for `epoch`.
+    #[cfg(test)]
+    pub(crate) fn live_binding_files(&self, epoch: u64) -> Vec<u64> {
+        let mut files: Vec<u64> = self
+            .live_bindings
+            .keys()
+            .filter(|(binding_epoch, _)| *binding_epoch == epoch)
+            .map(|(_, file)| *file)
+            .collect();
+        files.sort_unstable();
+        files
+    }
+
     fn ensure_healthy(&self) -> Result<(), TcpError> {
         if self.healthy && !self.terminal.load(Ordering::Acquire) {
             Ok(())
@@ -748,7 +856,81 @@ impl NodeInventory {
                             .frontier()
                             .is_some_and(|frontier| frontier.failure().is_some())
                 }),
+            fence_prepare: None,
         })
+    }
+    /// Test-only: persist the installed live target marker so a reopened node
+    /// can recover the same target identity.
+    #[cfg(test)]
+    pub(super) fn save_live_target_marker(&self) -> Result<(), TcpError> {
+        let slot = self.lifecycle.lock();
+        let target = slot
+            .as_ref()
+            .ok_or_else(|| TcpError::new("live target not installed"))?;
+        let saved = LiveTargetMarker {
+            config: target.config().clone(),
+            identity: target.identity().map_err(TcpError::component)?,
+        };
+        let bytes = encode_metadata(&saved).map_err(TcpError::component)?;
+        install_metadata(&self.config.root, LIVE_TARGET_CONFIG, &bytes).map_err(TcpError::component)
+    }
+
+    /// Test-only: inject the owner archive budget.
+    #[cfg(test)]
+    pub(super) fn set_archive_budget(
+        &mut self,
+        budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget,
+    ) {
+        self.archive_budget = budget;
+    }
+    /// Fence prepare report: retained sealed live files of older generations,
+    /// current-generation controller count and write geometry, owner NIC
+    /// limits, and residual old attached controllers.
+    pub(super) fn fence_prepare_report(
+        &self,
+        slot: &mut LifecycleSlot,
+        epoch: u64,
+    ) -> Result<crate::distributed::tcp::live_wire::FencePrepareReport, TcpError> {
+        let target = live_target(self, slot)?;
+        let archive_owner_files = self
+            .retained_archive_segments(epoch, target.as_deref())?
+            .len() as u64;
+        let current_controllers = self.current_controller_count(epoch)?;
+        let old_attached_controllers = self.old_attached_controller_count(epoch);
+        Ok(crate::distributed::tcp::live_wire::FencePrepareReport {
+            archive_owner_files,
+            current_controllers,
+            current_write_geometry: self.write_geometry,
+            max_mr: self.archive_budget.max_mr,
+            max_qp: self.archive_budget.max_qp,
+            old_attached_controllers,
+        })
+    }
+    /// Current-generation controller/shard count at the write geometry. A
+    /// fresh epoch reserves its first shard.
+    pub(super) fn current_controller_count(&self, epoch: u64) -> Result<u32, TcpError> {
+        let log = self.active(epoch)?;
+        let files = match log.live_file_count() {
+            Ok(files) => files,
+            // A TCP-only/non-live stream has no live controllers.
+            Err(StorageError::Invalid("not a live WAL stream")) => return Ok(0),
+            Err(error) => return Err(TcpError::component(error)),
+        };
+        let shards = files
+            .div_ceil(super::super::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
+            .max(1);
+        u32::try_from(shards).map_err(|_| TcpError::new("current controller count exceeds u32"))
+    }
+    /// Residual old attached controllers: distinct old-incarnation subsystem
+    /// NQNs still present in the live bindings.
+    pub(super) fn old_attached_controller_count(&self, epoch: u64) -> u32 {
+        let mut nqns = std::collections::BTreeSet::new();
+        for ((binding_epoch, _), (_, binding, _)) in &self.live_bindings {
+            if *binding_epoch < epoch {
+                nqns.insert(binding.nqn.as_str());
+            }
+        }
+        u32::try_from(nqns.len()).unwrap_or(u32::MAX)
     }
     /// Fence an exclusively owned inventory. A live inventory needs its target
     /// registry: use `fence` with the lifecycle gate instead.
@@ -845,19 +1027,12 @@ impl NodeInventory {
             if let Some(sealing) = sealing {
                 Self::protect_live_targets(inventory, target, sealing)?;
             }
-            let inventory = &mut **inventory;
-            let record_pins: Vec<_> = inventory
-                .live_pins
-                .iter()
-                .map(|(token, (_, leases))| (*token, r1_events::lease_files(leases)))
-                .collect();
-            // Dropping the record leases releases their inode/read pins.
-            inventory.live_pins.clear();
-            if let Some(events) = inventory.r1_events.as_mut() {
-                for (token, files) in record_pins {
-                    events.pin("pin_released", "record", token, files, "fence");
-                }
-            }
+            // The new authority keeps every live pin. A pin holds only the
+            // file's read-pin counters, never the old log, so the old stream
+            // can be sealed and reopened below while `victims_pinned` still
+            // defers its retirement. A pin of the fenced incarnation lives
+            // until that session releases it or its control connection closes
+            // (`release_session_pins`).
         }
         if let Some(old) = inventory
             .manifest
@@ -938,6 +1113,8 @@ impl NodeInventory {
         }
         // The high-water and Preparing are installed together, before the
         // generation directory is touched.
+        inventory.live_archive = None;
+        inventory.pending_archive_revoke.clear();
         inventory.manifest.highest_fenced_generation = epoch;
         inventory.manifest.epochs.push(Epoch {
             epoch,
@@ -1077,6 +1254,23 @@ impl NodeInventory {
         readonly: bool,
     ) -> Result<(super::super::nvmeof::live_storage::LiveTargetBinding, bool), TcpError> {
         use super::super::nvmeof::live_storage::wal_export_name;
+        let current_generation = inventory
+            .manifest
+            .epochs
+            .last()
+            .is_some_and(|entry| entry.epoch == segment.epoch);
+        if current_generation
+            && segment.file_index >= super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER
+        {
+            return Err(TcpError::current_file_cap(
+                super::super::nvmeof::CurrentFileCapExhausted {
+                    database: segment.database,
+                    partition: segment.partition,
+                    current_files: segment.file_index,
+                    cap: super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
+                },
+            ));
+        }
         let key = (segment.epoch, segment.file_index);
         if let Some((existing, binding, writable)) = inventory.live_bindings.get(&key) {
             if existing != segment || (!readonly && !writable) {
@@ -1143,6 +1337,92 @@ impl NodeInventory {
         Ok(())
     }
 
+    /// Release every pin a closed control session owned. A session that ends
+    /// can no longer send `ReleaseLiveEpochPin`, so its pins must not defer a
+    /// retirement forever. The caller holds the live-control gate where a fence
+    /// could race.
+    ///
+    /// Fault contract: the session is the incarnation's liveness. A read still
+    /// in flight on a grant of this session becomes unpinned with this call, so
+    /// a concurrent retirement revoke may fail-stop it. RF1 has no failover;
+    /// only the coordinator's own I/O deadline and controller-loss probe bound
+    /// that window.
+    pub(super) fn release_session_pins(&mut self, session: u64) {
+        let tokens: Vec<[u8; 16]> = self
+            .live_pins
+            .iter()
+            .filter(|(_, pin)| pin.session == session)
+            .map(|(token, _)| *token)
+            .collect();
+        self.release_pins(tokens, "session_closed");
+    }
+
+    /// Drop every remaining pin at owner shutdown. The target is going away,
+    /// so no later retirement depends on these counters.
+    pub(super) fn release_all_pins(&mut self, reason: &'static str) {
+        let tokens: Vec<[u8; 16]> = self.live_pins.keys().copied().collect();
+        self.release_pins(tokens, reason);
+    }
+
+    fn release_pins(&mut self, tokens: Vec<[u8; 16]>, reason: &'static str) {
+        for token in tokens {
+            let Some(pin) = self.live_pins.remove(&token) else {
+                continue;
+            };
+            if let Some(events) = self.r1_events.as_mut() {
+                events.pin(
+                    "pin_released",
+                    "record",
+                    token,
+                    r1_events::lease_files(&pin.files),
+                    reason,
+                );
+            }
+            // Dropping the pin releases its file counters.
+            drop(pin);
+        }
+    }
+
+    /// Test-only: whether `file_index`'s read-pin counter in `epoch` is closed.
+    #[cfg(test)]
+    pub(in crate::distributed::tcp) fn file_pin_closed_for_test(
+        &self,
+        epoch: u64,
+        file_index: u64,
+    ) -> bool {
+        self.logs
+            .get(&epoch)
+            .is_some_and(|log| log.file_pin_closed_for_test(file_index))
+    }
+
+    /// Test-only: take one owner read pin on `file_index` of `epoch` under
+    /// `session`, through the file's real read-pin counters.
+    #[cfg(test)]
+    pub(in crate::distributed::tcp) fn pin_file_for_test(
+        &mut self,
+        token: [u8; 16],
+        epoch: u64,
+        session: u64,
+        file_index: u64,
+    ) -> bool {
+        let Some(log) = self.logs.get(&epoch).cloned() else {
+            return false;
+        };
+        let Some(file) = log.pin_file_for_test(file_index) else {
+            return false;
+        };
+        self.live_pins
+            .insert(
+                token,
+                super::super::nvmeof::live_storage::LiveEpochPin {
+                    epoch,
+                    session,
+                    files: vec![file],
+                },
+            )
+            .is_none()
+    }
+
     /// The caller holds the lifecycle gate; `target` is its content.
     pub(super) fn release_live_pin<H: InventoryAccess>(
         inventory: &mut H,
@@ -1150,24 +1430,23 @@ impl NodeInventory {
         epoch: u64,
         token: [u8; 16],
     ) -> Result<(), TcpError> {
-        let Some((owner, _)) = inventory.live_pins.get(&token) else {
+        let Some(pin) = inventory.live_pins.get(&token) else {
             return Ok(());
         };
-        if *owner != epoch {
+        if pin.epoch != epoch {
             return Err(TcpError::new("live pin belongs to another authority epoch"));
         }
-        let (_, leases) = inventory
-            .live_pins
-            .remove(&token)
-            .ok_or_else(|| TcpError::new("live pin disappeared"))?;
+        let Some(pin) = inventory.live_pins.remove(&token) else {
+            return Err(TcpError::new("live pin disappeared"));
+        };
         // Only an enabled stream pays for the file list (read release path).
         let files = inventory
             .r1_events
             .is_some()
-            .then(|| r1_events::lease_files(&leases));
-        // Dropping the record leases releases their inode/read pins. The
-        // permanent export stays for the life of its file.
-        drop(leases);
+            .then(|| r1_events::lease_files(&pin.files));
+        // Dropping the pin releases its file counters. The permanent export
+        // stays for the life of its file.
+        drop(pin);
         if let (Some(events), Some(files)) = (inventory.r1_events.as_mut(), files) {
             events.pin("pin_released", "record", token, files, "release");
         }
@@ -1180,6 +1459,14 @@ impl NodeInventory {
         let mut inventory = self;
         Self::seal_epoch(&mut inventory, &mut LifecycleSlot::default(), epoch, |_| {
             Ok(())
+        })
+    }
+
+    /// Whether `epoch` is already sealed or abandoned in the manifest.
+    pub(super) fn epoch_is_sealed(&self, epoch: u64) -> bool {
+        self.manifest.epochs.iter().any(|entry| {
+            entry.epoch == epoch
+                && matches!(entry.state, EpochState::Sealed | EpochState::Abandoned)
         })
     }
 
@@ -1196,7 +1483,11 @@ impl NodeInventory {
         drain_log: impl FnOnce(&Arc<PartitionLog>) -> Result<(), TcpError>,
     ) -> Result<(), TcpError> {
         inventory.ensure_healthy()?;
-        if !inventory.live_pins.is_empty() {
+        // Only pins of the generation being sealed hold it: a pin of an older,
+        // fenced generation defers only that generation's retirement/trim
+        // (`victims_pinned`, `trim_blocker`) and must not block the new
+        // authority's seal. Owner shutdown releases every pin.
+        if inventory.live_pins.values().any(|pin| pin.epoch == epoch) {
             return Err(TcpError::new("live NVMe-oF pins must drain before sealing"));
         }
         if inventory.manifest.epochs.iter().any(|e| {
@@ -1238,11 +1529,9 @@ impl NodeInventory {
         epoch: u64,
     ) -> Result<super::super::nvmeof::LiveTargetStats, TcpError> {
         inventory.ensure_healthy()?;
-        if !inventory.live_pins.is_empty() {
-            return Err(TcpError::new(
-                "live NVMe-oF pins must drain before shutdown",
-            ));
-        }
+        // Shutdown ends every read route: no later retirement depends on these
+        // counters, so a zombie coordinator's pins must not block it.
+        inventory.release_all_pins("shutdown");
         if !inventory
             .manifest
             .epochs
@@ -1262,11 +1551,8 @@ impl NodeInventory {
         slot: &mut LifecycleSlot,
     ) -> Result<super::super::nvmeof::LiveTargetStats, TcpError> {
         inventory.ensure_healthy()?;
-        if !inventory.live_pins.is_empty() {
-            return Err(TcpError::new(
-                "live NVMe-oF pins must drain before shutdown",
-            ));
-        }
+        // Final teardown releases every pin; a zombie session cannot block it.
+        inventory.release_all_pins("shutdown");
         if let Some(epoch) = inventory
             .manifest
             .epochs
@@ -1523,194 +1809,4 @@ fn reject_legacy_owner_state(root: &Path) -> Result<(), TcpError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::distributed::tcp::tests::{config, metrics};
-
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    #[test]
-    fn benchmark_eviction_includes_sealed_source_epochs() {
-        let temporary = tempdir::TempDir::new("node-evict-retained").unwrap();
-        let config = config(&temporary.path().join("node"));
-        let mut inventory = NodeInventory::open(config.clone(), metrics()).unwrap();
-        inventory.fence_to(1).unwrap();
-        let batch = crate::distributed::tcp::tests::batch(&config, 1, 0);
-        let source = inventory.active(1).unwrap();
-        let receipt = source
-            .append_complete_batch(RequestAuthority { epoch: 1 }, &batch)
-            .unwrap();
-        source.persist_through(receipt).unwrap();
-        drop(source);
-        inventory.seal(1).unwrap();
-        inventory.fence_to(2).unwrap();
-        let source_bytes = inventory.logs[&1]
-            .read_evidence_for_benchmark(false)
-            .unwrap()
-            .file_bytes;
-        let expected: u64 = inventory
-            .logs
-            .values()
-            .map(|log| log.read_evidence_for_benchmark(false).unwrap().file_bytes)
-            .sum();
-        assert!(source_bytes > 0);
-        let evidence = inventory.read_evidence_for_benchmark(2, true).unwrap();
-        assert_eq!(evidence.file_bytes, expected);
-        assert!(inventory.read_evidence_for_benchmark(1, true).is_err());
-    }
-
-    /// Write `value` as `file` in a closed owner root and check that open
-    /// fails with legacy `mode` before any mutation.
-    fn assert_legacy_open_rejected(file: &str, value: serde_yaml::Value, mode: &str) {
-        let temporary = tempdir::TempDir::new("node-legacy-state").unwrap();
-        let config = config(&temporary.path().join("node"));
-        let mut inventory = NodeInventory::open(config.clone(), metrics()).unwrap();
-        inventory.fence_to(1).unwrap();
-        drop(inventory);
-        install_metadata(&config.root, file, &encode_metadata(&value).unwrap()).unwrap();
-        let listing = || {
-            let mut names: Vec<_> = fs::read_dir(&config.root)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .collect();
-            names.sort();
-            names
-        };
-        let (before, manifest) = (listing(), fs::read(config.root.join(MANIFEST)).unwrap());
-        let error = match NodeInventory::open(config.clone(), metrics()) {
-            Ok(_) => panic!("legacy owner state {mode} opened"),
-            Err(error) => error.to_string(),
-        };
-        assert!(
-            error.contains(&format!(
-                "unsupported legacy distributed mode {mode}: use archive/multi-design"
-            )),
-            "{error}"
-        );
-        assert_eq!(listing(), before);
-        assert_eq!(fs::read(config.root.join(MANIFEST)).unwrap(), manifest);
-    }
-
-    fn legacy_marker(spdk: serde_yaml::Value, export_mode: Option<&str>) -> serde_yaml::Value {
-        let mut config = serde_yaml::Mapping::new();
-        config.insert("address".into(), "127.0.0.1".into());
-        config.insert("spdk".into(), spdk);
-        if let Some(mode) = export_mode {
-            config.insert("export_mode".into(), mode.into());
-        }
-        let mut marker = serde_yaml::Mapping::new();
-        marker.insert("config".into(), config.into());
-        marker.insert("identity".into(), serde_yaml::Mapping::new().into());
-        marker.into()
-    }
-
-    #[test]
-    fn sealed_export_admission_fails_open_before_mutation() {
-        let entry: serde_yaml::Value = serde_yaml::from_str("{owner_epoch: 1}").unwrap();
-        for (entries, pins) in [(vec![entry.clone()], vec![]), (vec![], vec![entry])] {
-            let mut registry = serde_yaml::Mapping::new();
-            registry.insert("version".into(), 1.into());
-            registry.insert("entries".into(), entries.into());
-            registry.insert("epoch_pins".into(), pins.into());
-            assert_legacy_open_rejected(LEGACY_EXPORT_LEASES, registry.into(), "sealed_export");
-        }
-    }
-
-    #[test]
-    fn empty_sealed_export_registry_is_ignored() {
-        let temporary = tempdir::TempDir::new("node-empty-registry").unwrap();
-        let config = config(&temporary.path().join("node"));
-        drop(NodeInventory::open(config.clone(), metrics()).unwrap());
-        let mut registry = serde_yaml::Mapping::new();
-        registry.insert("version".into(), 1.into());
-        registry.insert("entries".into(), serde_yaml::Sequence::new().into());
-        install_metadata(
-            &config.root,
-            LEGACY_EXPORT_LEASES,
-            &encode_metadata(&registry).unwrap(),
-        )
-        .unwrap();
-        assert!(NodeInventory::open(config, metrics()).is_ok());
-    }
-
-    #[test]
-    fn spdk_live_target_marker_fails_open_before_mutation() {
-        let spdk: serde_yaml::Value =
-            serde_yaml::from_str("{rpc_socket: /run/spdk.sock, executable: /usr/bin/spdk}")
-                .unwrap();
-        assert_legacy_open_rejected(
-            LIVE_TARGET_CONFIG,
-            legacy_marker(spdk, Some("on_demand")),
-            "spdk",
-        );
-    }
-
-    #[test]
-    fn on_demand_and_per_file_live_target_markers_fail_open_before_mutation() {
-        for mode in ["on_demand", "per_file"] {
-            assert_legacy_open_rejected(
-                LIVE_TARGET_CONFIG,
-                legacy_marker(serde_yaml::Value::Null, Some(mode)),
-                mode,
-            );
-        }
-    }
-
-    #[test]
-    fn pre_refactor_per_owner_live_target_marker_fails_open_before_mutation() {
-        for export_mode in [Some("per_owner"), None] {
-            assert_legacy_open_rejected(
-                LIVE_TARGET_CONFIG,
-                legacy_marker(serde_yaml::Value::Null, export_mode),
-                "pre_refactor_live_target_marker",
-            );
-        }
-    }
-    #[test]
-    fn interrupted_preparing_epoch_is_retained_and_never_activated() {
-        let temporary = tempdir::TempDir::new("node-preparing-fence").unwrap();
-        let config = config(&temporary.path().join("node"));
-        let mut inventory = NodeInventory::open(config.clone(), metrics()).unwrap();
-        inventory.fence_to(1).unwrap();
-        inventory.seal(1).unwrap();
-        inventory.manifest.highest_fenced_generation = 2;
-        inventory.manifest.epochs.push(Epoch {
-            epoch: 2,
-            state: EpochState::Preparing,
-        });
-        persist(&config.root, &inventory.manifest).unwrap();
-        // Simulate interrupted creation after the durable reservation, before
-        // any registered stream or active reply could become eligible.
-        fs::create_dir(epoch_path(&config.root, 2)).unwrap();
-        drop(inventory);
-        let mut inventory = NodeInventory::open(config.clone(), metrics()).unwrap();
-        let status = inventory.status().unwrap();
-        assert_eq!(status.highest_fenced_generation, 2);
-        assert_eq!(status.active_epoch, None);
-        assert!(
-            inventory
-                .manifest
-                .epochs
-                .iter()
-                .map(|e| (e.epoch, e.state == EpochState::Active))
-                .eq([(1, false), (2, false)])
-        );
-        assert!(inventory.manifest.epochs[1].state == EpochState::Abandoned);
-        assert!(inventory.fence_to(2).is_err());
-        inventory.fence_to(3).unwrap();
-        assert!(epoch_path(&config.root, 2).is_dir());
-    }
-
-    #[test]
-    fn surviving_log_retains_node_root_lock() {
-        let temporary = tempdir::TempDir::new("node-root-lock").unwrap();
-        let config = config(&temporary.path().join("node"));
-        let mut inventory = NodeInventory::open(config.clone(), metrics()).unwrap();
-        inventory.fence_to(1).unwrap();
-        let log = inventory.active(1).unwrap();
-        drop(inventory);
-        assert!(NodeInventory::open(config.clone(), metrics()).is_err());
-        drop(log);
-        let inventory = NodeInventory::open(config, metrics()).unwrap();
-        assert_eq!(inventory.status().unwrap().active_epoch, None);
-    }
-}
+mod tests;

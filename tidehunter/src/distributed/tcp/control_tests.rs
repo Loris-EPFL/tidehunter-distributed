@@ -13,8 +13,9 @@ fn command(
     charge: usize,
     completed: &mpsc::SyncSender<reactor::WorkCompletion>,
 ) -> Result<(), ControlWork> {
-    node.control.try_submit(ControlWork {
+    match node.control.try_submit(ControlWork {
         id,
+        session: 0,
         request,
         charge,
         limits: TcpLimits::default(),
@@ -23,7 +24,11 @@ fn command(
         submitted: Some(Instant::now()),
         completed: completed.clone(),
         progress: None,
-    })
+    }) {
+        Submit::Accepted => Ok(()),
+        Submit::Full(work) => Err(work),
+        Submit::Stopped => panic!("control owner stopped in a test that expects a live owner"),
+    }
 }
 fn receive(
     completions: &mpsc::Receiver<reactor::WorkCompletion>,
@@ -277,6 +282,105 @@ fn unknown_live_pin_release_is_not_acknowledged() {
     assert!(node.status().is_ok());
 }
 
+/// A live pin release removes one inventory entry and moves no WAL byte: it
+/// must not take the owner-wide flush barrier. A failed flusher answers a
+/// barrier by stopping the control workers and poisoning the readers, so a
+/// read lane's bookkeeping release must never reach the flusher.
+///
+/// The barrier decision precedes the handler, so an unknown token exercises
+/// the scheduling this test guards without a live target or WAL file.
+#[test]
+fn a_live_pin_release_takes_no_owner_flush_barrier() {
+    let temp = tempdir::TempDir::new("live-pin-release-barrier").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config, metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    let barriers = node.flush_barriers_sent();
+    let (completed, completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            1,
+            Request::ReleaseLiveEpochPin {
+                epoch: 1,
+                token: [0x5b; 16],
+            },
+            1,
+            &completed
+        )
+        .is_ok()
+    );
+    assert!(receive(&completions, 1).response.is_err());
+    assert_eq!(
+        node.flush_barriers_sent(),
+        barriers,
+        "a live pin release took the owner-wide flush barrier"
+    );
+}
+
+/// A live pin release overlaps stream work. As an exclusive control it waited
+/// for `active_appends == 0`, so an idle read lane's release at the queue front
+/// blocked every later request behind a parked stream operation; that is the
+/// 65 s `DurableProgress` queueing this test rules out.
+#[test]
+fn a_live_pin_release_does_not_wait_for_active_stream_work() {
+    let temp = tempdir::TempDir::new("live-pin-release-stream").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    let log = node.inventory.lock().active(1).unwrap();
+    log.append_complete_batch(
+        crate::distributed::types::RequestAuthority { epoch: 1 },
+        &batch(&config, 1, 0),
+    )
+    .unwrap();
+    // The position proof is a stream request: it holds the append ticket for
+    // as long as it is parked here.
+    let (entered, resume) = node.control.pause_next_stream_request();
+    let (proof, proof_result) = mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let prover = node.clone();
+        scope.spawn(move || {
+            let response = live_fencing::extent_exchange(
+                &prover,
+                Request::CheckpointPosition {
+                    authority_epoch: 1,
+                    epoch: 1,
+                    through: 0,
+                },
+            );
+            proof.send(response).unwrap();
+        });
+        entered
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the position proof parked");
+        // The parked proof holds the append ticket. The concurrent release must
+        // still complete instead of queueing behind it.
+        let (completed, completions) = mpsc::sync_channel(1);
+        assert!(
+            command(
+                &node,
+                2,
+                Request::ReleaseLiveEpochPin {
+                    epoch: 1,
+                    token: [0x5c; 16],
+                },
+                1,
+                &completed
+            )
+            .is_ok()
+        );
+        assert!(
+            receive(&completions, 2).response.is_err(),
+            "the fixture token is unknown; the exchange itself completes"
+        );
+        resume.send(()).unwrap();
+        proof_result
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the parked proof completes after its release");
+    });
+}
+
 #[test]
 fn native_tier_controls_flush_the_appended_frontier_first() {
     let temp = tempdir::TempDir::new("control-native-tier").unwrap();
@@ -511,7 +615,7 @@ pub(super) mod live_fencing {
     // FIEMAP is Linux only.
     #[cfg(target_os = "linux")]
     #[test]
-    fn default_owner_grants_prewritten_files_without_unwritten_extents() {
+    fn default_owner_grants_fallocated_files_and_materializes_the_sync_fragment() {
         let temp = tempdir::TempDir::new("default-owner-prewrite").unwrap();
         // An owner launch that omits the key gets the default.
         let mut value = serde_yaml::to_value(config(&temp.path().join("node"))).unwrap();
@@ -519,47 +623,110 @@ pub(super) mod live_fencing {
         let default = serde_yaml::from_value(value).unwrap();
         let (config, node) = open_live_with(temp.path(), DurabilityTier::Synchronous, default);
         assert!(config.wal_prewrite);
-        let (file, bytes) = leased_wal_file(&node);
-        crate::wal::fiemap::assert_written_extents(&file, bytes);
-        assert!(node.wal_prewrite_stats().0 >= bytes);
+        // The fix: the default (knob-on) owner opens a fresh epoch fallocated,
+        // with no whole-file zero fill at open.
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "a fresh epoch opens fallocated, no whole-file zero fill"
+        );
+        // The synchronous tier materializes the granted fragment before the
+        // lease exposes it. Later fragments may be filled by the background
+        // preparer, so the granted fragment is the only extent guaranteed here.
+        let (file, _bytes) = leased_wal_file(&node);
+        crate::wal::fiemap::assert_written_extents(&file, config.partition.fragment_bytes);
     }
 
+    /// `wal_prewrite: false` moves the zero fill off the owner open, not out
+    /// of the write path: a synchronous owner materializes the granted
+    /// fragment before the lease exposes it, and only that fragment.
     #[cfg(target_os = "linux")]
     #[test]
-    fn explicit_false_owner_grants_files_with_unwritten_extents() {
+    fn explicit_false_owner_materializes_the_granted_fragment() {
         let temp = tempdir::TempDir::new("explicit-false-owner-prewrite").unwrap();
         let mut explicit = config(&temp.path().join("node"));
         explicit.wal_prewrite = false;
-        let (_, node) = open_live_with(temp.path(), DurabilityTier::Synchronous, explicit);
-        let (file, bytes) = leased_wal_file(&node);
-        assert!(
-            crate::wal::fiemap::extents(&file, bytes)
-                .iter()
-                .any(|&(_, _, unwritten)| unwritten),
-            "an opted-out owner must keep fallocated extents unwritten"
+        let (config, node) = open_live_with(temp.path(), DurabilityTier::Synchronous, explicit);
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "the owner open itself writes no file bytes"
         );
-        assert_eq!(node.wal_prewrite_stats(), (0, 0, 0));
+        let (file, _bytes) = leased_wal_file(&node);
+        let fragment = config.partition.fragment_bytes;
+        crate::wal::fiemap::assert_written_extents(&file, fragment);
+        assert!(
+            node.wal_prewrite_stats().0 >= fragment,
+            "the grant path filled the granted fragment, not the whole file"
+        );
     }
 
+    /// The native tier acknowledges at the page cache: its grants must not pay
+    /// a fragment fill, unlike the synchronous tier above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_tier_grants_the_fragment_unwritten() {
+        let temp = tempdir::TempDir::new("native-owner-no-fill").unwrap();
+        let mut native = config(&temp.path().join("node"));
+        native.wal_prewrite = false;
+        let (config, node) = open_live_with(temp.path(), DurabilityTier::Native, native);
+        let (file, _bytes) = leased_wal_file(&node);
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "a native-tier owner writes no fill bytes"
+        );
+        let extents = crate::wal::fiemap::extents(&file, config.partition.fragment_bytes);
+        assert!(
+            extents.iter().all(|&(_, _, unwritten)| unwritten),
+            "native-tier fallocation stays unwritten, extents: {extents:?}"
+        );
+    }
+
+    /// Preparation diagnostics survive fencing: the synchronous tier
+    /// materializes a lease's fragment, and retiring the stream by fence keeps
+    /// that cost in the owner receipt. A fresh epoch itself allocates without
+    /// zero fill.
     #[test]
     fn prewrite_shutdown_diagnostics_include_fenced_streams() {
         let temp = tempdir::TempDir::new("prewrite-shutdown-diagnostics").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
-        assert_eq!(node.wal_prewrite_stats(), (0, 0, 0));
-        node.inventory.lock().config.wal_prewrite = true;
-        fence(&node, 2).unwrap();
-        let first = node.wal_prewrite_stats();
-        assert!(first.0 >= config.partition.wal_file_bytes);
-        assert!(first.1 > 0);
-        assert!(first.2 > 0);
+        let (config, node) = open_live(temp.path(), DurabilityTier::Synchronous);
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "a fresh epoch allocates without zero fill"
+        );
+        // The first lease materializes its fragment: the only prewrite work a
+        // fallocated fresh epoch pays.
+        let Response::LiveLeased(_) = extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        else {
+            panic!("expected lease")
+        };
+        let leased = node.wal_prewrite_stats();
+        assert!(
+            leased.0 >= config.partition.fragment_bytes,
+            "the first lease materialized its fragment: {leased:?}"
+        );
         // Fencing drops the original log and recovers a new sealed handle.
         // Costs from that original handle must remain in the owner receipt.
+        fence(&node, 2).unwrap();
+        let after_fence = node.wal_prewrite_stats();
+        assert!(
+            after_fence.0 >= leased.0,
+            "the retired stream's fill survives the fence: {after_fence:?} >= {leased:?}"
+        );
+        assert!(
+            after_fence.1 > 0,
+            "the fragment fill timed its data barrier"
+        );
+        assert!(after_fence.2 >= 1, "the fragment fill completed once");
         fence(&node, 3).unwrap();
         node.finish_live_target_shutdown().unwrap();
         let final_stats = node.wal_prewrite_stats();
-        assert!(final_stats.0 >= first.0 + config.partition.wal_file_bytes);
-        assert!(final_stats.1 > first.1);
-        assert!(final_stats.2 > first.2);
+        assert!(
+            final_stats.0 >= after_fence.0,
+            "shutdown keeps the fenced totals: {final_stats:?} >= {after_fence:?}"
+        );
         assert_eq!(node.wal_prewrite_stats(), final_stats);
     }
 
@@ -663,6 +830,7 @@ pub(super) mod live_fencing {
                     through: extent.start,
                     close: true,
                     lease_next: false,
+                    witness: None,
                 },
             );
         }
@@ -698,28 +866,38 @@ pub(super) mod live_fencing {
             extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 });
             let log = node.inventory.lock().active(1).unwrap();
             wait_prepared(&log, 1);
-            assert_eq!(
-                node.with_live_target(|target| target.stats())
-                    .unwrap()
-                    .owned_namespace_count,
-                2
-            );
+            let owned = node
+                .with_live_target(|target| target.stats())
+                .unwrap()
+                .owned_namespace_count;
+            assert_eq!(owned, 2, "the epoch exported both live files");
             drop(log);
             if seal {
                 shutdown(&node, 1);
+                assert_eq!(node.control.preparer_count(), 0);
+                assert_eq!(
+                    node.with_live_target(|target| target.stats())
+                        .unwrap()
+                        .owned_namespace_count,
+                    0
+                );
             } else {
                 fence(&node, 2).unwrap();
+                // A permanent export lives as long as its file: the fence
+                // write-protects it instead of removing it. The fenced epoch
+                // prepares and exports its own first file, so the count grows
+                // by exactly that one.
+                let next = node.log_for_test(2);
+                wait_prepared(&next, 1);
+                drop(next);
+                assert_eq!(node.control.preparer_count(), 1);
+                assert_eq!(
+                    node.with_live_target(|target| target.stats())
+                        .unwrap()
+                        .owned_namespace_count,
+                    owned + FENCED_FIRST_FILE_EXPORT
+                );
             }
-            assert_eq!(node.control.preparer_count(), 0);
-            // A permanent export lives as long as its file: a fence
-            // write-protects it instead of removing it, while a shutdown
-            // reconciles every scoped object away.
-            assert_eq!(
-                node.with_live_target(|target| target.stats())
-                    .unwrap()
-                    .owned_namespace_count,
-                if seal { 0 } else { 2 }
-            );
         }
     }
 
@@ -987,6 +1165,7 @@ pub(super) mod live_fencing {
                 through: leased.extent.start + frame.len() as u64,
                 close: true,
                 lease_next: false,
+                witness: None,
             },
         );
         let receipt = log.receipt_page(0, 1).unwrap()[0];
@@ -1001,7 +1180,14 @@ pub(super) mod live_fencing {
             let lease = log.resolve_live_record(&reference).unwrap();
             let token = [7; 16];
             node.with_lifecycle(|inventory, slot| {
-                inventory.live_pins.insert(token, (1, vec![lease]));
+                inventory.live_pins.insert(
+                    token,
+                    crate::distributed::nvmeof::live_storage::LiveEpochPin {
+                        epoch: 1,
+                        session: 1,
+                        files: vec![lease.into_read_pin()],
+                    },
+                );
                 NodeInventory::release_live_pin(inventory, slot.as_mut(), 1, token).unwrap();
                 assert!(!inventory.live_pins.contains_key(&token));
                 let target = slot.as_mut().unwrap();
@@ -1055,6 +1241,7 @@ pub(super) mod live_fencing {
                             through: current.extent.start,
                             close: true,
                             lease_next: true,
+                            witness: None,
                         },
                     ) else {
                         panic!("expected next lease")
@@ -1114,18 +1301,419 @@ pub(super) mod live_fencing {
         shutdown(&node, 1);
     }
 
+    /// A fenced epoch starts with no file and no published namespace. The
+    /// owner prepares the first file (allocation, file sync, directory
+    /// witness, permanent export) in the background after the fence, so the
+    /// first lease does not run that persistence itself. This observes file
+    /// preparation only: fragment materialization starts when the tier is
+    /// frozen, so it may still be in flight when the lease lands.
     #[test]
-    fn permanent_owner_rejects_active_record_resolution() {
+    fn fence_prepares_the_first_live_file_in_the_background() {
+        for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+            let temp = tempdir::TempDir::new("fence-first-file").unwrap();
+            let (config, node) = open_live(temp.path(), tier);
+            assert!(matches!(fence(&node, 2).unwrap(), Response::Status(_)));
+            let log = node.log_for_test(2);
+            wait_prepared(&log, 1);
+            let (entered, resume) = log.pause_next_persist();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let lease_node = node.clone();
+            let worker = std::thread::spawn(move || {
+                let leased = extent_exchange(&lease_node, Request::LeaseLiveExtent { epoch: 2 });
+                tx.send(leased).expect("test receiver dropped");
+            });
+            let parked = entered.recv_timeout(Duration::from_millis(500)).is_ok();
+            drop(resume); // Unblock a broken implementation before reporting failure.
+            let response = rx.recv_timeout(PROGRESS_CAP).unwrap();
+            worker.join().unwrap();
+            assert!(!parked, "the first lease synced the prepared file itself");
+            let Response::LiveLeased(leased) = response else {
+                panic!("expected lease")
+            };
+            assert_eq!(leased.profile.namespace_sync_ns, 0);
+            assert_eq!(leased.extent.segment.file_index, 0);
+            assert_eq!(config.partition.wal_file_bytes, 32 * 1024);
+            drop(log);
+            shutdown(&node, 2);
+        }
+    }
+
+    /// The trigger skips an owner that is sealing (`terminal`) or has a
+    /// pending poison, even while its inventory still answers `active`, and
+    /// starts a preparer for a healthy owner: the third call is the positive
+    /// control that the first two skip because of the guard. A failed fence
+    /// must not prepare either: terminal publication may land between its
+    /// reply and the trigger.
+    #[test]
+    fn fence_time_preparation_skips_a_terminal_or_poison_pending_owner() {
+        let temp = tempdir::TempDir::new("fence-prepare-guard").unwrap();
+        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        let context = &node.control_context;
+        context.terminal.store(true, Ordering::Release);
+        node.control.shared.prepare_fenced_epoch(1);
+        assert_eq!(
+            node.control.preparer_count(),
+            0,
+            "a terminal owner started a preparer"
+        );
+        context.terminal.store(false, Ordering::Release);
+        context.poison_pending.store(true, Ordering::Release);
+        node.control.shared.prepare_fenced_epoch(1);
+        assert_eq!(
+            node.control.preparer_count(),
+            0,
+            "a poison-pending owner started a preparer"
+        );
+        context.poison_pending.store(false, Ordering::Release);
+        node.control.shared.prepare_fenced_epoch(1);
+        assert_eq!(node.control.preparer_count(), 1);
+        // A poisoned owner's fence fails, and the trigger after it prepares
+        // nothing for the epoch it never fenced.
+        node.control_context.poison_readers();
+        assert!(fence(&node, 2).is_err());
+        node.control.shared.prepare_fenced_epoch(2);
+        assert_eq!(
+            node.control.preparer_count(),
+            1,
+            "a poisoned owner prepared a first file for an unfenced epoch"
+        );
+    }
+
+    /// The first read on a fresh lane sends `OpenLiveExports`. It must not wait
+    /// for an in-flight adoption scan, and it must not run the owner-wide flush
+    /// barrier: a read would stall for the whole scan and the flush otherwise.
+    #[test]
+    fn live_exports_are_served_while_an_adoption_is_parked() {
+        use crate::distributed::storage::LivePausePoint;
+        for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+            let temp = tempdir::TempDir::new("exports-during-adoption").unwrap();
+            let (config, node) = open_live(temp.path(), tier);
+            let Response::LiveLeased(leased) =
+                extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+            else {
+                panic!("expected leased extent")
+            };
+            let group = CompleteGroup::new_live(
+                &append_shape(&node),
+                vec![batch(&config, 1, 0)],
+                config.partition.batch_limits,
+                config.partition.group_limits,
+            )
+            .unwrap();
+            let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&leased.extent.segment.path)
+                .unwrap()
+                .write_all_at(&frame, 0)
+                .unwrap();
+            let through = leased.extent.start + frame.len() as u64;
+            let token = leased.extent.token;
+            let log = node.log_for_test(1);
+            let (entered, resume) = log.pause_live(LivePausePoint::ValidateUnlocked);
+            let (adopted, adoption) = mpsc::sync_channel(1);
+            let (exported, exports) = mpsc::sync_channel(1);
+            std::thread::scope(|scope| {
+                let adopter = node.clone();
+                scope.spawn(move || {
+                    let response = extent_exchange(
+                        &adopter,
+                        Request::AdoptLiveExtent {
+                            epoch: 1,
+                            token,
+                            through,
+                            close: false,
+                            lease_next: false,
+                            witness: None,
+                        },
+                    );
+                    adopted.send(response).expect("test receiver dropped");
+                });
+                entered.recv_timeout(PROGRESS_CAP).unwrap();
+                let barriers = node.flush_barriers_sent();
+                let exporter = node.clone();
+                scope.spawn(move || {
+                    let response =
+                        extent_exchange(&exporter, Request::OpenLiveExports { authority_epoch: 1 });
+                    exported.send(response).expect("test receiver dropped");
+                });
+                let response = exports.recv_timeout(PROGRESS_CAP);
+                resume.send(()).unwrap();
+                let pending_adoption = adoption.recv_timeout(PROGRESS_CAP);
+                let response = response.expect("the export waited for the parked adoption");
+                let Response::LiveExports(info) = response else {
+                    panic!("expected exports")
+                };
+                assert_eq!(info.wal_file_bytes, config.partition.wal_file_bytes);
+                assert_eq!(info.exported_files, 1);
+                assert_eq!(
+                    node.flush_barriers_sent(),
+                    barriers,
+                    "the export ran the owner-wide flush barrier"
+                );
+                assert!(pending_adoption.is_ok());
+            });
+            drop(log);
+            shutdown(&node, 1);
+        }
+    }
+
+    /// An export in flight counts as stream work: a fence or seal waits for it
+    /// instead of revoking the exports it is installing.
+    #[test]
+    fn a_fence_or_seal_waits_for_an_in_flight_live_export() {
+        for seal in [false, true] {
+            let temp = tempdir::TempDir::new("fence-during-export").unwrap();
+            let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+            let (entered, parked) = mpsc::sync_channel(1);
+            let (resume, released) = mpsc::sync_channel(1);
+            *node.control_context.before_open_live_exports.lock() = Some(Box::new(move || {
+                // Runs on an owner control thread, which must not panic: a
+                // test that failed early dropped its ends, and that means
+                // "do not park".
+                if entered.send(()).is_ok() {
+                    released.recv_timeout(PROGRESS_CAP).ok();
+                }
+            }));
+            let (completed, completions) = mpsc::sync_channel(2);
+            assert!(
+                command(
+                    &node,
+                    1,
+                    Request::OpenLiveExports { authority_epoch: 1 },
+                    4096,
+                    &completed,
+                )
+                .is_ok()
+            );
+            parked.recv_timeout(PROGRESS_CAP).unwrap();
+            let barrier = if seal {
+                Request::Seal { epoch: 1 }
+            } else {
+                Request::Fence { epoch: 2 }
+            };
+            assert!(command(&node, 2, barrier, 1, &completed).is_ok());
+            {
+                let queue = node.control.shared.queue.lock();
+                // Positive queue state: the export holds the owner, and the
+                // barrier waits behind it instead of racing its installation.
+                assert_eq!(
+                    queue.active_exports, 1,
+                    "seal {seal}: the export left the owner before the barrier"
+                );
+                assert!(
+                    queue.work.iter().any(|work| work.id == 2
+                        && matches!(work.request, Request::Fence { .. } | Request::Seal { .. })),
+                    "seal {seal}: the barrier started while an export was in flight"
+                );
+            }
+            // The barrier may not be served while the export holds the owner:
+            // no completion at all may arrive before the export returns. This
+            // is a negative check, so a slow machine only makes it more certain.
+            assert!(
+                matches!(
+                    completions.recv_timeout(Duration::from_millis(500)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "seal {seal}: the barrier completed while an export was in flight"
+            );
+            resume.send(()).unwrap();
+            let Response::LiveExports(_) = receive(&completions, 1).response.unwrap() else {
+                panic!("expected exports")
+            };
+            let response = receive(&completions, 2).response.unwrap();
+            if seal {
+                assert!(
+                    matches!(response, Response::Sealed),
+                    "seal 1: expected the seal reply, not an export"
+                );
+            } else {
+                let Response::Status(StatusReply::Database(status)) = response else {
+                    panic!("expected fence")
+                };
+                assert_eq!(status.active_epoch, Some(2));
+            }
+            shutdown(&node, if seal { 1 } else { 2 });
+        }
+    }
+
+    /// A stream request that waits behind an exclusive control logs one slow
+    /// line naming the control that gated the FIFO while it waited: the
+    /// head-of-line blocker is the evidence a stalled owner FIFO is measured
+    /// with. The fence is held with the existing before-fence hook, and the
+    /// line is observed through the test log sink.
+    #[test]
+    fn a_slow_stream_request_names_its_head_of_line_blocker() {
+        let temp = tempdir::TempDir::new("control-slow-blocker").unwrap();
+        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        // Every request is slow at this threshold: the test observes the line,
+        // not the production threshold.
+        node.control.set_slow_request_threshold_ms_for_test(0);
+        let (lines, captured) = mpsc::sync_channel(16);
+        node.control
+            .set_control_log_sink_for_test(Some(Arc::new(move |line: &str| {
+                // A full channel means the test stopped reading: drop the line.
+                let _ = lines.try_send(line.to_owned());
+            })));
+        // Hold the exclusive fence inside its handler.
+        let (entered, parked) = mpsc::sync_channel(1);
+        let (release, resumed) = mpsc::sync_channel(1);
+        *node.control_context.before_fence.lock() = Some(Box::new(move || {
+            // Runs on an owner control thread, which must not panic: a test
+            // that failed early dropped its ends, and that means "do not park".
+            if entered.send(()).is_ok() {
+                let _ = resumed.recv_timeout(PROGRESS_CAP);
+            }
+        }));
+        let (completed, completions) = mpsc::sync_channel(4);
+        assert!(command(&node, 1, Request::Fence { epoch: 2 }, 1, &completed).is_ok());
+        parked.recv_timeout(PROGRESS_CAP).unwrap();
+        // The stream request queues behind the held fence. It is served after
+        // the fence, so it names the epoch the fence installed.
+        assert!(
+            command(
+                &node,
+                2,
+                Request::CheckpointPosition {
+                    authority_epoch: 2,
+                    epoch: 2,
+                    through: 0,
+                },
+                4096,
+                &completed,
+            )
+            .is_ok()
+        );
+        // The stream request may not be served while the fence holds the
+        // owner: no completion at all may arrive before the fence returns.
+        // This is a negative check, so a slow machine only makes it certain.
+        assert!(
+            matches!(
+                completions.recv_timeout(Duration::from_millis(500)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "the stream request completed while the fence held the owner"
+        );
+        release.send(()).unwrap();
+        receive(&completions, 1).response.unwrap();
+        receive(&completions, 2).response.unwrap();
+        // The report runs inside `complete`, before the reply is delivered, so
+        // both lines are captured once the two completions arrived.
+        let lines = captured.try_iter().collect::<Vec<_>>();
+        let slow = lines
+            .iter()
+            .find(|line| line.contains("request=checkpoint_position"))
+            .unwrap_or_else(|| panic!("no slow line for the stream request: {lines:?}"));
+        assert!(
+            slow.contains("blocker=fence"),
+            "the slow line must name the blocking control: {slow}"
+        );
+        assert!(
+            slow.contains("queue_wait_ms=")
+                && slow.contains("handle_ms=")
+                && slow.contains("fifo_depth="),
+            "the slow line must carry the wait, the handling and the depth: {slow}"
+        );
+        shutdown(&node, 2);
+    }
+
+    /// The other direction of the same exclusion: a serving retirement must
+    /// not start while an export is installing bindings, because the export
+    /// could republish a victim the retirement is about to tombstone.
+    #[test]
+    fn a_serving_retirement_waits_for_an_in_flight_live_export() {
+        let temp = tempdir::TempDir::new("retirement-during-export").unwrap();
+        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (entered, parked) = mpsc::sync_channel(1);
+        let (resume, released) = mpsc::sync_channel(1);
+        *node.control_context.before_open_live_exports.lock() = Some(Box::new(move || {
+            if entered.send(()).is_ok() {
+                released.recv_timeout(PROGRESS_CAP).ok();
+            }
+        }));
+        let (completed, completions) = mpsc::sync_channel(3);
+        assert!(
+            command(
+                &node,
+                1,
+                Request::OpenLiveExports { authority_epoch: 1 },
+                4096,
+                &completed,
+            )
+            .is_ok()
+        );
+        parked.recv_timeout(PROGRESS_CAP).unwrap();
+        // No witness: this test asserts the scheduler's class gate, not a
+        // retirement's durable effect. The handler refuses it by name, and only
+        // after the export it must not overlap has finished.
+        assert!(
+            command(
+                &node,
+                2,
+                Request::RetireWalFiles {
+                    authority_epoch: 1,
+                    epoch: 1,
+                    files: Vec::new(),
+                    witness: None,
+                },
+                1,
+                &completed,
+            )
+            .is_ok()
+        );
+        {
+            let queue = node.control.shared.queue.lock();
+            assert_eq!(
+                queue.active_exports, 1,
+                "the export left before the retirement was queued"
+            );
+            assert!(
+                queue.work.iter().any(|work| work.id == 2),
+                "the retirement started while an export was in flight"
+            );
+            assert_eq!(queue.active_retirements, 0);
+        }
+        // The retirement may not be served while the export holds the owner: no
+        // completion at all may arrive before the export returns. This is a
+        // negative check, so a slow machine only makes it more certain, and it
+        // is the same window the dead-WAL park test uses.
+        assert!(
+            matches!(
+                completions.recv_timeout(Duration::from_millis(500)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "the retirement completed while an export was in flight"
+        );
+        resume.send(()).unwrap();
+        let Response::LiveExports(_) = receive(&completions, 1).response.unwrap() else {
+            panic!("expected exports")
+        };
+        assert!(
+            receive(&completions, 2)
+                .response
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("requires an Exact witness"),
+            "the retirement did not reach its handler after the export"
+        );
+        shutdown(&node, 1);
+    }
+
+    #[test]
+    fn permanent_owner_resolves_active_record_resolution() {
         let temp = tempdir::TempDir::new("permanent-controls").unwrap();
         let (config, node) = open_live(temp.path(), DurabilityTier::Native);
-        // The refusal precedes address validation: naming the active generation suffices.
-        let member = PhysicalValueAddress {
-            partition: config.partition.partition,
-            segment_generation: 1,
-            offset: 0,
-            len: 64,
-        };
-        let error = node
+        // A serving-generation member of a written frame resolves and pins;
+        // a frame-less offset would be a NotFound, not a resolution.
+        let leased = lease(&node, 1);
+        let receipt = adopt_leased_frame(&node, &config, &leased, 0, 0);
+        let batch = batch(&config, 1, 0);
+        let descriptor = batch.record_descriptors()[0];
+        let member =
+            crate::distributed::types::OwnerPosition::member_address(receipt.address, descriptor)
+                .expect("member address fits");
+        let Response::LiveRecords(locations) = node
             .handle(
                 Request::ResolveLiveRecords {
                     authority_epoch: 1,
@@ -1133,11 +1721,20 @@ pub(super) mod live_fencing {
                 },
                 TcpLimits::default(),
             )
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.to_string(),
-            "live record resolution is disabled for the active epoch in permanent export mode"
+            .expect("the serving generation resolves")
+        else {
+            panic!("expected live locations")
+        };
+        assert_ne!(
+            locations.epoch_pin_token, [0; 16],
+            "a successful resolution carries a pin"
+        );
+        extent_exchange(
+            &node,
+            Request::ReleaseLiveEpochPin {
+                epoch: 1,
+                token: locations.epoch_pin_token,
+            },
         );
         shutdown(&node, 1);
     }
@@ -1174,6 +1771,7 @@ pub(super) mod live_fencing {
                 through: offset + frame.len() as u64,
                 close: false,
                 lease_next: false,
+                witness: None,
             },
         ) else {
             panic!("expected adoption")
@@ -1260,6 +1858,7 @@ pub(super) mod live_fencing {
                     through: leased.extent.start + frame.len() as u64,
                     close: true,
                     lease_next: sequence + 1 < extents,
+                    witness: None,
                 },
             ) else {
                 panic!("expected adopted history")
@@ -1269,8 +1868,21 @@ pub(super) mod live_fencing {
             }
         }
         let end = node.inventory.lock().active(1).unwrap().appended_frontier();
-        fence(node, 2).unwrap();
+        fence_prepared(node, 2);
         end
+    }
+
+    /// Exports the owner holds for a fenced epoch's first file, which the
+    /// fence prepares and exports in the background. `owned_namespace_count`
+    /// includes it until that epoch ends.
+    const FENCED_FIRST_FILE_EXPORT: u64 = 1;
+
+    /// Fence `epoch`, then wait until its first prepared file is published,
+    /// so export counts do not depend on the background preparation's timing.
+    fn fence_prepared(node: &StorageNode, epoch: u64) {
+        fence(node, epoch).unwrap();
+        let log = node.log_for_test(epoch);
+        wait_prepared(&log, 1);
     }
 
     fn history_page(
@@ -1288,6 +1900,7 @@ pub(super) mod live_fencing {
                 from,
                 limit: 1,
                 require_end: end,
+                through: None,
             },
         ) else {
             panic!("expected WAL history page")
@@ -1458,12 +2071,115 @@ pub(super) mod live_fencing {
             );
             assert_eq!(target_stats(&node).namespaces_exposed, exposed);
             release_history_page(&node, &second);
-            // A higher-epoch fence write-protects the exports; they remain
-            // readable until their files are retired or the owner shuts down.
-            fence(&node, 3).unwrap();
+            // A higher-epoch fence write-protects the sealed exports; they
+            // remain readable until their files are retired or the owner shuts
+            // down. The fenced epoch adds only its own prepared first file.
+            fence_prepared(&node, 3);
             assert!(target_stats(&node).owned_namespace_count > 0);
             shutdown(&node, 3);
         }
+    }
+
+    /// The packed layout's extent tail must not stop the owner's replay page.
+    ///
+    /// The rehearsal's cycle-1 open failed with `replay source failed: owner
+    /// replay page: Invalid("replay position is not a frame boundary")`. A
+    /// packed extent ends its last frame inside a page, pads the page with
+    /// zeros and places the tail marker at the next page boundary, so the
+    /// replay scan reached a zero header inside a page. This drives the same
+    /// request through the owner's control handler with real files: two packed
+    /// extents, the fence that seals the stream, and one history page from 0
+    /// across the rollover.
+    #[test]
+    fn a_history_page_crosses_a_packed_extent_tail_into_the_successor() {
+        use crate::distributed::group::LiveFrame;
+        let temp = tempdir::TempDir::new("packed-history-page").unwrap();
+        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+        let shape = append_shape(&node);
+        let mut sequence = 0u64;
+        let mut end = 0;
+        let mut leased = lease(&node, 1);
+        for extent_index in 0..2 {
+            let mut page = vec![0u8; 4096];
+            let mut fill = 0usize;
+            for _ in 0..2 {
+                let frame = LiveFrame::new_exact(
+                    &shape,
+                    vec![batch(&config, 1, sequence)],
+                    config.partition.batch_limits,
+                    config.partition.group_limits,
+                )
+                .unwrap();
+                frame.encode_into_at(&mut page, fill).unwrap();
+                fill += frame.len();
+                sequence += 1;
+            }
+            assert!(
+                fill < 4096,
+                "premise: the extent's last frame ends inside a page"
+            );
+            let extent = &leased.extent;
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(&extent.segment.path)
+                .unwrap();
+            file.write_all_at(&page, extent.start % extent.segment.bytes)
+                .unwrap();
+            end = extent.start + fill as u64;
+            let marker = crate::distributed::group::packed::page_ceil(end);
+            if marker < extent.end {
+                let mut skip = [0u8; 4096];
+                skip[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
+                file.write_all_at(&skip, marker % extent.segment.bytes)
+                    .unwrap();
+            }
+            let token = extent.token;
+            let Response::LiveAdopted(adopted) = extent_exchange(
+                &node,
+                Request::AdoptLiveExtent {
+                    epoch: 1,
+                    token,
+                    through: end,
+                    close: true,
+                    lease_next: extent_index == 0,
+                    witness: None,
+                },
+            ) else {
+                panic!("expected adopted history")
+            };
+            if let Some(next) = adopted.next {
+                leased = next;
+            }
+        }
+        // The fence seals epoch 1's stream; the history page below is the
+        // owner's recovery read of that sealed stream.
+        fence(&node, 2).unwrap();
+        let Response::LiveRecovery(page) = extent_exchange(
+            &node,
+            Request::ReplayLiveWal {
+                authority_epoch: 2,
+                source_epoch: 1,
+                from: 0,
+                limit: 16,
+                require_end: end,
+                through: None,
+            },
+        ) else {
+            panic!("expected WAL history page")
+        };
+        let versions: Vec<u64> = page
+            .entries
+            .iter()
+            .map(|entry| entry.receipt.version.sequence)
+            .collect();
+        assert_eq!(
+            versions,
+            vec![0, 1, 2, 3],
+            "the history page crosses the packed tail and returns both extents' frames"
+        );
+        assert_eq!(page.next, None, "the page covers the whole stream");
+        release_history_page(&node, &page);
+        shutdown(&node, 2);
     }
 
     #[test]
@@ -1656,6 +2372,7 @@ pub(super) mod live_fencing {
                     through: leased.extent.start + 2 * 4096,
                     close: true,
                     lease_next: false,
+                    witness: None,
                 },
                 4096,
                 &completed,
@@ -1763,6 +2480,7 @@ pub(super) mod live_fencing {
                 through: leased.extent.start + frame.len() as u64,
                 close: false,
                 lease_next: false,
+                witness: None,
             };
             assert!(is_stream_request(&request));
             let encoded = wire_codec(HARD_FRAME_LIMIT).serialize(&request).unwrap();
@@ -1797,6 +2515,7 @@ pub(super) mod live_fencing {
                 through: frame.len() as u64,
                 close: true,
                 lease_next: true,
+                witness: None,
             };
             assert!(command(&node, 3, request, 4096, &completed).is_ok());
             let Response::LiveAdopted(closed) = receive(&completions, 3).response.unwrap() else {
@@ -1849,6 +2568,7 @@ pub(super) mod live_fencing {
                     through: (sequence + 1) * 4096,
                     close: false,
                     lease_next: false,
+                    witness: None,
                 },
             ) else {
                 panic!("expected native adoption")
@@ -1871,6 +2591,7 @@ pub(super) mod live_fencing {
                 through: 3 * 4096,
                 close: true,
                 lease_next: false,
+                witness: None,
             },
         ) else {
             panic!("expected native close")
@@ -1887,6 +2608,29 @@ pub(super) mod live_fencing {
         assert_eq!(log.stats().persistence_barriers, 1);
         drop(log);
         shutdown(&node, 1);
+    }
+
+    pub(in crate::distributed::tcp::control) fn reopen_live(
+        root: &std::path::Path,
+        mut config: NodeConfig,
+    ) -> Arc<StorageNode> {
+        config.live_target = Some(LiveTargetConfig {
+            address: "127.0.0.1".into(),
+            service: 4420,
+            transport: NvmeofTransport::Tcp,
+            host_nqn: crate::distributed::tcp::host_identity::effective_host_nqn(
+                &config.partition.inventory.database,
+                config.partition.partition,
+            ),
+            port_id: 42,
+            state_dir: root.join("target"),
+            commissioning_port_id: 43,
+            commissioning_service: 4421,
+        });
+        crate::distributed::tcp::inventory::with_live_target_fixture(root.join("configfs"), || {
+            StorageNode::open(config, metrics())
+        })
+        .unwrap()
     }
 
     pub(in crate::distributed::tcp::control) fn extent_exchange(
@@ -1939,6 +2683,7 @@ pub(super) mod live_fencing {
                         through: frame.len() as u64,
                         close: false,
                         lease_next: false,
+                        witness: None,
                     },
                     4096,
                     &completed
@@ -1990,6 +2735,7 @@ pub(super) mod live_fencing {
                         through: frame.len() as u64,
                         close: false,
                         lease_next: false,
+                        witness: None,
                     },
                     4096,
                     &completed
@@ -2002,7 +2748,15 @@ pub(super) mod live_fencing {
             );
             assert_eq!(old.receipt_count(), published);
             assert_eq!(old.appended_frontier(), frame.len() as u64);
-            assert_eq!(node.control.preparer_count(), 0);
+            // The fence retired the old epoch's preparer and started the new
+            // epoch's first-file preparation.
+            let active = node.inventory.lock().active(2).unwrap();
+            {
+                let slots = node.control.shared.preparers.lock();
+                assert_eq!(slots.len(), 1);
+                assert!(Arc::ptr_eq(&slots[0].log, &active));
+            }
+            drop(active);
             assert!(node.control.shared.syncers.lock().is_empty());
             drop(old);
             shutdown(&node, 2);
@@ -2135,6 +2889,7 @@ pub(super) mod live_fencing {
                 through: leased.extent.start,
                 close: true,
                 lease_next: true,
+                witness: None,
             },
         ) else {
             panic!("expected next lease policy")
@@ -2210,6 +2965,7 @@ pub(super) mod live_fencing {
                 through: first.extent.start + 4096,
                 close: true,
                 lease_next: true,
+                witness: None,
             },
         ) else {
             panic!("expected current writer's next extent")
@@ -2241,6 +2997,7 @@ pub(super) mod live_fencing {
                 through: next.extent.start + 4096,
                 close: false,
                 lease_next: false,
+                witness: None,
             },
         ) else {
             panic!("current writer must remain valid")
@@ -2323,7 +3080,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 37);
+    assert_eq!(PROTOCOL, 41);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -2425,5 +3182,2924 @@ fn max_reads_and_live_resolution_bound_are_unchanged() {
     }
 }
 
+#[path = "control_tests/current_file_cap_tests.rs"]
+mod current_file_cap_tests;
 #[path = "control_tests/lifetime_export_tests.rs"]
 mod lifetime_export_tests;
+
+/// Releasing a read pin drops in-memory file counters and appends no data, so
+/// it must not join the owner-wide flush barrier. With the syncer parked the
+/// flusher wedges on `wait_flush`, and a barrier timeout there turned the read
+/// lane's idle close into a permanent read-authority poison (the copy_durable
+/// failures this repairs). The barrier counter is the deterministic witness
+/// that this excluded request enqueues no owner-wide flush.
+#[test]
+fn release_live_epoch_pin_takes_no_owner_wide_flush_barrier() {
+    let temp = tempdir::TempDir::new("release-pin-no-flush").unwrap();
+    let (_config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let token = [42; 16];
+    let pin = crate::distributed::nvmeof::live_storage::LiveEpochPin {
+        epoch: 1,
+        session: 0,
+        files: Vec::new(),
+    };
+    node.inventory.lock().live_pins.insert(token, pin);
+    let barriers_before = node.flush_barriers_sent();
+    let (completed, completions) = mpsc::sync_channel(1);
+    let request = Request::ReleaseLiveEpochPin { epoch: 1, token };
+    let admitted = command(&node, 1, request, 1, &completed);
+    assert!(admitted.is_ok(), "the release request was not admitted");
+    let completion = completions.recv_timeout(PROGRESS_CAP).unwrap();
+    assert_eq!(completion.id, 1, "the completion is for the wrong request");
+    let released = matches!(completion.response, Ok(Response::NvmeofEpochReleased));
+    assert!(
+        released,
+        "the pin release did not reply NvmeofEpochReleased"
+    );
+    let barriers_after = node.flush_barriers_sent();
+    assert_eq!(
+        barriers_after, barriers_before,
+        "release enqueued an owner-wide flush barrier"
+    );
+    let held = node.inventory.lock().live_pins.contains_key(&token);
+    assert!(!held, "the released pin is still held");
+    live_fencing::shutdown(&node, 1);
+}
+
+#[test]
+fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
+    let temp = tempdir::TempDir::new("archive-open-barrier").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(leased) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let old_nqn = leased.binding.nqn.clone();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+        Response::Status(_)
+    ));
+    node.stop_file_preparers_for_test();
+    let old_stats = node.with_live_target(|target| target.stats()).unwrap();
+    assert!(
+        old_stats.owned_namespace_count > 0,
+        "old subsystem must exist before archive"
+    );
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(ready.epoch, 2);
+    assert!(!ready.archive_shards.is_empty());
+    assert!(ready.entry_count > 0);
+    assert!(
+        ready
+            .archive_shards
+            .iter()
+            .all(|shard| shard.nqn.contains("sub-arch-"))
+    );
+    assert!(
+        !temp
+            .path()
+            .join("configfs/subsystems")
+            .join(&old_nqn)
+            .exists(),
+        "old subsystem must be disabled before ArchiveReady"
+    );
+    let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveMapPage {
+            epoch: 2,
+            map_revision: ready.map_revision,
+            after: None,
+            limit: 1,
+        },
+    ) else {
+        panic!("expected archive page");
+    };
+    assert_eq!(page.entries.len(), 1);
+    assert!(page.entries[0].uuid != [0; 16]);
+    let key = (page.entries[0].generation, page.entries[0].file_index);
+    assert!(
+        node.inventory
+            .lock()
+            .live_binding_snapshot_for(key)
+            .is_some(),
+        "archive namespace must be published in live_bindings"
+    );
+    let after_stats = node.with_live_target(|target| target.stats()).unwrap();
+    assert!(after_stats.owned_namespace_count >= ready.entry_count);
+    assert!(
+        after_stats.owned_namespace_count < old_stats.owned_namespace_count + ready.entry_count,
+        "after={} old={} entries={}",
+        after_stats.owned_namespace_count,
+        old_stats.owned_namespace_count,
+        ready.entry_count
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn consecutive_archive_opens_replace_previous_archive() {
+    let temp = tempdir::TempDir::new("archive-consecutive-opens").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let mut previous_archive: Option<String> = None;
+    for epoch in 2..=4u64 {
+        assert!(matches!(
+            live_fencing::extent_exchange(&node, Request::Fence { epoch }),
+            Response::Status(_)
+        ));
+        node.stop_file_preparers_for_test();
+        let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+            &node,
+            Request::OpenLiveArchive {
+                epoch,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        ) else {
+            panic!("expected archive ready at epoch {epoch}");
+        };
+        assert_eq!(ready.epoch, epoch);
+        assert!(!ready.archive_shards.is_empty());
+        let archive_nqn = ready.archive_shards[0].nqn.clone();
+        assert!(archive_nqn.contains("sub-arch-"));
+        if let Some(old) = &previous_archive {
+            assert!(
+                !temp
+                    .path()
+                    .join("configfs/ports/42/subsystems")
+                    .join(old)
+                    .exists(),
+                "epoch {epoch}: previous archive subsystem must be unpublished before ArchiveReady"
+            );
+            node.join_archive_revoker_for_test().unwrap();
+            assert!(
+                !temp.path().join("configfs/subsystems").join(old).exists(),
+                "epoch {epoch}: previous archive subsystem must be removed after deferred teardown"
+            );
+        }
+        assert!(
+            temp.path()
+                .join("configfs/subsystems")
+                .join(&archive_nqn)
+                .exists(),
+            "epoch {epoch}: new archive subsystem must exist"
+        );
+        previous_archive = Some(archive_nqn);
+    }
+    live_fencing::shutdown(&node, 4);
+}
+
+#[test]
+fn ack_archive_retirement_waits_for_deferred_archive_teardown() {
+    let temp = tempdir::TempDir::new("archive-retire-wait").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let handle = std::thread::spawn(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        Ok(())
+    });
+    node.set_archive_revoker_for_test(handle);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let request_node = node.clone();
+    let request = std::thread::spawn(move || {
+        let (completed, completions) = mpsc::sync_channel(1);
+        assert!(
+            command(
+                &request_node,
+                1,
+                Request::AckArchiveRetirement {
+                    epoch: 1,
+                    request_id: 1,
+                    identities: Vec::new(),
+                    map_revision: 1,
+                },
+                4096,
+                &completed,
+            )
+            .is_ok()
+        );
+        let completion = receive(&completions, 1);
+        done_tx.send(completion.response).unwrap();
+    });
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("archive revoker started");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !node.archive_revoker_taken_for_test() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "AckArchiveRetirement did not take the archive revoker handle"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        done_rx.try_recv().is_err(),
+        "AckArchiveRetirement completed before the deferred teardown finished"
+    );
+    release_tx.send(()).unwrap();
+    let response = done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("AckArchiveRetirement completed after the deferred teardown");
+    assert!(
+        response.is_err(),
+        "AckArchiveRetirement without an open archive must return an error"
+    );
+    request.join().unwrap();
+    live_fencing::shutdown(&node, 1);
+}
+
+fn staged_archive_nqns(node: &StorageNode) -> Vec<String> {
+    node.with_live_target(|target| target.owned_archive_subsystem_nqns().unwrap())
+}
+
+#[test]
+fn seal_stages_next_archive_shard_unpublished_and_open_reuses_it() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempdir::TempDir::new("archive-stage-reuse").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    let staged = staged_archive_nqns(&node);
+    assert_eq!(staged.len(), 1, "seal must stage one archive shard");
+    let staged_nqn = staged[0].clone();
+    assert!(staged_nqn.contains("sub-arch-0000000000000002"));
+    assert!(
+        !temp
+            .path()
+            .join("configfs/ports/42/subsystems")
+            .join(&staged_nqn)
+            .exists(),
+        "staged shard must be unpublished"
+    );
+    let ns_dir = temp
+        .path()
+        .join("configfs/subsystems")
+        .join(&staged_nqn)
+        .join("namespaces/1");
+    let inode_before = fs::symlink_metadata(&ns_dir).unwrap().ino();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+        Response::Status(_)
+    ));
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(ready.archive_shards[0].nqn, staged_nqn);
+    assert!(
+        temp.path()
+            .join("configfs/ports/42/subsystems")
+            .join(&staged_nqn)
+            .exists(),
+        "published shard must be public"
+    );
+    let inode_after = fs::symlink_metadata(&ns_dir).unwrap().ino();
+    assert_eq!(
+        inode_before, inode_after,
+        "open must reuse the staged shard instead of rebuilding it"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn staged_archive_epoch_mismatch_falls_back_to_full_build() {
+    let temp = tempdir::TempDir::new("archive-stage-epoch").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    let staged = staged_archive_nqns(&node);
+    assert_eq!(staged.len(), 1);
+    let staged_nqn = staged[0].clone();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 3 }),
+        Response::Status(_)
+    ));
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 3,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let archive_nqn = ready.archive_shards[0].nqn.clone();
+    assert!(archive_nqn.contains("sub-arch-0000000000000003"));
+    assert_ne!(archive_nqn, staged_nqn);
+    assert!(
+        temp.path()
+            .join("configfs/ports/42/subsystems")
+            .join(&archive_nqn)
+            .exists()
+    );
+    assert!(
+        !temp
+            .path()
+            .join("configfs/ports/42/subsystems")
+            .join(&staged_nqn)
+            .exists(),
+        "stale staged shard must be unpublished"
+    );
+    node.join_archive_revoker_for_test().unwrap();
+    assert!(
+        !temp
+            .path()
+            .join("configfs/subsystems")
+            .join(&staged_nqn)
+            .exists(),
+        "stale staged shard must be torn down"
+    );
+    live_fencing::shutdown(&node, 3);
+}
+
+#[test]
+fn staged_archive_set_mismatch_falls_back_to_full_build() {
+    let temp = tempdir::TempDir::new("archive-stage-set").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    let staged = staged_archive_nqns(&node);
+    assert_eq!(staged.len(), 1);
+    let staged_nqn = staged[0].clone();
+    let ns_root = temp
+        .path()
+        .join("configfs/subsystems")
+        .join(&staged_nqn)
+        .join("namespaces");
+    let mut entries: Vec<_> = fs::read_dir(&ns_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    fs::remove_dir_all(entries.pop().unwrap()).unwrap();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+        Response::Status(_)
+    ));
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(ready.archive_shards[0].nqn, staged_nqn);
+    let ns_count = fs::read_dir(&ns_root).unwrap().count();
+    assert_eq!(
+        ns_count, ready.entry_count as usize,
+        "rebuilt shard must match the actual archive set"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn staging_failure_does_not_quarantine_the_owner() {
+    let temp = tempdir::TempDir::new("archive-stage-failure").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    let staged = staged_archive_nqns(&node);
+    node.with_live_target(|target| target.revoke_archive_subsystems(&staged).unwrap());
+    node.with_live_target(|target| {
+        target.set_configfs_hook(Box::new(|_| {
+            Err(io::Error::other("injected staging failure"))
+        }));
+    });
+    assert!(
+        node.with_lifecycle(|inventory, slot| NodeInventory::stage_next_archive(
+            inventory, slot, 2
+        ))
+        .is_err(),
+        "the injected staging failure must reach the staging path"
+    );
+    node.with_live_target(|target| target.set_configfs_hook(Box::new(|_| Ok(()))));
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+        Response::Status(_)
+    ));
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready after a staging failure");
+    };
+    assert_eq!(ready.epoch, 2);
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn failed_deferred_teardown_refuses_retirement_and_retries() {
+    let temp = tempdir::TempDir::new("archive-retire-fail").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    let staged = staged_archive_nqns(&node);
+    assert_eq!(staged.len(), 1, "seal must stage one archive shard");
+    let staged_nqn = staged[0].clone();
+    let handle = std::thread::spawn(move || {
+        Err((vec![staged_nqn], TcpError::new("injected teardown failure")))
+    });
+    node.set_archive_revoker_for_test(handle);
+    node.with_live_target(|target| {
+        target.set_configfs_hook(Box::new(|_| {
+            Err(io::Error::other("injected teardown failure"))
+        }));
+    });
+    let (completed, completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            1,
+            Request::AckArchiveRetirement {
+                epoch: 1,
+                request_id: 1,
+                identities: Vec::new(),
+                map_revision: 1,
+            },
+            4096,
+            &completed,
+        )
+        .is_ok()
+    );
+    let completion = receive(&completions, 1);
+    let error = match completion.response {
+        Ok(_) => panic!("retirement must refuse while the deferred teardown fails"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("injected teardown failure"),
+        "retirement must report the teardown cause: {error}"
+    );
+    // Clear the hook: the next attempt retries the teardown, succeeds, and
+    // reaches the normal archive-not-open path.
+    node.with_live_target(|target| target.set_configfs_hook(Box::new(|_| Ok(()))));
+    let (completed, completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            2,
+            Request::AckArchiveRetirement {
+                epoch: 1,
+                request_id: 1,
+                identities: Vec::new(),
+                map_revision: 1,
+            },
+            4096,
+            &completed,
+        )
+        .is_ok()
+    );
+    let completion = receive(&completions, 2);
+    let error = match completion.response {
+        Ok(_) => panic!("no archive is open for epoch 1"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("archive snapshot is not open"),
+        "the retry must reach the normal archive-not-open path: {error}"
+    );
+    assert!(
+        !temp
+            .path()
+            .join("configfs/subsystems")
+            .join(&staged[0])
+            .exists(),
+        "the retried teardown must remove the staged shard"
+    );
+    live_fencing::shutdown(&node, 1);
+}
+
+#[test]
+fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
+    let temp = tempdir::TempDir::new("archive-open-back-to-back").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+        Response::Status(_)
+    ));
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(_) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready at epoch 2");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 2 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 3 }),
+        Response::Status(_)
+    ));
+    // Block an earlier revoker on a channel, then open epoch 3. The open must
+    // return ArchiveReady without joining the blocked worker.
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let handle = std::thread::spawn(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        Ok(())
+    });
+    node.set_archive_revoker_for_test(handle);
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 3,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready at epoch 3");
+    };
+    assert_eq!(ready.epoch, 3);
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the earlier revoker started");
+    assert!(
+        !node.archive_revoker_taken_for_test(),
+        "the earlier revoker must still be queued while ArchiveReady returned"
+    );
+    release_tx.send(()).unwrap();
+    node.join_archive_revoker_for_test().unwrap();
+    live_fencing::shutdown(&node, 3);
+}
+
+#[test]
+fn open_archive_waits_for_stager_and_keeps_current_shard_published() {
+    let temp = tempdir::TempDir::new("archive-open-stager-race").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    node.set_before_stage_shard_hook(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    }));
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the stager started");
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let open_node = node.clone();
+    let (open_done_tx, open_done_rx) = mpsc::sync_channel(1);
+    let open = std::thread::spawn(move || {
+        assert!(matches!(
+            live_fencing::extent_exchange(&open_node, Request::Fence { epoch: 2 }),
+            Response::Status(_)
+        ));
+        let response = live_fencing::extent_exchange(
+            &open_node,
+            Request::OpenLiveArchive {
+                epoch: 2,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        );
+        open_done_tx.send(()).unwrap();
+        response
+    });
+    // The open must wait for the stager before returning.
+    assert!(
+        matches!(
+            open_done_rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "OpenLiveArchive must wait for the stager before returning"
+    );
+    release_tx.send(()).unwrap();
+    let response = open.join().unwrap();
+    let Response::LiveArchiveReady(ready) = response else {
+        panic!("expected archive ready");
+    };
+    let archive_nqn = ready.archive_shards[0].nqn.clone();
+    assert!(
+        temp.path()
+            .join("configfs/ports/42/subsystems")
+            .join(&archive_nqn)
+            .exists(),
+        "the current archive shard must stay published"
+    );
+    node.join_archive_stager_for_test();
+    assert!(
+        temp.path()
+            .join("configfs/ports/42/subsystems")
+            .join(&archive_nqn)
+            .exists(),
+        "a late stager must not unpublish the current archive shard"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let setup = |temp: &tempdir::TempDir| {
+        let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+        let Response::LiveLeased(_) =
+            live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        else {
+            panic!("expected live lease");
+        };
+        assert!(matches!(
+            live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+            Response::Status(_)
+        ));
+        node.stop_file_preparers_for_test();
+        node
+    };
+    // Count the configfs steps of a successful open on a twin node.
+    let twin_temp = tempdir::TempDir::new("archive-retry-twin").unwrap();
+    let twin = setup(&twin_temp);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_hook = {
+        let count = count.clone();
+        Box::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+    };
+    twin.with_live_target(|target| target.set_configfs_hook(count_hook));
+    let Response::LiveArchiveReady(twin_ready) = live_fencing::extent_exchange(
+        &twin,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready on twin");
+    };
+    let total_steps = count.load(Ordering::Relaxed);
+    assert!(total_steps > 0);
+    live_fencing::shutdown(&twin, 2);
+
+    // Fail the last configfs step of the sweep, then retry the same epoch.
+    let temp = tempdir::TempDir::new("archive-retry").unwrap();
+    let node = setup(&temp);
+    let fail_step = total_steps - 1;
+    let fail_hook = {
+        let mut seen = 0usize;
+        Box::new(move |_| {
+            let current = seen;
+            seen += 1;
+            if current == fail_step {
+                Err(std::io::Error::other("injected sweep failure"))
+            } else {
+                Ok(())
+            }
+        })
+    };
+    node.with_live_target(|target| target.set_configfs_hook(fail_hook));
+    assert!(
+        archive_exchange_error(
+            &node,
+            Request::OpenLiveArchive {
+                epoch: 2,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        )
+        .to_string()
+        .contains("injected sweep failure"),
+        "the injected failure must reach the sweep"
+    );
+    node.with_live_target(|target| target.set_configfs_hook(Box::new(|_| Ok(()))));
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready on retry");
+    };
+    assert_eq!(ready.epoch, 2);
+    assert_eq!(ready.map_revision, twin_ready.map_revision);
+    assert_eq!(ready.archive_shards, twin_ready.archive_shards);
+    assert_eq!(ready.entry_count, twin_ready.entry_count);
+    live_fencing::shutdown(&node, 2);
+}
+
+fn archive_exchange_error(node: &StorageNode, request: Request) -> TcpError {
+    let (completed, completions) = mpsc::sync_channel(1);
+    assert!(command(node, 1, request, 4096, &completed).is_ok());
+    match receive(&completions, 1).response {
+        Err(error) => error,
+        Ok(_) => panic!("expected an error reply"),
+    }
+}
+
+#[test]
+fn fence_on_a_non_live_owner_reports_zero_controllers() {
+    let temp = tempdir::TempDir::new("fence-non-live-report").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = open_synchronous(&config);
+    let Response::Status(StatusReply::Database(status)) =
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 1 })
+    else {
+        panic!("expected fence status");
+    };
+    let report = status
+        .fence_prepare
+        .expect("fence must carry a prepare report");
+    assert_eq!(
+        report.current_controllers, 0,
+        "a non-live stream has no current controllers"
+    );
+    assert_eq!(
+        report.old_attached_controllers, 0,
+        "a non-live owner has no old attached controllers"
+    );
+    assert_eq!(
+        report.archive_owner_files, 0,
+        "a fresh non-live owner has no retained sealed files"
+    );
+}
+
+#[test]
+fn fence_prepare_report_carries_archive_and_budget_fields() {
+    let temp = tempdir::TempDir::new("archive-fence-report").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(StatusReply::Database(status)) =
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.stop_file_preparers_for_test();
+    let report = status
+        .fence_prepare
+        .expect("fence must carry a prepare report");
+    let retained = node
+        .inventory
+        .lock()
+        .retained_archive_segments(2, None)
+        .unwrap()
+        .len() as u64;
+    assert!(retained > 0, "the leased file must be retained");
+    assert_eq!(
+        report.archive_owner_files, retained,
+        "the report counts every retained sealed file"
+    );
+    assert_eq!(
+        report.current_controllers, 1,
+        "a fresh epoch reserves one shard"
+    );
+    assert_eq!(report.max_mr, 16383, "recorded irdma0 MR limit");
+    assert_eq!(report.max_qp, 2044, "recorded irdma0 QP limit");
+    assert_eq!(report.old_attached_controllers, 1, "one old subsystem");
+    assert_eq!(
+        report.current_write_geometry, None,
+        "no write geometry was reported before the first archive open"
+    );
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let Response::Status(StatusReply::Database(status)) =
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 3 })
+    else {
+        panic!("expected fence status");
+    };
+    let report = status
+        .fence_prepare
+        .expect("fence must carry a prepare report");
+    assert_eq!(
+        report.current_write_geometry,
+        Some(geometry),
+        "the next fence reports the write geometry from the archive open"
+    );
+    let retained_at_three = node
+        .inventory
+        .lock()
+        .retained_archive_segments(3, None)
+        .unwrap()
+        .len() as u64;
+    assert_eq!(
+        report.archive_owner_files, retained_at_three,
+        "the archived epoch-1 files and the sealed epoch-2 file are retained"
+    );
+    let old_nqns: std::collections::BTreeSet<String> = node
+        .inventory
+        .lock()
+        .live_binding_snapshot()
+        .into_iter()
+        .filter(|((binding_epoch, _), _, _)| *binding_epoch < 3)
+        .map(|(_, binding, _)| binding.nqn)
+        .collect();
+    assert_eq!(
+        report.old_attached_controllers,
+        u32::try_from(old_nqns.len()).unwrap(),
+        "the report counts every old-incarnation subsystem still bound"
+    );
+    assert!(
+        ready
+            .archive_shards
+            .iter()
+            .all(|shard| old_nqns.contains(&shard.nqn)),
+        "the epoch-2 archive shard is old at epoch 3"
+    );
+    live_fencing::shutdown(&node, 3);
+}
+
+#[test]
+fn budget_refusal_keeps_its_typed_class_across_the_wire() {
+    let error = TcpError::with_kind(
+        io::ErrorKind::OutOfMemory,
+        "controller budget exhausted: archive geometry 4/0/128",
+    );
+    let wire = WireError::from(&error);
+    assert_eq!(wire.code, 9, "OutOfMemory must have its own wire code");
+    let encoded = wire_codec(HARD_FRAME_LIMIT)
+        .serialize(&Response::Error(wire))
+        .unwrap();
+    let Response::Error(decoded) = wire_codec(HARD_FRAME_LIMIT)
+        .deserialize::<Response>(&encoded)
+        .unwrap()
+    else {
+        panic!("expected an error response");
+    };
+    let decoded = TcpError::from(decoded);
+    assert_eq!(
+        decoded.kind(),
+        io::ErrorKind::OutOfMemory,
+        "the coordinator must see the typed budget class: {decoded}"
+    );
+    assert!(
+        decoded.to_string().contains("controller budget exhausted"),
+        "{decoded}"
+    );
+}
+
+#[test]
+fn archive_open_refuses_budget_exhaustion_before_configfs() {
+    let temp = tempdir::TempDir::new("archive-budget").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.stop_file_preparers_for_test();
+    node.inventory.lock().set_archive_budget(
+        crate::distributed::nvmeof::target_accounting::ArchiveBudget {
+            max_mr: 100,
+            max_qp: 10,
+            reserve_mr: 0,
+            reserve_qp: 1,
+        },
+    );
+    let before = node.with_live_target(|target| target.stats().unwrap().owned_namespace_count);
+    let geometry = LiveQueueGeometry::default();
+    let error = archive_exchange_error(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    );
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::OutOfMemory,
+        "budget refusal must be typed: {error}"
+    );
+    assert!(
+        error.to_string().contains("controller budget exhausted"),
+        "{error}"
+    );
+    let after = node.with_live_target(|target| target.stats().unwrap().owned_namespace_count);
+    assert_eq!(
+        after, before,
+        "budget refusal must not create archive configfs objects"
+    );
+    assert!(
+        node.inventory
+            .lock()
+            .live_archive_page(2, 1, None, 1, 1024)
+            .is_err(),
+        "no archive snapshot may be installed"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn zombie_controller_cannot_write_after_fence_and_archive() {
+    let temp = tempdir::TempDir::new("archive-zombie-write").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(leased) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let old_nqn = leased.binding.nqn.clone();
+    let segment = leased.extent.segment.clone();
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    let snapshot = node
+        .inventory
+        .lock()
+        .live_binding_snapshot_for((1, 0))
+        .expect("old binding must remain");
+    assert!(
+        !snapshot.1 && snapshot.0.readonly,
+        "the fence must write-protect the old binding before any archive decision"
+    );
+    let write_protect = temp
+        .path()
+        .join("configfs/subsystems")
+        .join(&old_nqn)
+        .join("namespaces/1/write_protect");
+    assert_eq!(
+        fs::read_to_string(&write_protect).unwrap().trim(),
+        "1",
+        "the old namespace must be write-protected"
+    );
+    let identity = crate::distributed::nvmeof::live_target::LiveFileIdentity {
+        path: segment.path.clone(),
+        device: segment.device,
+        inode: segment.inode,
+        bytes: segment.bytes,
+        block_size: segment.block_size,
+    };
+    let name = crate::distributed::nvmeof::live_storage::wal_export_name(
+        1024,
+        segment.database,
+        segment.partition,
+        segment.epoch,
+        segment.file_index,
+    );
+    let error = node
+        .with_live_target(|target| target.export_permanent(&name, identity, false))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("fenced WAL cannot be exported writable again"),
+        "a zombie controller must not regain a writable export: {error}"
+    );
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert!(
+        ready
+            .archive_shards
+            .iter()
+            .all(|shard| shard.state
+                == crate::distributed::tcp::live_wire::ArchiveShardState::Active),
+        "the open archive shard is active"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_open_refuses_a_marked_truncated_sealed_file() {
+    let temp = tempdir::TempDir::new("archive-marked-truncated").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(leased) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    let path = leased.extent.segment.path.clone();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    let geometry = LiveQueueGeometry::default();
+    let error = archive_exchange_error(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("marked sealed WAL file has invalid geometry"),
+        "a marked truncated file must be refused, not skipped: {error}"
+    );
+}
+
+#[test]
+fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
+    let steps = {
+        let temp = tempdir::TempDir::new("archive-crash-count").unwrap();
+        let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+        let Response::LiveLeased(_) =
+            live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        else {
+            panic!("expected live lease");
+        };
+        let epoch_dir = config.root.join("epoch_0000000000000001");
+        let file_bytes = config.partition.wal_file_bytes as usize;
+        fs::write(
+            epoch_dir.join("wal_0000000000000001"),
+            vec![0u8; file_bytes],
+        )
+        .unwrap();
+        node.with_lifecycle(|inventory, slot| {
+            NodeInventory::seal_epoch(inventory, slot, 1, |_| Ok(()))
+        })
+        .unwrap();
+        let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+        else {
+            panic!("expected fence status");
+        };
+        node.stop_file_preparers_for_test();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        node.with_live_target(|target| {
+            target.set_configfs_hook(Box::new(move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }))
+        });
+        let geometry = LiveQueueGeometry::default();
+        let Response::LiveArchiveReady(first) = live_fencing::extent_exchange(
+            &node,
+            Request::OpenLiveArchive {
+                epoch: 2,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        ) else {
+            panic!("expected archive ready");
+        };
+        let Response::LiveArchiveReady(second) = live_fencing::extent_exchange(
+            &node,
+            Request::OpenLiveArchive {
+                epoch: 2,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        ) else {
+            panic!("same-epoch retry must return the cached snapshot");
+        };
+        assert_eq!(
+            second.map_revision, first.map_revision,
+            "same-epoch retry must return the identical snapshot revision"
+        );
+        assert_eq!(
+            second.entry_count, first.entry_count,
+            "same-epoch retry must return the identical snapshot"
+        );
+        count.load(Ordering::Relaxed)
+    };
+    assert!(steps > 0, "archive open mutated no configfs object");
+    for step in 0..steps {
+        let temp = tempdir::TempDir::new("archive-crash").unwrap();
+        let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+        let Response::LiveLeased(_) =
+            live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        else {
+            panic!("expected live lease");
+        };
+        let epoch_dir = config.root.join("epoch_0000000000000001");
+        let file_bytes = config.partition.wal_file_bytes as usize;
+        fs::write(
+            epoch_dir.join("wal_0000000000000001"),
+            vec![0u8; file_bytes],
+        )
+        .unwrap();
+        node.with_lifecycle(|inventory, slot| {
+            NodeInventory::seal_epoch(inventory, slot, 1, |_| Ok(()))
+        })
+        .unwrap();
+        let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+        else {
+            panic!("expected fence status");
+        };
+        node.stop_file_preparers_for_test();
+        let mut seen = 0usize;
+        let mut crashed = false;
+        node.with_live_target(|target| {
+            target.set_configfs_hook(Box::new(move |_| {
+                if crashed {
+                    return Err(io::Error::other("configfs mutation after injected crash"));
+                }
+                let current = seen;
+                seen += 1;
+                if current == step {
+                    crashed = true;
+                    return Err(io::Error::other("injected crash"));
+                }
+                Ok(())
+            }))
+        });
+        let geometry = LiveQueueGeometry::default();
+        let error = archive_exchange_error(
+            &node,
+            Request::OpenLiveArchive {
+                epoch: 2,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        );
+        assert!(
+            error.to_string().contains("injected crash") || error.to_string().contains("Invalid"),
+            "step {step} did not reach the injected crash: {error}"
+        );
+        node.inventory
+            .lock()
+            .save_live_target_marker()
+            .expect("the target marker must persist for reopen");
+        drop(node);
+        let reopened = live_fencing::reopen_live(temp.path(), config);
+        let subsystems = temp.path().join("configfs/subsystems");
+        let owned: Vec<_> = fs::read_dir(&subsystems)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains("sub-"))
+            .collect();
+        assert!(
+            owned.is_empty(),
+            "partial archive subsystem remained after step {step}: {owned:?}"
+        );
+        let Response::Status(_) =
+            live_fencing::extent_exchange(&reopened, Request::Fence { epoch: 3 })
+        else {
+            panic!("reopened owner must fence the next epoch after step {step}");
+        };
+        let (completed, completions) = mpsc::sync_channel(1);
+        assert!(
+            command(
+                &reopened,
+                1,
+                Request::OpenLiveArchive {
+                    epoch: 3,
+                    geometry,
+                    archive_shards: 1,
+                    write_geometry: geometry,
+                },
+                4096,
+                &completed,
+            )
+            .is_ok()
+        );
+        let response = receive(&completions, 1)
+            .response
+            .unwrap_or_else(|error| panic!("next-epoch retry after step {step} failed: {error}"));
+        let Response::LiveArchiveReady(ready) = response else {
+            panic!("next-epoch retry after step {step} must return ready");
+        };
+        assert_eq!(ready.epoch, 3);
+        assert!(ready.entry_count > 0, "retry must rebuild the snapshot");
+        live_fencing::shutdown(&reopened, 3);
+    }
+}
+
+#[test]
+fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
+    let temp = tempdir::TempDir::new("archive-multi-shard").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let epoch_dir = config.root.join("epoch_0000000000000001");
+    let file_bytes = config.partition.wal_file_bytes as usize;
+    for index in 0..1025u64 {
+        fs::write(
+            epoch_dir.join(format!("wal_{index:016x}")),
+            vec![0u8; file_bytes],
+        )
+        .unwrap();
+    }
+    node.with_lifecycle(|inventory, slot| {
+        NodeInventory::seal_epoch(inventory, slot, 1, |_| Ok(()))
+    })
+    .unwrap();
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 2,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(
+        ready.archive_shards.len(),
+        2,
+        "1025 files must use two archive shards"
+    );
+    assert_eq!(ready.entry_count, 1025, "every retained file is archived");
+    assert_eq!(ready.archive_shards[0].allocated_namespaces, 1024);
+    assert_eq!(ready.archive_shards[1].allocated_namespaces, 1);
+    let mut after = None;
+    let mut seen = 0u64;
+    loop {
+        let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+            &node,
+            Request::LiveArchiveMapPage {
+                epoch: 2,
+                map_revision: ready.map_revision,
+                after,
+                limit: 256,
+            },
+        ) else {
+            panic!("expected archive page");
+        };
+        seen += page.entries.len() as u64;
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(seen, 1025, "every archived file is paged exactly once");
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() {
+    let temp = tempdir::TempDir::new("archive-retirement").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.stop_file_preparers_for_test();
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveMapPage {
+            epoch: 2,
+            map_revision: ready.map_revision,
+            after: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive page");
+    };
+    let entries = page.entries;
+    let victims: Vec<_> = entries
+        .iter()
+        .map(
+            |entry| crate::distributed::tcp::live_wire::ArchiveRetirementVictim {
+                generation: entry.generation,
+                file_index: entry.file_index,
+            },
+        )
+        .collect();
+    let proofs: Vec<_> = entries
+        .iter()
+        .map(|entry| crate::distributed::storage::RetireProof {
+            file_start: entry.file_index * config.partition.wal_file_bytes,
+            inode: None,
+            seal_generation: None,
+        })
+        .collect();
+    let pending_ids: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.generation, entry.file_index))
+        .collect();
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims,
+            proofs,
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert_eq!(accepted.request_id, 1);
+    assert_eq!(
+        accepted.state,
+        crate::distributed::tcp::live_wire::ArchiveRetirementPhase::PendingDetach
+    );
+    assert!(accepted.durable_root, "the durable root must be installed");
+    assert_eq!(accepted.pending_ids, pending_ids);
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert_eq!(status.retired.len(), entries.len());
+    assert!(
+        status.retired.iter().all(|retired| retired.state
+            == crate::distributed::tcp::live_wire::ArchiveRetirementState::Retiring),
+        "every victim must be Retiring: {:?}",
+        status.retired
+    );
+    let Response::ArchiveRetirementAcked(acked) = live_fencing::extent_exchange(
+        &node,
+        Request::AckArchiveRetirement {
+            epoch: 2,
+            request_id: 1,
+            identities: pending_ids.clone(),
+            map_revision: ready.map_revision,
+        },
+    ) else {
+        panic!("expected archive retirement acked");
+    };
+    assert_eq!(acked.identities, pending_ids);
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert!(
+        status.retired.iter().all(|retired| retired.state
+            == crate::distributed::tcp::live_wire::ArchiveRetirementState::Removed),
+        "every victim must be Removed: {:?}",
+        status.retired
+    );
+    assert_eq!(
+        status.shards[0].live_namespaces, 0,
+        "the retired namespaces must leave the shard empty"
+    );
+    for entry in &entries {
+        let archive_ns = temp
+            .path()
+            .join("configfs/subsystems")
+            .join(&entry.archive_nqn)
+            .join(format!("namespaces/{}", entry.nsid));
+        assert!(
+            !archive_ns.exists(),
+            "the retired archive namespace must be removed"
+        );
+    }
+    let archive_nqn = entries[0].archive_nqn.clone();
+    assert!(
+        temp.path()
+            .join("configfs/subsystems")
+            .join(&archive_nqn)
+            .exists(),
+        "the archive shard subsystem must remain until DeleteArchiveShard"
+    );
+    let Response::ArchiveShardDeleted(deleted) = live_fencing::extent_exchange(
+        &node,
+        Request::DeleteArchiveShard {
+            epoch: 2,
+            shard: 0,
+            request_id: 2,
+        },
+    ) else {
+        panic!("expected archive shard deleted");
+    };
+    assert_eq!(deleted.shard, 0);
+    assert!(
+        !temp
+            .path()
+            .join("configfs/subsystems")
+            .join(&archive_nqn)
+            .exists(),
+        "the empty archive shard subsystem must be deleted"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_carryover_survives_coordinator_restart() {
+    let temp = tempdir::TempDir::new("archive-retirement-carryover").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.stop_file_preparers_for_test();
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveMapPage {
+            epoch: 2,
+            map_revision: ready.map_revision,
+            after: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive page");
+    };
+    let entry = page.entries[0].clone();
+    let victim = crate::distributed::tcp::live_wire::ArchiveRetirementVictim {
+        generation: entry.generation,
+        file_index: entry.file_index,
+    };
+    let proof = crate::distributed::storage::RetireProof {
+        file_start: entry.file_index * config.partition.wal_file_bytes,
+        inode: None,
+        seal_generation: None,
+    };
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims: vec![victim],
+            proofs: vec![proof],
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert!(accepted.durable_root, "the durable root must be installed");
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
+    else {
+        panic!("expected epoch-2 lease");
+    };
+    node.stop_file_preparers_for_test();
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 3 })
+    else {
+        panic!("expected fence status");
+    };
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 3,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready at epoch 3");
+    };
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 3,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert!(
+        status.retired.iter().any(|retired| {
+            retired.generation == entry.generation
+                && retired.file_index == entry.file_index
+                && retired.state
+                    == crate::distributed::tcp::live_wire::ArchiveRetirementState::Retiring
+        }),
+        "the durable root must appear in carryover status: {:?}",
+        status.retired
+    );
+    let Response::ArchiveRetirementAcked(acked) = live_fencing::extent_exchange(
+        &node,
+        Request::AckArchiveRetirement {
+            epoch: 3,
+            request_id: 1,
+            identities: vec![(entry.generation, entry.file_index)],
+            map_revision: ready.map_revision,
+        },
+    ) else {
+        panic!("expected archive retirement acked");
+    };
+    assert_eq!(
+        acked.identities,
+        vec![(entry.generation, entry.file_index)],
+        "the durable root must complete after coordinator restart"
+    );
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 3,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert!(
+        status.retired.iter().any(|retired| {
+            retired.generation == entry.generation
+                && retired.file_index == entry.file_index
+                && retired.state
+                    == crate::distributed::tcp::live_wire::ArchiveRetirementState::Removed
+        }),
+        "the completed retirement must be a Removed tombstone: {:?}",
+        status.retired
+    );
+    live_fencing::shutdown(&node, 3);
+}
+
+#[test]
+fn archive_retirement_owner_restart_completes_cleanup() {
+    let temp = tempdir::TempDir::new("archive-retirement-owner-restart").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.stop_file_preparers_for_test();
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveMapPage {
+            epoch: 2,
+            map_revision: ready.map_revision,
+            after: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive page");
+    };
+    let entry = page.entries[0].clone();
+    let victim = crate::distributed::tcp::live_wire::ArchiveRetirementVictim {
+        generation: entry.generation,
+        file_index: entry.file_index,
+    };
+    let proof = crate::distributed::storage::RetireProof {
+        file_start: entry.file_index * config.partition.wal_file_bytes,
+        inode: None,
+        seal_generation: None,
+    };
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims: vec![victim],
+            proofs: vec![proof],
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert!(accepted.durable_root, "the durable root must be installed");
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
+    else {
+        panic!("expected epoch-2 lease");
+    };
+    node.stop_file_preparers_for_test();
+    let retired_path = config
+        .root
+        .join(format!("epoch_{:016x}", entry.generation))
+        .join(format!("wal_{:016x}", entry.file_index));
+    node.inventory
+        .lock()
+        .save_live_target_marker()
+        .expect("the target marker must persist for reopen");
+    drop(node);
+    let reopened = live_fencing::reopen_live(temp.path(), config);
+    let Response::Status(_) = live_fencing::extent_exchange(&reopened, Request::Fence { epoch: 3 })
+    else {
+        panic!("expected fence status");
+    };
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &reopened,
+        Request::OpenLiveArchive {
+            epoch: 3,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready after restart");
+    };
+    assert!(
+        ready.entry_count > 0,
+        "the epoch-2 file must remain archived after owner restart"
+    );
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &reopened,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 3,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert!(
+        !status.retired.iter().any(|retired| {
+            retired.generation == entry.generation && retired.file_index == entry.file_index
+        }),
+        "owner restart must complete cleanup before the next coordinator polls: {:?}",
+        status.retired
+    );
+    assert!(
+        !retired_path.exists(),
+        "owner restart must unlink the retired archive file"
+    );
+    assert!(
+        reopened
+            .inventory
+            .lock()
+            .sealed_log_for_test(entry.generation)
+            .pending_file_retirements()
+            .is_empty(),
+        "owner restart must clear cleanup_pending"
+    );
+    live_fencing::shutdown(&reopened, 3);
+}
+
+fn archive_retirement_fixture(
+    name: &str,
+) -> (
+    tempdir::TempDir,
+    NodeConfig,
+    Arc<StorageNode>,
+    Vec<crate::distributed::tcp::live_wire::LiveArchiveEntry>,
+    crate::distributed::tcp::live_wire::LiveArchiveReady,
+) {
+    let temp = tempdir::TempDir::new(name).unwrap();
+    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.stop_file_preparers_for_test();
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveMapPage {
+            epoch: 2,
+            map_revision: ready.map_revision,
+            after: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive page");
+    };
+    (temp, config, node, page.entries, ready)
+}
+
+fn archive_retirement_victims(
+    entries: &[crate::distributed::tcp::live_wire::LiveArchiveEntry],
+    wal_file_bytes: u64,
+) -> (
+    Vec<crate::distributed::tcp::live_wire::ArchiveRetirementVictim>,
+    Vec<crate::distributed::storage::RetireProof>,
+) {
+    let victims = entries
+        .iter()
+        .map(
+            |entry| crate::distributed::tcp::live_wire::ArchiveRetirementVictim {
+                generation: entry.generation,
+                file_index: entry.file_index,
+            },
+        )
+        .collect();
+    let proofs = entries
+        .iter()
+        .map(|entry| crate::distributed::storage::RetireProof {
+            file_start: entry.file_index * wal_file_bytes,
+            inode: None,
+            seal_generation: None,
+        })
+        .collect();
+    (victims, proofs)
+}
+
+#[test]
+fn archive_retirement_crash_after_root_install_cleans_up_on_restart() {
+    let (temp, config, node, entries, _ready) =
+        archive_retirement_fixture("archive-retire-root-crash");
+    let (victims, proofs) = archive_retirement_victims(&entries, config.partition.wal_file_bytes);
+    let log = node
+        .inventory
+        .lock()
+        .sealed_log_for_test(entries[0].generation);
+    log.arm_crash_cut(crate::distributed::storage::CrashCut::RetireAfterRoot);
+    drop(log);
+    let error = archive_exchange_error(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims,
+            proofs,
+        },
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("injected seal or retirement crash"),
+        "the root install crash must be injected: {error}"
+    );
+    node.inventory
+        .lock()
+        .save_live_target_marker()
+        .expect("the target marker must persist for reopen");
+    drop(node);
+    let reopened = live_fencing::reopen_live(temp.path(), config.clone());
+    for entry in &entries {
+        let path = config
+            .root
+            .join(format!("epoch_{:016x}", entry.generation))
+            .join(format!("wal_{:016x}", entry.file_index));
+        assert!(
+            !path.exists(),
+            "owner restart must unlink the retired archive file"
+        );
+    }
+    assert!(
+        !config.root.join("tcp-node-archive-retirement-v1").exists(),
+        "owner restart must remove the archive retirement ledger"
+    );
+    assert!(
+        reopened
+            .inventory
+            .lock()
+            .sealed_log_for_test(entries[0].generation)
+            .pending_file_retirements()
+            .is_empty(),
+        "owner restart must clear cleanup_pending"
+    );
+    let Response::Status(_) = live_fencing::extent_exchange(&reopened, Request::Fence { epoch: 3 })
+    else {
+        panic!("expected fence status");
+    };
+    let geometry = LiveQueueGeometry::default();
+    let retained = reopened
+        .inventory
+        .lock()
+        .retained_archive_segments(3, None)
+        .unwrap()
+        .len();
+    let archive_shards = u32::try_from(retained.div_ceil(1024)).unwrap();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &reopened,
+        Request::OpenLiveArchive {
+            epoch: 3,
+            geometry,
+            archive_shards,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(
+        ready.entry_count, retained as u64,
+        "the retired files must not be archived"
+    );
+    live_fencing::shutdown(&reopened, 3);
+}
+
+#[test]
+fn archive_retirement_crash_after_revoke_retries_idempotently() {
+    let (_temp, config, node, entries, ready) =
+        archive_retirement_fixture("archive-retire-revoke-crash");
+    let (victims, proofs) = archive_retirement_victims(&entries, config.partition.wal_file_bytes);
+    let pending_ids: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.generation, entry.file_index))
+        .collect();
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims,
+            proofs,
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert!(accepted.durable_root, "the durable root must be installed");
+    let log = node
+        .inventory
+        .lock()
+        .sealed_log_for_test(entries[0].generation);
+    log.arm_crash_cut(crate::distributed::storage::CrashCut::BeforeUnlink);
+    let error = archive_exchange_error(
+        &node,
+        Request::AckArchiveRetirement {
+            epoch: 2,
+            request_id: 1,
+            identities: pending_ids.clone(),
+            map_revision: ready.map_revision,
+        },
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("injected seal or retirement crash"),
+        "the unlink crash must be injected: {error}"
+    );
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert!(
+        status.retired.iter().all(|retired| retired.state
+            == crate::distributed::tcp::live_wire::ArchiveRetirementState::Retiring),
+        "a failed ack must leave the victims Retiring: {:?}",
+        status.retired
+    );
+    assert_eq!(
+        status.shards[0].live_namespaces,
+        entries.len() as u32,
+        "a failed ack must not decrement live_namespaces"
+    );
+    let Response::ArchiveRetirementAcked(acked) = live_fencing::extent_exchange(
+        &node,
+        Request::AckArchiveRetirement {
+            epoch: 2,
+            request_id: 1,
+            identities: pending_ids.clone(),
+            map_revision: ready.map_revision,
+        },
+    ) else {
+        panic!("expected archive retirement acked");
+    };
+    assert_eq!(acked.identities, pending_ids);
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert!(
+        status.retired.iter().all(|retired| retired.state
+            == crate::distributed::tcp::live_wire::ArchiveRetirementState::Removed),
+        "the retry must complete the retirement: {:?}",
+        status.retired
+    );
+    assert_eq!(status.shards[0].live_namespaces, 0);
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_crash_after_unlink_retries_idempotently() {
+    let (_temp, config, node, entries, ready) =
+        archive_retirement_fixture("archive-retire-unlink-crash");
+    let (victims, proofs) = archive_retirement_victims(&entries, config.partition.wal_file_bytes);
+    let pending_ids: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.generation, entry.file_index))
+        .collect();
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims,
+            proofs,
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert!(accepted.durable_root, "the durable root must be installed");
+    let log = node
+        .inventory
+        .lock()
+        .sealed_log_for_test(entries[0].generation);
+    log.arm_crash_cut(crate::distributed::storage::CrashCut::AfterDirectorySync);
+    let error = archive_exchange_error(
+        &node,
+        Request::AckArchiveRetirement {
+            epoch: 2,
+            request_id: 1,
+            identities: pending_ids.clone(),
+            map_revision: ready.map_revision,
+        },
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("injected seal or retirement crash"),
+        "the directory-sync crash must be injected: {error}"
+    );
+    let Response::ArchiveRetirementAcked(acked) = live_fencing::extent_exchange(
+        &node,
+        Request::AckArchiveRetirement {
+            epoch: 2,
+            request_id: 1,
+            identities: pending_ids.clone(),
+            map_revision: ready.map_revision,
+        },
+    ) else {
+        panic!("expected archive retirement acked");
+    };
+    assert_eq!(acked.identities, pending_ids);
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert!(
+        status.retired.iter().all(|retired| retired.state
+            == crate::distributed::tcp::live_wire::ArchiveRetirementState::Removed),
+        "the retry must complete the retirement: {:?}",
+        status.retired
+    );
+    assert_eq!(status.shards[0].live_namespaces, 0);
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_ack_is_idempotent_after_cleanup() {
+    let (_temp, config, node, entries, ready) =
+        archive_retirement_fixture("archive-retire-ack-idempotent");
+    let (victims, proofs) = archive_retirement_victims(&entries, config.partition.wal_file_bytes);
+    let pending_ids: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.generation, entry.file_index))
+        .collect();
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims,
+            proofs,
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert!(accepted.durable_root, "the durable root must be installed");
+    for _ in 0..2 {
+        let Response::ArchiveRetirementAcked(acked) = live_fencing::extent_exchange(
+            &node,
+            Request::AckArchiveRetirement {
+                epoch: 2,
+                request_id: 1,
+                identities: pending_ids.clone(),
+                map_revision: ready.map_revision,
+            },
+        ) else {
+            panic!("expected archive retirement acked");
+        };
+        assert_eq!(acked.identities, pending_ids);
+    }
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert_eq!(status.shards[0].live_namespaces, 0);
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_tears_down_multiple_shards() {
+    let temp = tempdir::TempDir::new("archive-retire-multi-shard").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let epoch_dir = config.root.join("epoch_0000000000000001");
+    let file_bytes = config.partition.wal_file_bytes as usize;
+    for index in 0..1025u64 {
+        fs::write(
+            epoch_dir.join(format!("wal_{index:016x}")),
+            vec![0u8; file_bytes],
+        )
+        .unwrap();
+    }
+    node.with_lifecycle(|inventory, slot| {
+        NodeInventory::seal_epoch(inventory, slot, 1, |_| Ok(()))
+    })
+    .unwrap();
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.stop_file_preparers_for_test();
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 2,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let mut entries = Vec::new();
+    let mut after = None;
+    loop {
+        let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+            &node,
+            Request::LiveArchiveMapPage {
+                epoch: 2,
+                map_revision: ready.map_revision,
+                after,
+                limit: 256,
+            },
+        ) else {
+            panic!("expected archive page");
+        };
+        entries.extend(page.entries);
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(entries.len(), 1025);
+    for (chunk_index, chunk) in entries.chunks(256).enumerate() {
+        let request_id = chunk_index as u64 + 1;
+        let (victims, proofs) = archive_retirement_victims(chunk, config.partition.wal_file_bytes);
+        let pending_ids: Vec<_> = chunk
+            .iter()
+            .map(|entry| (entry.generation, entry.file_index))
+            .collect();
+        let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+            &node,
+            Request::RetireArchiveFiles {
+                epoch: 2,
+                request_id,
+                victims,
+                proofs,
+            },
+        ) else {
+            panic!("expected archive retirement accepted");
+        };
+        assert!(accepted.durable_root, "the durable root must be installed");
+        let Response::ArchiveRetirementAcked(acked) = live_fencing::extent_exchange(
+            &node,
+            Request::AckArchiveRetirement {
+                epoch: 2,
+                request_id,
+                identities: pending_ids.clone(),
+                map_revision: ready.map_revision,
+            },
+        ) else {
+            panic!("expected archive retirement acked");
+        };
+        assert_eq!(acked.identities, pending_ids);
+    }
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert!(
+        status.shards.iter().all(|shard| shard.live_namespaces == 0),
+        "every archive shard must be empty: {:?}",
+        status.shards
+    );
+    for shard in 0..2u32 {
+        let Response::ArchiveShardDeleted(deleted) = live_fencing::extent_exchange(
+            &node,
+            Request::DeleteArchiveShard {
+                epoch: 2,
+                shard,
+                request_id: 10 + u64::from(shard),
+            },
+        ) else {
+            panic!("expected archive shard deleted");
+        };
+        assert_eq!(deleted.shard, shard);
+    }
+    for shard in &ready.archive_shards {
+        assert!(
+            !temp
+                .path()
+                .join("configfs/subsystems")
+                .join(&shard.nqn)
+                .exists(),
+            "the empty archive shard subsystem must be deleted"
+        );
+    }
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_ack_deduplicates_identities() {
+    let temp = tempdir::TempDir::new("archive-retire-ack-dedup").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let epoch_dir = config.root.join("epoch_0000000000000001");
+    let file_bytes = config.partition.wal_file_bytes as usize;
+    fs::write(
+        epoch_dir.join("wal_0000000000000001"),
+        vec![0u8; file_bytes],
+    )
+    .unwrap();
+    node.with_lifecycle(|inventory, slot| {
+        NodeInventory::seal_epoch(inventory, slot, 1, |_| Ok(()))
+    })
+    .unwrap();
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.stop_file_preparers_for_test();
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveMapPage {
+            epoch: 2,
+            map_revision: ready.map_revision,
+            after: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive page");
+    };
+    assert!(
+        page.entries.len() >= 2,
+        "need at least two archived files to detect a double decrement"
+    );
+    let entry = page.entries[0].clone();
+    let victim = crate::distributed::tcp::live_wire::ArchiveRetirementVictim {
+        generation: entry.generation,
+        file_index: entry.file_index,
+    };
+    let proof = crate::distributed::storage::RetireProof {
+        file_start: entry.file_index * config.partition.wal_file_bytes,
+        inode: None,
+        seal_generation: None,
+    };
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims: vec![victim],
+            proofs: vec![proof],
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert!(accepted.durable_root, "the durable root must be installed");
+    let identity = (entry.generation, entry.file_index);
+    let Response::ArchiveRetirementAcked(acked) = live_fencing::extent_exchange(
+        &node,
+        Request::AckArchiveRetirement {
+            epoch: 2,
+            request_id: 1,
+            identities: vec![identity, identity],
+            map_revision: ready.map_revision,
+        },
+    ) else {
+        panic!("expected archive retirement acked");
+    };
+    assert_eq!(
+        acked.identities,
+        vec![identity],
+        "duplicate identities must be deduplicated"
+    );
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert_eq!(
+        status.shards[0].live_namespaces,
+        page.entries.len() as u32 - 1,
+        "duplicate identities must decrement live_namespaces once"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_ack_refuses_never_archived_identity() {
+    let (_temp, config, node, entries, ready) =
+        archive_retirement_fixture("archive-retire-never-archived");
+    let (victims, proofs) = archive_retirement_victims(&entries, config.partition.wal_file_bytes);
+    let pending_ids: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.generation, entry.file_index))
+        .collect();
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims,
+            proofs,
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert!(accepted.durable_root, "the durable root must be installed");
+    let bogus = (entries[0].generation, entries[0].file_index + 1000);
+    let mut identities = pending_ids.clone();
+    identities.push(bogus);
+    let error = archive_exchange_error(
+        &node,
+        Request::AckArchiveRetirement {
+            epoch: 2,
+            request_id: 1,
+            identities,
+            map_revision: ready.map_revision,
+        },
+    );
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::NotFound,
+        "a never-archived identity must be a typed NotFound: {error}"
+    );
+    assert!(
+        error.to_string().contains("no archive state left"),
+        "the error must name the missing archive state: {error}"
+    );
+    let Response::ArchiveRetirementAcked(acked) = live_fencing::extent_exchange(
+        &node,
+        Request::AckArchiveRetirement {
+            epoch: 2,
+            request_id: 1,
+            identities: pending_ids.clone(),
+            map_revision: ready.map_revision,
+        },
+    ) else {
+        panic!("expected archive retirement acked");
+    };
+    assert_eq!(acked.identities, pending_ids);
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_post_restart_stale_requests_return_not_found() {
+    let temp = tempdir::TempDir::new("archive-retire-post-restart-not-found").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.stop_file_preparers_for_test();
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveMapPage {
+            epoch: 2,
+            map_revision: ready.map_revision,
+            after: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive page");
+    };
+    let entry = page.entries[0].clone();
+    let victim = crate::distributed::tcp::live_wire::ArchiveRetirementVictim {
+        generation: entry.generation,
+        file_index: entry.file_index,
+    };
+    let proof = crate::distributed::storage::RetireProof {
+        file_start: entry.file_index * config.partition.wal_file_bytes,
+        inode: None,
+        seal_generation: None,
+    };
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims: vec![victim],
+            proofs: vec![proof],
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert!(accepted.durable_root, "the durable root must be installed");
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
+    else {
+        panic!("expected epoch-2 lease");
+    };
+    node.stop_file_preparers_for_test();
+    node.inventory
+        .lock()
+        .save_live_target_marker()
+        .expect("the target marker must persist for reopen");
+    drop(node);
+    let reopened = live_fencing::reopen_live(temp.path(), config);
+    let Response::Status(_) = live_fencing::extent_exchange(&reopened, Request::Fence { epoch: 3 })
+    else {
+        panic!("expected fence status");
+    };
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &reopened,
+        Request::OpenLiveArchive {
+            epoch: 3,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready after restart");
+    };
+    let identity = (entry.generation, entry.file_index);
+    let ack_error = archive_exchange_error(
+        &reopened,
+        Request::AckArchiveRetirement {
+            epoch: 3,
+            request_id: 1,
+            identities: vec![identity],
+            map_revision: ready.map_revision,
+        },
+    );
+    assert_eq!(
+        ack_error.kind(),
+        io::ErrorKind::NotFound,
+        "a stale ack after owner restart must be NotFound: {ack_error}"
+    );
+    assert!(
+        ack_error.to_string().contains("no archive state left"),
+        "the stale ack error must name the missing archive state: {ack_error}"
+    );
+    let retire_error = archive_exchange_error(
+        &reopened,
+        Request::RetireArchiveFiles {
+            epoch: 3,
+            request_id: 2,
+            victims: vec![victim],
+            proofs: vec![proof],
+        },
+    );
+    assert_eq!(
+        retire_error.kind(),
+        io::ErrorKind::NotFound,
+        "a stale retirement request after owner restart must be NotFound: {retire_error}"
+    );
+    assert!(
+        retire_error.to_string().contains("no archive state left"),
+        "the stale retirement error must name the missing archive state: {retire_error}"
+    );
+    live_fencing::shutdown(&reopened, 3);
+}
+
+#[test]
+fn archive_retirement_status_wait_replies_immediately_on_change() {
+    let (_temp, config, node, entries, _ready) =
+        archive_retirement_fixture("archive-retire-wait-immediate");
+    let (victims, proofs) = archive_retirement_victims(&entries, config.partition.wal_file_bytes);
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims,
+            proofs,
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert!(accepted.durable_root, "the durable root must be installed");
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::WaitLiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: false,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+            wait_after_revision: 0,
+            max_wait_ms: 5_000,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert_eq!(
+        status.status_revision,
+        entries.len() as u64,
+        "the wait must reply immediately with the new revision"
+    );
+    assert_eq!(
+        status.retired.len(),
+        entries.len(),
+        "the reply must carry the retired entries"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_status_wait_replies_at_deadline() {
+    let (_temp, _config, node, _entries, _ready) =
+        archive_retirement_fixture("archive-retire-wait-deadline");
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::WaitLiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: false,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+            wait_after_revision: 0,
+            max_wait_ms: 50,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert_eq!(
+        status.status_revision, 0,
+        "the deadline reply must carry the unchanged revision"
+    );
+    assert!(
+        status.retired.is_empty(),
+        "no retirement happened before the deadline"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_status_wait_wakes_many_waiters() {
+    let (_temp, config, node, entries, _ready) =
+        archive_retirement_fixture("archive-retire-wait-many");
+    let waiters = 8u64;
+    let mut channels = Vec::new();
+    for id in 1..=waiters {
+        let (completed, completions) = mpsc::sync_channel(1);
+        assert!(
+            command(
+                &node,
+                id,
+                Request::WaitLiveArchiveRetirementStatus {
+                    epoch: 2,
+                    include_carryover: false,
+                    after_status_revision: None,
+                    after_retired: None,
+                    limit: 256,
+                    wait_after_revision: 0,
+                    max_wait_ms: 5_000,
+                },
+                4096,
+                &completed,
+            )
+            .is_ok()
+        );
+        channels.push((id, completions));
+    }
+    let (victims, proofs) = archive_retirement_victims(&entries, config.partition.wal_file_bytes);
+    let (retire_completed, retire_completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            waiters + 1,
+            Request::RetireArchiveFiles {
+                epoch: 2,
+                request_id: 1,
+                victims,
+                proofs,
+            },
+            4096,
+            &retire_completed,
+        )
+        .is_ok()
+    );
+    let retire = receive(&retire_completions, waiters + 1);
+    assert!(
+        matches!(retire.response, Ok(Response::RetireArchiveFilesAccepted(_))),
+        "the retirement must be accepted"
+    );
+    for (id, completions) in channels {
+        let completion = receive(&completions, id);
+        let Response::LiveArchiveRetirementStatus(status) = completion
+            .response
+            .unwrap_or_else(|error| panic!("waiter {id} failed: {error}"))
+        else {
+            panic!("waiter {id} must receive a status reply");
+        };
+        assert_eq!(
+            status.status_revision,
+            entries.len() as u64,
+            "waiter {id} must wake on the status change"
+        );
+        assert_eq!(
+            status.retired.len(),
+            entries.len(),
+            "waiter {id} must carry the retired entries"
+        );
+    }
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_status_wait_released_on_fence() {
+    let (_temp, _config, node, _entries, _ready) =
+        archive_retirement_fixture("archive-retire-wait-fence");
+    let (waiter_completed, waiter_completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            1,
+            Request::WaitLiveArchiveRetirementStatus {
+                epoch: 2,
+                include_carryover: false,
+                after_status_revision: None,
+                after_retired: None,
+                limit: 256,
+                wait_after_revision: 0,
+                max_wait_ms: 5_000,
+            },
+            4096,
+            &waiter_completed,
+        )
+        .is_ok()
+    );
+    let (fence_completed, fence_completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            2,
+            Request::Fence { epoch: 3 },
+            4096,
+            &fence_completed,
+        )
+        .is_ok()
+    );
+    let fence = receive(&fence_completions, 2);
+    assert!(
+        matches!(fence.response, Ok(Response::Status(_))),
+        "the fence must succeed"
+    );
+    let waiter = waiter_completions
+        .recv_timeout(Duration::from_secs(1))
+        .expect("fence must release the parked waiter before its deadline");
+    assert_eq!(waiter.id, 1);
+    let error = match waiter.response {
+        Err(error) => error,
+        Ok(_) => panic!("fence must close the archive epoch"),
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("archive snapshot is not open for this epoch"),
+        "fence must return the epoch error: {error}"
+    );
+    live_fencing::shutdown(&node, 3);
+}
+
+#[test]
+fn archive_retirement_status_wait_refuses_past_bound() {
+    let (_temp, _config, node, _entries, _ready) =
+        archive_retirement_fixture("archive-retire-wait-bound");
+    let mut channels = Vec::new();
+    for id in 1..=16u64 {
+        let (completed, completions) = mpsc::sync_channel(1);
+        assert!(
+            command(
+                &node,
+                id,
+                Request::WaitLiveArchiveRetirementStatus {
+                    epoch: 2,
+                    include_carryover: false,
+                    after_status_revision: None,
+                    after_retired: None,
+                    limit: 256,
+                    wait_after_revision: 0,
+                    max_wait_ms: 5_000,
+                },
+                4096,
+                &completed,
+            )
+            .is_ok()
+        );
+        channels.push((id, completions));
+    }
+    // A control queued after the waiters confirms all 16 are parked before the
+    // seventeenth wait is submitted.
+    let Response::LiveArchiveRetirementStatus(_) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: false,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    let (refused_completed, refused_completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            17,
+            Request::WaitLiveArchiveRetirementStatus {
+                epoch: 2,
+                include_carryover: false,
+                after_status_revision: None,
+                after_retired: None,
+                limit: 256,
+                wait_after_revision: 0,
+                max_wait_ms: 5_000,
+            },
+            4096,
+            &refused_completed,
+        )
+        .is_ok()
+    );
+    let refused = receive(&refused_completions, 17);
+    let error = match refused.response {
+        Err(error) => error,
+        Ok(_) => panic!("a wait past the bound must be refused"),
+    };
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::WouldBlock,
+        "a wait past the bound must be a typed WouldBlock: {error}"
+    );
+    assert!(
+        error.to_string().contains("waiters are full"),
+        "the refusal must name the waiter bound: {error}"
+    );
+    live_fencing::shutdown(&node, 2);
+}

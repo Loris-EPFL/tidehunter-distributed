@@ -52,9 +52,9 @@ fn a_two_generation_cell_classifies_by_its_own_stream() {
     // One cell holding entries of generations 3 and 5 at the same offset 50.
     // Generation 3's target is 100 bytes, generation 5's is 40, so the two
     // entries must land on opposite sides.
-    let targets = [(0, 3, 100), (0, 5, 40)];
-    let old = position(0, 3, 50);
-    let live = position(0, 5, 50);
+    let targets = [(3u32, 100u64), (5u32, 40u64)];
+    let old = position(3, 50);
+    let live = position(5, 50);
     assert!(
         below_target(&old, &targets),
         "generation 3 at 50 is below its own 100-byte target"
@@ -63,28 +63,26 @@ fn a_two_generation_cell_classifies_by_its_own_stream() {
         !below_target(&live, &targets),
         "generation 5 at 50 is above its own 40-byte target"
     );
-    // A check that ignored the generation would classify one of them wrongly:
+    // A check that ignored the location would classify one of them wrongly:
     // against generation 3's larger target the live entry looks dead.
-    assert!(!below_target(&live, &[(0, 3, 100)]));
+    assert!(!below_target(&live, &[(3, 100)]));
     // Against generation 5's smaller target the old entry keeps its position.
-    assert!(!below_target(&old, &[(0, 5, 40)]));
+    assert!(!below_target(&old, &[(5, 40)]));
 }
 
-fn position(partition: u32, generation: u64, offset: u64) -> VersionPosition {
-    VersionPosition::from_member(
+fn position(location_id: u32, offset: u64) -> VersionPosition {
+    VersionPosition::from_parts(
         BatchVersion {
-            epoch: generation,
+            epoch: 1,
             sequence: 1,
         },
+        location_id,
+        offset,
+        4096,
         0,
-        crate::distributed::types::PhysicalValueAddress {
-            partition,
-            segment_generation: generation,
-            offset,
-            len: 4096,
-        },
         0,
     )
+    .expect("valid test position")
 }
 
 #[test]

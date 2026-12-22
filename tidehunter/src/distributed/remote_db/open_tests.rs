@@ -68,8 +68,15 @@ fn open_write_reopen_read(fixture: Fixture) {
             .get(KeySpace(0), &key.to_be_bytes(), newest_cut())
             .expect("lookup")
             .expect("indexed");
+        let generation = db
+            .core
+            .table
+            .locations()
+            .resolve(position.location_id())
+            .expect("the position names a location")
+            .generation;
         assert_eq!(
-            position.address.segment_generation, writing,
+            generation, writing,
             "an address carries the fencing generation that wrote it"
         );
     }
@@ -103,7 +110,14 @@ fn open_write_reopen_read(fixture: Fixture) {
         .get(KeySpace(0), &KEYS.to_be_bytes(), newest_cut())
         .expect("lookup")
         .expect("indexed");
-    assert_eq!(position.address.segment_generation, db.epoch());
+    let generation = db
+        .core
+        .table
+        .locations()
+        .resolve(position.location_id())
+        .expect("the position names a location")
+        .generation;
+    assert_eq!(generation, db.epoch());
     assert_reads_back(&mut db);
 }
 
@@ -115,6 +129,20 @@ fn open_write_reopen_read_on_the_native_tier() {
 #[test]
 fn open_write_reopen_read_on_the_synchronous_tier() {
     open_write_reopen_read(Fixture::new().synchronous());
+}
+
+/// The recovered prefix does not depend on the read-visibility mode: a
+/// `global_prefix` deployment recovers exactly what a `native` one does.
+#[test]
+fn open_write_reopen_read_under_global_prefix_visibility() {
+    open_write_reopen_read(Fixture::new().global_prefix());
+}
+
+/// Parallel publication changes when the global state advances, never what
+/// recovery keeps: a reopen replays exactly what the default mode replays.
+#[test]
+fn open_write_reopen_read_under_parallel_publication() {
+    open_write_reopen_read(Fixture::new().parallel());
 }
 
 /// The previous serving generation is still Active at the crash: no shutdown
@@ -147,6 +175,22 @@ fn a_crash_with_an_active_generation_replays_it_on_the_native_tier() {
 #[test]
 fn a_crash_with_an_active_generation_replays_it_on_the_synchronous_tier() {
     crash_then_reopen(Fixture::new().synchronous());
+}
+
+/// A crash and reopen keep every acknowledged batch under `global_prefix` too:
+/// the visibility mode changes when a live reader can see a batch, never what
+/// recovery keeps.
+#[test]
+fn a_crash_with_an_active_generation_replays_it_under_global_prefix_visibility() {
+    crash_then_reopen(Fixture::new().global_prefix());
+}
+
+/// A crash and reopen keep every acknowledged batch under parallel publication
+/// too: the tracker advances the prefix off the acknowledgement path, and the
+/// recovered state is the same WAL replay the default mode performs.
+#[test]
+fn a_crash_with_an_active_generation_replays_it_under_parallel_publication() {
+    crash_then_reopen(Fixture::new().parallel());
 }
 
 /// An older Sealed generation (a clean close) and an Aborted reservation whose
@@ -235,6 +279,30 @@ fn non_default_native_values_reach_the_table() {
 }
 
 #[test]
+fn cpu_dma_latency_is_opt_in_and_serializes_only_when_enabled() {
+    let fixture = Fixture::new();
+    let mut value = serde_json::to_value(&fixture.config).expect("config to json");
+    assert!(
+        value.get("cpu_dma_latency").is_none(),
+        "an inactive request stays out of the document"
+    );
+    let parsed: RemoteDatabaseConfig = serde_json::from_value(value.clone()).expect("parse");
+    assert!(!parsed.cpu_dma_latency, "an absent key means off");
+    value["cpu_dma_latency"] = serde_json::json!(true);
+    let parsed: RemoteDatabaseConfig = serde_json::from_value(value).expect("parse");
+    assert!(
+        parsed.cpu_dma_latency,
+        "an explicit true enables the request"
+    );
+    let serialized = serde_json::to_value(&parsed).expect("config to json");
+    assert_eq!(
+        serialized["cpu_dma_latency"],
+        serde_json::json!(true),
+        "an enabled request round-trips"
+    );
+}
+
+#[test]
 fn the_carrier_parses_from_config_and_rejects_unknown_keys() {
     let fixture = Fixture::new();
     let mut value = serde_json::to_value(&fixture.config).expect("config to json");
@@ -277,6 +345,25 @@ fn recovery_stats_report_the_control_region_load() {
     assert!(db.recovery_stats().checkpoint_load_ns > 0);
 }
 
+/// Recovery diagnostics: the table open timer covers the control region load.
+#[test]
+fn recovery_stats_report_the_table_open_timer() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let stats = db.recovery_stats();
+    assert!(
+        stats.table_open_ns > 0,
+        "table open timer must be set, got {}",
+        stats.table_open_ns
+    );
+    assert!(
+        stats.table_open_ns >= stats.checkpoint_load_ns,
+        "table open {} ns must include the control region load {} ns",
+        stats.table_open_ns,
+        stats.checkpoint_load_ns
+    );
+}
+
 /// Per owner: the namespaces its permanent exports exposed, then the inline
 /// exports it created while a resolve or a replay request waited.
 fn owner_exports(fixture: &Fixture) -> Vec<(u64, u64, u64)> {
@@ -295,14 +382,16 @@ fn owner_exports(fixture: &Fixture) -> Vec<(u64, u64, u64)> {
 }
 
 /// D26: after a clean close the reopen extends the persisted durable cut over
-/// no batch and creates no owner export; it only re-merges the tail above the
-/// stored cell frontier. The stored region names that frontier, which lies
-/// below the last batch, so the tail re-merges idempotently by version (paper
-/// 3.3-3.4). The sealed files keep the permanent exports of the write path, so
-/// neither the reopen nor the reads of the sealed generation create an owner
-/// export. `flush` certifies every batch at the owners before the close on the
-/// native tier; the synchronous tier has nothing unsynced, so it needs none and
-/// never tracks a durable cut.
+/// no batch and its reads create no owner export; it only re-merges the tail
+/// above the stored cell frontier. The stored region names that frontier, which
+/// lies below the last batch, so the tail re-merges idempotently by version
+/// (paper 3.3-3.4). The reopen fence prepares and exports the new epoch's first
+/// current file, and the archive open re-exports the retained sealed files of
+/// the previous generation read-only (one archive namespace per archived file);
+/// reads of the sealed generation then reuse those permanent exports and create
+/// no new export. `flush` certifies every batch at the owners before the close
+/// on the native tier; the synchronous tier has nothing unsynced, so it needs
+/// none and never tracks a durable cut.
 fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
     let db = fixture.open();
     let epoch = db.epoch();
@@ -312,6 +401,9 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
     }
     db.shutdown().expect("clean shutdown");
     drop(db);
+    for node in &fixture.nodes {
+        node.join_archive_stager_for_test();
+    }
 
     let sealed = owner_exports(&fixture);
     assert!(
@@ -320,6 +412,7 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
     );
 
     let mut db = fixture.open();
+    let reopen_epoch = db.epoch();
     let recovery = db.recovery_stats();
     assert!(
         recovery.checkpoint_loaded,
@@ -346,11 +439,59 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
         recovery.below_cut_skipped, 0,
         "{label}: every re-merged batch lies above the stored frontier: {recovery:?}"
     );
-    assert_eq!(
-        owner_exports(&fixture),
-        sealed,
-        "{label}: the reopen created no export beyond the permanent ones"
-    );
+    // The fence starts each owner's first-file preparation in the background,
+    // and the reopen returns before its export is published. Wait for the
+    // observed publication so the counts below cannot race it; the shared cap
+    // is a hang guard, not a deadline the pass depends on.
+    for node in &fixture.nodes {
+        let log = node.log_for_test(reopen_epoch);
+        let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
+        while log.live_file_preparation_stats().live_files_published == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{label}: the reopen fence did not publish its first live file"
+            );
+            thread::yield_now();
+        }
+    }
+    let reopened = owner_exports(&fixture);
+    // The reopen fences each owner to a new epoch, and the fence prepares and
+    // exports that epoch's first file (native pre-allocation at open). The
+    // retained sealed files of the previous generation were already exported
+    // read-only into the staged archive shard at seal time, so they are
+    // counted in `before`; the reopen adds only the first current file. No
+    // resolve or replay request created an export.
+    for (index, ((after, (before, _, _)), node)) in reopened
+        .iter()
+        .zip(sealed.iter())
+        .zip(&fixture.nodes)
+        .enumerate()
+    {
+        let (exposed, resolve, replay) = *after;
+        let bindings = node.live_binding_snapshot_for_test();
+        let archived = bindings
+            .iter()
+            .filter(|((generation, _), _, writable)| *generation < reopen_epoch && !*writable)
+            .count() as u64;
+        let current = bindings
+            .iter()
+            .filter(|((generation, _), _, writable)| *generation == reopen_epoch && *writable)
+            .count() as u64;
+        assert_eq!(
+            current, 1,
+            "{label}: the reopen fence exposed only owner {index}'s first writable file: {bindings:?}"
+        );
+        assert!(
+            archived > 0,
+            "{label}: the previous generation's sealed files were archived read-only for owner {index}: {bindings:?}"
+        );
+        assert_eq!(
+            exposed,
+            before + 1,
+            "{label}: the reopen fence exported only owner {index}'s first file; the {archived} read-only archive namespace(s) were staged at seal time and already counted in before: {reopened:?} from {sealed:?}"
+        );
+        assert_eq!((resolve, replay), (0, 0), "{label}: {reopened:?}");
+    }
 
     for key in 0..KEYS {
         assert_eq!(
@@ -364,7 +505,7 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
     }
     assert_eq!(
         owner_exports(&fixture),
-        sealed,
+        reopened,
         "{label}: reads of the sealed generation reused the permanent exports"
     );
 }

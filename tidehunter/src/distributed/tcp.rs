@@ -27,6 +27,7 @@ pub(crate) use owner_transport::OwnerTransportCounters;
 pub use owner_transport::OwnerTransportStats;
 #[cfg(feature = "experimental-fabric")]
 pub use tidehunter_fabric::ProviderInfo;
+mod archive_retirement_wait;
 mod client_profile;
 mod control;
 mod coordinator_lease;
@@ -40,6 +41,8 @@ mod inventory;
 pub(crate) use generation_control::OwnerTrimCrash;
 mod live_client;
 pub(crate) use live_client::{BreakKind, ResumeReaper};
+#[cfg(test)]
+pub(crate) use live_client::{LanePinQueues, set_lane_pin_queues_override};
 mod progress_wait;
 pub(crate) use progress_wait::WakeFd;
 #[cfg(test)]
@@ -57,24 +60,33 @@ mod listener;
 pub use super::nvmeof::LiveQueueGeometry;
 #[cfg(test)]
 pub(crate) use live_client::leased_tests;
-pub(super) use live_client::{LeasedSubmit, LiveGroupBudget};
-pub use live_client::{LeasedSync, LiveClientConfig, LiveInitiatorIdentity};
+pub use live_client::{
+    DEFAULT_ARCHIVE_QUEUE_SIZE, LeasedSync, LiveClientConfig, LiveInitiatorIdentity,
+    MAX_ARCHIVE_QUEUE_SIZE,
+};
+pub(crate) use live_client::{LeasedMembers, LeasedSubmit, LiveGroupBudget};
 pub(crate) use reactor::HostClient;
+pub(crate) mod live_archive;
 mod live_control;
 pub(super) mod live_read;
 mod live_recovery;
+pub(crate) use live_recovery::{RecoveryControl, RecoveryStage};
 mod relocation_scan;
 pub use diagnostics::{ConnectionProfile, PollingProfile, SocketProfile, WorkProfile};
+#[cfg(test)]
+pub(crate) use live_control::ClientLiveArchive;
 pub use live_control::{LiveRecoveryEntry, LiveRecoveryPage};
 mod live_wire;
 
 pub use live_wire::{
-    AdoptProfile, LeaseProfile, LiveAdopted, LiveExportInfo, LiveLeased, LiveRecordLocation,
-    LiveRecordLocations,
+    AdoptProfile, ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim,
+    FencePrepareReport, LeaseProfile, LiveAdopted, LiveArchiveShard, LiveExportInfo, LiveLeased,
+    LiveRecordLocation, LiveRecordLocations,
 };
 #[cfg(test)]
 mod connection_tests;
 #[cfg(test)]
+#[path = "tcp/probe_tests.rs"]
 mod probe;
 #[cfg(test)]
 mod tests;
@@ -103,7 +115,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -141,7 +153,16 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// `export_pins` leaves `WalFileObservation`, and write-protect counters join `LiveTargetStats`.
 /// 37 (coordinator leases) appends RenewCoordinatorLease (request 31) and its
 /// granted-duration reply (response 29).
-const PROTOCOL: u32 = 37;
+/// 38 (committed-prefix witness) adds the optional `witness` of AdoptLiveExtent
+/// and the optional `through` replay cut of ReplayLiveWal (payloads change in
+/// place; tags are unchanged).
+/// 39 (stall diagnostics) appends SessionProbe (request tag 32) after
+/// RenewCoordinatorLease and adds the `control` counters of the
+/// `PartitionStats` reply (response tag 12; payload change in place). The
+/// version is bumped with the payload change, as 29 shipped the transport
+/// field, so a mixed fleet refuses at the preface instead of decoding a reply
+/// with one extra field.
+const PROTOCOL: u32 = 41;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -199,9 +220,12 @@ pub struct NodeConfig {
     /// live record resolution (see `max_device_reads_per_status`).
     #[serde(default = "default_async_read_policy")]
     pub wal_member_read_policy: super::storage::WalMemberReadPolicy,
-    /// Write and sync zeros across each external WAL file before it is usable,
-    /// so live writes never convert unwritten extents. On by default and always
-    /// serialized: an absent key means on, and opting out requires `false`.
+    /// Eagerly write and sync zeros across each whole external WAL file when the
+    /// owner creates it, instead of the default fragment fill. A synchronous
+    /// owner materializes each lease fragment before granting it even with this
+    /// off; a native owner pays no fill unless this is on. On by default and
+    /// always serialized: an absent key means on, and opting out requires
+    /// `false`.
     #[serde(default = "default_wal_prewrite")]
     pub wal_prewrite: bool,
     /// With `wal_member_read_policy: async`, caps `NodeStatus::max_reads` and
@@ -321,12 +345,14 @@ impl Default for TcpLimits {
     fn default() -> Self {
         Self {
             max_frame_bytes: 16 * 1024 * 1024,
-            // Two automatic coordinator session sets (MAX_AUTO_READ_LANES read lanes plus the
-            // append/control and operational connections each), so a coordinator that omits
-            // `read_lanes` can open, and reopen while old sessions drain, against default limits.
+            // Two automatic coordinator session sets (MAX_AUTO_READ_LANES read lanes,
+            // the dedicated owner pin client, and the append/control and operational
+            // connections each), so a coordinator that omits `read_lanes` can open,
+            // and reopen while old sessions drain, against default limits.
             max_connections: 2
                 * (super::remote_db::RemoteDatabaseConfig::MAX_AUTO_READ_LANES
-                    + super::remote_db::RemoteDatabaseConfig::NON_READ_CONNECTIONS),
+                    + super::remote_db::RemoteDatabaseConfig::NON_READ_CONNECTIONS
+                    + 1),
             max_reads: 256,
             recovery_page_batches: 128,
             io_timeout: Duration::from_secs(10),
@@ -377,6 +403,8 @@ pub struct NodeStatus {
     /// frame with a valid frame after it (a hole below the recovered tail), or once
     /// this incarnation saw a persistence failure or a reader poison.
     pub recovery_clean: bool,
+    /// Fence prepare report, present only on a Fence reply.
+    pub fence_prepare: Option<Box<live_wire::FencePrepareReport>>,
 }
 pub struct RecoveryPage {
     pub batches: Vec<(CompleteBatch, DurableBatch)>,
@@ -429,6 +457,17 @@ pub struct TcpError {
     message: String,
     kind: io::ErrorKind,
     wait_unavailable: bool,
+    /// The owner reported that its control owner stopped after a persistence
+    /// failure. The request never ran and the owner cannot serve this epoch
+    /// again; a caller must fail closed instead of retrying.
+    owner_failed: bool,
+    /// A definitive NVMe fabrics connect rejection with proven controller
+    /// absence. The read path retries it without poisoning; a generic
+    /// `ConnectionReset` from a control exchange keeps its fatal verdict.
+    connect_rejected: bool,
+    /// The owner refused a current-generation file because the per-owner cap
+    /// would be exceeded. The request changed nothing.
+    current_file_cap: bool,
 }
 impl TcpError {
     fn new(message: impl Into<String>) -> Self {
@@ -440,14 +479,84 @@ impl TcpError {
             message: message.into(),
             kind,
             wait_unavailable: false,
+            owner_failed: false,
+            connect_rejected: false,
+            current_file_cap: false,
+        }
+    }
+    /// A definitive NVMe fabrics connect rejection with proven controller
+    /// absence. Keeps `ConnectionReset` so the write resume sees a transient
+    /// transport break, while the flag lets the read path distinguish it from a
+    /// generic control-session reset.
+    pub(crate) fn connect_rejected(message: impl Into<String>) -> Self {
+        Self {
+            connect_rejected: true,
+            ..Self::with_kind(io::ErrorKind::ConnectionReset, message)
+        }
+    }
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            message: self.message.clone(),
+            kind: self.kind,
+            wait_unavailable: self.wait_unavailable,
+            owner_failed: self.owner_failed,
+            connect_rejected: self.connect_rejected,
+            current_file_cap: self.current_file_cap,
         }
     }
     fn component(error: impl fmt::Display) -> Self {
         Self::new(error.to_string())
     }
+    /// True only for a definitive controller connect rejection with proven
+    /// absence, not every transport `ConnectionReset`.
+    pub(crate) fn is_connect_rejected(&self) -> bool {
+        self.connect_rejected
+    }
+    /// The owner refused a current-generation file because the per-owner cap
+    /// would be exceeded. The request changed nothing.
+    pub(crate) fn current_file_cap(
+        error: crate::distributed::nvmeof::CurrentFileCapExhausted,
+    ) -> Self {
+        Self {
+            current_file_cap: true,
+            ..Self::with_kind(io::ErrorKind::OutOfMemory, error.to_string())
+        }
+    }
+    /// True when the owner refused a current-generation file at the per-owner
+    /// cap. The request changed nothing.
+    pub(crate) fn is_current_file_cap_exhausted(&self) -> bool {
+        self.current_file_cap
+    }
+    /// Wire class code. Owner-failed and current-file-cap have distinct codes
+    /// so the client restores the typed marker without confusing it with the
+    /// RDMA budget's `OutOfMemory` class.
+    fn wire_code(&self) -> u8 {
+        if self.owner_failed {
+            8
+        } else if self.current_file_cap {
+            10
+        } else {
+            WireError::code_of(self.kind)
+        }
+    }
     /// Typed class: local I/O kind, or the remote error code of the owner.
     pub fn kind(&self) -> io::ErrorKind {
         self.kind
+    }
+    /// True when the owner answered that its control owner stopped after a
+    /// persistence failure: the request never ran and no retry can succeed.
+    pub(crate) fn is_owner_failed(&self) -> bool {
+        self.owner_failed
+    }
+
+    /// The owner's control owner stopped (a failed persistence or a shutdown).
+    /// The request changed nothing and the owner cannot serve it before a
+    /// reopen.
+    pub(crate) fn owner_stopped(message: impl Into<String>) -> Self {
+        Self {
+            owner_failed: true,
+            ..Self::with_kind(io::ErrorKind::Other, message)
+        }
     }
 }
 impl fmt::Display for TcpError {
@@ -503,6 +612,54 @@ pub(crate) fn is_transient_errno(errno: i32) -> bool {
     ]
     .contains(&errno)
 }
+
+/// Whether an errno is ambiguous between a device verdict and a controller the
+/// kernel has already stopped. `EIO` is what a cancelled in-flight command and a
+/// dead namespace gendisk return (`NVME_SC_HOST_ABORTED_CMD` and `GD_DEAD` both
+/// map to `BLK_STS_IOERR`), and `EBADF` is a closed namespace descriptor. A
+/// leased write adds `ENOSPC`: while the kernel tears a namespace down its
+/// capacity reaches zero (`block nvmeXnY: no available path - failing I/O`), so
+/// the write fails `-ENOSPC` before sysfs reflects the deletion. Such an errno
+/// is a transient break only when the pinned controller is verified not live;
+/// otherwise it stays that device's verdict, and a real `ENOSPC` is never
+/// retried.
+pub(crate) fn is_lost_io_errno(errno: i32) -> bool {
+    matches!(errno, libc::EIO | libc::EBADF | libc::ENOSPC)
+}
+
+/// One bounded second probe for a failure class that races the kernel's
+/// controller teardown: the read path's short namespace read and the write
+/// path's `ENOSPC`. The first probe can still see a live controller; the caller
+/// probes once more after this pause and decides once. Never a retry loop.
+pub(crate) const CONTROLLER_LOSS_REPROBE: Duration = Duration::from_millis(1);
+
+/// A namespace open that failed because the pinned controller is gone is the
+/// same resumable break as an EIO on the queue, so the write and read paths
+/// reconnect. Every other open failure keeps its own class.
+///
+/// The cause is carried by the typed `VerifyError` inside the `io::Error`
+/// (`nvmeof::live_namespace::controller_lost`), never matched by message.
+/// The bound a lost-controller teardown gets: its own connect window, never the
+/// caller's nearly spent operation deadline.
+pub(crate) fn controller_teardown_deadline(connect_timeout_ms: u64) -> Instant {
+    Instant::now() + std::time::Duration::from_millis(connect_timeout_ms.max(1))
+}
+
+pub(crate) fn namespace_open_error(error: std::io::Error) -> TcpError {
+    if crate::distributed::nvmeof::live_namespace::controller_lost(&error) {
+        return TcpError::with_kind(
+            std::io::ErrorKind::ConnectionAborted,
+            format!("live namespace lost its controller: {error}"),
+        );
+    }
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        return TcpError::with_kind(
+            error.kind(),
+            format!("live namespace open timed out: {error}"),
+        );
+    }
+    TcpError::component(error)
+}
 impl From<&str> for WireError {
     fn from(message: &str) -> Self {
         Self::other(message)
@@ -521,7 +678,8 @@ impl fmt::Display for WireError {
 
 /// `Response::Error` body: an explicit `u8` class and the message. Codes:
 /// 0 Other, 1 InvalidInput, 2 InvalidData, 3 PermissionDenied, 4 NotFound,
-/// 5 AlreadyExists, 6 WouldBlock, 7 TimedOut. Unknown codes decode as Other.
+/// 5 AlreadyExists, 6 WouldBlock, 7 TimedOut, 8 OwnerFailed, 9 OutOfMemory,
+/// 10 CurrentFileCapExhausted. Unknown codes decode as Other.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct WireError {
     pub code: u8,
@@ -534,6 +692,15 @@ impl WireError {
             message: message.into(),
         }
     }
+    /// The owner's control owner stopped (a failed persistence or a shutdown).
+    /// The request changed nothing and the owner cannot serve it before a
+    /// reopen.
+    pub(crate) fn owner_failed(message: impl Into<String>) -> Self {
+        Self {
+            code: 8,
+            message: message.into(),
+        }
+    }
     fn code_of(kind: io::ErrorKind) -> u8 {
         match kind {
             io::ErrorKind::InvalidInput => 1,
@@ -543,6 +710,7 @@ impl WireError {
             io::ErrorKind::AlreadyExists => 5,
             io::ErrorKind::WouldBlock => 6,
             io::ErrorKind::TimedOut => 7,
+            io::ErrorKind::OutOfMemory => 9,
             _ => 0,
         }
     }
@@ -555,6 +723,9 @@ impl WireError {
             5 => io::ErrorKind::AlreadyExists,
             6 => io::ErrorKind::WouldBlock,
             7 => io::ErrorKind::TimedOut,
+            9 | 10 => io::ErrorKind::OutOfMemory,
+            // Code 8 (OwnerFailed) carries no distinct `ErrorKind`; the flag
+            // on `TcpError` preserves it across the wire.
             _ => io::ErrorKind::Other,
         }
     }
@@ -562,7 +733,7 @@ impl WireError {
 impl From<&TcpError> for WireError {
     fn from(error: &TcpError) -> Self {
         Self {
-            code: Self::code_of(error.kind),
+            code: error.wire_code(),
             message: error.message.clone(),
         }
     }
@@ -570,7 +741,7 @@ impl From<&TcpError> for WireError {
 impl From<TcpError> for WireError {
     fn from(error: TcpError) -> Self {
         Self {
-            code: Self::code_of(error.kind),
+            code: error.wire_code(),
             message: error.message,
         }
     }
@@ -579,6 +750,8 @@ impl From<WireError> for TcpError {
     fn from(error: WireError) -> Self {
         Self {
             wait_unavailable: error.message.starts_with(progress_wait::WAIT_UNAVAILABLE),
+            owner_failed: error.code == 8,
+            current_file_cap: error.code == 10,
             ..Self::with_kind(error.kind(), error.message)
         }
     }
@@ -721,25 +894,30 @@ enum Request {
     ShutdownLiveTarget { epoch: u64 },
     /// Tag 17.
     LeaseLiveExtent { epoch: u64 },
-    /// Tag 18.
+    /// Tag 18. `witness` is the coordinator's committed-prefix witness of the
+    /// extent: the owner adopts and publishes nothing beyond `committed_end`
+    /// and verifies the receipt count and digest when `through` reaches it.
     AdoptLiveExtent {
         epoch: u64,
         token: [u8; 16],
         through: u64,
         close: bool,
         lease_next: bool,
+        witness: Option<super::nvmeof::live_storage::LiveCommitWitness>,
     },
     /// Tag 19.
     OpenLiveExports { authority_epoch: u64 },
     /// Tag 20.
     PreleaseLiveExtent { epoch: u64, after: [u8; 16] },
-    /// Tag 21.
+    /// Tag 21. `through` is the committed-prefix witness of the replayed
+    /// generation: the replay returns no group that ends above it.
     ReplayLiveWal {
         authority_epoch: u64,
         source_epoch: u64,
         from: u64,
         limit: usize,
         require_end: u64,
+        through: Option<u64>,
     },
     /// Tag 22. Benchmark evidence; owners built without Linux `test-utils`
     /// reply with an error.
@@ -794,6 +972,71 @@ enum Request {
         holder: [u8; 16],
         duration_ms: u32,
     },
+    /// Tag 32. A storage-free session probe for a write resume. The reactor
+    /// answers it inline from the latched inventory snapshot and the session
+    /// limits, so the handshake reads no log, grants nothing and never waits
+    /// for the control queue or the owner-wide flush barrier. It is accepted as
+    /// the session's first request with the same protocol and database binding
+    /// checks as `Status`; a later `Status` still revalidates the certificate.
+    SessionProbe {
+        protocol: u32,
+        database: Option<[u8; 16]>,
+    },
+    /// Tag 33. Build/return the single ArchiveReady barrier for older sealed
+    /// files of `epoch`. `archive_shards` is the coordinator's
+    /// `ceil(F_archive_owner / 1024)`; `write_geometry` is the current
+    /// generation's write geometry used for the owner budget inequality.
+    OpenLiveArchive {
+        epoch: u64,
+        geometry: super::nvmeof::LiveQueueGeometry,
+        archive_shards: u32,
+        write_geometry: super::nvmeof::LiveQueueGeometry,
+    },
+    /// Tag 34. Bounded page of the immutable archive snapshot.
+    LiveArchiveMapPage {
+        epoch: u64,
+        map_revision: u64,
+        after: Option<(u64, u64)>,
+        limit: u16,
+    },
+    /// Tag 35. Retire archived files: durable root before any namespace revoke.
+    RetireArchiveFiles {
+        epoch: u64,
+        request_id: u64,
+        victims: Vec<live_wire::ArchiveRetirementVictim>,
+        proofs: Vec<super::storage::RetireProof>,
+    },
+    /// Tag 36. Incremental or carryover archive retirement status.
+    LiveArchiveRetirementStatus {
+        epoch: u64,
+        include_carryover: bool,
+        after_status_revision: Option<u64>,
+        after_retired: Option<(u64, u64)>,
+        limit: u16,
+    },
+    /// Tag 37. Coordinator acknowledgement after every holder detached.
+    AckArchiveRetirement {
+        epoch: u64,
+        request_id: u64,
+        identities: Vec<(u64, u64)>,
+        map_revision: u64,
+    },
+    /// Tag 38. Delete an empty archive shard after its controller disconnected.
+    DeleteArchiveShard {
+        epoch: u64,
+        shard: u32,
+        request_id: u64,
+    },
+    /// Tag 39. Revision-based wait for archive retirement status.
+    WaitLiveArchiveRetirementStatus {
+        epoch: u64,
+        include_carryover: bool,
+        after_status_revision: Option<u64>,
+        after_retired: Option<(u64, u64)>,
+        limit: u16,
+        wait_after_revision: u64,
+        max_wait_ms: u32,
+    },
 }
 impl Request {
     /// Startup/recovery negotiation, durable epoch/retirement maintenance and
@@ -823,13 +1066,26 @@ impl Request {
             // A lease renewal is memory work on a lease thread: it must not
             // wait for a lifecycle-class budget, and the data timeout bounds
             // the request's own flight.
-            | Self::RenewCoordinatorLease { .. } => false,
+            | Self::RenewCoordinatorLease { .. }
+            // The reactor answers a probe from memory; the data timeout bounds
+            // its own flight, like a renewal.
+            | Self::SessionProbe { .. } => false,
             // A long-poll parks for its capped wait on top of the data-path SLA.
             Self::DurableProgress { max_wait_ms, .. } => {
                 return data_timeout.saturating_add(durable_progress::capped_wait(*max_wait_ms));
             }
+            Self::WaitLiveArchiveRetirementStatus { max_wait_ms, .. } => {
+                return data_timeout
+                    .saturating_add(archive_retirement_wait::capped_wait(*max_wait_ms));
+            }
             Self::ShutdownLiveTarget { .. }
             | Self::OpenLiveExports { .. }
+            | Self::OpenLiveArchive { .. }
+            | Self::LiveArchiveMapPage { .. }
+            | Self::RetireArchiveFiles { .. }
+            | Self::LiveArchiveRetirementStatus { .. }
+            | Self::AckArchiveRetirement { .. }
+            | Self::DeleteArchiveShard { .. }
             | Self::ReplayLiveWal { .. }
             | Self::ResolveLiveRecords { .. }
             | Self::PreleaseLiveExtent { .. }
@@ -868,6 +1124,34 @@ impl Request {
                 | Self::ProcessResources { .. }
         )
     }
+    /// Control requests whose protocol makes a repeated identical request safe
+    /// after an unknown outcome, so a spent deadline may retry them once on a
+    /// replaced session. Each kind is justified at its owner handler:
+    /// * `Status`: a read-only query of owner state; it changes nothing.
+    /// * `SessionProbe`: a storage-free inline probe of the latched session
+    ///   state; it grants nothing and reads no log.
+    /// * `Fence`: an equal fence at the owner high-water with a retained Active
+    ///   entry is a no-op that returns the current status; a lower or equal
+    ///   non-Active epoch fails with the same deterministic error.
+    /// * `Seal`: an epoch already Sealed or Abandoned returns `Ok`; the retry
+    ///   completes or no-ops the seal.
+    /// * `OpenLiveExports`: `publish_permanent_segment` returns the existing
+    ///   binding unchanged when the segment identity matches; the retry
+    ///   completes or no-ops the publication. The read lane already retries
+    ///   this exchange on its first read.
+    ///
+    /// Requests that mutate (trim, retire, lease grants, shutdown) or whose
+    /// outcome cannot be re-derived are never retried here.
+    fn is_retry_safe(&self) -> bool {
+        matches!(
+            self,
+            Self::Status { .. }
+                | Self::SessionProbe { .. }
+                | Self::Fence { .. }
+                | Self::Seal { .. }
+                | Self::OpenLiveExports { .. }
+        )
+    }
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Receipt {
@@ -897,6 +1181,26 @@ pub struct PartitionStatsReply {
     /// Owner-side OFI transport counters summed over open and closed sessions;
     /// zero without an OFI transport.
     pub transport: OwnerTransportStats,
+    /// Owner control counters: liveness evidence for a stalled storage path.
+    pub control: ControlStats,
+}
+
+/// Owner control counters reported by `PartitionStats`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ControlStats {
+    /// Exclusive controls whose owner-wide flush barrier was not answered in
+    /// time, so the caller was told the barrier expired.
+    pub flush_barrier_expired: u64,
+    /// Sessions the owner closed because a request deadline expired, indexed by
+    /// the stable request kind code. Index `0` is an undecoded frame or a
+    /// session that sent no `Status`; unused codes stay zero.
+    pub deadline_closes: Vec<u64>,
+    /// Control requests whose queue wait plus handling passed the slow-log
+    /// threshold; each one logs one timestamped line on the owner.
+    pub control_slow_requests: u64,
+    /// Largest control queue wait (enqueue to dequeue) in nanoseconds, over
+    /// every request this owner admitted.
+    pub control_queue_wait_max_ns: u64,
 }
 /// See `Request` for the wire-tag rules.
 #[derive(Serialize, Deserialize, strum::AsRefStr)]
@@ -990,6 +1294,18 @@ enum Response {
     DropDatabase { database: [u8; 16], generation: u64 },
     /// Tag 29. The clamped lease duration this owner granted.
     CoordinatorLease { granted_ms: u32 },
+    /// Tag 30. Single ArchiveReady barrier after old subsystems are disabled.
+    LiveArchiveReady(live_wire::LiveArchiveReady),
+    /// Tag 31. Bounded page of the archive snapshot.
+    LiveArchiveMap(live_wire::LiveArchiveMapPage),
+    /// Tag 32. Archive retirement accepted/pending.
+    RetireArchiveFilesAccepted(live_wire::RetireArchiveFilesAccepted),
+    /// Tag 33. Archive retirement status.
+    LiveArchiveRetirementStatus(live_wire::LiveArchiveRetirementStatusReply),
+    /// Tag 34. Archive retirement acknowledged.
+    ArchiveRetirementAcked(live_wire::ArchiveRetirementAcked),
+    /// Tag 35. Archive shard deleted.
+    ArchiveShardDeleted(live_wire::ArchiveShardDeleted),
 }
 
 /// Named error of a benchmark evidence request this owner build cannot serve.
@@ -1007,10 +1323,18 @@ pub struct StorageNode {
     close_wake: WakeFd,
     #[cfg(test)]
     progress_wait_hook: Mutex<Option<Arc<progress_wait::WaitHook>>>,
+    /// Test-only: later `Status`/host requests that revalidated the TLS peer.
+    #[cfg(test)]
+    revalidation_checks: AtomicU64,
     pub(super) live_nvme_selected: bool,
 }
 impl StorageNode {
     pub fn open(config: NodeConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, TcpError> {
+        // A fixture opens one node per partition; several fixtures run at once
+        // in a test binary. Take the environment's descriptor maximum before
+        // the first owner image opens its WAL files.
+        #[cfg(test)]
+        super::test_bounds::raise_open_file_limit();
         Self::open_inner(config, metrics, inventory::OpenMode::Prepare)
     }
 
@@ -1049,9 +1373,37 @@ impl StorageNode {
             max_device_reads_per_status,
             transport: Arc::default(),
             live_control_gate: Mutex::new(()),
+            archive_revoker: Mutex::new(Vec::new()),
+            failed_archive_revoke: Mutex::new(Vec::new()),
+            archive_stager: Mutex::new(Vec::new()),
+            failed_archive_stage: Mutex::new(None),
+            archive_stager_epoch: Arc::new(Mutex::new(None)),
             coordinator_lease: Arc::new(coordinator_lease::CoordinatorLeaseCell::new()),
+            flush_barrier_expired: AtomicU64::new(0),
+            control_slow_requests: AtomicU64::new(0),
+            control_queue_wait_max_ns: AtomicU64::new(0),
+            deadline_closes: std::array::from_fn(|_| AtomicU64::new(0)),
+            durability_tier: AtomicU8::new(control::tier_code(
+                super::durability::DurabilityTier::Native,
+            )),
+            #[cfg(test)]
+            adopt_pause: Mutex::new(None),
             #[cfg(test)]
             before_fence: Mutex::new(None),
+            #[cfg(test)]
+            before_open_live_exports: Mutex::new(None),
+            #[cfg(test)]
+            before_open_live_archive: Mutex::new(None),
+            #[cfg(test)]
+            after_open_live_archive: Mutex::new(None),
+            #[cfg(test)]
+            before_replay_live_wal: Mutex::new(None),
+            #[cfg(test)]
+            before_stage_shard: Mutex::new(None),
+            #[cfg(test)]
+            before_publish_live_leases: Mutex::new(None),
+            #[cfg(test)]
+            live_exports_served: AtomicUsize::new(0),
         });
         let control = control::ControlOwner::start(control_context.clone())?;
         Ok(Arc::new(Self {
@@ -1061,6 +1413,8 @@ impl StorageNode {
             close_wake,
             #[cfg(test)]
             progress_wait_hook: Mutex::new(None),
+            #[cfg(test)]
+            revalidation_checks: AtomicU64::new(0),
             live_nvme_selected,
         }))
     }
@@ -1233,7 +1587,18 @@ impl StorageNode {
         *slot = Some(target);
         Ok(())
     }
-    /// Test access to the installed live target, taken through the gate.
+    /// Test access to the installed live bindings, taken through the gate.
+    #[cfg(test)]
+    pub(crate) fn live_binding_snapshot_for_test(
+        &self,
+    ) -> Vec<(
+        (u64, u64),
+        super::nvmeof::live_storage::LiveTargetBinding,
+        bool,
+    )> {
+        self.inventory.lock().live_binding_snapshot()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_live_target<R>(
         &self,
@@ -1273,6 +1638,166 @@ impl StorageNode {
             .map_err(TcpError::component)?;
         Ok(log.pause_next_persist())
     }
+
+    /// Test-only: live export exchanges this owner began serving.
+    #[cfg(test)]
+    pub(crate) fn live_exports_served(&self) -> usize {
+        // Relaxed, like the counter it reads: test evidence, not a barrier.
+        self.control_context
+            .live_exports_served
+            .load(Ordering::Relaxed)
+    }
+
+    /// Release every live read pin the control session `session` owned. A
+    /// session that ended can no longer send `ReleaseLiveEpochPin`, so its pins
+    /// must not defer a retirement forever. Called when the session loop exits
+    /// (`reactor::serve_session`).
+    ///
+    /// Fault contract: losing the control session is a fault. RF1 has no
+    /// failover, and the session is the incarnation's liveness. A read that is
+    /// still in flight on a grant of that session is no longer pinned, so a
+    /// concurrent retirement revoke may make it fail-stop. The coordinator's
+    /// retry and the controller-loss probe bound it; it is never classified as
+    /// a retired member.
+    pub(crate) fn release_session_pins(&self, session: u64) {
+        let present = self
+            .inventory
+            .lock()
+            .live_pins
+            .values()
+            .any(|pin| pin.session == session);
+        if present {
+            // Lock order: live-control gate, then inventory.
+            let _gate = self.control_context.live_control_gate.lock();
+            self.inventory.lock().release_session_pins(session);
+        }
+        // The release can be what leaves a deferred poison quiescent; run it
+        // without the gate, which its own `try_lock` needs.
+        self.control_context.finish_poison_if_quiescent();
+    }
+
+    /// Test-only: whether `file_index`'s read-pin counter in `epoch` is closed.
+    #[cfg(test)]
+    pub(crate) fn file_pin_closed_for_test(&self, epoch: u64, file_index: u64) -> bool {
+        self.inventory
+            .lock()
+            .file_pin_closed_for_test(epoch, file_index)
+    }
+
+    /// Test-only: take one owner read pin on a file of `epoch` under `session`.
+    #[cfg(test)]
+    pub(crate) fn pin_file_for_test(
+        &self,
+        token: [u8; 16],
+        epoch: u64,
+        session: u64,
+        file_index: u64,
+    ) -> bool {
+        self.inventory
+            .lock()
+            .pin_file_for_test(token, epoch, session, file_index)
+    }
+
+    /// Test-only: `(token, authority epoch)` of every live owner read pin.
+    #[cfg(test)]
+    pub(crate) fn live_pin_tokens(&self) -> Vec<([u8; 16], u64)> {
+        self.inventory
+            .lock()
+            .live_pins
+            .iter()
+            .map(|(token, pin)| (*token, pin.epoch))
+            .collect()
+    }
+
+    /// Test-only: owner-wide flush barriers this owner enqueued so far.
+    #[cfg(test)]
+    pub(crate) fn flush_barriers_sent(&self) -> u64 {
+        self.control.flush_barriers_sent()
+    }
+
+    /// Test-only: park the next serving retirement between its revoke and its
+    /// root. Returns `(entered, resume)`.
+    #[cfg(test)]
+    pub(crate) fn pause_retirement_after_revoke(&self) -> inventory::RevokeParkTest {
+        self.inventory.lock().pause_after_revoke()
+    }
+
+    /// Test-only: park the next serving retirement after its proofs are
+    /// validated and before it closes the victims' counters. Returns
+    /// `(entered, resume)`.
+    #[cfg(test)]
+    pub(crate) fn pause_retirement_before_reserve(&self) -> inventory::RevokeParkTest {
+        self.inventory.lock().pause_before_serving_reserve()
+    }
+
+    /// Test-only: park the next serving retirement after it closes the
+    /// victims' counters and before it revokes their bindings. Returns
+    /// `(entered, resume)`.
+    #[cfg(test)]
+    pub(crate) fn pause_retirement_after_reserve(&self) -> inventory::RevokeParkTest {
+        self.inventory.lock().pause_after_serving_reserve()
+    }
+
+    /// Test-only: park the next `ResolveLiveRecords` after its file leases
+    /// exist (counters incremented) and before its token is published.
+    /// Returns `(entered, resume)`.
+    #[cfg(test)]
+    pub(crate) fn join_archive_revoker_for_test(&self) -> Result<(), TcpError> {
+        self.control_context.join_archive_revoker()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn join_archive_stager_for_test(&self) {
+        self.control_context.join_archive_stager();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_archive_revoker_for_test(&self, handle: control::ArchiveRevokerHandle) {
+        self.control_context.archive_revoker.lock().push(handle);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn archive_revoker_taken_for_test(&self) -> bool {
+        self.control_context.archive_revoker.lock().is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_open_live_archive_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.before_open_live_archive.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_open_live_archive_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.after_open_live_archive.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_replay_live_wal_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.before_replay_live_wal.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_stage_shard_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.before_stage_shard.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_before_publish_live_leases(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        *self.control_context.before_publish_live_leases.lock() = Some(Box::new(move || {
+            // A dropped test receiver means "do not park".
+            if entered.send(()).is_ok() {
+                let _ = resume_rx.recv();
+            }
+        }));
+        (entered_rx, resume_tx)
+    }
     #[cfg(test)]
     pub(crate) fn contains_batch(&self, epoch: u64, id: BatchId) -> Result<bool, TcpError> {
         let log = self
@@ -1283,6 +1808,12 @@ impl StorageNode {
         log.lookup(id)
             .map(|batch| batch.is_some())
             .map_err(TcpError::component)
+    }
+
+    /// Test-only: file indexes with an installed live binding for `epoch`.
+    #[cfg(test)]
+    pub(crate) fn live_binding_files(&self, epoch: u64) -> Vec<u64> {
+        self.inventory.lock().live_binding_files(epoch)
     }
 
     /// Serve this one database directly: protocol tests only. Production
@@ -1303,8 +1834,10 @@ impl StorageNode {
             tls,
             limits,
             shutdown,
-            Arc::new(move |session, verifier, shutdown, wake| {
-                reactor::serve_session(&node, session, limits, shutdown, wake, verifier, None)
+            Arc::new(move |session_id, session, verifier, shutdown, wake| {
+                reactor::serve_session(
+                    &node, session_id, session, limits, shutdown, wake, verifier, None,
+                )
             }),
         )
     }
@@ -1396,11 +1929,40 @@ pub struct Client {
     route: connect_shared::ReconnectRoute,
     live_config: Option<LiveClientConfig>,
     live_exports: Option<(u64, LiveExportInfo, u64)>,
+    live_archive: Option<live_control::ClientLiveArchive>,
+    /// The coordinator's archive open plan for this epoch, set from the fence
+    /// prepare reports before the read lanes start.
+    archive_plan: Option<live_archive::ArchiveOpenPlan>,
+    /// Test-only: unit fixtures that fake the owner's permanent export have no
+    /// live target to grant a real pin, so the permanent read path uses a
+    /// synthetic token. Never set in production.
+    #[cfg(test)]
+    synthetic_permanent_pin: bool,
+    /// Test-only injected control replies, consumed in order before the real
+    /// exchange. Used to exercise coordinator protocol fallbacks without an
+    /// owner.
+    #[cfg(test)]
+    test_replies: std::collections::VecDeque<Result<Response, TcpError>>,
+    /// Test-only requests answered by `test_replies`, in order.
+    #[cfg(test)]
+    test_requests: Vec<Request>,
+    /// Counts the control sessions of this client. A replaced session starts a
+    /// new value, so a live read grant opened under the old session is never
+    /// reused: the owner released that session's pins when it closed.
+    read_session: u64,
     live_pool: Option<Arc<super::nvmeof::live_pool::LiveControllerPool>>,
     live_writer: Option<live_client::LiveWriteQueue>,
     live_writer_closing: bool,
     live_leased: live_client::LeasedWriter,
     live_write_failed: bool,
+    /// Physical frame layout the database configured. `Off` leaves the block
+    /// writer byte-identical; `Pack` selects exact frames and page rewrites.
+    frame_packing: crate::distributed::remote_db::FramePacking,
+    /// Distinct packed page writes the pack layout may keep in flight per
+    /// extent (design §17.2, §19.2). The default admits two, so a rewrite of an
+    /// open page overlaps a write of a fresh page above it; one reproduces the
+    /// single-page-write sequence exactly.
+    packed_page_inflight: usize,
     #[cfg(any(test, feature = "test-utils"))]
     live_write_local_fixture: bool,
     live_counters: Option<Arc<super::nvmeof::live_metrics::LiveNvmeCounters>>,
@@ -1418,8 +1980,40 @@ pub struct Client {
     /// is unbounded and the kernel keep-alive can hold a lost command.
     /// Capacity: one queue per owner worker; a full reaper fails the resume.
     resume_reaper: Option<std::sync::mpsc::SyncSender<live_client::LiveWriteQueue>>,
+    /// Test only: the number of lifecycle retries this client has attempted.
+    #[cfg(test)]
+    lifecycle_retries: usize,
+    /// Test only: stand-in for the namespace-resolution wait on the write path.
+    #[cfg(test)]
+    late_namespace_wait: Option<std::sync::Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
 }
 impl Client {
+    /// Read counters and the transport I/O timeout a live read lane captures
+    /// once, so an inline submission never takes this client's lock.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the four values are one lane's immutable read context"
+    )]
+    pub(crate) fn read_lane_context(
+        &self,
+    ) -> (
+        Option<Arc<super::nvmeof::live_metrics::LiveNvmeCounters>>,
+        Option<Duration>,
+        Option<Arc<super::nvmeof::live_pool::LiveControllerPool>>,
+        u64,
+    ) {
+        (
+            self.live_counters.clone(),
+            self.live_config
+                .as_ref()
+                .map(|config| Duration::from_millis(config.io_timeout_ms)),
+            self.live_pool.clone(),
+            self.live_config
+                .as_ref()
+                .map_or(0, |config| config.connect_timeout_ms),
+        )
+    }
+
     /// The node's authenticated policy, adopted by ordinary read/control drivers.
     pub fn polling_policy(&self) -> PollingPolicy {
         self.polling
@@ -1462,6 +2056,34 @@ impl Client {
             },
         )
     }
+    /// Connect with a `SessionProbe` as the session's first request.
+    ///
+    /// Test handle on the resume's handshake: the probe is answered inline, so
+    /// this constructor succeeds while the owner's control queue or flusher is
+    /// parked. Production code reaches the same path through
+    /// `connect_shared::connect_probe`.
+    #[cfg(test)]
+    pub(crate) fn connect_probe(
+        endpoint: &str,
+        tls: &TlsFiles,
+        timeout: Duration,
+        expected: PartitionConfig,
+        shape: &KeyShape,
+    ) -> Result<Self, TcpError> {
+        let client_config = tls.client_config_with_identity()?;
+        connect_shared::connect_probe(
+            endpoint,
+            tls,
+            client_config,
+            expected,
+            shape,
+            connect_shared::SessionSetup {
+                deadline: Instant::now() + timeout,
+                timeout,
+                progress: None,
+            },
+        )
+    }
 
     pub(crate) fn connect_progress_shared(
         endpoint: &str,
@@ -1486,7 +2108,83 @@ impl Client {
         )
     }
 
-    /// Authenticated status captured during connect; not a fresh health probe.
+    #[cfg(test)]
+    pub(crate) fn push_test_reply(&mut self, reply: TestReply) {
+        let reply = match reply {
+            TestReply::ArchiveRetirementStatus {
+                retired,
+                status_revision,
+            } => Ok(Response::LiveArchiveRetirementStatus(
+                live_wire::LiveArchiveRetirementStatusReply {
+                    status_revision,
+                    retired,
+                    shards: Vec::new(),
+                    next_status: None,
+                    next_retired: None,
+                    archive_map_revision: 1,
+                },
+            )),
+            TestReply::RetireArchiveFilesAccepted {
+                request_id,
+                pending_ids,
+                state,
+                durable_root,
+            } => Ok(Response::RetireArchiveFilesAccepted(
+                live_wire::RetireArchiveFilesAccepted {
+                    request_id,
+                    pending_ids,
+                    state,
+                    durable_root,
+                },
+            )),
+            TestReply::ArchiveRetirementAcked {
+                request_id,
+                identities,
+            } => Ok(Response::ArchiveRetirementAcked(
+                live_wire::ArchiveRetirementAcked {
+                    request_id,
+                    identities,
+                },
+            )),
+            TestReply::NotFound(message) => {
+                Err(TcpError::with_kind(std::io::ErrorKind::NotFound, message))
+            }
+        };
+        self.test_replies.push_back(reply);
+    }
+    #[cfg(test)]
+    pub(crate) fn take_test_request_summary(&mut self) -> Vec<TestRequestSummary> {
+        std::mem::take(&mut self.test_requests)
+            .into_iter()
+            .map(|request| match request {
+                Request::RetireArchiveFiles { victims, .. } => {
+                    TestRequestSummary::RetireArchiveFiles {
+                        victims: victims
+                            .into_iter()
+                            .map(|victim| (victim.generation, victim.file_index))
+                            .collect(),
+                    }
+                }
+                Request::AckArchiveRetirement { identities, .. } => {
+                    TestRequestSummary::AckArchiveRetirement { identities }
+                }
+                Request::WaitLiveArchiveRetirementStatus { .. } => {
+                    TestRequestSummary::WaitLiveArchiveRetirementStatus
+                }
+                Request::LiveArchiveRetirementStatus { .. } => {
+                    TestRequestSummary::LiveArchiveRetirementStatus
+                }
+                _ => TestRequestSummary::Other,
+            })
+            .collect()
+    }
+    /// The control session generation this client currently holds.
+    pub(crate) fn read_session(&self) -> u64 {
+        self.read_session
+    }
+
+    /// Latest authenticated status, from connect and every Status/Fence reply;
+    /// not a fresh health probe.
     #[allow(
         clippy::expect_used,
         reason = "connect stores the authenticated status before the client is returned"
@@ -1519,16 +2217,27 @@ impl Client {
     fn request(&mut self, request: Request) -> Result<Response, TcpError> {
         self.request_inner(request, None)
     }
+
+    /// Drain the reply of an accepted asynchronous control request before
+    /// closing the control session, bounded by `deadline`.
+    pub(crate) fn drain_pending_control(&mut self, deadline: Instant) -> Result<(), TcpError> {
+        self.drain_control(deadline)
+    }
     fn request_inner(
         &mut self,
         request: Request,
         profile: Option<&mut TcpReadProfile>,
     ) -> Result<Response, TcpError> {
+        #[cfg(test)]
+        if let Some(reply) = self.test_replies.pop_front() {
+            self.test_requests.push(request);
+            return reply;
+        }
         if self.diagnostics.is_none() || request.is_measurement_control() {
-            return self.exchange(&request, profile);
+            return self.exchange_lifecycle(&request, profile);
         }
         let mut measured = TcpReadProfile::default();
-        let response = self.exchange(&request, Some(&mut measured));
+        let response = self.exchange_lifecycle(&request, Some(&mut measured));
         if let Some(profile) = profile {
             profile.add(measured);
         }
@@ -1545,6 +2254,34 @@ impl Client {
         profile: Option<&mut TcpReadProfile>,
     ) -> Result<Response, TcpError> {
         self.exchange_correlated(request, profile)
+    }
+    /// One control exchange with a single retry for the requests whose protocol
+    /// makes a repeated identical request safe ([`Request::is_retry_safe`]): a
+    /// typed timeout replaces the session on the same authenticated route and
+    /// re-sends once under a fresh lifecycle budget. A refused replacement
+    /// returns the first error unchanged; a second failure returns its own
+    /// error. The retry never loops.
+    fn exchange_lifecycle(
+        &mut self,
+        request: &Request,
+        profile: Option<&mut TcpReadProfile>,
+    ) -> Result<Response, TcpError> {
+        let error = match self.exchange(request, profile) {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        if !request.is_retry_safe() || error.kind() != io::ErrorKind::TimedOut {
+            return Err(error);
+        }
+        let deadline = Instant::now() + request.timeout(self.timeout);
+        if self.replace_read_session(deadline).is_err() {
+            return Err(error);
+        }
+        #[cfg(test)]
+        {
+            self.lifecycle_retries += 1;
+        }
+        self.exchange(request, None)
     }
     /// Capture/reset this authenticated connection's server clocks. The caller
     /// keeps this extra control exchange outside measured data operations.
@@ -1822,6 +2559,9 @@ impl Client {
         self.max_reads = status.max_reads;
         self.page_limit = status.recovery_page_batches;
         self.polling = status.polling;
+        // A status or fence reply is the latest authenticated owner state; the
+        // live connect records its incarnation in the durable intent.
+        self.connected_status = Some(status.clone());
         Ok(status)
     }
     pub fn status(&mut self) -> Result<NodeStatus, TcpError> {
@@ -1831,6 +2571,21 @@ impl Client {
         })? {
             Response::Status(StatusReply::Database(status)) => self.check_status("Status", status),
             response => self.wrong_variant("Status", &response, "Status(Database)"),
+        }
+    }
+    /// The write resume's storage-free handshake: the same authenticated
+    /// decision state as `status`, answered inline by the reactor. Only a
+    /// resume's session rebuild uses it; every open path, read lane and
+    /// durable-cut poller keeps `status`.
+    pub(crate) fn session_probe(&mut self) -> Result<NodeStatus, TcpError> {
+        match self.request(Request::SessionProbe {
+            protocol: PROTOCOL,
+            database: Some(self.expected.inventory.database),
+        })? {
+            Response::Status(StatusReply::Database(status)) => {
+                self.check_status("SessionProbe", status)
+            }
+            response => self.wrong_variant("SessionProbe", &response, "Status(Database)"),
         }
     }
     pub fn fence_to(&mut self, epoch: u64) -> Result<NodeStatus, TcpError> {
@@ -2113,3 +2868,48 @@ fn encode_sized_frame_into<T: Serialize>(
 fn elapsed_ns(started: Instant) -> u64 {
     started.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
+
+/// Wall clock in epoch milliseconds for diagnostic log lines. Zero if the
+/// host clock predates the Unix epoch, which cannot happen on a running host.
+pub(crate) fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Test-only summary of a control request answered by an injected reply.
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TestRequestSummary {
+    RetireArchiveFiles { victims: Vec<(u64, u64)> },
+    AckArchiveRetirement { identities: Vec<(u64, u64)> },
+    WaitLiveArchiveRetirementStatus,
+    LiveArchiveRetirementStatus,
+    Other,
+}
+
+/// Test-only injected control reply, converted to the private `Response` inside
+/// `Client::push_test_reply`.
+#[cfg(test)]
+pub(crate) enum TestReply {
+    ArchiveRetirementStatus {
+        retired: Vec<live_wire::ArchiveRetiredEntry>,
+        status_revision: u64,
+    },
+    RetireArchiveFilesAccepted {
+        request_id: u64,
+        pending_ids: Vec<(u64, u64)>,
+        state: live_wire::ArchiveRetirementPhase,
+        durable_root: bool,
+    },
+    ArchiveRetirementAcked {
+        request_id: u64,
+        identities: Vec<(u64, u64)>,
+    },
+    NotFound(String),
+}
+
+#[cfg(test)]
+pub(crate) mod test_replies;

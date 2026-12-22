@@ -23,7 +23,9 @@
 //! here because S4 owns the module root.
 
 pub(crate) mod config;
+mod decode_pool;
 pub(crate) mod loader;
+pub(crate) mod location;
 pub(crate) mod position;
 pub(crate) mod read;
 pub(crate) mod region;

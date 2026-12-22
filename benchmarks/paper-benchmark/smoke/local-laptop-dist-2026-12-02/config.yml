@@ -1,0 +1,51 @@
+# E3 local run of the vendored paper driver over five loopback NVMe-oF owners.
+# LOCAL, not paper-comparable: 3.96M keys (~3.9 GiB of key+value bytes at 1 KiB),
+# 30 s mixed phase, 5 s pause. Dataset is bounded by the prepared owner batch
+# ceiling (max_batches_per_partition <= 1,000,000; 5 owners x ~792k batches).
+# Paper geometry otherwise: 36 write/36 mixed threads, 32-byte keys, 1 GiB
+# fragment / 10 fragments per WAL file on the native side.
+db_parameters:
+  frag_size: 1073741824
+  max_maps: 64
+  max_dirty_keys: 1024
+  snapshot_written_bytes: 128000000000
+  snapshot_unload_threshold: 64000000000
+  unload_jitter_pct: 30
+  direct_io: false
+  num_flusher_threads: 12
+  sync_flush: false
+  wal_file_size: 10737418240
+  metrics_enabled: true
+stress_client_parameters:
+  mixed_threads: 36
+  write_threads: 36
+  write_size: 1024
+  key_len: 32
+  writes: 110000
+  mixed_duration_secs: 30
+  pause_between_phases_secs: 5
+  background_writes: 0
+  no_snapshot: false
+  path: null
+  report: false
+  key_layout: Uniform
+  tldr: ""
+  preserve: false
+  reuse: null
+  read_mode: Get
+  backend: Tidehunter
+  read_percentage: 50
+  zipf_exponent: 0.0
+  relocation: null
+  overwrite_ratio: 0.0
+  delete_ratio: 0.0
+  bloom_filter_rate: null
+  bloom_filter_count: null
+  cells_per_mutex: null
+  num_mutexes: null
+  measure_open: false
+  first_read_samples: 0
+  crash_after_secs: null
+  clean_after_measure: false
+  epoch_budget_bytes: null
+  epoch_filter_mode: Stop

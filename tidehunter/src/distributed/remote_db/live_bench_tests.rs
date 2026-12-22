@@ -4,9 +4,9 @@ use super::*;
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::group::GroupLimits;
-use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounts, LiveNvmeMetrics};
 use crate::distributed::tcp::{LeasedSync, LiveClientConfig, OwnerHost, StorageNode, Transport};
+use crate::distributed::types::PhysicalValueAddress;
 use crate::key_shape::KeyType;
 use serde_json::{Value, json};
 use std::fs;
@@ -41,6 +41,9 @@ fn live_config(tier: DurabilityTier) -> LiveClientConfig {
         leased_durability: tier,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
+        archive_read_io_cap: None,
     }
 }
 fn key(sequence: usize) -> Vec<u8> {
@@ -204,51 +207,60 @@ impl Drop for Fixture {
         // Release pairs with the real owner service's shutdown check.
         self.stop.store(true, Ordering::Release);
         if let Some(server) = self.server.take() {
-            server.join().unwrap();
+            let result = server.join();
+            // Never panic from Drop: while a test unwinds, a second panic
+            // aborts the test binary and hides every remaining failure.
+            assert!(
+                std::thread::panicking() || result.is_ok(),
+                "owner service thread panicked"
+            );
         }
     }
 }
 
 #[test]
-fn pin_read_lanes_defaults_off_and_validates_queue_count() {
+fn pin_read_lanes_defaults_off_and_archive_geometry_validates() {
     let base = tempdir::TempDir::new("pin-read-lanes").unwrap();
     let mut fixture = Fixture::new(base.path(), "config", DurabilityTier::Synchronous);
     let mut serialized = serde_json::to_value(&fixture.config).unwrap();
     serialized.as_object_mut().unwrap().remove("pin_read_lanes");
     let legacy: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
-    assert!(!legacy.pin_read_lanes);
+    assert!(!legacy.pin_read_lanes, "pin_read_lanes defaults off");
     fixture.config.live_nvme = live_config(DurabilityTier::Synchronous);
+    // The grant-cache charge needs room for the lanes this test resolves.
+    fixture.config.read_memory_allowance_bytes = 4096 * MIB;
     fixture.config.pin_read_lanes = true;
     fixture.config.read_lanes = Some(4);
     fixture.config.validate().unwrap();
     fixture.config.read_lanes = Some(5);
-    assert!(
-        fixture
-            .config
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("pin_read_lanes")
-    );
-    fixture.config.read_lanes = None;
     fixture.config.validate().unwrap();
-    fixture.config.validate_read_lane_pinning(1).unwrap();
-    assert!(
-        fixture
-            .config
-            .validate_read_lane_pinning(16)
-            .unwrap_err()
-            .to_string()
-            .contains("pin_read_lanes")
-    );
-    fixture.config.pin_read_lanes = false;
+    fixture.config.read_lanes = Some(8);
+    fixture.config.validate().unwrap();
+    fixture.config.read_lanes = Some(17);
+    fixture.config.validate().unwrap();
+    fixture.config.live_nvme.archive_io_queues = Some(17);
+    assert!(fixture.config.validate().is_err());
+    fixture.config.live_nvme.archive_io_queues = None;
+    fixture.config.read_lanes = None;
+    fixture.config.live_nvme.archive_queue_size = Some(1);
+    assert!(fixture.config.validate().is_err());
+    fixture.config.live_nvme.archive_queue_size = Some(2);
+    fixture.config.validate().unwrap();
+    fixture.config.live_nvme.archive_queue_size = None;
     fixture.config.validate().unwrap();
     fixture.config.pin_read_lanes = true;
-    fixture.config.live_nvme.queue_geometry.io_queues = 1;
-    fixture.config.read_lanes = Some(1);
     fixture.config.validate().unwrap();
-    fixture.config.read_lanes = Some(2);
-    assert!(fixture.config.validate().is_err());
+    let serialized = serde_json::to_value(&fixture.config).unwrap();
+    assert_eq!(
+        serialized["pin_read_lanes"],
+        serde_json::json!(true),
+        "an explicit true pin_read_lanes is serialized"
+    );
+    let restored: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
+    assert!(
+        restored.pin_read_lanes,
+        "an explicit true pin_read_lanes round-trips"
+    );
 }
 
 #[test]
@@ -408,20 +420,29 @@ fn cache_contract(arm: &str) -> &'static str {
     }
 }
 fn delta(after: LiveNvmeCounts, before: LiveNvmeCounts) -> Value {
-    let after = serde_json::to_value(after).unwrap();
-    let before = serde_json::to_value(before).unwrap();
-    Value::Object(
-        after
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.clone(),
-                    json!(value.as_u64().unwrap() - before[name].as_u64().unwrap()),
-                )
-            })
-            .collect(),
+    /// Histogram fields are arrays of bucket counts, so their window delta is
+    /// taken bucket by bucket; every other field is one additive counter.
+    fn subtract(after: &Value, before: &Value) -> Value {
+        match after {
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), subtract(value, &before[name])))
+                    .collect(),
+            ),
+            Value::Array(buckets) => Value::Array(
+                buckets
+                    .iter()
+                    .zip(before.as_array().unwrap())
+                    .map(|(bucket, prior)| subtract(bucket, prior))
+                    .collect(),
+            ),
+            value => json!(value.as_u64().unwrap() - before.as_u64().unwrap()),
+        }
+    }
+    subtract(
+        &serde_json::to_value(after).unwrap(),
+        &serde_json::to_value(before).unwrap(),
     )
 }
 fn write_counters(
@@ -608,7 +629,7 @@ fn value_delta(after: &Value, before: &Value) -> Value {
 fn configure_reads(
     db: &ConcurrentRemoteDatabase,
     fixture: &Fixture,
-    reference: VersionPosition,
+    reference: PhysicalValueAddress,
     inline_reads: bool,
 ) {
     // Release every cached live grant and owner pin, as the removed rebuild's
@@ -620,9 +641,15 @@ fn configure_reads(
     for node in 0..db.write_core().config.endpoints.len() {
         for lane in 0..db.write_core().config.effective_read_lanes() {
             let client = db.write_core().reads.lane_client(node, lane);
-            let mut client = client.lock();
-            super::super::tcp::live_read::tests::configure_local_client(&mut client);
-            client.set_live_metrics(fixture.live.clone()).unwrap();
+            {
+                let mut client = client.lock();
+                super::super::tcp::live_read::tests::configure_local_client(&mut client);
+                client.set_live_metrics(fixture.live.clone()).unwrap();
+            }
+            // The inline route folds grant stats into the counters the lane
+            // captured at build time, before this fixture installed its live
+            // metrics on the client; adopt them so both routes count here.
+            db.write_core().reads.bench_adopt_lane_counters(node, lane);
         }
     }
     db.write_core()
@@ -646,7 +673,9 @@ fn leased_settled_dataset_matches_inline_and_worker_lanes_in_both_tiers() {
             .table
             .get(KeySpace(0), &key(0), newest_cut())
             .unwrap()
-            .expect("the written key is indexed");
+            .expect("the written key is indexed")
+            .resolve_address(db.write_core().table.locations())
+            .expect("the written position resolves");
         for inline_reads in [true, false] {
             configure_reads(&db, &fixture, reference, inline_reads);
             db.set_read_profile_limit(32);
@@ -717,7 +746,9 @@ fn run_reads(base: &Path, output: &Path, arms: &[String], repetitions: &[usize])
         .table
         .get(KeySpace(0), &key(0), newest_cut())
         .unwrap()
-        .expect("the written key is indexed");
+        .expect("the written key is indexed")
+        .resolve_address(db.write_core().table.locations())
+        .expect("the written position resolves");
     configure_reads(&db, &fixture, reference, true);
     let keys: Vec<_> = (0..4096).map(key).collect();
     let batch_keys: Vec<_> = (4096..4128).map(key).collect();

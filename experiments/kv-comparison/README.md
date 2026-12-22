@@ -169,8 +169,11 @@ The runner and backends produce `result/measurement-read-evidence.json` with
 start and end observations around the measured workload: start is quiescent after
 warmup/aging and the measurement gate; end is after measured requests drain,
 before postqualification and the completion gate. Attempt and drain status are
-explicit when a phase fails. Tidehunter collects fresh authenticated per-owner
-snapshots sequentially, not as one globally atomic cross-owner instant.
+explicit when a phase fails. Tidehunter no longer samples per-owner read-executor
+counters: the producer lists the `owner_executor` group in the top-level
+`retired_groups` field, a reader records a declared absent group as explicitly
+unavailable, and an undeclared absent or malformed group still fails admission.
+Archived evidence that carries `owner_executor` counters remains admissible.
 Monotone per-counter deltas and nonmonotone gauges are reported separately;
 availability and resets are explicit and missing values are never filled with
 zero. Logical WAL reads are not evidence of physical NVMe access.
@@ -897,7 +900,9 @@ and source/config/deployment artifacts remain the evidence.
 
 ## CI boundary and primary design anchors
 
-`.github/workflows/kv-comparison.yaml` is a cheap credential-free PR/manual job:
+**Harness launch rule.** Before launching any comparison benchmark (local `campaign.py`/`local.py`, GCP, AWS, or direct `kv-research` comparison run), require a green run of `.github/workflows/kv-comparison.yaml` on the exact package revision (the commit recorded in the package/source receipt). All four comparison jobs must pass: Local KV adapter qualification, both Adapter feature tests shards, Fresh-lifecycle TiKV CQL FDB and libvalkey TCP replay, and Lint feature-gated backends. The pull-request trigger applies the comparison path filter in its `comparison-paths` gate; a Tidehunter-only PR may therefore skip the comparison jobs unless the `run-comparison` label is applied or the workflow is dispatched. If no matching green run exists, push or tag the package revision and either add `run-comparison` to its PR or dispatch `kv-comparison.yaml` with `workflow_dispatch` on that ref, then verify the run's head SHA equals the package revision before launch. Push and nightly runs on the default branch qualify only the commit they ran on; a scheduled or older run does not substitute for the package revision check. Retain the workflow run URL and head SHA with the benchmark receipts.
+
+`.github/workflows/kv-comparison.yaml` is a cheap credential-free PR/manual/scheduled job:
 pinned existing action SHAs, Cargo dependency cache, explicit native dependencies,
 `cargo test --locked -p kv-research --features tikv,cassandra,foundationdb,fabric,valkey-tcp`, fixed
 job/step deadlines, sequential real native/Tidehunter-TCP/TiKV/Cassandra/FDB/Valkey qualification under
@@ -2296,6 +2301,31 @@ a job that carries a planned tier also needs the manifest's `durability.confirme
 to equal it. A job record with no tier predates tiers and is native. The plot dataset refuses a
 backend that changes tier and exports `durability_tier` in `plot-data.csv` and `plots.json`.
 
+
+## Tidehunter contract modes (visibility and recovery)
+
+A Tidehunter case may also name `visibility` (`native` default, or `global_prefix`) and
+`recovery` (`native` default, or `committed_witness`). `native` is the single-host contract:
+a write is visible when its own batch is inserted, with no cross-owner prefix wait, and
+recovery replays every CRC-valid owner WAL frame (an uncertain write whose reply was lost is
+recovered). `global_prefix` makes a live read see the contiguous published prefix and makes
+the acknowledgement wait for it; `committed_witness` stops recovery at the on-device commit
+record, so an uncertain write is dropped on reopen. The modes are orthogonal to the
+acknowledgement tier and never change the crash-loss set; they are read-visibility and
+recovery bounds, not durability settings.
+
+The planner resolves each mode from the job key, then the spec key, else `native`; a generated
+standard matrix copies the spec arm to every Tidehunter job. Reviewed focused, M3, perf, q0 and
+native-twin specs are exact case sets, so they refuse a non-default spec arm instead of
+silently rewriting the reviewed keys; an opt-in arm is a new standard spec (and review), not
+an edit to a focused selection. `cloud_campaign.make_run_config` writes both keys into the run
+config, the controller writes them into `prepare-input.json` and requires the prepared
+`remote.json`/`external-manifest.json` to state the same values, and every run records them in
+`manifest.json` (`backend_info.configuration.visibility`/`recovery` and `run.visibility`/
+`run.recovery`). An older run without the keys is native. `plot_cloud_comparison.py`
+exports `visibility` and `recovery` in `plot-data.csv` and `plots.json` (from the executed
+manifest, falling back to `native`), `focused_analysis.py` adds them to its pairing contract
+and rows, and `nvmeof_path.py` adds them to its result columns for Tidehunter rows only.
 
 ## Compact leased A/B report
 

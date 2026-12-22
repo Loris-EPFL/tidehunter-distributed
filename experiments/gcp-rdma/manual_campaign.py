@@ -15,9 +15,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import signal
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import uuid
@@ -32,11 +34,17 @@ import gcp_qualify_bootstrap as qualify
 import gcp_runtime
 import prepare
 import workflow_input
+import w4_campaign
 import q0_campaign
 from q1_package import PROFILE as Q1_PROFILE
 from cloud_campaign import NVMEOF_PATH_SELECTIONS, REDRAIN_AB_SELECTION
+import paper_campaign
+import gcp_api
 from gcp_api import ApiError
 from gcp_manual_storage import ACCOUNT, PROJECT, CredentialUnavailable, DelegatedArtifacts, TRANSPORT
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'sui-checkpoint'))
+import campaign_ledger as ledger_module
+import gcs_ledger
 
 PREPARATION_SECONDS = 900
 PAIR_SECONDS = 1200
@@ -45,16 +53,95 @@ PAIR_SECONDS = 1200
 PAIR_CLEANUP_SECONDS = 300
 WORKER_READY_SECONDS = 180
 FLEET_SECONDS = 21600
+# Qualification-only spends one preparation (900 s) plus the pair phase (480 s)
+# plus teardown; one hour is the reviewed ceiling, not the suite's window.
+QUALIFICATION_SECONDS = 3600
 EXPORT_RESERVE_SECONDS = 900
 # Export reserve is inside the campaign; this margin leaves time after its
 # deadline for the terminal receipt and cleanup before VM expiry.
 CAMPAIGN_MARGIN_SECONDS = 720  # 600 s bounded Compute cleanup + 120 s terminal receipt.
+# One host request for the pre-teardown kernel evidence; the fleet is deleted
+# after that collection, so a missing response is recorded, never waited on.
+KERNEL_LOG_SECONDS = 20
+# A stop request to the coordinator is tiny; the launcher then waits up to this
+# bounded export interval for the guest to stop its running case, checkpoint
+# and export what exists before the fleet is deleted.
+STOP_REQUEST_SECONDS = 15
+STOP_EXPORT_SECONDS = 900
+
+
+class CampaignInterrupted(Exception):
+    """A SIGINT or SIGTERM took the graceful teardown path."""
+
+    def __init__(self, signum):
+        self.signum = int(signum)
+        super().__init__('campaign interrupted by ' + signal.Signals(self.signum).name)
+
+    @property
+    def exit_code(self):
+        return 128 + self.signum
+
+
+class Shutdown:
+    """One graceful-stop request shared by the launcher and the campaign.
+
+    Signal dispositions are installed explicitly, so an inherited SIG_IGN
+    (an asynchronous shell start) cannot swallow the operator's SIGINT.
+    ``cancel`` unblocks the hours-long mailbox wait; cleanup disarms the
+    cancellation so a signal during export never abandons the teardown.
+    """
+
+    def __init__(self):
+        self.signum = None
+        self.requests = 0
+        self.cancel = threading.Event()
+        self.armed = True
+        self.installed = False
+        self._task = None
+        self._loop = None
+
+    def install(self):
+        if self.installed:
+            return self
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGINT, self.request, signal.SIGINT)
+        loop.add_signal_handler(signal.SIGTERM, self.request, signal.SIGTERM)
+        self._loop, self._task, self.installed = loop, asyncio.current_task(), True
+        return self
+
+    def request(self, signum):
+        self.requests += 1
+        if self.signum is not None:
+            # Cleanup and export are already on their way; absorb repeats and
+            # never cancel the task that performs them.
+            return
+        self.signum = int(signum)
+        self.cancel.set()
+        if self.armed and self._task is not None:
+            self._task.cancel()
+
+    def disarm(self):
+        self.armed = False
+
+    def interrupt(self, error):
+        """Map the delivered cancellation to the operator's signal."""
+        if isinstance(error, CampaignInterrupted):
+            return error
+        if isinstance(error, asyncio.CancelledError) and self.signum is not None:
+            return CampaignInterrupted(self.signum)
+        return error
+
+
 CEILING_CENTS = 14500
 # Rounded-up compute for six six-hour guests at $3.287109973 per host-hour.
 # Iowa on-demand: https://cloud.google.com/products/compute/pricing/storage-optimized
 Z4M_HIGHMEM_16_USD_PER_HOUR = 3.287109973
 Z4M_HIGHMEM_32_USD_PER_HOUR = 6.574219945
-MACHINE_RATE_NANODOLLARS = {'z4m-highmem-16': 3287109973, 'z4m-highmem-32': 6574219945}
+# The -48 rate is linear in vCPU, the same rule that prices -32 at exactly
+# 2 x -16 (PARALLEL-PLAN section 7); the on-demand table has no -48 row.
+Z4M_HIGHMEM_48_USD_PER_HOUR = 9.861329919
+MACHINE_RATE_NANODOLLARS = {'z4m-highmem-16': 3287109973, 'z4m-highmem-32': 6574219945,
+                            'z4m-highmem-48': 9861329919}
 COMPUTE_CENTS = (3287109973 * 6 * FLEET_SECONDS * 100 + 3600 * 10**9 - 1) // (3600 * 10**9)
 COMPACT_COMPUTE_CENTS = (3287109973 * 2 * FLEET_SECONDS * 100 + 3600 * 10**9 - 1) // (3600 * 10**9)
 COMPACT_CEILING_CENTS = (COMPACT_COMPUTE_CENTS * CEILING_CENTS + COMPUTE_CENTS - 1) // COMPUTE_CENTS
@@ -90,6 +177,372 @@ REVIEWED_CONTRACT_SPEC = {
 # F2b keeps the intermediate value sizes without the owner RPC arms.
 REVIEWED_CONTRACT_MID_SPEC = {**copy.deepcopy(REVIEWED_CONTRACT_SPEC), 'value_sizes': [512, 4096]}
 
+# Five-owner pairing matrix. The 30 Tidehunter cells the old GCP matrix ran at
+# the synchronous tier, each repeated for the native tier, plus two extra
+# repeats of the four headline cells (8 KiB read-concurrent c16 and 8 KiB
+# write-concurrent c16, at both tiers), plus four native read cells that widen
+# the live NVMe-oF queues to 8 and 16. The reviewed source matrix has 72 cells;
+# the launch matrix drops its two `cold_os_cache` cells because the admitted
+# image predates the TRACE_BOOT_ARG prepare recipe that storage bootstrap
+# requires for a cold trace. The remaining 70 cells keep their exact ids and
+# bytes. The coordinator read cache and the value LRU stay disabled in every
+# cell by owner decision. `legacy_case_ids` keeps the old matrix numbers
+# traceable; the digests below bind the exact cell order, ids and fields.
+TWO_TIER_SOURCE_CELLS = 111
+TWO_TIER_HEADLINE_REPEATS = {
+    'profiles': ['read-concurrent', 'write-concurrent'], 'value_size': 8192,
+    'concurrency': 16, 'repeats': [1, 2]}
+# The native tier carries the live NVMe-oF initiator, so the queue-width probes
+# run there. Only the queue count changes from the matching r0 cell; the native
+# twin has no live queues and never mirrors these four cells.
+TWO_TIER_QUEUE_CELLS = {
+    'profiles': ['read-concurrent', 'read-many32'], 'value_size': 8192,
+    'concurrency': 16, 'tier': 'native', 'io_queues': [8, 16]}
+# Measured time model from the 2026-11-30 relaunch (run bench-0963c110e1cd45d3):
+# 70 cells ran from the first to the last checkpoint in 06:30:02Z -> 07:14:29Z,
+# 44 min 27 s = 44.45 min, so 0.635 min per cell. The reviewed cell model is
+# 0.7 min per cell: it covers that measurement plus the ten seconds each
+# duration-bound probe adds.
+# The window is per-cell time plus the reviewed fleet overhead (in-place runtime
+# preparation, export reserve and cleanup margin). With the capacity ladder the
+# launch matrix holds 93 cells after the synchronous read copies are dropped, so
+# at 0.7 min per cell the model is 93 x 0.7 + 45 = 110.1 min inside two and a half
+# hours, leaving 39.9 min of spare above the 15 min margin. The 2.5 h window is the owner's budget decision:
+# a three-hour fleet would put the five-owner plus native-twin gate at 497.38,
+# above the 495.00 watch stop.
+TWO_TIER_WINDOW_HOURS = 2.5
+TWO_TIER_CELL_MINUTES = 0.7
+TWO_TIER_FLEET_MINUTES = 45
+TWO_TIER_MARGIN_MINUTES = 15
+# M3 capacity series and M5 latency series, plus the M1 read-profile cell.
+# The capacity probe keeps the reviewed 8 KiB read and write cells and changes
+# only the client shard count, so a sharded client series is comparable with the
+# single-shard rows. The capacity probes, the read latency probes and the durable
+# write latency probes are all duration-bound: ten seconds of closed-loop calls at
+# 1, 4, 8 and 16 callers, the read series with and without the live polled queues
+# (L1), and one PM QoS arm (L2) at 1 and 16 callers.
+#
+# A duration-bound cell must never end on its operation ceiling before its
+# wall-clock bound. The 2-owner stage3-4 rehearsal stopped on S3-B1-c8-native-cache0
+# when a one-million-call ceiling arrived at 18.4 s, so each ceiling is the bound
+# times a generous peak for that operation times three. The one-host native twin
+# answers 8 KiB reads above one million calls per second and page-cache writes
+# above three hundred thousand per second, and the ceilings below cover that
+# fastest arm for both.
+#
+# Measured bases for those peaks on one laptop with the release binary, 8 KiB
+# values, sixteen callers, the in-process native backend: 8 KiB reads near
+# 600k/s and page-cache writes at 18.6k/s. A server guest is faster, so the peaks
+# used are 1.5M reads/s and 100k writes/s.
+#
+# Bounds of one ten-second cell at its ceiling. The raw sample writer streams one
+# row per call through its bounded 4096-row queue, about 160 bytes per row, so a
+# 45 million-call read ceiling bounds samples.csv at about 7.2 GB and a 3 million
+# write ceiling at about 480 MB. A write cell stores a new 8 KiB version per call:
+# 3 million writes bound the WAL growth of one cell at 24 GB (8 GB at the
+# reachable 100k/s), against the 128 MiB fragments in 10 GiB owner WAL files and
+# the guest local SSD. The write ceiling also fits the prepared owner capacity:
+# (keys + warmup + ceiling) / 5 owners + 4096 = 604,921 batches per partition,
+# below the 1,000,000 the prepare step admits. A read cell's write batches stay at
+# the preload count, so its ceiling has no prepared-owner bound.
+TWO_TIER_BOUND_SECONDS = 10
+TWO_TIER_LATENCY_READ_LANES = 8
+TWO_TIER_CAPACITY_CALLERS = 128
+TWO_TIER_CAPACITY_SHARDS = 16
+TWO_TIER_READ_CEILING = 45_000_000   # 10 s x 1.5M reads/s x 3
+TWO_TIER_WRITE_CEILING = 3_000_000   # 10 s x 100k writes/s x 3
+# Sui checkpoints are prepared with the largest batch the shared kv-research
+# owner layout admits: its live prep fixes the group bound at 4 MiB - 8
+# (`backends/tidehunter.rs:388-391`), so storage.rs:154-157 admits at most this
+# batch byte bound. The Sui deployment bound is 8 MiB encoded; the measured
+# batches are 256 x 1 KiB (about 278 KiB encoded), far below either bound, so the
+# bound changes only admission and recovery sizing, not the measured work.
+SUI_CHECKPOINT_BATCH_LIMITS = {
+    'max_operations': 65536,
+    'max_encoded_bytes': workflow_input.cloud_campaign.admitted_group_batch_bytes(),
+}
+SUI_CHECKPOINT_LIVE_REQUESTS = (
+    workflow_input.cloud_campaign.required_live_inflight_requests(
+        SUI_CHECKPOINT_BATCH_LIMITS))
+SUI_CHECKPOINT_LIVE_OVERRIDE = (
+    {'live_max_inflight_requests': SUI_CHECKPOINT_LIVE_REQUESTS}
+    if SUI_CHECKPOINT_LIVE_REQUESTS
+    > workflow_input.cloud_campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS else {})
+
+TWO_TIER_CELL_SERIES = [
+    # Sui-shaped series (WriteResearch / SUI-CONCURRENCY §1.2-1.3, §4; mainnet
+    # sizes RESULTS.md). The 57 historical comparison cells stay untouched; every
+    # entry below is a new probe. Reads are duration-bound, profile off, and use
+    # client_shards = concurrency (<=16) so the benchmark generator is not the
+    # dispatch gate at c8/c16 (CpuResearch R1: one dispatcher reached 9.33 of 16).
+    *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-read-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_READ_CEILING}}
+      for c in (1, 2, 4, 8, 16)],
+    *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-read-c' + str(c) + '-poll1',
+       'overrides': {'concurrency': c, 'client_shards': c, 'live_poll_queues': 1,
+                     'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_READ_CEILING}}
+      for c in (1, 16)],
+    *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 8192,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-read-8k-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_READ_CEILING}}
+      for c in (1, 16)],
+    *[{'profiles': ['read-many32'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-getmany8-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'batch_size': 8,
+                     'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_READ_CEILING}}
+      for c in (1, 4, 16)],
+    # Existence checks are not an engine operation; absent keys at c16 are the
+    # reviewed proxy (index/bloom negative lookup, no value fetch).
+    {'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+     'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-exists-proxy-c16',
+     'overrides': {'concurrency': 16, 'client_shards': 16, 'caller_dispatch': True,
+                   'mix': {'read': 0, 'put': 0, 'delete': 0, 'missing_read': 100,
+                           'get_many': 0, 'put_batch': 0},
+                   'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                   'measurement_operations': TWO_TIER_READ_CEILING}},
+    # Checkpoint-shaped put_batch: 256 x 1 KiB, Sui deployment batch limits
+    # (max_operations 65,536 / max_encoded_bytes 8,388,608; local://WriteResearch.md
+    # section 1 lines 38-40 cite the Sui deployment config).
+    *[{'profiles': ['write-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['synchronous', 'native'],
+       'suffix': 'sui-checkpoint-batch256-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'caller_dispatch': True,
+                     'batch_size': 256,
+                     'mix': {'read': 0, 'put': 0, 'delete': 0, 'missing_read': 0,
+                             'get_many': 0, 'put_batch': 100},
+                     'batch_limits': dict(SUI_CHECKPOINT_BATCH_LIMITS),
+                     **SUI_CHECKPOINT_LIVE_OVERRIDE,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_WRITE_CEILING}}
+      for c in (1, 2, 4)],
+    {'profiles': ['write-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+     'repeat': 0, 'tiers': ['synchronous', 'native'],
+     'suffix': 'sui-checkpoint-batch256-catchup-c16',
+     'overrides': {'concurrency': 16, 'client_shards': 16, 'caller_dispatch': True,
+                   'batch_size': 256,
+                   'mix': {'read': 0, 'put': 0, 'delete': 0, 'missing_read': 0,
+                           'get_many': 0, 'put_batch': 100},
+                   'batch_limits': dict(SUI_CHECKPOINT_BATCH_LIMITS),
+                   **SUI_CHECKPOINT_LIVE_OVERRIDE,
+                   'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                   'measurement_operations': TWO_TIER_WRITE_CEILING}},
+    # One large checkpoint value: 64 KiB scalar put (the harness value bound is
+    # 64 KiB, so the 129 KiB mainnet value is represented by this proxy).
+    {'profiles': ['write-concurrent'], 'cohort': 'primary_rf1', 'value_size': 65536,
+     'repeat': 0, 'tiers': ['synchronous', 'native'], 'suffix': 'sui-checkpoint-64k-c1',
+     'overrides': {'concurrency': 1, 'client_shards': 1, 'caller_dispatch': True,
+                   'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                   'measurement_operations': TWO_TIER_WRITE_CEILING}},
+    *[{'profiles': ['write-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['synchronous', 'native'], 'suffix': 'sui-put-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_WRITE_CEILING}}
+      for c in (1, 2, 4)],
+    # Scalar write probes with the per-put stage profile armed. The native write
+    # profiler covers scalar puts, so the twin mirrors these.
+    *[{'profiles': ['write-concurrent'], 'cohort': 'primary_rf1', 'value_size': size,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'write-diag-' + str(size) + '-c16',
+       'overrides': {'concurrency': 16, 'client_shards': 16, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_WRITE_CEILING,
+                     # A plain job field, so these cells do not ask the image
+                     # for the cold-trace ring (any `diagnostics` object does).
+                     'write_profile_limit': 2048}}
+      for size in (64, 1024, 65536)],
+    # Closed-loop dispatch copies: one caller per shard keeps ~concurrency calls
+    # in flight instead of the worker hop. Duration-bound with the Sui ceilings.
+    *[{'profiles': [profile], 'cohort': 'primary_rf1', 'value_size': size,
+       'repeat': 0, 'tiers': ['synchronous', 'native'],
+       'suffix': 'dispatch-' + profile.split('-')[0] + '-' + str(size) + '-c16',
+       'overrides': {'concurrency': 16, 'client_shards': 16, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': (TWO_TIER_READ_CEILING
+                                                if profile == 'read-concurrent'
+                                                else TWO_TIER_WRITE_CEILING)}}
+      for profile in ('read-concurrent', 'write-concurrent')
+      for size in (1024, 65536)],
+    *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-cap-read-' + str(rate),
+       'overrides': {'concurrency': TWO_TIER_CAPACITY_CALLERS,
+                     'client_shards': TWO_TIER_CAPACITY_SHARDS,
+                     'offered_ops_per_second': rate,
+                     'measurement_operations': rate * TWO_TIER_BOUND_SECONDS,
+                     'capacity_step': {'operation': 'read'}}}
+      for rate in (100_000, 200_000, 400_000, 800_000)],
+    *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-diag-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_READ_CEILING,
+                     'read_profile': 4096, 'diagnostic': 'read_profile'}}
+      for c in (1, 16)],
+]
+# Cells each source-series entry adds per durability tier of its source cell.
+TWO_TIER_SERIES_CELLS = 46
+
+TWO_TIER_SOURCE_SPEC = {
+    'schema_version': 1, 'suite': 'kv', 'mode': 'standard-with-live-nvmeof', 'seed': 1775,
+    'repeats': 1, 'value_sizes': [64, 256, 1024, 8192, 65536],
+    'backends': ['tidehunter_nvme_rdma'], 'keys': 4096,
+    'native_durability_cohort': False,
+    'max_cases': TWO_TIER_SOURCE_CELLS, 'offered_rates': [1000, 10000, 50000],
+    'offered_seconds': 8, 'case_deadline_seconds': 600,
+    'hard_deadline_seconds': FLEET_SECONDS, 'export_reserve_seconds': 900,
+    'headline_repeats': TWO_TIER_HEADLINE_REPEATS,
+    'queue_cells': TWO_TIER_QUEUE_CELLS,
+    'tiers': ['synchronous', 'native'],
+    'cohorts': ['primary_rf1', 'cold_os_cache'],
+    'cache': ['off'],
+    'client_shards': 1, 'oracle_presence': 'legacy',
+    # W1 parity: the distributed owner WAL runs the native geometry (128 MiB
+    # fragments in 10 GiB files) instead of the earlier research geometry, so the
+    # write cells compare the same WAL geometry as their native twin.
+    'owner_wal_geometry': 'native_default',
+    'capture_block_sizes': True,
+    # Reads never touch the durability path, so one native-tier copy of every pure
+    # read cell stays, marked read-path-tier-independent, and its synchronous copy
+    # is dropped. Write-only and mixed cells keep both tiers.
+    'drop_synchronous_reads': True,
+    # Reviewed one-variable probes appended after the historical cells. Each
+    # clone keeps the source cell's workload and changes only the named fields.
+    'cell_series': TWO_TIER_CELL_SERIES,
+    'legacy_case_ids': {
+        'prefix': '5o-',
+        'numbers': {
+            'tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-r0': 284,
+            'tidehunter_nvme_rdma-8192-read-many32-primary_rf1-r0': 286,
+            'tidehunter_nvme_rdma-1024-offered-50000-primary_rf1-r0': 288,
+            'tidehunter_nvme_rdma-65536-point-mixed-primary_rf1-r0': 290,
+            'tidehunter_nvme_rdma-65536-write-concurrent-primary_rf1-r0': 292,
+            'tidehunter_nvme_rdma-1024-read-many32-primary_rf1-r0': 294,
+            'tidehunter_nvme_rdma-64-point-mixed-primary_rf1-r0': 296,
+            'tidehunter_nvme_rdma-8192-write-concurrent-primary_rf1-r0': 298,
+            'tidehunter_nvme_rdma-65536-write-batch32-primary_rf1-r0': 300,
+            'tidehunter_nvme_rdma-8192-point-mixed-primary_rf1-r0': 302,
+            'tidehunter_nvme_rdma-256-point-mixed-primary_rf1-r0': 304,
+            'tidehunter_nvme_rdma-256-read-concurrent-primary_rf1-r0': 306,
+            'tidehunter_nvme_rdma-256-write-batch32-primary_rf1-r0': 308,
+            'tidehunter_nvme_rdma-1024-point-mixed-primary_rf1-r0': 310,
+            'tidehunter_nvme_rdma-65536-read-many32-primary_rf1-r0': 312,
+            'tidehunter_nvme_rdma-64-write-concurrent-primary_rf1-r0': 314,
+            'tidehunter_nvme_rdma-256-write-concurrent-primary_rf1-r0': 316,
+            'tidehunter_nvme_rdma-256-read-many32-primary_rf1-r0': 318,
+            'tidehunter_nvme_rdma-8192-read-concurrent-primary_rf1-r0': 320,
+            'tidehunter_nvme_rdma-1024-offered-10000-primary_rf1-r0': 322,
+            'tidehunter_nvme_rdma-64-write-batch32-primary_rf1-r0': 324,
+            'tidehunter_nvme_rdma-8192-write-batch32-primary_rf1-r0': 326,
+            'tidehunter_nvme_rdma-1024-read-concurrent-primary_rf1-r0': 328,
+            'tidehunter_nvme_rdma-1024-write-batch32-primary_rf1-r0': 330,
+            'tidehunter_nvme_rdma-1024-zipf-read-primary_rf1-r0': 332,
+            'tidehunter_nvme_rdma-64-read-concurrent-primary_rf1-r0': 334,
+            'tidehunter_nvme_rdma-64-read-many32-primary_rf1-r0': 336,
+            'tidehunter_nvme_rdma-1024-offered-1000-primary_rf1-r0': 338,
+            'tidehunter_nvme_rdma-1024-write-concurrent-primary_rf1-r0': 340,
+            'tidehunter_nvme_rdma-65536-cold-os-large-cold_os_cache-r0': 348,
+        },
+    },
+}
+TWO_TIER_FLOOR_CELLS = workflow_input.cloud_campaign.FLOOR_CELLS_V1
+TWO_TIER_FLOOR_TWIN_CELLS = workflow_input.cloud_campaign.FLOOR_TWIN_CELLS_V1
+
+TWO_TIER_SOURCE_MATRIX_SHA256 = '91ecf73625b38ab266c16c6e2a80900455fb836580a1a4a64d5719e3be7dee0d'
+# The launch matrix: the reviewed source without its two cold-OS-cache cells.
+# The legacy number 348 named only those cells, so it is not part of the 70-cell
+# mapping; every other cell keeps its exact id, fields and legacy number.
+TWO_TIER_CELLS = 110
+TWO_TIER_SPEC = copy.deepcopy(TWO_TIER_SOURCE_SPEC)
+TWO_TIER_SPEC['cohorts'] = ['primary_rf1']
+TWO_TIER_SPEC['max_cases'] = TWO_TIER_CELLS
+TWO_TIER_SPEC['legacy_case_ids']['numbers'].pop(
+    'tidehunter_nvme_rdma-65536-cold-os-large-cold_os_cache-r0')
+TWO_TIER_MATRIX_SHA256 = '901970a0e921694d10adcf8e2cf72be37d4206d2e47bf6cec27b4114ecb42e15'
+
+# Native single-host twin. The 68 mirrorable distributed cells map one to one
+# onto 68 native cells on one z4m-highmem-16 host: the same profile, operation
+# mix, value size, keys, seed, concurrency, warmup and measurement counts,
+# offered rate and window, repeat index, oracle rule and one client shard, with
+# both caches off. The four queue-width probes (live NVMe-oF queues 8 and 16)
+# have no native counterpart and are not mirrored. The only differences are the
+# backend, the case-id prefix and the durability arm. The distributed `native`
+# tier acknowledges before its sync, so its native twin runs `page_cache`; the
+# distributed `synchronous` tier persists once per covering group, so its twin
+# runs `value_wal_group_barrier`. Native runs in one process on one host, which
+# is the topology difference this campaign labels.
+NATIVE_TWIN_CELLS = 96
+# The launched native-twin matrix is the mirrored cells plus the two local-SSD
+# floor cells (cloud_campaign.FLOOR_TWIN_CELLS_V1). Campaign accounting uses the
+# launched count; the mirrored count names the derivation digest only.
+NATIVE_TWIN_LAUNCH_CELLS = NATIVE_TWIN_CELLS + len(
+    workflow_input.cloud_campaign.FLOOR_TWIN_CELLS_V1)
+NATIVE_TWIN_WINDOW_HOURS = 4
+# Same measured per-cell model as the distributed cells: 0.635 min per cell from
+# the 2026-11-30 relaunch, raised to 0.7 min for the ten-second probes, which
+# leaves 122.9 min of spare inside the twin's four-hour window.
+NATIVE_TWIN_CELL_MINUTES = 0.7
+# One host: 900 s runtime preparation + 900 s export reserve + 720 s campaign
+# margin = 2520 s, rounded up to 45 minutes.
+NATIVE_TWIN_FLEET_MINUTES = 45
+# The whole-hour window must clear the model by this reviewed margin.
+NATIVE_TWIN_MARGIN_MINUTES = 15
+NATIVE_TWIN_MATRIX_SHA256 = 'b0380aca290d2cda0c887e5c5a53ae071020d7542fd1205dd3f58a0f9536f103'
+# The launch matrix adds the two local-SSD floor cells to the derived twin.
+NATIVE_TWIN_LAUNCH_SHA256 = '3fe25d630c93f741c5aa4915c8ee3e0d440a0e06f9854314f4abf43f2f9c3810'
+NATIVE_TWIN_SPEC = {
+    'schema_version': 1, 'suite': 'kv', 'mode': workflow_input.cloud_campaign.NATIVE_TWIN_MODE,
+    'seed': 1775, 'repeats': 1, 'value_sizes': [64, 256, 1024, 8192, 65536],
+    'backends': ['native'], 'keys': 4096, 'max_cases': NATIVE_TWIN_CELLS,
+    'offered_rates': [1000, 10000, 50000], 'offered_seconds': 8,
+    'case_deadline_seconds': 600, 'hard_deadline_seconds': FLEET_SECONDS,
+    'export_reserve_seconds': 900,
+    # One coordinator host and no owners: the native client runs in process.
+    'owner_hosts': 0, 'machine_type': workflow_input.cloud_campaign.NATIVE_TWIN_MACHINE,
+    'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
+    'capture_block_sizes': True,
+    'native_twin': {
+        'source_spec': {key: copy.deepcopy(value) for key, value in TWO_TIER_SOURCE_SPEC.items()
+                        if key != 'suite'},
+        'source_matrix_sha256': TWO_TIER_SOURCE_MATRIX_SHA256,
+        'matrix_sha256': NATIVE_TWIN_MATRIX_SHA256,
+        'case_prefix': workflow_input.cloud_campaign.NATIVE_TWIN_CASE_PREFIX,
+        'durability': dict(workflow_input.cloud_campaign.NATIVE_TWIN_DURABILITY),
+        'case_labels': dict(workflow_input.cloud_campaign.NATIVE_TWIN_CASE_LABELS),
+        'native_wal_geometry': workflow_input.cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY,
+    },
+}
+# Performance-plan experiment (checkpoint-work/research/PERF-PLAN-2026-11-29.md,
+# items 1, 2, 3 and 5). One base read cell and one-variable controls around it
+# on the reviewed six-host layout. The cell list lives in
+# `cloud_campaign.PERF_CELLS_V1`; the digest below binds its exact order, ids
+# and knob values. The transport decomposition runs inside the same window and
+# adds no cells.
+PERF_WINDOW_HOURS = 4
+PERF_CELL_MINUTES = 2.6
+PERF_FLEET_MINUTES = 45
+PERF_DIAGNOSTIC_MINUTES = 25
+PERF_SPEC = {
+    'schema_version': 1, 'suite': 'kv', 'mode': 'standard-with-live-nvmeof', 'seed': 1775,
+    'repeats': 1, 'value_sizes': [8192], 'backends': ['tidehunter_nvme_rdma'], 'keys': 65536,
+    'native_durability_cohort': False,
+    'max_cases': workflow_input.cloud_campaign.PERF_CELL_COUNT,
+    'offered_rates': [1000, 10000, 50000], 'offered_seconds': 8,
+    'case_deadline_seconds': 600,
+    'hard_deadline_seconds': FLEET_SECONDS, 'export_reserve_seconds': 900,
+    'perf_variant': workflow_input.cloud_campaign.PERF_VARIANT,
+    'perf_diagnostics': True, 'owner_hosts': 5,
+}
+PERF_MATRIX_SHA256 = '516fc4c7e104c2a628ef6b8503dcf441e3f428ff9c5ce28b5958941f8bde68c9'
+
 # Matrix digests bind the exact reviewed job order and content.
 FOCUSED_MATRIX_SHA256 = {
     'nvmeof_path_compact': 'd830e7c32fd715a794328445a26c2d9e62a76188d5dbd12a9471712a90212772',
@@ -105,9 +558,9 @@ FOCUSED_MATRIX_SHA256 = {
     'nvmeof_f6b': 'f5e680e6959f3a74369bae97c21354b6dc2911f0b6e15f048c6e7172e4c823de',
     'nvmeof_f8': '30e7121a926003ebe18e691425db063c4093a942efdf5528913003720b9d5e1a',
     'nvmeof_f7_highmem32': '25ef27bc334edc0d07a84061427893063e162f16f8f1a986ea99d758ca2c05dd',
-    'nvmeof_reads_geometry': 'c27b1598f34949d642d3cc518985a2f92f5c388e77e2742da9ce780ce8b41aea',
-    'nvmeof_reads_geometry_rest': 'b5db99b28d0faf8386e5b885e25c55d50b74f732e9b220ef552bd6c90a761935',
-    'nvmeof_reads_geometry_rest2': 'c80e079b256fad0c765dc66fec387cdb7bac160c90aa0747ac184347cb5bbed4',
+    'nvmeof_reads_geometry': '1bd52092a5575a1d90ed20d22fd338266faa5a5520d5c48984e3d8b4ce460e62',
+    'nvmeof_reads_geometry_rest': 'c2dca3767f92ad198cc2b4529b21a964032829dace6dd432a383ac9c9488305e',
+    'nvmeof_reads_geometry_rest2': '1614f7de371b6127d0691a3141c9bc44bc51b32a56ec6bbd7405ab686d630be7',
     'valkey_rdma_reads': 'fbbecb9ecba897a624c388dc7ab51fe080fd2ce3363edfebf4b6069c5454c0a2',
     'nvmeof_f9_tools': '68915419fabaa9f74f52c3f4f29beedbf1aa64550c81109682bc0db1eada682d',
     'nvmeof_p9_small_put': 'e4c667a6080f8cc19efc3b35ba4ed7120d864a7d20c0eca12b998e753095f176',
@@ -228,6 +681,315 @@ def _digest(data):
 def _json(value):
     return campaign.json_bytes(value)
 
+# Campaign B (GCP, 2026-12): the reviewed campaign-B specifications - the W1,
+# W2 and twin windows, the W3 window and the W3 GCP rehearsal. Their matrix
+# digests are computed from the canonical job lists, never retyped.
+FOCUSED_MATRIX_SHA256["campaign_b_w1"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w1")))
+FOCUSED_MATRIX_SHA256["campaign_b_w2"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w2")))
+FOCUSED_MATRIX_SHA256["campaign_b_twin"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_twin")))
+FOCUSED_MATRIX_SHA256["campaign_b_w3"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w3")))
+FOCUSED_MATRIX_SHA256["campaign_b_w3_rehearsal"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w3_rehearsal")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_native"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_native")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_dist"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_dist")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_rehearsal"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_rehearsal")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_k"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_k")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_k_rehearsal"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_k_rehearsal")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_k_twin"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_k_twin")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_k_twin_k3"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_k_twin_k3")))
+
+CAMPAIGN_B_HOST_SETUP = {'apply': True, 'dirty_bytes': 2147483648,
+                         'dirty_background_bytes': 536870912}
+
+REVIEWED_SPECS["campaign_b_w1"] = {
+    'schema_version': 1, 'suite': 'kv', 'mode': 'standard-with-live-nvmeof',
+    'selection': 'campaign_b_w1',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w1"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w1"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w1"],
+    'seed': 1775, 'repeats': 1,
+    'backends': ['tidehunter_nvme_rdma'], 'keys': 4096, 'direct_control_arm': True,
+    'case_deadline_seconds': 600, 'hard_deadline_seconds': 10800,
+    'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 3,
+    'owner_hosts': 5,
+    'continue_on_case_failure': True, 'max_failed_cases': 3,
+    'case_telemetry': True,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': None},
+}
+REVIEWED_SPECS["campaign_b_w2"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w1"]),
+    'selection': 'campaign_b_w2',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w2"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w2"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w2"],
+    'case_deadline_seconds': 3600, 'hard_deadline_seconds': 14400,
+    'reservation_hours': 4,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': 17179869184,
+                   'twin_page_cache_bytes': None},
+}
+REVIEWED_SPECS["campaign_b_twin"] = {
+    'schema_version': 1, 'suite': 'kv', 'mode': workflow_input.cloud_campaign.NATIVE_TWIN_MODE,
+    'selection': 'campaign_b_twin',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_twin"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_twin"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_twin"],
+    'seed': 1775, 'repeats': 1,
+    'backends': ['native'], 'keys': 4096, 'direct_control_arm': True,
+    # The native surcharge 297 is calibrated for this window (ceiling 1612 −
+    # compute 1315 = 297), exactly as in the reviewed native-twin campaign.
+    # The reviewed-jobs path pins this document without window normalization,
+    # and expected_case_count mirrors that skip for the campaign-B selections,
+    # so the hard deadline stays at the reviewed 10800 under the 4 h window.
+    'case_deadline_seconds': 3600, 'hard_deadline_seconds': 10800,
+    'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 4,
+    # One coordinator host and no owners: the native client runs in process.
+    'owner_hosts': 0,
+    'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
+    'native_twin': {'native_wal_geometry': workflow_input.cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY},
+    'continue_on_case_failure': True, 'max_failed_cases': 3,
+    'case_telemetry': True,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': 85899345920},
+}
+# W3 re-runs the sealed five-owner matrix (minus the seven floor cells W1
+# measured) under the campaign-B source fixes. The window is four hours, the
+# W2 pattern: the dry-run model is 103 x 0.7 + 45 = 117.1 min and the
+# reviewed sizing rule needs at least 1.3 x the modeled cell time plus 30 min
+# (123.7 min); at the measured 1.5-2.5 min-per-case GCP pace, 103 cells plus
+# fleet setup run 165-268 min, so four hours removes the hard-deadline abort
+# risk. Billing follows actual fleet time.
+REVIEWED_SPECS["campaign_b_w3"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w1"]),
+    'selection': 'campaign_b_w3',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w3"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3"],
+    'case_deadline_seconds': 600, 'hard_deadline_seconds': 14400,
+    'reservation_hours': 4,
+}
+# The W3 rehearsal launches on GCP on the real W3 layout (one coordinator +
+# five owners) so one short fleet shows every W3 failure at once: every cell
+# must run, so the failure bound is the cell count. Two hours: the model is
+# 33 x 0.7 + 45 = 68.1 min and the measured GCP pace runs 33 cells plus fleet
+# setup in 60-93 min. At two hours the standard six-host surcharge 889 fits
+# the ceiling slack exactly (4834 - 3945), so no special quote exists.
+REVIEWED_SPECS["campaign_b_w3_rehearsal"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w3"]),
+    'selection': 'campaign_b_w3_rehearsal',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w3_rehearsal"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3_rehearsal"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3_rehearsal"],
+    'max_failed_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3_rehearsal"],
+    'reservation_hours': 2, 'hard_deadline_seconds': 7200,
+}
+# W4 paper replica windows. The scale is set in paper_campaign
+# (PAPER_HOST_RAM_BYTES / PAPER_DATA_BYTES): no host is memory-capped, and the
+# 150 GB dataset exceeds the native host's RAM. The native window is a one-host
+# fleet (the native twin layout); the distributed and rehearsal windows are the
+# six-host campaign-B layout. A case subset runs per window through
+# skip_case_ids, because the three sizes exceed one six-hour window.
+REVIEWED_SPECS["campaign_b_w4_paper_native"] = {
+    'schema_version': 1, 'suite': 'kv', 'mode': workflow_input.cloud_campaign.NATIVE_TWIN_MODE,
+    'selection': 'campaign_b_w4_paper_native',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_native"],
+    'job_count': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_native")),
+    'max_cases': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_native")),
+    'seed': 1775, 'repeats': 1,
+    'backends': ['native'], 'keys': 4096, 'direct_control_arm': True,
+    # One coordinator host and no owners: the paper native client runs in process.
+    'case_deadline_seconds': 19800, 'hard_deadline_seconds': 21600,  # 150 GB 64 B case: fill at half the 200k/s plan, cooldown, 13 x ~400 s
+    'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 6,
+    'owner_hosts': 0,
+    'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
+    'native_twin': {'native_wal_geometry': workflow_input.cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY},
+    'continue_on_case_failure': True, 'max_failed_cases': 3,
+    'case_telemetry': True,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': None},
+}
+REVIEWED_SPECS["campaign_b_w4_paper_dist"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w1"]),
+    'selection': 'campaign_b_w4_paper_dist',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_dist"],
+    'job_count': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_dist")),
+    'max_cases': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_dist")),
+    'case_deadline_seconds': 19800, 'hard_deadline_seconds': 21600,  # 150 GB 64 B case: 2 h fill at 222k/s, cooldown, 15 x ~400 s
+    'reservation_hours': 6,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP,
+                   'coordinator_page_cache_bytes': None,
+                   'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': None},
+}
+REVIEWED_SPECS["campaign_b_w4_paper_rehearsal"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w4_paper_dist"]),
+    'selection': 'campaign_b_w4_paper_rehearsal',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_rehearsal"],
+    'job_count': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_rehearsal")),
+    'max_cases': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_rehearsal")),
+    'max_failed_cases': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_rehearsal")),
+    'backends': ['native', 'tidehunter_nvme_rdma'],
+    'reservation_hours': 2, 'hard_deadline_seconds': 7200,
+    'case_deadline_seconds': 1800,  # largest tiny rehearsal case + margin
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP,
+                   'coordinator_page_cache_bytes': None,
+                   'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': None},
+}
+
+# Parallel-regime windows (PARALLEL-PLAN section 1): three fleets over one
+# 360 GB dataset, each with a 4 h reservation. The window documents (matrix,
+# machine type, host caps, cell list) are owned by parallel_campaign, so this
+# route and the plan cannot describe different fleets.
+def _reviewed_parallel_specs():
+    import parallel_campaign
+    return {selection: parallel_campaign.cloud_spec(selection)
+            for selection in parallel_campaign.SELECTIONS}
+
+
+REVIEWED_SPECS.update(_reviewed_parallel_specs())
+
+
+# Parallel-pack windows (the fit-73 plan): the same harness with the packing
+# arm and 360 GB fills, 2.5 h on the priced fleets and 1 h for the rehearsal.
+# The window documents own the machine type, caps and cell list; the review
+# table must not describe a different fleet.
+def _reviewed_parallel_pack_specs():
+    import parallel_pack_campaign
+    return {selection: parallel_pack_campaign.cloud_spec(selection)
+            for selection in parallel_pack_campaign.SELECTIONS}
+
+
+REVIEWED_SPECS.update(_reviewed_parallel_pack_specs())
+
+
+# Device-tier windows: the 360 GB dataset with equal aggregate page-cache
+# memory, coordinator read cache 0, and the 4 KiB randread kernel floors.
+def _reviewed_device_specs():
+    import device_tier_campaign
+    return {selection: device_tier_campaign.cloud_spec(selection)
+            for selection in device_tier_campaign.SELECTIONS}
+
+
+REVIEWED_SPECS.update(_reviewed_device_specs())
+# W4-K: the kv-research decomposition and A/B on the leased six-host fleet.
+# Every cell runs the P-default binary except the explicit D-arm overrides;
+# the window dataset is 64 GiB at 1 KiB and the owners are capped so their
+# file cache is a 4:1 data-to-cache ratio (the coordinator keeps 32 GiB
+# usable). Each live cell refills its own dataset: a 64 GiB fill dominates
+# the cell time, so the rehearsal measures the real preload rate before the
+# window is scheduled. The dry-run model (26 x 0.7 + 45 = 63.2 min)
+# understates it.
+REVIEWED_SPECS["campaign_b_w4_k"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w1"]),
+    'selection': 'campaign_b_w4_k',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_k"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k"],
+    # The first W4-K window ran 10 of 26 cells in 2 h (about 9 min per cell:
+    # each live cell prepares owners and refills its dataset), so the window
+    # is four hours.
+    'case_deadline_seconds': 1800, 'hard_deadline_seconds': 14400,
+    'reservation_hours': 4,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, **w4_campaign.host_setup(),
+                   'twin_page_cache_bytes': None},
+}
+# The W4-K rehearsal: one cell per kind at rehearsal scale plus the fio and
+# perftest floors. Every cell must run, so the failure bound is the cell
+# count.
+REVIEWED_SPECS["campaign_b_w4_k_rehearsal"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w4_k"]),
+    'selection': 'campaign_b_w4_k_rehearsal',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_k_rehearsal"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"],
+    'max_failed_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"],
+    'reservation_hours': 2, 'hard_deadline_seconds': 7200,
+}
+# The native twin of W4-K: every kv-research measure with a native meaning
+# except the K3 cache cohort, on the one-host native twin fleet with the
+# same datasets, callers and durations. These cells are page-cache-resident
+# on distributed too (like W1), so the host stays uncapped.
+REVIEWED_SPECS["campaign_b_w4_k_twin"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_twin"]),
+    'selection': 'campaign_b_w4_k_twin',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_k_twin"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_twin"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_twin"],
+    # The reviewed twin window: one host needs four hours of quote before its
+    # price-based ceiling covers the native non-compute surcharge. Billing
+    # follows the run, not the reservation.
+    'case_deadline_seconds': 1800, 'hard_deadline_seconds': 10800,
+    'reservation_hours': 4,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': None},
+}
+# The K3 cache window of the twin: the six 8 GiB cache cells on the capped
+# host. twin_page_cache_bytes = 6 GiB leaves usable memory about 10 GiB
+# (the native process/index allowance plus about the distributed owners'
+# 2 GiB total value cache); the effective value cache is the case host
+# meminfo `Cached` in the report.
+REVIEWED_SPECS["campaign_b_w4_k_twin_k3"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w4_k_twin"]),
+    'selection': 'campaign_b_w4_k_twin_k3',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_k_twin_k3"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_twin_k3"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_twin_k3"],
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': w4_campaign.W4K_TWIN_K3_PAGE_CACHE_BYTES},
+}
+
+CAMPAIGN_B_SEAL_NAMES = {'w1': 'campaign_b_w1', 'w2': 'campaign_b_w2',
+                         'twin': 'campaign_b_twin', 'w3': 'campaign_b_w3',
+                         'w3-rehearsal': 'campaign_b_w3_rehearsal',
+                         'w4-k': 'campaign_b_w4_k',
+                         'w4-k-rehearsal': 'campaign_b_w4_k_rehearsal',
+                         'w4-k-twin': 'campaign_b_w4_k_twin',
+                         'w4-k-twin-k3': 'campaign_b_w4_k_twin_k3',
+                         'w4-paper-native': 'campaign_b_w4_paper_native',
+                         'w4-paper-dist': 'campaign_b_w4_paper_dist',
+                         'w4-paper-rehearsal': 'campaign_b_w4_paper_rehearsal'}
+
+
+def campaign_b_spec(which, *, rehearsal=False):
+    """The submitted specification of one campaign-B window."""
+    if which not in CAMPAIGN_B_SEAL_NAMES:
+        raise ValueError('unknown campaign-B window: ' + str(which))
+    spec = copy.deepcopy(REVIEWED_SPECS[CAMPAIGN_B_SEAL_NAMES[which]])
+    if not rehearsal:
+        return spec
+    # The local rehearsal twin: a 5 GiB dataset, a 5 s measurement bound and
+    # one injected failing case. It is never sealed and never admissible in a
+    # cloud campaign without the rehearsal flag.
+    rehearsal_selection = workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION
+    spec.update(selection=rehearsal_selection, job_count=5, max_cases=5,
+                case_deadline_seconds=600,
+                matrix_sha256=_digest(_json(
+                    workflow_input.cloud_campaign.make_focused_matrix(rehearsal_selection))),
+                host_setup={**spec['host_setup'], 'apply': False})
+    return spec
+
+
+REHEARSAL_SPECS = {'b-twin-rehearsal': campaign_b_spec('twin', rehearsal=True)}
+
+
+def _rehearsal_spec(spec):
+    """The local rehearsal specification equal to this document, if any."""
+    if not isinstance(spec, dict):
+        return None
+    return next((entry for entry in REHEARSAL_SPECS.values() if _json(entry) == _json(spec)), None)
+
 
 async def _blocking(function, *args, **kwargs):
     """Join in-flight synchronous I/O before propagating cancellation."""
@@ -244,6 +1006,10 @@ async def _blocking(function, *args, **kwargs):
                 break
         try:
             task.result()
+        except asyncio.CancelledError:
+            # The worker saw the stop flag (for example the campaign mailbox
+            # wait) and ended itself; the caller's cancellation is the result.
+            raise cancelled
         except BaseException as failure:
             raise BaseExceptionGroup('cancelled while artifact I/O failed', [cancelled, failure])
         raise
@@ -309,18 +1075,61 @@ def reservation_seconds(spec):
     # Only explicitly reviewed durations may use a fractional hour.
     if type(reviewed_hours) is float and type(hours) is float and hours == reviewed_hours:
         return int(hours * 3600)
+    # The five-owner window is a reviewed fractional duration of its own: two and
+    # a half hours, the smallest window that holds the 119-cell model of 0.7 min
+    # per cell plus the 45 min fleet overhead and the 15 min margin.
+    if (type(hours) is float and hours == TWO_TIER_WINDOW_HOURS
+            and spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']):
+        return int(hours * 3600)
+    if type(hours) is int and reviewed_hours == 1 and hours == 1:
+        # One explicitly reviewed one-hour window: the parallel rehearsal.
+        return 3600
     if type(hours) is not int or not 2 <= hours <= 6:
         raise ValueError('reservation_hours must be an integer from 2 to 6')
     return hours * 3600
 
 
-def reservation_quote(spec, machine):
-    duration = reservation_seconds(spec)
+def reservation_quote(spec, machine, seconds=None):
+    duration = reservation_seconds(spec) if seconds is None else seconds
+    if type(duration) is not int or duration <= 0:
+        raise ValueError('a reservation window must be a positive integer')
     hosts = spec.get('owner_hosts', 5) + 1
     rate = MACHINE_RATE_NANODOLLARS[machine]
     compute = (rate * hosts * duration * 100 + 3600 * 10**9 - 1) // (3600 * 10**9)
     ceiling = (compute * CEILING_CENTS + COMPUTE_CENTS - 1) // COMPUTE_CENTS
     return duration, compute, ceiling
+
+
+CAMPAIGN_CAP_WATCH_STOP_USD = 1190.0
+
+
+def admit_campaign_cap(ceiling_cents, *, value=None,
+                       watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD):
+    """Refuse a fleet whose ceiling crosses the campaign cap or the watch stop.
+
+    `reserve` compares the run against the weekly limit only, and `budget.json`
+    `campaign.spent_usd` is read by `gcp_budget.admit_campaign`, which the
+    manual path never calls. This gate is the only place the campaign cap and
+    the watch stop are enforced. `value` is the parsed budget document; the
+    reviewed file next to this module is read when it is absent.
+    """
+    if type(ceiling_cents) is not int or ceiling_cents <= 0:
+        raise ValueError('a campaign ceiling must be a positive integer')
+    if type(watch_stop_usd) not in (int, float) or watch_stop_usd < 0:
+        raise ValueError('watch_stop_usd must be a nonnegative USD amount')
+    campaign = gcp_budget._campaign(value if value is not None else gcp_budget.load())
+    spent = gcp_budget._cents(campaign['spent_usd'])
+    cap = gcp_budget._cents(campaign['cap_usd'])
+    stop = gcp_budget._cents(watch_stop_usd)
+    limit = min(cap, stop)
+    total = spent + ceiling_cents
+    if total > limit:
+        raise ValueError(
+            f'campaign cap: ${spent / 100:.2f} spent + ${ceiling_cents / 100:.2f} '
+            f'fleet ceiling exceeds ${limit / 100:.2f} '
+            f'(cap ${cap / 100:.2f}, watch stop ${stop / 100:.2f})')
+    return {'spent_cents': spent, 'ceiling_cents': ceiling_cents, 'total_cents': total,
+            'cap_cents': cap, 'watch_stop_cents': stop, 'limit_cents': limit}
 
 
 def reviewed_window_spec(spec):
@@ -376,16 +1185,57 @@ def q0_quote(spec):
 
 
 def _reviewed_jobs(spec):
+    if isinstance(spec, dict) and 'rehearsal' in spec:
+        raise ValueError('the local rehearsal flag is not admissible in a cloud campaign')
+    if (isinstance(spec, dict) and isinstance(spec.get('selection'), str)
+            and spec['selection'].startswith('fair_')):
+        # The fair campaign owns its fleet documents in fair_campaign; the
+        # window fields (reservation and deadline) are the only free ones.
+        import fair_campaign
+        jobs = fair_campaign.admit_spec(spec)
+        if (len(jobs) != spec['job_count']
+                or _digest(_json(jobs)) != spec['matrix_sha256']):
+            raise ValueError('fair fleet matrix differs from the reviewed specification')
+        return jobs
     if isinstance(spec, dict) and spec.get('selection') == Q1_PROFILE:
         raise ValueError('nvmeof_q1 is offline-only until the Q1 workload and guest adapters land; use q1_admit.py')
     if isinstance(spec, dict) and spec.get('selection') == q0_campaign.SELECTION:
         if _json(spec) != _json(q0_spec(spec.get('case_binaries'))):
             raise ValueError('an exact reviewed Q0 specification is required')
         return workflow_input.cloud_campaign.q0_matrix(spec)
+    if isinstance(spec, dict) and spec.get('native_twin') is not None:
+        if spec.get('selection') in ('campaign_b_twin',
+                                     workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
+                                     'campaign_b_w4_paper_native',
+                                     'campaign_b_w4_k_twin',
+                                     'campaign_b_w4_k_twin_k3'):
+            # The campaign-B twin and its rehearsal pin their own reviewed
+            # documents; the five-owner twin coupling does not apply.
+            reviewed = (REVIEWED_SPECS.get(spec['selection'])
+                        if spec['selection'] in REVIEWED_SPECS else _rehearsal_spec(spec))
+            if reviewed is None or _json(spec) != _json(reviewed):
+                raise ValueError('an exact reviewed campaign-B twin specification is required')
+            jobs = workflow_input.cloud_campaign.make_focused_matrix(spec['selection'])
+            if (len(jobs) != spec['job_count']
+                    or _digest(_json(jobs)) != spec['matrix_sha256']):
+                raise ValueError('campaign-B twin matrix differs from the reviewed specification')
+            return jobs
+        if _json(reviewed_window_spec(spec)) != _json(NATIVE_TWIN_SPEC):
+            raise ValueError('an exact reviewed native twin specification is required')
+        jobs = workflow_input.cloud_campaign.make_matrix(
+            {key: value for key, value in spec.items()
+             if key not in ('suite', 'reservation_hours')})
+        if (len(jobs) != NATIVE_TWIN_CELLS + len(TWO_TIER_FLOOR_TWIN_CELLS)
+                or _digest(_json(jobs)) != NATIVE_TWIN_LAUNCH_SHA256):
+            raise ValueError('native twin matrix differs from the reviewed specification')
+        return jobs
     # P13 and P16 pin the reservation as part of their exact reviews;
     # historical selections retain the legacy variable-window normalization.
     if not isinstance(spec, dict) or spec.get("selection") not in (
-            "nvmeof_p13_write_engine", REDRAIN_AB_SELECTION):
+            "nvmeof_p13_write_engine", REDRAIN_AB_SELECTION,
+            *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
+            workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
+            *workflow_input.cloud_campaign.PAPER_SELECTIONS):
         spec = reviewed_window_spec(spec)
     # The sealed package separately admits this evidence and cap, not a matrix edit.
     if isinstance(spec, dict) and 'replay_memory' in spec:
@@ -400,8 +1250,17 @@ def _reviewed_jobs(spec):
             spec = {key: value for key, value in spec.items() if key != 'machine_type'}
     if isinstance(spec, dict) and any(_json(spec) == _json(reviewed)
                                      for reviewed in (REVIEWED_SPEC, REVIEWED_CONTRACT_SPEC,
-                                                      REVIEWED_CONTRACT_MID_SPEC)):
-        return workflow_input.cloud_campaign.make_matrix({k: v for k, v in spec.items() if k != 'suite'})
+                                                      REVIEWED_CONTRACT_MID_SPEC, TWO_TIER_SPEC,
+                                                      PERF_SPEC)):
+        jobs = workflow_input.cloud_campaign.make_matrix({k: v for k, v in spec.items() if k != 'suite'})
+        if (_json(spec) == _json(TWO_TIER_SPEC)
+                and (len(jobs) != TWO_TIER_CELLS or _digest(_json(jobs)) != TWO_TIER_MATRIX_SHA256)):
+            raise ValueError('five-owner matrix differs from the reviewed specification')
+        if _json(spec) == _json(PERF_SPEC):
+            expected = workflow_input.cloud_campaign.PERF_CELL_COUNT
+            if len(jobs) != expected or _digest(_json(jobs)) != PERF_MATRIX_SHA256:
+                raise ValueError('perf matrix differs from the reviewed specification')
+        return jobs
     reviewed = REVIEWED_SPECS.get(spec.get('selection')) if isinstance(spec, dict) else None
     if isinstance(spec, dict) and spec.get('selection') in ('nvmeof_m3_t1', 'nvmeof_m3_t2_2', 'nvmeof_m3_t2_5'):
         reviewed = m3_spec(spec.get('owner_hosts'))
@@ -435,9 +1294,78 @@ def _reviewed_jobs(spec):
 def expected_case_count(spec):
     """Cases the coordinator is asked to run: the reviewed jobs after arm selection,
     not the selection's full job_count."""
-    if spec.get('mode') == 'focused':
+    fair = (isinstance(spec.get('selection'), str)
+            and spec['selection'].startswith('fair_'))
+    if (spec.get('mode') == 'focused' or fair
+            or spec.get('selection') in (*workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
+                                         workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
+                                         *workflow_input.cloud_campaign.PAPER_SELECTIONS)):
+        # The campaign-B selections pin their reviewed documents without window
+        # normalization, exactly as _reviewed_jobs already does for them.
         return len(_reviewed_jobs(spec))
-    return len(workflow_input.cloud_campaign.make_matrix({k: v for k, v in spec.items() if k != 'suite'}))
+    return len(workflow_input.cloud_campaign.make_matrix(
+        {k: v for k, v in reviewed_window_spec(spec).items() if k != 'suite'}))
+
+
+def pinned_image_receipt(spec, config, base_image=None):
+    """Admit a pinned window's full-profile image receipt before any spend.
+
+    Next-fleet windows whose spec names `image_receipt_from` pin the minting
+    window's receipt.  They fail closed until the config carries that receipt
+    and boots the exact base image; the receipt content is then admitted
+    against the sealed package and image at run time.
+    """
+    source = spec.get('image_receipt_from') if isinstance(spec, dict) else None
+    if source is None:
+        return None
+    if (not isinstance(source, str) or not source.startswith('fair_')
+            or not isinstance(config, dict)):
+        raise ValueError('pinned image receipt source is invalid')
+    pinned = config.get('image_qualification')
+    if (not isinstance(pinned, dict)
+            or set(pinned) != {'bucket', 'object', 'generation', 'sha256'}):
+        raise ValueError(
+            f"{spec.get('selection')} requires the pinned full-profile image "
+            f"qualification from {source}")
+    if pinned.get('bucket') != config.get('bucket'):
+        raise ValueError('pinned image receipt bucket differs from the configured bucket')
+    if not re.fullmatch(r'runs/bench-[0-9a-f]{16}/qualification/image-receipt\.json',
+                        str(pinned.get('object'))):
+        raise ValueError('pinned image receipt object is invalid')
+    if not re.fullmatch(r'[1-9][0-9]*', str(pinned.get('generation'))):
+        raise ValueError('pinned image receipt generation is invalid')
+    if (not isinstance(pinned.get('sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', pinned['sha256'])):
+        raise ValueError('pinned image receipt sha256 is invalid')
+    if config.get('qualification_profile', 'full') != 'full':
+        raise ValueError(
+            f"{spec.get('selection')} requires the pinned full-profile image "
+            f"qualification from {source}")
+    if base_image is not None and config.get('image') != base_image:
+        raise ValueError(
+            f"{spec.get('selection')} requires the pinned full-profile image "
+            f"qualification from {source}; image differs from the boot base image")
+    return dict(pinned)
+
+
+def validate_pinned_qualification(qualification, manifest_sha256, image):
+    """Require a loaded pinned receipt to bind the package runtime and image."""
+    if (not isinstance(qualification, dict)
+            or qualification.get('runtime_sha256') != manifest_sha256
+            or qualification.get('image') != image):
+        raise ValueError(
+            'pinned image qualification does not bind the sealed package runtime and image')
+    return qualification
+
+
+def validate_pinned_window_receipt(minted, pinned):
+    """Distributed pinned windows mint their own receipt; it must match the pin."""
+    if (not isinstance(minted, dict) or not isinstance(pinned, dict)
+            or minted.get('image') != pinned.get('image')
+            or minted.get('runtime_sha256') != pinned.get('runtime_sha256')):
+        raise ValueError(
+            'pinned image qualification differs from the minted window receipt')
+    return minted
 
 
 def _check_config(config, spec, surcharge_cents):
@@ -445,10 +1373,22 @@ def _check_config(config, spec, surcharge_cents):
             or config.get('bucket') != 'mysten-research-bench-artifacts'
             or config.get('service_account') != campaign.GUEST_SERVICE_ACCOUNT
             or config.get('machine_type', 'z4m-highmem-16') not in MACHINE_RATE_NANODOLLARS
-            or config.get('max_distance') != 3
+            or type(config.get('max_distance')) is not int
+            or config.get('max_distance') not in (1, 2, 3)
             or len(config.get('candidates', [])) != 1
             or config['candidates'][0].get('zone') != 'us-central1-a'):
         raise ValueError('manual campaign requires the reviewed single zonal configuration')
+    pinned_image_receipt(spec, config)
+    if spec.get('perf_variant') == PERF_SPEC['perf_variant']:
+        # The perf plan resolves automatic lanes from the reviewed coordinator
+        # machine, so any other machine type would resolve a different count
+        # and refuse its own allowance at open.
+        coordinator = workflow_input.cloud_campaign.PERF_COORDINATOR_MACHINE
+        if (config.get('machine_type', coordinator) != coordinator
+                or spec.get('machine_type', coordinator) != coordinator):
+            raise ValueError(
+                'perf matrix read lanes are budgeted for ' + coordinator
+                + '; refuse any other machine type')
     if spec.get('selection') == q0_campaign.SELECTION:
         q0_quote(spec)
     else:
@@ -456,9 +1396,286 @@ def _check_config(config, spec, surcharge_cents):
     machine = config.get('machine_type', 'z4m-highmem-16')
     if machine != spec.get('machine_type', 'z4m-highmem-16'):
         raise ValueError('machine type differs from reviewed specification')
+    if (spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']
+            and reservation_seconds(spec) != TWO_TIER_WINDOW_HOURS * 3600):
+        raise ValueError('five-owner matrix requires the reviewed two-and-a-half-hour window')
+    if (spec.get('native_twin') is not None and spec.get('selection') is None
+            and reservation_seconds(spec) != NATIVE_TWIN_WINDOW_HOURS * 3600):
+        raise ValueError('native twin requires the reviewed four-hour window')
+    if (spec.get('perf_variant') == PERF_SPEC['perf_variant']
+            and reservation_seconds(spec) != PERF_WINDOW_HOURS * 3600):
+        raise ValueError('perf matrix requires the reviewed four-hour window')
     _, compute, ceiling = reservation_quote(spec, machine)
     if type(surcharge_cents) is not int or not 0 <= surcharge_cents <= ceiling - compute:
         raise ValueError('non-compute quote exceeds the selected fleet ceiling')
+
+
+IMAGE_RECIPE = re.compile(r'(?:^|,)recipe=([0-9a-f]{64})(?:,|$)')
+
+
+def admit_image_trace(jobs, image_info):
+    """Refuse cold-trace jobs on an image baked from a different prepare recipe.
+
+    Storage-node bootstrap requires the boot-time trace ring whenever a job
+    requests cold trace (``cloud_controller.requests_cold_trace``). The image
+    description records the prepare recipe that baked it, so this admission
+    catches an image that predates the recipe adding ``TRACE_BOOT_ARG`` before
+    any lease, reservation or VM exists.
+    """
+    import cloud_controller
+    from gcp_image_prepare import TRACE_BOOT_ARG
+
+    requested = [job.get('case_id') for job in jobs
+                 if 'backend' in job and cloud_controller.requests_cold_trace(job)]
+    if not requested:
+        return None
+    description = image_info.get('description') if isinstance(image_info, dict) else None
+    match = IMAGE_RECIPE.search(description or '')
+    recipe = match.group(1) if match else None
+    expected = gcp_image.recipe_hashes()['prepare_sha256']
+    if recipe != expected:
+        raise ValueError(
+            'campaign jobs request cold trace (for example ' + requested[0] + ') but the '
+            'admitted image recipe ' + (recipe or 'is missing')
+            + ' does not match the local prepare recipe ' + expected
+            + '; rebuild the image with ' + TRACE_BOOT_ARG + ' or remove the trace cells')
+    return recipe
+
+
+def two_tier_spec():
+    """The submitted five-owner specification: the reviewed matrix plus its window."""
+    return {**copy.deepcopy(TWO_TIER_SPEC), 'reservation_hours': TWO_TIER_WINDOW_HOURS}
+
+
+def native_twin_spec():
+    """The submitted native twin: the reviewed native matrix plus its window."""
+    return {**copy.deepcopy(NATIVE_TWIN_SPEC), 'reservation_hours': NATIVE_TWIN_WINDOW_HOURS}
+
+
+def perf_spec():
+    """The submitted perf specification: the reviewed cells plus their window."""
+    return {**copy.deepcopy(PERF_SPEC), 'reservation_hours': PERF_WINDOW_HOURS}
+
+
+def admit_planned_cap(spec, machine, *, value=None,
+                      watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD):
+    """The campaign-cap gate of a plan; the native twin carries its five-owner twin.
+
+    The native campaign is bought beside the five-owner fleet it mirrors, so
+    both reservations must fit the cap together. Any other plan reserves only
+    its own fleet.
+    """
+    if type(watch_stop_usd) not in (int, float) or watch_stop_usd < 0:
+        raise ValueError('watch_stop_usd must be a nonnegative USD amount')
+    ceilings = [reservation_quote(spec, machine)[2]]
+    fair_selection = (spec.get('selection') if isinstance(spec, dict) else None)
+    if (isinstance(spec, dict) and spec.get('native_twin') is not None
+            and spec.get('mode') == workflow_input.cloud_campaign.NATIVE_TWIN_MODE
+            and not (isinstance(fair_selection, str) and fair_selection.startswith('fair_'))
+            and spec.get('selection') not in (
+                    *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
+                    workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
+                    *workflow_input.cloud_campaign.PAPER_SELECTIONS)):
+        ceilings.insert(0, reservation_quote(two_tier_spec(), machine)[2])
+    campaign = gcp_budget._campaign(value if value is not None else gcp_budget.load())
+    spent = gcp_budget._cents(campaign['spent_usd'])
+    cap = gcp_budget._cents(campaign['cap_usd'])
+    stop = gcp_budget._cents(watch_stop_usd)
+    limit = min(cap, stop)
+    total = spent + sum(ceilings)
+    line = ' + '.join(f'{cents / 100:.2f}' for cents in (spent, *ceilings))
+    line += f' = {total / 100:.2f} <= {limit / 100:.2f}'
+    if total > limit:
+        raise ValueError(
+            f'campaign cap: {line} exceeds ${limit / 100:.2f} '
+            f'(cap ${cap / 100:.2f}, watch stop ${stop / 100:.2f})')
+    return {'spent_cents': spent, 'ceiling_cents': ceilings[-1],
+            'ceilings_cents': ceilings, 'total_cents': total,
+            'cap_cents': cap, 'watch_stop_cents': stop, 'limit_cents': limit,
+            'line': line}
+
+
+def _window_quote(jobs, duration, cell_minutes, fleet_minutes):
+    """The reviewed per-cell time model and the window's spare minutes."""
+    minutes = round(len(jobs) * cell_minutes + fleet_minutes, 1)
+    spare = round(duration / 60 - minutes, 1)
+    return minutes, spare
+
+
+def dry_run(spec=None, *, machine='z4m-highmem-16'):
+    """Plan a reviewed matrix without any cloud client, allocation or write."""
+    submitted = two_tier_spec() if spec is None else copy.deepcopy(spec)
+    if (isinstance(submitted, dict)
+            and isinstance(submitted.get('selection'), str)
+            and submitted['selection'].startswith('fair_device_ra_')):
+        import device_ra_campaign
+        return device_ra_campaign.dry_run(submitted)
+    if (isinstance(submitted, dict)
+            and isinstance(submitted.get('selection'), str)
+            and submitted['selection'].startswith('fair_device_')):
+        import device_tier_campaign
+        return device_tier_campaign.dry_run(submitted)
+    if (isinstance(submitted, dict)
+            and isinstance(submitted.get('selection'), str)
+            and (submitted['selection'].startswith('fair_nextfleet_')
+                 or submitted['selection'].startswith('fair_sui_restore'))):
+        import next_fleet_campaign
+        return next_fleet_campaign.dry_run(submitted)
+    if (isinstance(submitted, dict)
+            and workflow_input.cloud_campaign.is_parallel_selection(
+                submitted.get('selection'))):
+        import parallel_campaign
+        return parallel_campaign.dry_run(submitted)
+    if isinstance(submitted, dict) and submitted.get('selection') in (
+            *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
+            workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
+            *workflow_input.cloud_campaign.PAPER_SELECTIONS):
+        return campaign_b_dry_run(submitted, machine)
+    if isinstance(submitted, dict) and submitted.get('native_twin') is not None:
+        return native_twin_dry_run(submitted, machine)
+    perf = submitted.get('perf_variant') == PERF_SPEC['perf_variant']
+    hours = PERF_WINDOW_HOURS if perf else TWO_TIER_WINDOW_HOURS
+    jobs = _reviewed_jobs(submitted)
+    duration, compute, ceiling = reservation_quote(submitted, machine)
+    if duration != hours * 3600:
+        raise ValueError('reviewed reservation window changed')
+    if perf:
+        minutes, spare = _window_quote(jobs, duration, PERF_CELL_MINUTES,
+                                       PERF_FLEET_MINUTES + PERF_DIAGNOSTIC_MINUTES)
+    else:
+        minutes, spare = _window_quote(jobs, duration, TWO_TIER_CELL_MINUTES,
+                                       TWO_TIER_FLEET_MINUTES)
+        if spare < TWO_TIER_MARGIN_MINUTES:
+            raise ValueError('reviewed cell count does not fit the reservation window with margin')
+    if minutes > duration / 60:
+        raise ValueError('reviewed cell count does not fit the reservation window')
+    return {'cells': len(jobs), 'ids': [job['case_id'] for job in jobs],
+            'spec_sha256': _digest(_json(submitted)),
+            'matrix_sha256': _digest(_json(jobs)),
+            'reservation_hours': duration / 3600, 'reservation_seconds': duration,
+            'compute_cents': compute, 'ceiling_cents': ceiling,
+            'modeled_minutes': minutes, 'spare_minutes': spare,
+            'campaign': admit_planned_cap(submitted, machine)}
+
+
+def native_twin_dry_run(submitted, machine):
+    """Plan the native twin: 68 native cells on one host with the combined gate."""
+    jobs = _reviewed_jobs(submitted)
+    duration, compute, ceiling = reservation_quote(submitted, machine)
+    if duration != NATIVE_TWIN_WINDOW_HOURS * 3600:
+        raise ValueError('native twin reservation window changed')
+    minutes, spare = _window_quote(jobs, duration, NATIVE_TWIN_CELL_MINUTES,
+                                   NATIVE_TWIN_FLEET_MINUTES)
+    if spare < NATIVE_TWIN_MARGIN_MINUTES:
+        raise ValueError('native twin time model lacks the reviewed window margin')
+    plan = {'cells': len(jobs), 'ids': [job['case_id'] for job in jobs],
+            'topology': submitted['topology'],
+            'spec_sha256': _digest(_json(submitted)),
+            'matrix_sha256': _digest(_json(jobs)),
+            'reservation_hours': duration / 3600, 'reservation_seconds': duration,
+            'compute_cents': compute, 'ceiling_cents': ceiling,
+            'modeled_minutes': minutes, 'spare_minutes': spare,
+            'campaign': admit_planned_cap(submitted, machine)}
+    return plan
+
+
+CAMPAIGN_B_CELL_MINUTES = 0.7
+CAMPAIGN_B_LARGE_CELL_MINUTES = 5.0
+CAMPAIGN_B_FLEET_MINUTES = 45
+
+
+def campaign_b_dry_run(submitted, machine):
+    """Plan one campaign-B window: its cells, executed keys and ceiling."""
+    jobs = _reviewed_jobs(submitted)
+    duration, compute, ceiling = reservation_quote(submitted, machine)
+    if duration != submitted['reservation_hours'] * 3600:
+        raise ValueError('campaign-B reservation window changed')
+    if submitted['selection'] in workflow_input.cloud_campaign.PAPER_SELECTIONS:
+        # A paper case is fill-dominated; the per-case minutes come from the
+        # job's own parameters at the documented planning rate. The plan reports
+        # the estimate and a fits_window flag instead of raising, so the parent
+        # reads the hours and fixes the D125/D62 scale point after the rehearsal.
+        minutes = round(sum(paper_campaign.dry_run_case_minutes(job) for job in jobs), 1)
+        spare = round(duration / 60 - minutes, 1)
+        return {'cells': len(jobs), 'ids': [job['case_id'] for job in jobs],
+                'selection': submitted['selection'],
+                'executed_keys': {job['case_id']: job['keys'] for job in jobs},
+                'spec_sha256': _digest(_json(submitted)),
+                'matrix_sha256': _digest(_json(jobs)),
+                'reservation_hours': duration / 3600, 'reservation_seconds': duration,
+                'compute_cents': compute, 'ceiling_cents': ceiling,
+                'modeled_minutes': minutes, 'spare_minutes': spare,
+                'fits_window': spare >= 0,
+                'campaign': admit_planned_cap(submitted, machine)}
+    large = submitted['selection'] in ('campaign_b_w2', 'campaign_b_twin',
+                                       workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION)
+    minutes = round(len(jobs) * (CAMPAIGN_B_LARGE_CELL_MINUTES if large else CAMPAIGN_B_CELL_MINUTES)
+                    + CAMPAIGN_B_FLEET_MINUTES, 1)
+    spare = round(duration / 60 - minutes, 1)
+    if minutes > duration / 60:
+        raise ValueError('campaign-B cell count does not fit the reservation window')
+    return {'cells': len(jobs), 'ids': [job['case_id'] for job in jobs],
+            'selection': submitted['selection'],
+            'executed_keys': {job['case_id']: job['keys'] for job in jobs},
+            'case_limits': {job['case_id']: job['case_limits'] for job in jobs
+                            if 'case_limits' in job},
+            'spec_sha256': _digest(_json(submitted)),
+            'matrix_sha256': _digest(_json(jobs)),
+            'reservation_hours': duration / 3600, 'reservation_seconds': duration,
+            'compute_cents': compute, 'ceiling_cents': ceiling,
+            'modeled_minutes': minutes, 'spare_minutes': spare,
+            'campaign': admit_planned_cap(submitted, machine)}
+
+
+def main(argv=None):
+    """Operator entry: a reviewed matrix plan, never a cloud call."""
+    import argparse
+    parser = argparse.ArgumentParser(description='Check a reviewed campaign matrix.')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='print the reviewed cells, window and ceiling')
+    parser.add_argument('--perf', action='store_true',
+                        help='plan the performance-plan matrix instead of the five-owner matrix')
+    parser.add_argument('--native-twin', action='store_true',
+                        help='plan the native single-host twin of the five-owner matrix')
+    parser.add_argument('--campaign-b',
+                        choices=('w1', 'w2', 'twin', 'w3', 'w3-rehearsal',
+                                 'w4-k', 'w4-k-rehearsal', 'w4-k-twin',
+                                 'w4-k-twin-k3', 'w4-paper-native',
+                                 'w4-paper-dist', 'w4-paper-rehearsal'),
+                        default=None,
+                        help='plan one campaign-B window instead of the five-owner matrix')
+    parser.add_argument('--fair', action='store_true',
+                        help='plan every fair-benchmark fleet, window and cell')
+    parser.add_argument('--fair-profile', choices=('cloud', 'cloud-fit', 'parallel'),
+                        default='cloud',
+                        help='fair plan to price (the approved matrix or its stated cut)')
+    parser.add_argument('--fair-spent-usd', type=float, default=None,
+                        help='measured spend before the first planned fair window, in USD')
+    args = parser.parse_args(argv)
+    if not args.dry_run:
+        parser.error('the manual campaign only offers an offline --dry-run plan here')
+    if args.fair:
+        if args.perf or args.native_twin or args.campaign_b:
+            parser.error('choose --fair alone')
+        spent = args.fair_spent_usd
+        if spent is not None and (spent != spent or spent < 0):
+            parser.error('--fair-spent-usd must be a nonnegative USD amount')
+        import fair_campaign
+        document = fair_campaign.plan(
+            args.fair_profile,
+            spent_cents=0 if spent is None else int(round(spent * 100)))
+        print(fair_campaign.format_plan(document))
+        print(json.dumps(document, indent=2, sort_keys=True))
+        return 0
+    if args.perf and args.native_twin:
+        parser.error('choose one of --perf and --native-twin')
+    if args.campaign_b and (args.perf or args.native_twin):
+        parser.error('choose only one of --perf, --native-twin and --campaign-b')
+    print(json.dumps(dry_run(campaign_b_spec(args.campaign_b) if args.campaign_b
+                             else native_twin_spec() if args.native_twin
+                             else perf_spec() if args.perf else None),
+                     indent=2, sort_keys=True))
+    return 0
 
 
 def _check_snapshot(source, revision):
@@ -522,9 +1739,35 @@ def _admit_package(package_dir, revision, spec):
             or proof.get('binary_blake2b512') != verified['binary_blake2b512']):
         raise ValueError('qualification does not bind the sealed executable')
     manifest = json.loads((root / 'manifest.json').read_text())
+    if verified.get('build_profile') is None:
+        # The standard package boots the `full` guest qualification, which
+        # starts Valkey beside the benchmark; refuse a package that lacks them
+        # before any lease or VM exists.
+        import gcp_qualify_bootstrap
+        missing = gcp_qualify_bootstrap.missing_full_profile_files(manifest)
+        if missing:
+            raise ValueError('standard package lacks full-profile runtime files: '
+                             + ', '.join(missing))
     if (spec.get('selection') == 'nvmeof_f9_tools'
             and 'runtime/bin/admission-options' not in manifest.get('files', {})):
         raise ValueError('F9 tools require sealed runtime/bin/admission-options')
+    if (workflow_input.cloud_campaign.requires_paper_client(spec.get('selection'))
+            and 'runtime/bin/paper-benchmark' not in manifest.get('files', {})):
+        raise ValueError('paper windows require sealed runtime/bin/paper-benchmark')
+    restore_selection = (isinstance(spec.get('selection'), str)
+                         and spec['selection'].startswith('fair_sui_restore'))
+    if restore_selection:
+        required_tool = ('runtime/bin/sui-tool-native'
+                         if spec['selection'] == 'fair_sui_restore_native'
+                         else 'runtime/bin/sui-tool')
+        if required_tool not in manifest.get('files', {}):
+            raise ValueError('Sui restore window requires sealed ' + required_tool)
+    package_engine = package.check_sui_tool_engine_metadata(manifest)
+    if package_engine is not None:
+        if receipt.get('sui_tool_engine') != package_engine:
+            raise ValueError('Sui restore package receipt engine metadata differs from manifest')
+    elif restore_selection:
+        raise ValueError('Sui restore package lacks recorded sui_tool_engine metadata')
     if focused and expected_profile != 'focused_valkey' and (
             'valkey-rdma' in manifest.get('features', [])
             or any(name.startswith('runtime/bin/valkey-') or name == 'runtime/valkey-rdma.json'
@@ -569,6 +1812,114 @@ def _qualify_observer(package_dir, spec):
     return proof
 
 
+def offline_preflight(go):
+    """Run the controller's local pre-resource admissions for one GO, offline.
+
+    This mirrors run-focused-gcp-campaign.py and the checks manual_campaign.run
+    performs before its credentials gate, package upload, lease or reservation:
+    budget/qualified package bindings, reviewed matrix, config/quote, package
+    admission, and the frozen observer qualification. It never contacts GCP and
+    never creates an output directory or resource.
+    """
+    if isinstance(go, (str, Path)):
+        go = json.loads(Path(go).read_text())
+    if not isinstance(go, dict) or go.get('execution_status') not in ('DRAFT', 'AUTHORIZED'):
+        raise ValueError('offline preflight requires a DRAFT or AUTHORIZED GO')
+    if not isinstance(go.get('arguments'), dict):
+        raise ValueError('GO requires an arguments object')
+    args = copy.deepcopy(go['arguments'])
+    for field in ('config', 'output', 'package_dir', 'revision', 'spec',
+                  'surcharge_cents', 'base_image', 'base_image_id', 'rdma_device'):
+        if field not in args:
+            raise ValueError('GO arguments lack ' + field)
+    config = copy.deepcopy(args.pop('config'))
+    if not isinstance(config, dict) or not isinstance(args['spec'], dict):
+        raise ValueError('GO config and spec must be objects')
+    spec = args['spec']
+    pinned_image_receipt(spec, config, args.get('base_image'))
+    revision = args['revision']
+    if not re.fullmatch(r'[0-9a-f]{40}', revision):
+        raise ValueError('full source revision required')
+    package_dir = Path(args['package_dir']).resolve(strict=True)
+    watch_stop_usd = go.get('watch_stop_usd', CAMPAIGN_CAP_WATCH_STOP_USD)
+    budget_value = (json.loads(Path(go['budget_document']).read_text())
+                    if go.get('budget_document') else None)
+    if (isinstance(spec.get('selection'), str)
+            and spec['selection'].startswith('fair_')):
+        import fair_campaign
+        receipt = json.loads((package_dir / 'package-receipt.json').read_text())
+        budget_value = {'campaign': fair_campaign.admit_window_budget(
+            spec, args.get('skip_case_ids', ()), budget_value, watch_stop_usd,
+            resume_from=args.get('resume_from'),
+            binary_blake2b512=receipt.get('binary_blake2b512'),
+            source_tree_sha256=go.get('source_tree_sha256'))}
+    if 'rehearsal' in args or 'rehearsal' in spec:
+        raise ValueError('the local rehearsal flag is not admissible in a cloud campaign')
+    qualified = go.get('qualified_package')
+    if not isinstance(qualified, dict):
+        raise ValueError('GO requires a qualified_package object')
+    receipt, source = _admit_package(package_dir, revision, spec)
+    for field in ('source_sha256', 'binary_sha256', 'manifest_sha256', 'sha256'):
+        if receipt.get(field) != qualified.get(field):
+            raise ValueError('authorized package differs: ' + field)
+    if source.get('tree_sha256') != go.get('source_tree_sha256'):
+        raise ValueError('authorized source tree differs')
+    _check_config(config, spec, args['surcharge_cents'])
+    spec = copy.deepcopy(spec)
+    reviewed_jobs = _reviewed_jobs(spec)
+    expected_cases = expected_case_count(spec)
+    config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))
+    if spec.get('native_twin') is not None:
+        pinned = config.get('image_qualification')
+        profile = config.get('qualification_profile', 'full')
+        if (config.get('image') != args['base_image'] or not isinstance(pinned, dict)
+                or set(pinned) != {'bucket', 'object', 'generation', 'sha256'}
+                or profile != 'full'):
+            raise ValueError('the native twin requires the pinned full-profile image qualification')
+    duration, compute, ceiling = reservation_quote(
+        spec, config['machine_type'],
+        seconds=QUALIFICATION_SECONDS if args.get('qualification_only') else None)
+    if spec.get('native_twin') is not None:
+        admit_planned_cap(spec, config['machine_type'], watch_stop_usd=watch_stop_usd,
+                          value=budget_value)
+    else:
+        admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd, value=budget_value)
+    weekly_limit = json.loads(Path(__file__).with_name('budget.json').read_text()).get('weekly_limit_cents')
+    if type(weekly_limit) is not int or weekly_limit <= 0:
+        raise ValueError('budget.json requires a positive integer weekly_limit_cents')
+    if not re.fullmatch(r'[A-Za-z0-9_]+', args['rdma_device']):
+        raise ValueError('invalid RDMA device')
+    match = re.fullmatch(r'projects/mysten-research/global/images/[a-z0-9-]+', args['base_image'])
+    if not match or not re.fullmatch(r'[1-9][0-9]*', str(args['base_image_id'])):
+        raise ValueError('exact base image path and numeric ID required')
+    if json.loads((package_dir / 'spec.json').read_text()) != spec:
+        raise ValueError('package qualification specification differs from campaign')
+    receipt, frozen_source = _admit_package(package_dir, revision, spec)
+    if (receipt.get('source_revision') != revision
+            or not re.fullmatch(r'[0-9a-f]{64}', receipt.get('manifest_sha256', ''))):
+        raise ValueError('package source or sealed manifest mismatch')
+    spec['hard_deadline_seconds'] = duration
+    lifetime_seconds = _fleet_lifetime_seconds(spec, duration)
+    startup_now = time.time()
+    qualify.admit_fleet_startup(_utc(startup_now + lifetime_seconds),
+                               lifetime_seconds, now=startup_now)
+    observer_qualification = _qualify_observer(package_dir, spec)
+    admit_image_trace(reviewed_jobs, None)
+    gcp_runtime._sha(receipt['source_sha256'])
+    _check_snapshot(frozen_source, revision)
+    return {
+        'case_ids': [job['case_id'] for job in reviewed_jobs],
+        'expected_cases': expected_cases,
+        'observer_qualification': observer_qualification,
+        'duration_seconds': duration,
+        'lifetime_seconds': lifetime_seconds,
+        'ceiling_cents': ceiling,
+        'spent_usd': (budget_value.get('campaign', {}).get('spent_usd')
+                      if isinstance(budget_value, dict) else None),
+        'scope': 'offline local admission; no credentials, lease, reservation, VM or mutation',
+    }
+
+
 
 def _put_json(store, key, value):
     raw = _json(value)
@@ -576,19 +1927,18 @@ def _put_json(store, key, value):
     return {'object': key, 'generation': str(meta['generation']), 'sha256': _digest(raw)}
 
 
-def _stage(store, bucket, state, receipt, wheels=None, *, qualification=False):
-    """Stage the same locally admitted source and archive for each child."""
+def _stage(store, state, receipt, wheels=None):
+    """Stage the same locally admitted source and archive for each child.
+
+    The runtime is written later, after the fleet's numeric IDs and addresses
+    are admitted, because the guest bootstrap and the idle guard both validate
+    that one document before starting anything.
+    """
     prefix = 'runs/' + state['run_id'] + '/'
     package = dict(receipt)
     package['object_key'] = prefix + 'package.tar'
     package['generation'] = campaign.upload_file(store, package['archive_path'], package['sha256'], package['object_key'])
     _put_json(store, prefix + 'package.json', package)
-    # The qualification bootstrap only uses these identity fields. Normal fleet
-    # runtime is written later, once all numeric IDs and addresses are admitted.
-    if qualification:
-        runtime = {'run_id': state['run_id'], 'source_sha256': state['source_sha256'],
-                   'deadline_utc': state['deadline'], 'bucket': bucket, 'package': package}
-        _put_json(store, prefix + 'runtime.json', runtime)
     if wheels is not None:
         entries = []
         for item in wheels:
@@ -632,12 +1982,18 @@ while time.time() < end:
         with opener.open(urllib.request.Request(url, headers={'Authorization':'Bearer ' + token}), timeout=15) as r: raw = r.read(1048577)
         if len(raw) > 1048576: raise ValueError('oversized gate')
         gate = json.loads(raw)
-        if gate.get('run_id') != c['run_id'] or gate.get('source_sha256') != c['source'] or gate.get('instance_id') != instance or gate.get('deadline_utc') != c['deadline']: raise ValueError('gate identity mismatch')
-        script = gate['script'].encode()
-        if hashlib.sha256(script).hexdigest() != gate['sha256']: raise ValueError('gate checksum mismatch')
+        script = gate.get('script')
+        if (gate.get('run_id') != c['run_id'] or gate.get('source_sha256') != c['source'] or gate.get('instance_id') != instance or gate.get('deadline_utc') != c['deadline'] or not isinstance(script, str) or hashlib.sha256(script.encode()).hexdigest() != gate.get('sha256')):
+            # An earlier attempt under the same deterministic run id left its
+            # gate here. The admitted gate lands seconds after the hosts exist,
+            # and this script runs once per boot: aborting would leave a
+            # silent, billing host with no worker and no idle guard. Wait for
+            # the gate that names this exact instance and deadline.
+            time.sleep(1)
+            continue
         remaining = int(end - time.time())
         if remaining <= 0: raise TimeoutError('gate expired')
-        subprocess.run(['/bin/bash'], input=script, check=True, timeout=remaining)
+        subprocess.run(['/bin/bash'], input=script.encode(), check=True, timeout=remaining)
         break
     except urllib.error.HTTPError as e:
         if e.code != 404: raise
@@ -749,6 +2105,7 @@ def _admit_live_pair(records, hosts, spec, rdma_device, run_id=None):
         for tier, result in tiers.items():
             if not isinstance(result, dict):
                 raise ValueError('invalid live NVMe qualification proof')
+            remote_config = gcp_live_qualification.admit_prepared_live_client(result)
             address = 'rdma_ip' if transport == 'rdma' else 'internal_ip'
             if transport == 'rdma' and any(
                     not isinstance(result.get(key), dict)
@@ -759,7 +2116,8 @@ def _admit_live_pair(records, hosts, spec, rdma_device, run_id=None):
             gcp_live_qualification.admit(result.get('proof'), transport, owner[address], coordinator[address],
                                          owner['internal_ip'], result.get('coordinator_counters'),
                                          result.get('owner_counters'), target='kernel', tier=tier,
-                                         owner_launch=result.get('owner_launch'), owner_receipt=result.get('owner_receipt'))
+                                         owner_launch=result.get('owner_launch'), owner_receipt=result.get('owner_receipt'),
+                                         remote_config=remote_config)
 
 
 
@@ -865,7 +2223,9 @@ def _collect(store, run_id, output, inventory):
                 parts = relative.split('/')
                 if not key.startswith(prefix) or not relative or any(p in ('', '.', '..') for p in parts):
                     raise ValueError('unsafe result object name')
-                mutable = relative in {'startup.json', 'progress.json', 'receipt.json'}
+                mutable = (relative in {'startup.json', 'progress.json', 'receipt.json'}
+                           or (len(parts) == 3 and parts[0] == 'cases'
+                               and parts[2] in ('time-series.json', 'phase-events.json')))
                 if mutable or len(pending) == 8:
                     drain()
                 old = inventory.get(key)
@@ -1002,6 +2362,109 @@ def _cleanup_live_capsules(store, child):
         store.delete(key, if_generation_match=generation)
 
 
+def _collect_kernel_logs(config, child, store, output):
+    """Fetch every host's kernel log over the worker mailbox before deletion.
+
+    This is the launcher's safety net for a window whose controller did not
+    export. It is bounded per host and never raises: a missing host is an
+    error row and the teardown proceeds.
+    """
+    if (store is None or child.get('campaign_submitted') is not True
+            or not child.get('instances') or config.get('bucket') is None):
+        return None
+    import kernel_logs
+    fleet = [record.get('fleet') for record in child['instances']]
+    if any(not isinstance(item, dict) or 'id' not in item for item in fleet):
+        return {'schema_version': 1, 'label': 'launcher', 'hosts': [],
+                'counts': {name: 0 for name in kernel_logs.PATTERNS},
+                'kernel_errors': False, 'error': 'incomplete fleet inventory'}
+    root = '/mnt/tidehunter/' + child['run_id'] + '/package'
+    script = root + '/source/experiments/kv-comparison/kernel_logs.py'
+    try:
+        mailbox = gcp_runtime.RemoteMailbox(
+            _StoreApi(store, config['bucket']), config['bucket'], child['run_id'],
+            fleet, child['source_sha256'], child['deadline'])
+    except Exception as exc:
+        return {'schema_version': 1, 'label': 'launcher', 'hosts': [],
+                'counts': {name: 0 for name in kernel_logs.PATTERNS},
+                'kernel_errors': False,
+                'error': type(exc).__name__ + ': ' + str(exc)[:300]}
+
+    def fetch(index):
+        operation = 'kernel-log-launcher-%d' % (index + 1)
+        try:
+            reference = mailbox.submit(index, [gcp_runtime.GUEST_PYTHON, script],
+                                       operation_id=operation,
+                                       timeout_seconds=KERNEL_LOG_SECONDS + 10, cwd=root)
+            receipt = mailbox.wait(reference, timeout_seconds=KERNEL_LOG_SECONDS)
+            document = json.loads(receipt['stdout'])
+            if (not isinstance(document, dict) or not isinstance(document.get('text'), str)
+                    or not isinstance(document.get('counts'), dict)
+                    or len(document['text'].encode()) > 1024 * 1024):
+                raise ValueError('kernel log document is not bounded')
+            return {'host': index + 1, 'document': document}
+        except BaseException as exc:
+            return {'host': index + 1, 'collected': False,
+                    'error': type(exc).__name__ + ': ' + str(exc)[:300]}
+
+    with ThreadPoolExecutor(max_workers=max(1, len(fleet))) as pool:
+        rows = list(pool.map(fetch, range(len(fleet))))
+    directory = Path(output) / 'kernel-logs'
+    directory.mkdir(parents=True, exist_ok=True)
+    hosts = []
+    for row in rows:
+        if 'document' not in row:
+            hosts.append(row)
+            continue
+        document = row.pop('document')
+        name = 'launcher-host-%d.json' % row['host']
+        (directory / name).write_bytes(_json(document))
+        row.update({'collected': document.get('source') is not None,
+                    'source': document.get('source'),
+                    'bytes': len(document['text'].encode()),
+                    'truncated': document.get('truncated') is True,
+                    'counts': {key: int(document['counts'].get(key, 0))
+                               for key in kernel_logs.PATTERNS},
+                    'errors': document.get('errors', []), 'file': name})
+        hosts.append(row)
+    totals = {name: sum(row.get('counts', {}).get(name, 0) for row in hosts)
+              for name in kernel_logs.PATTERNS}
+    summary = {'schema_version': 1, 'label': 'launcher',
+               'observed_utc': _utc(time.time()), 'hosts': hosts,
+               'counts': totals, 'kernel_errors': any(totals.values())}
+    (directory / 'launcher-summary.json').write_bytes(_json(summary))
+    for leaf, value in [('launcher-summary.json', summary)] + [
+            (row['file'], json.loads((directory / row['file']).read_bytes()))
+            for row in hosts if 'file' in row]:
+        try:
+            store.put('runs/' + child['run_id'] + '/results/kernel-logs/' + leaf,
+                      _json(value), content_type='application/json')
+        except BaseException:
+            pass
+    child['kernel_logs'] = summary
+    return summary
+
+
+def _record_verified_spend(store, parent, child):
+    """Write the measured lifetimes of one verified fleet teardown."""
+    instances = child.get('instances')
+    if not isinstance(instances, list) or not instances:
+        raise ValueError('verified fleet teardown has no instance records')
+    host_count = child.get('host_count')
+    if type(host_count) is not int or host_count != len(instances):
+        raise ValueError('fleet host count does not match the instance records')
+    lifetimes = gcp_budget.verified_lifetimes(instances)
+    if lifetimes is None:
+        raise ValueError('instance create and delete times are not both verified')
+    hosts, host_seconds = lifetimes
+    ceiling = (parent.get('budget') or {}).get('ceiling_cents')
+    if type(ceiling) is not int or ceiling <= 0:
+        raise ValueError('parent budget has no reviewed ceiling')
+    return gcp_budget.record_lifetime_spend(
+        store, parent['run_id'], 'fleet', host_seconds, hosts, ceiling,
+        machine=gcp_budget.lifetime_machine(instances))
+
+
 async def _cleanup(config, parent, path, store, execute):
     from gcp_manual_compute import Compute
     from gcp_manual_image import cleanup_image
@@ -1014,8 +2477,23 @@ async def _cleanup(config, parent, path, store, execute):
             continue
         child_path = _ChildFile(path, parent, name)
         await _blocking(_lease_owned, store, parent)
+        if name in ('fleet', 'pair') and path is not None:
+            try:
+                await _blocking(_collect_kernel_logs, config, child, store,
+                                Path(path.path).parent)
+            except BaseException as exc:
+                child['kernel_logs'] = {'schema_version': 1, 'label': 'launcher',
+                                        'hosts': [], 'counts': {},
+                                        'kernel_errors': False,
+                                        'error': type(exc).__name__ + ': ' + str(exc)[:300]}
         try:
             await Compute(config, child, child_path, execute).cleanup()
+            if name == 'fleet':
+                try:
+                    child['budget_spend'] = await _blocking(
+                        _record_verified_spend, store, parent, child)
+                except (ValueError, gcp_api.ApiError) as exc:
+                    child['budget_spend_error'] = type(exc).__name__ + ': ' + str(exc)
             if name in ('fleet', 'pair'):
                 await _blocking(_lease_owned, store, parent)
                 await _blocking(_cleanup_live_capsules, store, child)
@@ -1135,6 +2613,24 @@ def _certificate_failure(error):
 
 def _admit_nvmet_proof(proof, candidate, host, state):
     """Require the admitted module to be loaded on this exact owned guest."""
+    rehearsal = state.get('rehearsal')
+    if rehearsal:
+        # The rehearsal kernel carries its own patched build. The sealed cloud
+        # candidate is still bound into the package receipt, but it cannot be
+        # loaded on this kernel, so the proof must name the local srcversion and
+        # the driver records the cloud candidate as an explicit gap.
+        if not isinstance(proof, dict) or not isinstance(proof.get('loaded'), dict):
+            raise ValueError('rehearsal nvmet proof missing')
+        loaded = proof['loaded']
+        guest = loaded.get('guest', {})
+        if (loaded.get('loaded_nvmet', {}).get('srcversion') != rehearsal['nvmet_srcversion']
+                or loaded.get('local_module') is not True
+                or guest.get('instance_name') != host['name']
+                or guest.get('instance_id') != str(host['id'])
+                or guest.get('run_id') != state['run_id']
+                or guest.get('owner_nonce') != state['owner_nonce']):
+            raise ValueError('rehearsal nvmet identity does not match the admitted guest')
+        return
     if candidate is None:
         if proof is not None:
             raise ValueError('unrequested nvmet fix proof')
@@ -1210,11 +2706,92 @@ async def _headroom(mailbox, fleet, state, package_root, rdma_device, output):
     return result
 
 
-async def _suite(store, config, state, path, fleet, package, spec, output, rdma_device):
+def _max_extension_seconds(spec):
+    """The reviewed extension allowance carried in a fair window spec."""
+    value = spec.get('max_extension_seconds', 0)
+    if type(value) is not int or value < 0 or value > 6 * 3600:
+        raise ValueError('max_extension_seconds must be an integer from 0 to 6 hours')
+    return value
+
+
+def _fleet_lifetime_seconds(spec, duration):
+    """The one configured fleet lifetime used by expiry and guest startup."""
+    if spec.get('hard_deadline_seconds') != duration:
+        raise ValueError('spec hard deadline differs from reservation duration')
+    lifetime = duration + _max_extension_seconds(spec)
+    qualify.startup_bound_seconds('fleet', lifetime)
+    return lifetime
+
+
+def _fleet_runtime(config, fleet, package, spec, state):
+    """The one admitted runtime document of a qualification fleet.
+
+    The fleet bootstrap waits for this object after the pair phase and starts
+    the worker and the idle guard from the copy it writes locally.
+    """
+    placement = {
+        'max_distance': state.get('placement_max_distance', config.get('max_distance')),
+        'policy': {'name': state['policy']['name'], 'id': state['policy']['id']}
+                   if state.get('policy') else {'name': None, 'id': None},
+        'instances': state.get('placement_instances', {}),
+    }
+    extension_seconds = _max_extension_seconds(spec)
+    # The instance expiry and worker lifetime cover reservation + extension up
+    # front. The controller's soft deadline starts at the old reservation end
+    # (with the campaign margin) and the local deadline file may advance it by
+    # at most extension_seconds, never beyond the VM expiry.
+    base_deadline = campaign.parse_time(state['deadline']).timestamp() - extension_seconds
     runtime = gcp_runtime.build_runtime_config(
-        config, fleet, package, spec, state['deadline'], run_id=state['run_id'],
-        campaign_deadline_utc=_utc(campaign.parse_time(state['deadline']).timestamp() - CAMPAIGN_MARGIN_SECONDS),
-        placement_policy={'name': state['policy']['name'], 'id': state['policy']['id']})
+        dict(config, run_id=state['run_id']), fleet, package, spec, state['deadline'],
+        run_id=state['run_id'],
+        campaign_deadline_utc=_utc(base_deadline - CAMPAIGN_MARGIN_SECONDS),
+        placement_policy={'name': state['policy']['name'], 'id': state['policy']['id']},
+        placement=placement)
+    if state.get('rehearsal') is not None:
+        runtime['rehearsal'] = {**state['rehearsal'], 'owner_nonce': state['owner_nonce']}
+    return runtime
+
+
+async def _request_campaign_stop(mailbox, state):
+    """Tell the coordinator to stop before its next case; never wait on it."""
+    marker = gcp_runtime.RUN_DATA_ROOT + '/' + state['run_id'] + '/results/campaign-stop'
+    command = "printf 'operator stop request' > " + marker
+    try:
+        async with asyncio.timeout(STOP_REQUEST_SECONDS):
+            await _blocking(mailbox.submit, 0, ['/bin/sh', '-c', command],
+                            operation_id='stop-request', timeout_seconds=60)
+    except BaseException:
+        # The fleet deletion is the backstop; a lost marker cannot block it.
+        pass
+
+
+async def _await_campaign_stop(mailbox, reference, state, output):
+    """Let the guest stop the running case and export before fleet teardown."""
+    remaining = campaign.parse_time(state['deadline']).timestamp() - 60 - time.time()
+    timeout = int(min(STOP_EXPORT_SECONDS, remaining))
+    if timeout <= 0:
+        return None
+    try:
+        terminal = await _blocking(mailbox.wait, reference,
+                                   timeout_seconds=timeout, cancel=None)
+    except BaseException as exc:
+        try:
+            Path(output, 'campaign-stop-wait-error.json').write_bytes(_json({
+                'error': type(exc).__name__ + ': ' + str(exc)[:512],
+                'timeout_seconds': timeout}))
+        except Exception:
+            pass
+        return None
+    try:
+        Path(output, 'campaign-stop-receipt.json').write_bytes(_json(terminal))
+    except Exception:
+        pass
+    return terminal
+
+
+async def _suite(store, config, state, path, fleet, package, spec, output, rdma_device,
+                 expected_cases=None, shutdown=None):
+    runtime = _fleet_runtime(config, fleet, package, spec, state)
     state['runtime_sha256'] = _digest(_json(runtime))
     await _blocking(campaign.save, path, state)
     await _blocking(_put_json, store, 'runs/' + state['run_id'] + '/runtime.json', runtime)
@@ -1228,8 +2805,22 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
     state['worker_readiness'] = [dict(bucket=config['bucket'], **item['_reference']) for item in ready]
     await _blocking(campaign.save, path, state)
     root = runtime['package_root']
+    if isinstance(runtime.get('placement'), dict):
+        Path(output).mkdir(parents=True, exist_ok=True)
+        (Path(output) / 'placement.json').write_text(
+            json.dumps(runtime['placement'], indent=2, sort_keys=True) + '\n')
     mailbox = gcp_runtime.RemoteMailbox(_StoreApi(store, config['bucket']), config['bucket'],
                                         state['run_id'], fleet, state['source_sha256'], state['deadline'])
+    if spec.get('capture_block_sizes') is True:
+        # D1: the real block sizes of every host's NVMe devices, captured once
+        # per fleet at readiness and bound into the campaign state and each case
+        # receipt.
+        import mailbox_exec
+        block_sizes = await _blocking(mailbox_exec.capture_block_sizes, mailbox, fleet, output)
+        block_key = state['run_id'] + '/block-sizes.json'
+        await _blocking(_put_json, store, block_key, block_sizes)
+        state['block_sizes'] = {'key': block_key, 'sha256': _digest(_json(block_sizes))}
+        await _blocking(campaign.save, path, state)
     if len(fleet) > 2:
         state['headroom_probe'] = await _headroom(mailbox, fleet, state, root, rdma_device, output)
         await _blocking(campaign.save, path, state)
@@ -1244,8 +2835,13 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
             timeout = campaign.parse_time(state['deadline']).timestamp() - 60 - time.time()
             if timeout <= 0:
                 raise TimeoutError('terminal response missing before deadline; operation outcome unknown')
-            terminal = await _blocking(mailbox.wait, ref, timeout_seconds=timeout)
+            terminal = await _blocking(mailbox.wait, ref, timeout_seconds=timeout,
+                                       cancel=shutdown.cancel if shutdown is not None else None)
             break
+        except asyncio.CancelledError:
+            await _request_campaign_stop(mailbox, state)
+            await _await_campaign_stop(mailbox, ref, state, output)
+            raise
         except TimeoutError:
             if time.time() >= campaign.parse_time(state['deadline']).timestamp() - 60:
                 raise
@@ -1279,6 +2875,7 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
     Path(output, 'campaign-receipt.json').write_bytes(_json(terminal))
     workload_error = None
     result = {}
+    fully_complete = False
     if terminal['exit_code'] != 0:
         workload_error = RuntimeError('coordinator failed; see campaign-receipt.json')
     else:
@@ -1287,8 +2884,21 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
             # output of verification subprocesses (for example `verified: true` blocks).
             result = json.loads(terminal['stdout'].strip().splitlines()[-1])
             kv = result.get('kv', {})
-            expected_cases = expected_case_count(spec)
-            if kv.get('complete') is not True or kv.get('planned_cases') != expected_cases or kv.get('completed_cases') != expected_cases:
+            # run() passes the count of the submitted document: it rewrites the
+            # window fields of `spec`, which the exact reviewed-spec checks refuse.
+            if expected_cases is None:
+                expected_cases = expected_case_count(spec)
+            failed = kv.get('failed_cases') or []
+            skipped = kv.get('skipped_case_ids') or []
+            planned_ok = kv.get('planned_cases') == expected_cases
+            fully_complete = (kv.get('complete') is True and planned_ok
+                              and kv.get('completed_cases') == expected_cases)
+            # A continued window tolerates listed failed and skipped cases up
+            # to its reviewed failure bound; any other shortfall still raises.
+            tolerated = (spec.get('continue_on_case_failure') is True and planned_ok
+                         and (kv.get('completed_cases') or 0) + len(failed) + len(skipped) == expected_cases
+                         and len(failed) <= spec.get('max_failed_cases', 0))
+            if not (fully_complete or tolerated):
                 raise RuntimeError('coordinator did not complete the reviewed combined suite')
             profiles = spec.get('valkey_reproduction_profiles', [])
             if profiles:
@@ -1304,7 +2914,7 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
             workload_error = exc
     try:
         references = await _blocking(_terminal_export, store, state, package,
-                                     require_complete=workload_error is None)
+                                     require_complete=fully_complete and workload_error is None)
         state['terminal_export'] = references
         try:
             await _blocking(campaign.save, path, state)
@@ -1343,7 +2953,66 @@ def _start_lease(store, parent, path, *, max_runs=3, ceiling_cents=CEILING_CENTS
         raise
 
 
+def campaign_identity(spec, revision, receipt):
+    """Hash of the campaign suite's behaviour bindings."""
+    return ledger_module.config_hash(
+        spec=ledger_module.sha256_bytes(_json(spec)),
+        knobs=dict(mode=spec.get('mode'), suite=spec.get('suite'),
+                   owner_hosts=spec.get('owner_hosts'),
+                   reservation_hours=spec.get('reservation_hours')),
+        engine_rev=revision, sui_rev=revision,
+        binary_ids=dict(manifest=receipt.get('manifest_sha256'),
+                        source=receipt.get('source_sha256')))
+
+
+def should_resume(ledger, identity, resume):
+    entry = ledger.entries.get(('campaign', 'suite'))
+    return bool(resume and entry and entry['status'] == 'passed'
+                and entry['config_hash'] == identity)
+
+
+def output_artifacts(root):
+    rows = []
+    for path in sorted(Path(root).rglob('*')):
+        if path.is_file() and not path.is_symlink():
+            rows.append(dict(path=str(path), size=path.stat().st_size,
+                             sha256=ledger_module.sha256_file(path)))
+    return rows
+
+
+def publish_ledger(store, ledger, run_id):
+    """Write the local ledger, then its generation-preconditioned bucket copy."""
+    if isinstance(store, gcs_ledger.ObjectStore):
+        return gcs_ledger.save_ledger(store, ledger,
+                                      f'runs/{run_id}/campaign-ledger.json')
+    return ledger.save()
+
+
 async def _finish_campaign(config, parent, path, store, execute, output, error):
+    """Finish teardown and export despite a signal delivered mid-way."""
+    task = asyncio.create_task(
+        _finish_campaign_body(config, parent, path, store, execute, output, error))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError as cancelled:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            raise cancelled
+        except BaseException as failure:
+            raise BaseExceptionGroup('cancelled while campaign teardown failed',
+                                     [cancelled, failure])
+        raise
+
+
+async def _finish_campaign_body(config, parent, path, store, execute, output, error):
     """Use early teardown only after a terminal, durably bound export."""
     failures = [error] if error is not None else []
 
@@ -1390,21 +3059,109 @@ async def _finish_campaign(config, parent, path, store, execute, output, error):
 
 async def run(config, *, package_dir, revision, spec, wheels, base_image,
               base_image_id, rdma_device, output, execute, artifacts=None,
-              surcharge_cents, preflight_api=None):
+              surcharge_cents, preflight_api=None, ledger_path=None,
+              resume=False, qualification_only=False,
+              watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD, rehearsal=None, skip_case_ids=(),
+              budget_value=None, resume_from=None, shutdown=None):
     """Run one reviewed campaign; never creates a replacement on failure.
 
     ``execute`` is an async callback accepting gcloud argv without ``gcloud``.
     ``package_dir`` is a previously qualified, exact-checkout snapshot. The
     surcharge quote must cover disks, image, objects, requests and transfers;
     the reservation is an estimate, not a project-wide billing cap.
+
+    One fleet serves both halves: every host boots the fleet qualification
+    script, the receipt is admitted, and only then does the same fleet receive
+    the campaign request. ``qualification_only`` stops after that admission, so
+    a worker change can refresh ``image-receipt.json`` without paying for the
+    suite; the fleet is still torn down and the lease released.
     """
     from gcp_manual_compute import Compute, _json_response
 
+    shutdown = shutdown or Shutdown()
+    shutdown.install()
+    pinned_reference = pinned_image_receipt(spec, config, base_image)
+    fair = (isinstance(spec.get('selection'), str)
+            and spec['selection'].startswith('fair_'))
+    if fair:
+        # A fair window never falls back to the campaign-B money: it needs its
+        # own budget document, the reviewed 290 stop, and a spend that is not
+        # below the plan's cumulative estimate for this exact window.
+        import fair_campaign
+        receipt = json.loads((Path(package_dir) / 'package-receipt.json').read_text())
+        manifest = json.loads((Path(package_dir) / 'package' / 'manifest.json').read_text())
+        budget_value = {"campaign": fair_campaign.admit_window_budget(
+            spec, skip_case_ids, budget_value, watch_stop_usd,
+            resume_from=resume_from,
+            binary_blake2b512=receipt.get('binary_blake2b512'),
+            source_tree_sha256=manifest.get('source_tree_sha256'))}
+    if rehearsal is not None and gcp_api.rehearsal_api() is None:
+        # The explicit kwarg bypasses the refusal of a rehearsal key in the
+        # spec. Only the local control plane may admit it, so a cloud process
+        # without that endpoint cannot start a patched-kernel campaign.
+        raise ValueError('a rehearsal run requires ' + gcp_api.REHEARSAL_API)
+    skip_case_ids = tuple(skip_case_ids)
+    if (any(not isinstance(item, str) or not item for item in skip_case_ids)
+            or len(set(skip_case_ids)) != len(skip_case_ids)):
+        raise ValueError('skip_case_ids must be distinct nonempty case id strings')
+    if rehearsal is None and _rehearsal_spec(spec) is not None:
+        # A rehearsal specification is never admissible in a cloud campaign.
+        raise ValueError('a rehearsal specification requires the rehearsal flag')
     _check_config(config, spec, surcharge_cents)
     spec = copy.deepcopy(spec)
+    # The reviewed jobs are admitted before the window fields below are
+    # normalized; the image trace admission uses this exact list.
+    reviewed_jobs = _reviewed_jobs(spec)
+    expected_cases = expected_case_count(spec)
     host_count = spec.get('owner_hosts', 5) + 1
     config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))
-    duration, compute, ceiling = reservation_quote(spec, config['machine_type'])
+    if spec.get('native_twin') is not None:
+        # One host cannot mint the two-guest RDMA receipt. The native campaign
+        # reuses the full-profile receipt of the exact image it boots; the
+        # fleet's boot disks are admitted against that image before any suite.
+        # A rehearsal may instead pin its declared rehearsal profile (a pair
+        # receipt from the five-owner rehearsal, or the solo declaration), and
+        # admission still refuses any profile the cloud cannot produce.
+        pinned = config.get('image_qualification')
+        profile = config.get('qualification_profile', 'full')
+        allowed = {'full'}
+        if rehearsal is not None:
+            allowed.update({'rehearsal', gcp_image.SOLO_REHEARSAL_PROFILE})
+        if (config.get('image') != base_image or not isinstance(pinned, dict)
+                or set(pinned) != {'bucket', 'object', 'generation', 'sha256'}
+                or profile not in allowed):
+            raise ValueError(
+                'the native twin requires the pinned full-profile image qualification')
+    duration, compute, ceiling = reservation_quote(
+        spec, config['machine_type'],
+        seconds=QUALIFICATION_SECONDS if qualification_only else None)
+    # Campaign cap and watch stop, before any output directory, lease or
+    # reservation exists; the wrapper refuses earlier with the same function.
+    # The native twin is bought beside the five-owner fleet it mirrors.
+    if spec.get('native_twin') is not None:
+        cap_gate = admit_planned_cap(spec, config['machine_type'],
+                                     watch_stop_usd=watch_stop_usd,
+                                     value=budget_value)
+    else:
+        cap_gate = admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd,
+                                      value=budget_value)
+    # Live sibling fleets reserve their whole ceilings in the atomic lease
+    # registry. Admit this fleet only when spent + every live ceiling + this
+    # ceiling stays within the same cap/watch-stop limit. Never invent a limit
+    # when the admission did not return its admitted budget fields.
+    if (not isinstance(cap_gate, dict)
+            or type(cap_gate.get('limit_cents')) is not int
+            or type(cap_gate.get('spent_cents')) is not int
+            or cap_gate['limit_cents'] < cap_gate['spent_cents']):
+        raise ValueError('campaign admission did not return an admitted budget limit')
+    active_run_limit_cents = cap_gate['limit_cents'] - cap_gate['spent_cents']
+    configured_limit = config.get('active_run_limit_cents')
+    if configured_limit is not None:
+        if type(configured_limit) is not int or configured_limit <= 0:
+            raise ValueError('active_run_limit_cents must be a positive integer')
+        active_run_limit_cents = min(active_run_limit_cents, configured_limit)
+    if active_run_limit_cents < ceiling:
+        raise ValueError('campaign cap: remaining budget is below the fleet ceiling')
     weekly_limit = json.loads(Path(__file__).with_name('budget.json').read_text()).get('weekly_limit_cents')
     if type(weekly_limit) is not int or weekly_limit <= 0:
         raise ValueError('budget.json requires a positive integer weekly_limit_cents')
@@ -1418,11 +3175,25 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     receipt, frozen_source = await _blocking(_admit_package, package_dir, revision, spec)
     if receipt.get('source_revision') != revision or not re.fullmatch(r'[0-9a-f]{64}', receipt.get('manifest_sha256', '')):
         raise ValueError('package source or sealed manifest mismatch')
+    ledger = ledger_module.Ledger(ledger_path or Path(output) / 'campaign-ledger.json')
+    if resume:
+        ledger.load()
+    identity = campaign_identity(spec, revision, receipt)
+    if should_resume(ledger, identity, resume):
+        return {'parent_run_id': None, 'resumed': True, 'cell': 'suite',
+                'ledger': str(ledger.path)}
     spec['hard_deadline_seconds'] = duration
     observer_qualification = await _blocking(_qualify_observer, package_dir, spec)
     source = receipt['source_sha256']
     gcp_runtime._sha(source)
     out = Path(output)
+    # Requalification and the campaign are paid. Both identities must mint a
+    # token now; otherwise stop before the output tree or any reservation.
+    credentials = await asyncio.to_thread(
+        gcp_api.require_paid_credentials, config,
+        'requalify' if qualification_only else 'campaign')
+    gcp_api.record_credential_receipt(
+        out.with_name(out.name + '-credentials-gate.json'), credentials)
     out.mkdir(parents=True, exist_ok=False)
     # Preflight does not make mutations or allocate and can refresh local credentials.
     await asyncio.to_thread(gcp_manual_preflight.permission_preflight, config, api=preflight_api)
@@ -1431,14 +3202,16 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             or image_info.get('status') != 'READY'
             or not str(image_info.get('selfLink', '')).endswith('/' + base_image)):
         raise ValueError('base image numeric ID or READY identity mismatch')
+    admit_image_trace(reviewed_jobs, image_info)
     await _blocking(_check_snapshot, frozen_source, revision)
     start = time.time()
+    lifetime = _fleet_lifetime_seconds(spec, duration)
     parent = {'run_id': _run_id(), 'project_id': config['project_id'], 'source_sha256': source,
-              'deadline': _utc(start + duration),
+              'deadline': _utc(start + lifetime),
               'children': {}, 'phase': 'initial', 'cleanup_verified': False,
               'budget': {'ceiling_cents': ceiling, 'compute_cents': compute,
                          'non_compute_quote_cents': surcharge_cents, 'weekly_limit_cents': weekly_limit,
-                         'reservation_hours': spec.get('reservation_hours', 6)},
+                         'reservation_hours': duration / 3600},
               'reservation': {'cents': ceiling, 'region': 'us-central1',
                               'instances': host_count,
                               'vcpus': int(config['machine_type'].rsplit('-', 1)[-1]) * host_count,
@@ -1450,17 +3223,28 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                           'source_dirty': frozen_source['dirty']}, 'spec_sha256': _digest(_json(spec)),
               'observer_qualification': observer_qualification,
               'artifact_transport': 'injected' if artifacts is not None else TRANSPORT}
-    store = artifacts or DelegatedArtifacts(config['bucket'], deadline=start + duration + 1800)
+    store = artifacts or DelegatedArtifacts(config['bucket'], deadline=start + lifetime + 1800)
+    pinned_qualification = None
+    if pinned_reference is not None:
+        pinned_image = {'path': base_image, 'id': str(base_image_id)}
+        pinned_qualification = await _blocking(
+            gcp_image.admit_image, _StoreApi(store, config['bucket']),
+            {**config, 'image': base_image,
+             'image_qualification': pinned_reference,
+             'qualification_profile': 'full'}, image_info)
+        validate_pinned_qualification(
+            pinned_qualification, receipt['manifest_sha256'], pinned_image)
     path = campaign.StateFile(out / 'state.json', store, parent['run_id'])
     await _blocking(campaign.save, path, parent)
     error = None
     result = None
+    entry = None
     try:
         try:
             quotas = await gcp_manual_preflight.quota_preflight(config, execute)
             await _blocking(_start_lease, store, parent, path,
                             max_runs=config.get('max_concurrent_runs', 3),
-                            ceiling_cents=config.get('active_run_limit_cents', CEILING_CENTS), quotas=quotas)
+                            ceiling_cents=active_run_limit_cents, quotas=quotas)
         except BaseException:
             # Every operation above is read-only or lifecycle-state storage.
             # Child creation, package upload, create_policy and create_vm occur
@@ -1474,9 +3258,15 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         (out / 'budget-report.json').write_bytes(_json(report))
 
         await _blocking(_record, path, parent, 'fleet')
-        fleet_state, fleet_path = await _blocking(_new_child, parent, path, 'fleet', duration)
+        fleet_state, fleet_path = await _blocking(_new_child, parent, path, 'fleet', lifetime)
         fleet_state['host_count'] = host_count
-        package, prep_sha = await _blocking(_stage, store, config['bucket'], fleet_state, receipt, wheels)
+        fleet_state['export_reserve_seconds'] = spec.get(
+            'export_reserve_seconds', EXPORT_RESERVE_SECONDS)
+        if spec.get('native_twin') is not None:
+            fleet_state['native_twin'] = True
+        if rehearsal is not None:
+            fleet_state['rehearsal'] = rehearsal
+        package, prep_sha = await _blocking(_stage, store, fleet_state, receipt, wheels)
         fleet_state['package'] = package
         fleet_state['preparation_sha256'] = prep_sha
         await _blocking(campaign.save, fleet_path, fleet_state)
@@ -1500,7 +3290,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         script = qualify.fleet_startup_script(
             config['bucket'], fleet_state['run_id'], source, fleet_state['deadline'],
             receipt['manifest_sha256'], prep_sha, members=fleet, rdma_device=rdma_device,
-            machine_type=config['machine_type'], live_transports=live_transports,
+            machine_type=config['machine_type'], lifetime_seconds=lifetime,
+            live_transports=live_transports,
             **({'qualification_profile': 'focused', 'selection': spec.get('selection')}
                if spec.get('mode') == 'focused' else {}))
         await _blocking(_record, path, parent, 'preparation')
@@ -1523,6 +3314,12 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         fleet_state['preparation_evidence'] = [dict(bucket=config['bucket'], **item['_reference']) for item in prepared]
         await _blocking(campaign.save, fleet_path, fleet_state)
         await _blocking(_record, path, parent, 'pair')
+        # A one-host native fleet has no RDMA peer. Its host runs the software
+        # preparation and cleanup only; the image evidence is the pinned
+        # full-profile receipt whose image this fleet boots.
+        single = spec.get('native_twin') is not None
+        if single and host_count != 1:
+            raise ValueError('native twin requires its one-host fleet')
         pair_seconds = qualify.M3_PAIR_SECONDS if spec.get("selection") in workflow_input.cloud_campaign.M3_SELECTIONS else PAIR_SECONDS
         async with asyncio.timeout(min(pair_seconds + PAIR_CLEANUP_SECONDS,
                 campaign.parse_time(fleet_state['deadline']).timestamp() - time.time() - EXPORT_RESERVE_SECONDS)):
@@ -1530,32 +3327,53 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                 _wait_status(store, fleet_state, host['name'], receipt['manifest_sha256'], host=host)
                 for host in fleet)
             for index, status in enumerate(statuses):
-                if status.get('cleanup_complete') is not True or status.get('pair') is not (index < 2):
+                expected_pair = not single and index < 2
+                if (status.get('cleanup_complete') is not True
+                        or status.get('pair') is not expected_pair):
                     raise ValueError('guest qualification cleanup proof missing or mismatched')
-            evidence = [await _blocking(_evidence, store, config['bucket'], fleet_state, host['name'], out)
-                        for host in pair_hosts]
+            evidence = ([] if single else
+                        [await _blocking(_evidence, store, config['bucket'], fleet_state,
+                                         host['name'], out)
+                         for host in pair_hosts])
         fleet_state['cleanup_evidence'] = [dict(bucket=config['bucket'], **item['_reference']) for item in statuses]
         await _blocking(campaign.save, fleet_path, fleet_state)
-        records = [json.loads(Path(item['file']).read_bytes()) for item in evidence]
-        for index, record in enumerate(records):
-            if (record.get('instance_id') != str(pair_hosts[index]['id'])
-                    or record.get('peer_instance_id') != str(pair_hosts[1-index]['id'])
-                    or record.get('local_rdma') != pair_hosts[index]['rdma_ip']
-                    or record.get('peer') != pair_hosts[1-index]['rdma_ip']):
-                raise ValueError('qualification records do not match admitted pair')
-        _admit_live_pair(records, pair_hosts, spec, rdma_device, fleet_state['run_id'])
-        image_receipt = gcp_image_receipt.make_receipt(
-            {'image': image, 'runtime_sha256': receipt['manifest_sha256'],
-             'service_account': config['service_account'], 'evidence': evidence},
-            **({'qualification_profile': 'focused'} if spec.get('mode') == 'focused' else {}))
-        reference = await _blocking(_put_json, store, 'runs/' + fleet_state['run_id'] + '/qualification/image-receipt.json', image_receipt)
-        reference['bucket'] = config['bucket']
-        fleet_state['qualification_receipt'] = reference
-        await _blocking(campaign.save, fleet_path, fleet_state)
-        (out / 'image-receipt.json').write_bytes(_json(image_receipt))
-        admitted_config = dict(config, image=image['path'], image_qualification=reference)
-        if spec.get('mode') == 'focused':
+        if single:
+            reference = dict(config['image_qualification'])
+            fleet_state['qualification_receipt'] = reference
+            await _blocking(campaign.save, fleet_path, fleet_state)
+        else:
+            records = [json.loads(Path(item['file']).read_bytes()) for item in evidence]
+            for index, record in enumerate(records):
+                if (record.get('instance_id') != str(pair_hosts[index]['id'])
+                        or record.get('peer_instance_id') != str(pair_hosts[1-index]['id'])
+                        or record.get('local_rdma') != pair_hosts[index]['rdma_ip']
+                        or record.get('peer') != pair_hosts[1-index]['rdma_ip']):
+                    raise ValueError('qualification records do not match admitted pair')
+            _admit_live_pair(records, pair_hosts, spec, rdma_device, fleet_state['run_id'])
+            image_receipt = gcp_image_receipt.make_receipt(
+                {'image': image, 'runtime_sha256': receipt['manifest_sha256'],
+                 'service_account': config['service_account'], 'evidence': evidence},
+                **({'qualification_profile': 'focused'} if spec.get('mode') == 'focused'
+                   else {'qualification_profile': 'rehearsal'} if rehearsal is not None else {}))
+            if pinned_qualification is not None:
+                validate_pinned_window_receipt(image_receipt, pinned_qualification)
+            reference = await _blocking(_put_json, store, 'runs/' + fleet_state['run_id'] + '/qualification/image-receipt.json', image_receipt)
+            reference['bucket'] = config['bucket']
+            fleet_state['qualification_receipt'] = reference
+            await _blocking(campaign.save, fleet_path, fleet_state)
+            (out / 'image-receipt.json').write_bytes(_json(image_receipt))
+        admitted_config = dict(config, image=image['path'], image_qualification=reference,
+                               skip_case_ids=list(skip_case_ids))
+        if spec.get('mode') == 'focused' and spec.get('native_twin') is None:
             admitted_config['qualification_profile'] = 'focused'
+        elif rehearsal is not None:
+            # A native twin pins its own receipt, so the profile that admission
+            # must verify is the one bound into this configuration, not the
+            # five-owner pair profile.
+            admitted_config['qualification_profile'] = (
+                config['qualification_profile']
+                if spec.get('native_twin') is not None
+                else 'rehearsal')
         if gcp_runtime.live_mode(spec):
             admitted_config['live_qualification'] = {
                 'image': image['path'], 'image_qualification': reference,
@@ -1570,20 +3388,62 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                      '--project=' + config['project_id'], '--quiet', '--format=json']),
             timeout=min(30, remaining - EXPORT_RESERVE_SECONDS)))
         qualification = await _blocking(gcp_image.admit_image, _StoreApi(store, config['bucket']), admitted_config, info)
+        if single:
+            validate_pinned_qualification(
+                qualification, receipt['manifest_sha256'], image)
+            (out / 'image-receipt.json').write_bytes(
+                _json({key: value for key, value in qualification.items() if key != '_records'}))
         gcp_image.admit_nvme_transports(qualification, spec['backends'],
                                         live=gcp_runtime.live_mode(spec))
         gcp_image.admit_abi(qualification, receipt['abi'])
         if await fleet_compute.admit_guests() != fleet:
             raise RuntimeError('guest fleet identity changed after qualification')
         await _admit_boot_images(fleet_compute, fleet_state, image)
-        await _blocking(_record, path, parent, 'suite')
+        if qualification_only:
+            # The admitted receipt binds this exact image and these recipe
+            # hashes; the suite would only add cases.
+            await _blocking(_record, path, parent, 'qualified')
+        else:
+            await _blocking(_record, path, parent, 'suite')
 
-        await _blocking(_lease_owned, store, parent)
-        result = await _suite(store, admitted_config, fleet_state, fleet_path, fleet, package, spec, out, rdma_device)
-        await _blocking(_record, path, parent, 'complete')
+            await _blocking(_lease_owned, store, parent)
+            entry = ledger.begin(stage='campaign', cell_id='suite', config_hash=identity,
+                                 unit='suite')
+            publish_ledger(store, ledger, parent['run_id'])
+            result = await _suite(store, admitted_config, fleet_state, fleet_path, fleet, package, spec, out,
+                                  rdma_device, expected_cases, shutdown=shutdown)
+            await _blocking(_record, path, parent, 'complete')
     except BaseException as exc:
-        error = exc
-    await _finish_campaign(config, parent, path, store, execute, out, error)
+        # The signal is delivered as a task cancellation; cleanup must run
+        # before the operator's error reaches the wrapper.
+        error = shutdown.interrupt(exc)
+    shutdown.disarm()
+    stop_error = None
+    try:
+        await _finish_campaign(config, parent, path, store, execute, out, error)
+    except asyncio.CancelledError:
+        if shutdown.signum is None:
+            raise
+        stop_error = CampaignInterrupted(shutdown.signum)
+    if stop_error is None and shutdown.signum is not None and error is None:
+        # The signal arrived during a normal export; teardown already finished.
+        stop_error = CampaignInterrupted(shutdown.signum)
+    if stop_error is not None:
+        if entry is not None:
+            ledger.fail(entry, stop_error)
+            publish_ledger(store, ledger, parent['run_id'])
+        raise stop_error
+    if entry is not None:
+        if error is None:
+            ledger.mark_passed(entry, output_artifacts(out))
+        else:
+            ledger.fail(entry, error)
+        publish_ledger(store, ledger, parent['run_id'])
     return {'parent_run_id': parent['run_id'], 'children': parent['children'],
             'observer_qualification': observer_qualification,
-            'image_qualification': reference, 'terminal': result}
+            'image_qualification': reference, 'terminal': result,
+            'qualification_only': qualification_only}
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -58,8 +58,13 @@ class FocusedAdmissionTest(unittest.TestCase):
                 manual._check_config(CONFIG, {**spec, **mutation}, 0)
         with self.assertRaisesRegex(ValueError, 'ceiling'):
             manual._check_config(CONFIG, spec, manual.CEILING_CENTS - manual.COMPUTE_CENTS + 1)
-        with self.assertRaisesRegex(ValueError, 'zonal'):
-            manual._check_config({**CONFIG, 'max_distance': 2}, spec, 0)
+        # The reviewed policy pins whichever distance the config states (1..3);
+        # the created policy is verified against it.
+        for distance in (1, 2, 3):
+            manual._check_config({**CONFIG, 'max_distance': distance}, spec, 0)
+        for distance in (0, 4, '3', True):
+            with self.subTest(distance=distance), self.assertRaisesRegex(ValueError, 'zonal'):
+                manual._check_config({**CONFIG, 'max_distance': distance}, spec, 0)
 
     def test_compact_lease_selection_and_budget(self):
         spec = manual.REVIEWED_SPECS['nvmeof_path_core']

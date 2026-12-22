@@ -19,6 +19,7 @@ import deployment
 import analyze
 import build
 import run
+import stage3_specs
 
 
 class SoftwareFabricGeometry(unittest.TestCase):
@@ -56,57 +57,15 @@ class NativeProfileContract(unittest.TestCase):
                 run.validate_native_profiles({'live/checkpoints': sampled | changed}, 8)
 
 
-class CheckpointDiagnosticContract(unittest.TestCase):
-    def test_empty_diagnostics_are_available_but_not_zero_latency_samples(self):
-        stats = dict(write_checkpoint_diagnostics_available=1,
-                     write_checkpoint_diagnostic_records=0,
-                     write_checkpoint_diagnostic_dropped_records=0,
-                     write_checkpoint_diagnostic_history_io_checkpoint_count=0)
-        for phase in analyze.CHECKPOINT_DIAGNOSTIC_PHASES:
-            stats['write_checkpoint_diagnostic_' + phase + '_ns'] = 0
-            stats['write_checkpoint_diagnostic_' + phase + '_count'] = 0
-        for counter in analyze.CHECKPOINT_HISTORY_COUNTERS:
-            stats['write_checkpoint_diagnostic_' + counter] = 0
-        run.validate_checkpoint_diagnostics({'db': stats}, 128)
-        mean = analyze.adapter_means(stats)['write_checkpoint_diagnostic_pressure_wait']
-        self.assertFalse(mean['available'])
-        self.assertIsNone(mean['mean_us'])
-        measured = stats | dict(write_checkpoint_diagnostic_records=3,
-            write_checkpoint_diagnostic_pressure_wait_ns=20000,
-            write_checkpoint_diagnostic_pressure_wait_count=2,
-            write_checkpoint_diagnostic_owner_adoption_ns=5000,
-            write_checkpoint_diagnostic_owner_adoption_count=1)
-        run.validate_checkpoint_diagnostics({'db': measured}, 128)
-        means = analyze.adapter_means(measured)
-        self.assertEqual(means['write_checkpoint_diagnostic_pressure_wait']['mean_us'], 10)
-        self.assertEqual(means['write_checkpoint_diagnostic_owner_adoption']['mean_us'], 5)
+class DurabilityTierContract(unittest.TestCase):
+    def test_external_config_must_state_the_selected_tier(self):
+        config = {'databases': {'db': {'live_nvme': {'leased_durability': 'native'}}}}
+        self.assertIsNone(run.external_durability_error(config, 'native'))
+        self.assertIn("states 'native'", run.external_durability_error(config, 'synchronous'))
+        config['databases']['db']['live_nvme'] = {}
+        self.assertIsNone(run.external_durability_error(config, 'synchronous'))
         with self.assertRaises(ValueError):
-            run.validate_checkpoint_diagnostics({'db': measured}, 0)
-        with self.assertRaises(ValueError):
-            run.validate_checkpoint_diagnostics({'db': measured | dict(
-                write_checkpoint_diagnostic_pressure_wait_count=4)}, 128)
-        with self.assertRaises(ValueError):
-            run.validate_checkpoint_diagnostics({'db': stats | dict(
-                write_checkpoint_diagnostic_pressure_wait_ns=1)}, 128)
-
-    def test_disabled_checkpoint_diagnostics_do_not_preserve_stale_spans(self):
-        values = dict(write_checkpoint_diagnostics_available=0,
-                      write_checkpoint_diagnostic_records=0,
-                      write_checkpoint_diagnostic_dropped_records=0,
-                      write_checkpoint_diagnostic_history_io_checkpoint_count=0)
-        for phase in analyze.CHECKPOINT_DIAGNOSTIC_PHASES:
-            values['write_checkpoint_diagnostic_' + phase + '_ns'] = 12345
-            values['write_checkpoint_diagnostic_' + phase + '_count'] = 0
-        for counter in analyze.CHECKPOINT_HISTORY_COUNTERS:
-            values['write_checkpoint_diagnostic_' + counter] = 12345
-        metrics = {f'tidehunter_adapter{{namespace="db",stat="{key}"}}': value
-                   for key, value in values.items()}
-        stats = analyze.adapter_stats(metrics)['db']
-        run.validate_checkpoint_diagnostics({'db': stats}, 0)
-        for phase in analyze.CHECKPOINT_DIAGNOSTIC_PHASES:
-            self.assertIsNone(stats['write_checkpoint_diagnostic_' + phase + '_ns'])
-        for counter in analyze.CHECKPOINT_HISTORY_COUNTERS:
-            self.assertIsNone(stats['write_checkpoint_diagnostic_' + counter])
+            run.external_durability_error(config, 'eventual')
 
 
 class DeploymentContract(unittest.TestCase):
@@ -122,12 +81,21 @@ class DeploymentContract(unittest.TestCase):
                     coordinator_cache=0,shard_cache=0)
                 self.assertEqual(len(nodes),owners*len(schema))
                 self.assertEqual(len(set(node['launch'] for node in nodes)),owners*len(schema))
-                identities=[db['storage']['database'] for db in config['databases'].values()]
+                identities=[json.dumps(db['live_nvme']['owner_identities'],sort_keys=True)
+                            for db in config['databases'].values()]
                 self.assertNotEqual(*identities)
                 for db in config['databases'].values():
                     self.assertEqual(db['storage']['partitions'],list(range(owners)))
+                    self.assertNotIn('database',db['storage'])
                     self.assertEqual(len(db['endpoints']),owners)
                     self.assertEqual([row['partition'] for row in db['endpoints']],list(range(owners)))
+                for database_number, namespace in enumerate(schema):
+                    for node in (row for row in nodes if row['namespace'] == namespace):
+                        pool = node['live_target_pool']
+                        self.assertEqual(
+                            pool['public_service_base'],
+                            4420 + deployment.LIVE_TARGET_WINDOW * node['partition']
+                            + deployment.LIVE_TARGET_STRIDE * database_number)
 
     def test_two_owner_host_inventory_is_explicit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -261,18 +229,19 @@ class DeploymentContract(unittest.TestCase):
     def test_cache_only_reads_do_not_require_invented_rpc_samples(self):
         databases = {'db': dict(tls={'transport': 'tcp'}, endpoints=[{}])}
         stats = dict(read_rpcs=0, read_profile_selected=0, read_profile_completed=0,
-                     read_profile_errors=0, read_profile_wire_requests=0,
+                     read_profile_errors=0,
                      write_profile_expected_connections=1, write_profile_captured_connections=0,
                      write_profile_sampled_requests=0, write_profile_available=0)
         run.validate_profiles({'db': stats}, databases, 4096, 0)
         with self.assertRaisesRegex(ValueError, 'zero read-RPC population'):
             run.validate_profiles({'db': stats | {'read_profile_selected': 1}}, databases, 4096, 0)
         databases['db']['tls']['transport'] = 'fabric-tcp'
-        rpc_stats = stats | dict(read_rpcs=1, read_profile_selected=1, read_profile_completed=1,
-                                read_profile_wire_requests=1, read_profile_server_available=1,
-                                read_profile_transport_progress_available=1)
-        with self.assertRaisesRegex(ValueError, 'completion-queue'):
-            run.validate_profiles({'db': rpc_stats}, databases, 4096, 0)
+        rpc_stats = stats | dict(read_rpcs=1, read_profile_selected=1,
+                                 read_profile_completed=1)
+        run.validate_profiles({'db': rpc_stats}, databases, 4096, 0)
+        with self.assertRaisesRegex(ValueError, 'bounded read profile'):
+            run.validate_profiles({'db': rpc_stats | {'read_profile_completed': 0}},
+                                  databases, 4096, 0)
 
     def test_write_profiles_reject_partial_errors_and_clean_population_contamination(self):
         databases = {'db': dict(tls={'transport': 'tcp'}, endpoints=[{}] * 5)}
@@ -308,6 +277,48 @@ class DeploymentContract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 analyze.summarize(root)
 
+class GuestAbiCeiling(unittest.TestCase):
+    """A host build needs GLIBC 2.38/2.39; the guest loader has 2.34."""
+
+    def test_the_guest_ceiling_is_recorded_next_to_the_check(self):
+        self.assertEqual(build.GUEST_ABI_CEILING['GLIBC'], (2, 34))
+        self.assertEqual(build.GUEST_ABI_CEILING['GLIBCXX'], (3, 4, 29))
+
+    def test_a_host_build_above_the_guest_glibc_is_refused(self):
+        versions = ("\nVersion needs section '.gnu.version_r' contains 3 entries:\n"
+                    '  0000: Version: 1  Name: GLIBC_2.39\n'
+                    '  0001: Version: 1  Name: GLIBC_2.34\n')
+        required, failures = build.guest_abi('sui-node-remote', versions)
+        self.assertEqual(required['GLIBC'], '2.39')
+        self.assertTrue(any('GLIBC_2.39' in item and 'GLIBC_2.34' in item
+                            for item in failures))
+
+    def test_a_guest_build_is_admitted(self):
+        versions = ("\nVersion needs section '.gnu.version_r' contains 2 entries:\n"
+                    '  0000: Version: 1  Name: GLIBC_2.34\n'
+                    '  0001: Version: 1  Name: GLIBCXX_3.4.29\n')
+        required, failures = build.guest_abi('storage-node', versions)
+        self.assertEqual(required, {'GLIBC': '2.34', 'GLIBCXX': '3.4.29',
+                                    'CXXABI': None, 'OPENSSL': None})
+        self.assertEqual(failures, [])
+
+    def test_the_check_reads_real_readelf_output(self):
+        import subprocess
+        text = subprocess.check_output(['readelf', '--version-info', '/bin/ls'],
+                                       text=True)
+        required, failures = build.guest_abi('ls', text)
+        self.assertIsNotNone(required['GLIBC'])
+        # The host's own /bin/ls needs a newer glibc than the guest on most
+        # workstations; the check must report it instead of passing silently.
+        if build.abi_version(required['GLIBC']) > build.GUEST_ABI_CEILING['GLIBC']:
+            self.assertTrue(failures)
+
+    def test_a_missing_version_section_is_a_failure(self):
+        required, failures = build.guest_abi('static', 'no version info here')
+        self.assertEqual(set(required), set(build.GUEST_ABI_CEILING))
+        self.assertTrue(all(value is None for value in required.values()))
+
+
 class CheckpointSourceBoundaries(unittest.TestCase):
     support_relative = 'experiments/sui-checkpoint/checkpoint_support.py'
 
@@ -324,6 +335,10 @@ class CheckpointSourceBoundaries(unittest.TestCase):
                     shutil.copy2(path, scripts / path.name)
                 shutil.copy2(Path(deployment.__file__).resolve().parent.parent / 'resident_config.py',
                              base / 'experiments/resident_config.py')
+                shutil.copy2(Path(deployment.__file__).resolve().parent.parent / 'portable_transport.py',
+                             base / 'experiments/portable_transport.py')
+                shutil.copy2(Path(deployment.__file__).resolve().parent.parent / 'read_allowance.py',
+                             base / 'experiments/read_allowance.py')
             else:
                 (base / 'Cargo.toml').write_text('[workspace]\n')
             identities[owner] = dict(revision='frozen', files={
@@ -548,7 +563,7 @@ class CheckpointSourceBoundaries(unittest.TestCase):
             source_archive_sha256=build.digest(root / 'sources.tar.gz'),
             source_manifest_sha256=build.digest(root / 'source-manifest.json'),
             binaries={name: 'unused' for name in ('sui-node-native', 'sui-node-remote',
-                'storage-node', 'state-audit', 'rocksdb-audit', 'transport-floor')})
+                'storage-node', 'state-audit', 'rocksdb-audit')})
         build.save(root / 'build-manifest.json', manifest)
         return identities, manifest
 
@@ -589,6 +604,589 @@ class CheckpointSourceBoundaries(unittest.TestCase):
                     build.build(SimpleNamespace(output=root, target=root / 'target', deadline=60))
                 cargo.assert_not_called()
             self.assertFalse((root / 'binaries').exists())
+
+
+class RunnerKnobs(unittest.TestCase):
+    def environment(self, **changes):
+        values = dict(tier='native', fragment_mib=8, driver_concurrency=4, pacing_ms=0,
+                      value_cache_size=None, default_value_cache_size=1000,
+                      max_dirty_keys=1024, snapshot_written_bytes=8 << 30, max_maps=3,
+                      max_index_maps=3,
+                      index_blob_cache_min_bytes=None, index_blob_cache_bytes=0,
+                      read_profile_limit=0, native_write_profile_limit=0,
+                      mutex_count=1)
+        values.update(changes)
+        return run.runtime_environment(
+            {'PATH': '/bin', 'TH_MAX_MAPS': '99',
+             'TH_DEFAULT_MUTEX_COUNT': '1024',
+             'SUI_CHECKPOINT_EXECUTION_MAX_CONCURRENCY': '16'}, **values)
+
+    def test_explicit_values_override_inherited_engine_knobs(self):
+        env = self.environment()
+        self.assertEqual(env['TH_MAX_MAPS'], '3')
+        self.assertEqual(env['TH_MAX_INDEX_MAPS'], '3')
+        self.assertEqual(env['TH_DEFAULT_MAX_DIRTY_KEYS'], '1024')
+        self.assertEqual(env['TH_DEFAULT_VALUE_CACHE_SIZE'], '1000')
+        self.assertEqual(env['SUI_CHECKPOINT_EXECUTION_MAX_CONCURRENCY'], '4')
+        self.assertNotIn('TH_VALUE_CACHE_SIZE', env)
+        self.assertNotIn('SUI_CHECKPOINT_EXECUTION_PACING_MS', env)
+        self.assertEqual(env['TH_SYNC_WRITES'], 'false')
+        self.assertEqual(env['TH_DEFAULT_MUTEX_COUNT'], '1',
+                         'the frozen layout replaces an inherited fork default')
+        self.assertEqual(self.environment(tier='synchronous')['TH_SYNC_WRITES'], 'true')
+        self.assertEqual(env['TH_SNAPSHOT_WRITTEN_BYTES'], str(8 << 30))
+        self.assertNotIn('TH_INDEX_BLOB_CACHE_MIN_BYTES', env,
+                         'the floor row stays at the engine 64 MiB default when unset')
+        explicit = self.environment(index_blob_cache_min_bytes=0)
+        self.assertEqual(explicit['TH_INDEX_BLOB_CACHE_MIN_BYTES'], '0')
+
+    def test_flattened_cache_and_pacing_are_opt_in(self):
+        env = self.environment(value_cache_size=0, pacing_ms=245)
+        self.assertEqual(env['TH_VALUE_CACHE_SIZE'], '0')
+        self.assertEqual(env['SUI_CHECKPOINT_EXECUTION_PACING_MS'], '245')
+
+    def test_unknown_inherited_th_knob_is_refused(self):
+        with self.assertRaisesRegex(ValueError, 'TH_UNDOCUMENTED'):
+            run.runtime_environment({'TH_UNDOCUMENTED': '1'}, tier='native',
+                fragment_mib=8, driver_concurrency=4, pacing_ms=0, value_cache_size=None,
+                default_value_cache_size=1000, max_dirty_keys=1024,
+                snapshot_written_bytes=8 << 30, max_maps=3, max_index_maps=3,
+                index_blob_cache_min_bytes=0, index_blob_cache_bytes=0,
+                read_profile_limit=0, native_write_profile_limit=0, mutex_count=1)
+
+    def test_value_and_index_map_limits_are_independent_and_never_panic(self):
+        env = self.environment(max_maps=5, max_index_maps=3)
+        self.assertEqual(env['TH_MAX_MAPS'], '5')
+        self.assertEqual(env['TH_MAX_INDEX_MAPS'], '3')
+        for field in ('max_maps', 'max_index_maps'):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'panics below 3'):
+                self.environment(**{field: 2})
+
+    def test_producer_has_no_range_and_measured_modes_are_explicit(self):
+        producer = {'run-with-range': run.checkpoint.CheckpointBound(1775), 'db-path': 'x'}
+        run.configure_range(producer, mode='producer', tip=1775, short_run=False)
+        self.assertNotIn('run-with-range', producer)
+        command = run.producer_command('sui-node-native', 'producer.yaml')
+        self.assertEqual(command, ['sui-node-native', '--config-path', 'producer.yaml'])
+        self.assertNotIn('--run-with-range-checkpoint', command)
+        full = run.replay_mode(1775, None)
+        self.assertEqual(full, dict(tip=1775, short_run=False, bound=1776))
+        self.assertEqual(run.replay_mode(1775, 1776), full)
+        for mode in ('native', 'remote'):
+            config = {'run-with-range': 0}
+            run.configure_range(config, mode=mode, tip=1775, short_run=False)
+            self.assertEqual(int(config['run-with-range']), 1776)
+        short = run.replay_mode(1775, 8)
+        self.assertEqual(short, dict(tip=7, short_run=True, bound=7))
+        for mode in ('native', 'remote'):
+            config = {'run-with-range': 0}
+            run.configure_range(config, mode=mode, tip=short['tip'],
+                                short_run=short['short_run'])
+            self.assertEqual(int(config['run-with-range']), 7)
+        scrape = 'last_executed_checkpoint 7\n'
+        self.assertEqual(run.require_short_watermark(scrape, 7), 7)
+        for tip in (6, 8):
+            with self.subTest(tip=tip), self.assertRaisesRegex(RuntimeError, 'expected'):
+                run.require_short_watermark(scrape, tip)
+        with self.assertRaisesRegex(RuntimeError, 'None'):
+            run.require_short_watermark('no gauge\n', 7)
+
+    def test_short_run_records_are_json_serializable(self):
+        catchup, certified, freshness = run.short_run_records(
+            tip=7, digest='DIGEST', certified_epoch=3,
+            namespaces={'live/store/perpetual', 'live/store/epoch_0', 'live/checkpoints'})
+        self.assertEqual(freshness['required_namespaces'],
+                         ['live/checkpoints', 'live/store/epoch_0',
+                          'live/store/perpetual'])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'results.json'
+            build.save(path, dict(catchup=catchup, certified=certified,
+                                  freshness=freshness))
+            stored = json.loads(path.read_text())
+        self.assertEqual(stored['freshness'], freshness)
+        self.assertEqual(stored['certified'], certified)
+        self.assertEqual(stored['catchup'], catchup)
+
+    def test_checkpoint_limit_is_an_inclusive_count(self):
+        for requested, expected in ((None, 1775), (1, 0), (8, 7), (100, 99),
+                                    (1776, 1775)):
+            self.assertEqual(run.requested_checkpoint(1775, requested), expected)
+            if requested is not None:
+                self.assertEqual(expected + 1, requested)
+        self.assertEqual(run.replay_bound(run.requested_checkpoint(1775, 8)) + 1, 8)
+        for requested in (0, 1777, -1, True, 1.0, '10'):
+            with self.subTest(requested=requested), self.assertRaises(ValueError):
+                run.requested_checkpoint(1775, requested)
+
+    def test_pacing_needs_the_frozen_sui_hook(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'sources/sui/crates'
+            executor = root / 'sui-core/src/checkpoints/checkpoint_executor'
+            module = executor / 'mod.rs'
+            module.parent.mkdir(parents=True)
+            module.write_text('let concurrency = 4;\n')
+            config = root / 'sui-config/src/node.rs'
+            config.parent.mkdir(parents=True)
+            config.write_text('SUI_CHECKPOINT_EXECUTION_PACING_MS\n')
+            self.assertFalse(run.pacing_support(Path(tmp)),
+                             'only the executor tree or a built binary counts')
+            pacing = executor / 'pacing.rs'
+            pacing.write_text('pub const HOOK: &str = "SUI_CHECKPOINT_EXECUTION_PACING_MS";\n')
+            self.assertTrue(run.pacing_support(Path(tmp)))
+            pacing.unlink()
+            (Path(tmp) / 'binaries').mkdir()
+            binary = Path(tmp) / 'binaries/sui-node-native'
+            binary.write_bytes(b'\0' * 4096 + b'SUI_CHECKPOINT_EXECUTION_PACING_MS' + b'\0' * 16)
+            self.assertTrue(run.pacing_support(Path(tmp)))
+            binary.write_bytes(b'\0' * 8192)
+            self.assertFalse(run.pacing_support(Path(tmp)))
+
+
+def durable_cut_frame(live, *, epoch=2, next_=16, format=2, crc_delta=0):
+    """One CRC-framed `durable-cut.v1` payload, as the engine writes it."""
+    import zlib
+    payload = json.dumps(dict(format=format, database=[0] * 16,
+                              live=None if live is None else
+                              dict(epoch=epoch, next=next_),
+                              owners=[], truncations=[]),
+                         sort_keys=True).encode()
+    checksum = (zlib.crc32(payload) + crc_delta) & 0xffffffff
+    return len(payload).to_bytes(4, 'big') + checksum.to_bytes(4, 'big') + payload
+
+
+class IndexRowsAgreement(unittest.TestCase):
+    def test_a_stated_index_section_would_desynchronise_the_nodes(self):
+        self.assertIsNone(run.external_index_rows_error({'endpoints': []}))
+        message = run.external_index_rows_error({'index': dict(frag_size=64 << 20)})
+        self.assertIn('index section', message)
+        self.assertIn('native node', message)
+
+
+def db_op(database, write_batches):
+    """The `db_op` write-batch series of one database: count and zero sum."""
+    labels = f'ks="",op="write_batch",db="{database}"'
+    return [f'db_op_count{{{labels}}} {write_batches}', f'db_op_sum{{{labels}}} 0']
+
+
+class LifecycleChecks(unittest.TestCase):
+    def test_durable_cut_record_is_the_engine_crc_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'durable-cut.v1'
+            path.write_bytes(durable_cut_frame(True))
+            record = run.durable_cut_record(path)
+            self.assertEqual(run.durable_cut_frontier(record), dict(epoch=2, next=16))
+            untracked = path.with_name('untracked.v1')
+            untracked.write_bytes(durable_cut_frame(None))
+            self.assertIsNone(run.durable_cut_frontier(
+                run.durable_cut_record(untracked)))
+            path.write_bytes(durable_cut_frame(True, crc_delta=1))
+            with self.assertRaisesRegex(ValueError, 'CRC'):
+                run.durable_cut_record(path)
+            path.write_bytes(durable_cut_frame(True)[:-1])
+            with self.assertRaisesRegex(ValueError, 'trailing'):
+                run.durable_cut_record(path)
+            path.write_bytes(durable_cut_frame(True, format=1))
+            with self.assertRaisesRegex(ValueError, 'format'):
+                run.durable_cut_record(path)
+            with self.assertRaisesRegex(ValueError, 'malformed'):
+                run.durable_cut_frontier(dict(format=2, live=dict(epoch=1)))
+
+    def test_durable_cut_comparison_refuses_an_extension(self):
+        record = lambda next_: dict(format=2, live=dict(epoch=2, next=next_))
+        before, same, extended = (record(16), record(16), record(17))
+        compared = run.durable_cut_comparison(dict(a=before), dict(a=same))
+        self.assertTrue(compared['tracked'])
+        self.assertIn('flush_durable', compared['scope'])
+        self.assertEqual(compared['namespaces'], {'a': dict(
+            tracked=True, before=dict(epoch=2, next=16),
+            after=dict(epoch=2, next=16))})
+        with self.assertRaisesRegex(ValueError, 'extended after flush_durable'):
+            run.durable_cut_comparison(dict(a=before), dict(a=extended))
+        untracked = dict(format=2, live=None)
+        skipped = run.durable_cut_comparison(dict(a=untracked), dict(a=untracked))
+        self.assertEqual((skipped['tracked'], skipped['namespaces']),
+                         (False, {'a': dict(tracked=False)}))
+        with self.assertRaisesRegex(ValueError, 'tracking changed'):
+            run.durable_cut_comparison(dict(a=untracked), dict(a=before))
+
+    def test_durable_cut_paths_find_the_namespace_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'remote'
+            direct = root / 'live/checkpoints/durable-cut.v1'
+            direct.parent.mkdir(parents=True)
+            direct.write_bytes(durable_cut_frame(True))
+            nested = root / 'live/store/perpetual/authority/durable-cut.v1'
+            nested.parent.mkdir(parents=True)
+            nested.write_bytes(durable_cut_frame(True))
+            (root / 'live/store/epoch_0').mkdir(parents=True)
+            paths = run.durable_cut_paths(root, ['live/checkpoints', 'live/store/perpetual',
+                                                 'live/store/epoch_0'])
+            self.assertEqual(paths, {'live/checkpoints': direct,
+                                     'live/store/perpetual': nested})
+
+    def lifecycle(self, tmp, tier, *, before=None, after=None, adapter=None,
+                  namespaces=frozenset({'live/checkpoints'})):
+        output = Path(tmp) / 'out'
+        output.mkdir()
+        (output / 'remote-final.prom').write_text(
+            '\n'.join(db_op('checkpoint', 3551)) + '\n' if before is None else before)
+        metrics = '\n'.join(db_op('checkpoint', 0)) + '\n' if after is None else after
+        adapter = {'live/checkpoints': {'write_commit_calls': 0}} if adapter is None else adapter
+        with patch.object(run, 'reopen', return_value=(dict(seconds=1.0), metrics)), \
+                patch.object(run, 'audit', return_value=dict(databases={}, rocksdb={})), \
+                patch.object(analyze, 'adapter_stats', return_value=adapter), \
+                patch.object(analyze, 'live_nvmeof_stats',
+                             return_value=dict(available=False, counters={})):
+            return run.lifecycle_checks(
+                None, bins=Path(tmp), root=Path(tmp), output=output,
+                remote_root=Path(tmp) / 'remote', namespaces=set(namespaces),
+                address='rpc', metrics_address='metrics', producer_address='producer',
+                tip=1775, digest='D', bound=1776, extra={}, schemas={},
+                native_root=Path(tmp), config_path=Path(tmp), env={}, tier=tier,
+                audit_before=dict(databases={}, rocksdb={}))
+
+    def test_a_synchronous_reopen_has_no_durable_cut_record(self):
+        # durable_cut.rs tracks Native-tier writes only; synchronous writes none.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.lifecycle(tmp, 'synchronous')
+        self.assertFalse(result['durable_cut']['tracked'])
+        self.assertEqual(result['durable_cut']['namespaces'],
+                         {'live/checkpoints': dict(tracked=False, record=None)})
+        with tempfile.TemporaryDirectory() as tmp, \
+                self.assertRaisesRegex(ValueError, 'durable-cut record not found'):
+            self.lifecycle(tmp, 'native')
+
+    AUDITED = frozenset({'live/checkpoints', 'live/store/epoch_0',
+                         'live/store/perpetual'})
+
+    def write_populations(self, values):
+        return '\n'.join(line for database, count in zip(
+            ('checkpoint', 'epoch', 'perpetual'), values)
+            for line in db_op(database, count)) + '\n'
+
+    def sampled(self, **overrides):
+        counters = {'live/checkpoints': {'write_commit_calls': 0},
+                    'live/store/epoch_0': {'local_sample_available': 0},
+                    'live/store/perpetual': {'write_commit_calls': 0}}
+        counters.update(overrides)
+        return counters
+
+    def test_an_unsampled_namespace_still_proves_an_exact_zero(self):
+        # Attempt 5: the reopened epoch store opened about 0.7 s before the last
+        # scrape, so its one-second sampler published status labels and no
+        # write-commit value. The exact db_op population reads zero anyway.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.lifecycle(
+                tmp, 'synchronous', before=self.write_populations((3551, 7817, 5333)),
+                after=self.write_populations((0, 0, 0)), adapter=self.sampled(),
+                namespaces=self.AUDITED)
+        tail = result['tail_replay']
+        self.assertEqual(tail['publishes_by_database'],
+                         {'checkpoint': dict(before=3551, after=0),
+                          'epoch': dict(before=7817, after=0),
+                          'perpetual': dict(before=5333, after=0)})
+        self.assertIsNone(tail['adapter_write_commit_samples']['live/store/epoch_0'])
+        self.assertIn('exact', tail['publishes_source'])
+
+    def test_a_missing_write_population_after_the_reopen_is_unknown(self):
+        after = '\n'.join(db_op('checkpoint', 0) + db_op('perpetual', 0)) + '\n'
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(
+                ValueError, 'no write-batch population for: epoch'):
+            self.lifecycle(tmp, 'synchronous',
+                           before=self.write_populations((3551, 7817, 5333)),
+                           after=after, adapter=self.sampled(),
+                           namespaces=self.AUDITED)
+
+    def test_a_replay_scrape_without_write_populations_cannot_compare(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(
+                ValueError, 'cannot be compared'):
+            self.lifecycle(tmp, 'synchronous', before='',
+                           after=self.write_populations((0, 0, 0)), adapter=self.sampled(),
+                           namespaces=self.AUDITED)
+
+    def test_a_reopen_that_commits_a_batch_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(
+                ValueError, 'published write batches in: epoch=3'):
+            self.lifecycle(tmp, 'synchronous',
+                           before=self.write_populations((3551, 7817, 5333)),
+                           after=self.write_populations((0, 3, 0)),
+                           adapter=self.sampled(), namespaces=self.AUDITED)
+
+    def test_a_sampled_commit_counter_contradicts_the_exact_zero(self):
+        counters = self.sampled(**{'live/store/epoch_0': {'write_commit_calls': 2}})
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(
+                ValueError, 'sampled write commits for: live/store/epoch_0'):
+            self.lifecycle(tmp, 'synchronous',
+                           before=self.write_populations((3551, 7817, 5333)),
+                           after=self.write_populations((0, 0, 0)),
+                           adapter=counters, namespaces=self.AUDITED)
+
+    def live(self, exposed, observed=2, fixtures=0, readonly=0, errors=0, owned=None):
+        return dict(available=True, counters={
+            'target_exposed_total': exposed,
+            'target_owned_namespaces': exposed if owned is None else owned,
+            'target_observed_partitions': observed,
+            'target_fixture_partitions': fixtures,
+            'target_readonly_commission_total': readonly,
+            'target_errors_total': errors})
+
+    def test_reopen_fence_state_records_the_open_snapshot(self):
+        # Attempt 4: the pre-close snapshot is 0 per db because it was taken at
+        # the earlier open; the reopen's fence snapshot adopts four owner
+        # exports and records no read-only commission at the fence.
+        compared = run.reopen_fence_state(self.live(0), self.live(4, owned=4))
+        self.assertEqual({key: compared[key] for key in
+                          ('available', 'reason', 'before', 'after',
+                           'observed_partitions', 'fixture_partitions',
+                           'owned_namespaces', 'readonly_commission_total',
+                           'target_errors_total')},
+                         dict(available=True, reason=None, before=0, after=4,
+                              observed_partitions=2, fixture_partitions=0,
+                              owned_namespaces=4, readonly_commission_total=0,
+                              target_errors_total=0))
+        self.assertIn('open fence snapshot', compared['scope'])
+        with self.assertRaisesRegex(ValueError, 'read-only export'):
+            run.reopen_fence_state(self.live(0), self.live(4, readonly=1))
+        with self.assertRaisesRegex(ValueError, 'target error'):
+            run.reopen_fence_state(self.live(0), self.live(4, errors=1))
+        with self.assertRaisesRegex(ValueError, 'fewer namespace'):
+            run.reopen_fence_state(self.live(0), self.live(4, owned=5))
+        with self.assertRaisesRegex(ValueError, 'regressed'):
+            run.reopen_fence_state(self.live(7), self.live(6))
+        fixture = run.reopen_fence_state(self.live(0, fixtures=2), self.live(0, fixtures=2))
+        self.assertFalse(fixture['available'])
+        self.assertIn('fixture target', fixture['reason'])
+        missing = run.reopen_fence_state(dict(available=False, counters={}),
+                                         self.live(0))
+        self.assertFalse(missing['available'])
+
+    def audit(self, tables):
+        return dict(databases={'ns': dict(native=dict(tables=tables),
+                                         remote=dict(tables=tables))},
+                    rocksdb={'store': dict(equal=True, tables=tables)})
+
+    def test_audit_comparison_refuses_a_changed_table(self):
+        same = self.audit({'t': [1, 'a']})
+        self.assertTrue(run.audit_comparison(same, self.audit({'t': [1, 'a']}))['equal'])
+        with self.assertRaisesRegex(ValueError, 'differs after the reopen'):
+            run.audit_comparison(same, self.audit({'t': [2, 'a']}))
+
+    def test_index_blob_cache_needs_both_frozen_sui_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine = root / 'sources/sui/crates/typed-store/src/tidehunter_util.rs'
+            engine.parent.mkdir(parents=True)
+            engine.write_text('fn thdb_config() { Config::default() }\n')
+            self.assertFalse(run.index_blob_cache_support(root))
+            message = run.index_blob_cache_error(root)
+            self.assertIn('TH_INDEX_BLOB_CACHE_BYTES', message)
+            self.assertIn('TH_INDEX_BLOB_CACHE_MIN_BYTES', message)
+            self.assertIn('thdb_config', message)
+            self.assertIn('native node', message)
+            engine.write_text(
+                'let v = parse_env_usize("TH_INDEX_BLOB_CACHE_BYTES", 1);\n')
+            self.assertFalse(run.index_blob_cache_support(root),
+                             'the budget row alone is not the pair')
+            engine.write_text(
+                'let v = parse_env_usize("TH_INDEX_BLOB_CACHE_BYTES", 1);\n'
+                'let floor = parse_env_usize("TH_INDEX_BLOB_CACHE_MIN_BYTES", 64 << 20);\n')
+            self.assertTrue(run.index_blob_cache_support(root))
+            self.assertIsNone(run.index_blob_cache_error(root))
+            engine.unlink()
+            (root / 'binaries').mkdir()
+            binary = root / 'binaries/sui-node-remote'
+            binary.write_bytes(b'\0' * 4096 + b'TH_INDEX_BLOB_CACHE_BYTES'
+                               + b'\0' * 16 + b'TH_INDEX_BLOB_CACHE_MIN_BYTES' + b'\0' * 8)
+            self.assertTrue(run.index_blob_cache_support(root))
+            binary.write_bytes(b'\0' * 4096 + b'TH_INDEX_BLOB_CACHE_BYTES' + b'\0' * 16)
+            self.assertFalse(run.index_blob_cache_support(root))
+
+    def test_the_floor_is_accepted_at_zero_and_never_exceeds_the_budget(self):
+        self.assertIsNone(run.index_blob_cache_floor_error(None, 1024))
+        self.assertIsNone(run.index_blob_cache_floor_error(0, 1024))
+        self.assertIsNone(run.index_blob_cache_floor_error(64 << 20, 1024))
+        self.assertIsNone(run.index_blob_cache_floor_error(64 << 20, 64))
+        self.assertIsNone(run.index_blob_cache_floor_error(1 << 30, 0))
+        self.assertIn('exceeds its budget',
+                      run.index_blob_cache_floor_error((1 << 30) + 1, 1024))
+        self.assertIsNone(run.index_blob_cache_floor_error((1 << 30) - 1, 1024))
+
+    def test_index_blob_cache_is_an_explicit_off_by_default_knob(self):
+        environment = dict(tier='native', fragment_mib=8, driver_concurrency=4,
+                           pacing_ms=0, value_cache_size=None,
+                           default_value_cache_size=1000, max_dirty_keys=1024,
+                           snapshot_written_bytes=8 << 30, max_maps=3,
+                           max_index_maps=3, index_blob_cache_min_bytes=None,
+                           read_profile_limit=0, native_write_profile_limit=0,
+                           mutex_count=1)
+        off = run.runtime_environment({'PATH': '/bin'}, index_blob_cache_bytes=0,
+                                      **environment)
+        self.assertNotIn('TH_INDEX_BLOB_CACHE_BYTES', off)
+        inherited = run.runtime_environment({'TH_INDEX_BLOB_CACHE_BYTES': '1024'},
+                                            index_blob_cache_bytes=0, **environment)
+        self.assertNotIn('TH_INDEX_BLOB_CACHE_BYTES', inherited,
+                         'an inherited budget never sizes the cache behind the runner')
+        on = run.runtime_environment({'PATH': '/bin'},
+                                     index_blob_cache_bytes=(1 << 30), **environment)
+        self.assertEqual(on['TH_INDEX_BLOB_CACHE_BYTES'], str(1 << 30))
+
+
+class ReopenWithFakes(unittest.TestCase):
+    """The reopen orchestration against a fake node, RPC and metrics server."""
+
+    # The real S1-1-native attempt 2 reopen lines: the rpc-store resumed and
+    # the framework resumed all ten pipelines from the frozen tip watermark.
+    REOPEN_LOG = (Path(__file__).resolve().parent / 'fixtures' /
+                  'reopen-native-attempt2.log').read_text()
+
+    class Child:
+        returncode = -signal.SIGTERM
+
+    class Owned:
+        def __init__(self, root):
+            self.root, self.commands, self.stopped = Path(root), [], []
+
+        def start(self, name, command, extra=None):
+            self.commands.append((name, [str(part) for part in command], extra))
+            Path(self.root).mkdir(parents=True, exist_ok=True)
+            (Path(self.root) / f'{name}.log').write_text(ReopenWithFakes.REOPEN_LOG)
+            return ReopenWithFakes.Child()
+
+        def stop(self, child):
+            self.stopped.append(child)
+            return dict(signal='SIGTERM', returncode=-signal.SIGTERM,
+                        reaped_returncode=-signal.SIGTERM, seconds=0.1,
+                        sigkill=False, stacks=None)
+
+    class Response:
+        def __init__(self, data):
+            self.data = data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size=-1):
+            return self.data
+
+    def assert_reopened(self, log, owned):
+        self.assertEqual(log, owned.root / 'reopen.log',
+                         'the wait reads the phase log from the experiment output root')
+        self.assertIn('Ingestion range cohort=0 start=1776', log.read_text())
+
+    def reopen(self, root, *, producer_delta='', tail=2, after_status=None):
+        # The configuration root (`root`) and the experiment output root
+        # (`root/experiment`, where Owned writes phase logs) differ at run time.
+        owned = self.Owned(Path(root) / 'experiment')
+
+        def rpc(address, method, params):
+            sequence = int(params[0])
+            shift = producer_delta if address == 'producer' else ''
+            return dict(sequenceNumber=sequence, digest=f'D{sequence}{shift}', epoch=0)
+
+        scraped = []
+
+        def urlopen(url, *args, **kwargs):
+            scraped.append(url)
+            return self.Response(b'last_executed_checkpoint 1775\n')
+
+        def catchup(child, address, log, tip, metrics):
+            self.assert_reopened(log, owned)
+            return metrics, dict(status='persisted-watermark-at-frozen-tip',
+                                 committer_batches={})
+
+        with patch.object(run.checkpoint, 'wait_rpc', lambda child, address: 1775), \
+                patch.object(run.checkpoint, 'wait_for_reopened_indexes', catchup), \
+                patch.object(run.checkpoint, 'reopened_index_state',
+                             after_status or run.checkpoint.reopened_index_state), \
+                patch.object(run.checkpoint, 'rpc', rpc), \
+                patch.object(run.urllib.request, 'urlopen', urlopen):
+            receipt, metrics = run.reopen(
+                owned, binary='sui-node-remote', root=Path(root), address='node',
+                metrics_address='node-metrics',
+                producer_address='producer', tip=1775, digest='D1775', bound=1776,
+                extra={'SUI_SHARDED_WAL_CONFIG': 'config.json'},
+                tail_checkpoints=tail)
+        # The node serves Prometheus on its metrics address, not on JSON-RPC:
+        # once before the wait and once after the tail read-back.
+        self.assertEqual(scraped, ['http://node-metrics/metrics',
+                                   'http://node-metrics/metrics'])
+        return owned, receipt, metrics
+
+    def test_reopen_certifies_the_tip_and_reads_back_the_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            owned, receipt, metrics = self.reopen(tmp)
+            self.assertEqual(receipt['certified'], dict(
+                sequenceNumber=1775, digest='D1775', epoch=0))
+            self.assertEqual(receipt['tail']['window'], [1774, 1775])
+            self.assertEqual([row['digest'] for row in receipt['tail']['sample']],
+                             ['D1774', 'D1775'])
+            self.assertEqual(receipt['exit_code'], -signal.SIGTERM)
+            self.assertEqual(len(owned.stopped), 1)
+            name, command, extra = owned.commands[0]
+            self.assertEqual(name, 'reopen')
+            self.assertEqual(command[-2:], ['--run-with-range-checkpoint', '1776'],
+                             'the inclusive bound stays above the persisted watermark')
+            self.assertEqual(extra, {'SUI_SHARDED_WAL_CONFIG': 'config.json'})
+            self.assertEqual((Path(tmp) / 'experiment' / 'reopen-final.prom').read_bytes(),
+                             b'last_executed_checkpoint 1775\n')
+
+    def test_a_changed_tail_digest_fails_the_reopen(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                self.assertRaisesRegex(RuntimeError, 'differs after the reopen'):
+            self.reopen(tmp, producer_delta='!', tail=1)
+
+    def test_an_index_state_that_changed_during_the_tail_read_back_fails(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                self.assertRaisesRegex(RuntimeError, 'changed state during the tail read-back'):
+            self.reopen(tmp, after_status=lambda metrics, log, tip: dict(
+                status='all-ten-committed-at-frozen-tip', committer_batches={'balance': 1}))
+
+
+class CampaignBuildTargets(unittest.TestCase):
+    source_tree = CheckpointSourceBoundaries.source_tree
+    replay_binding = CheckpointSourceBoundaries.replay_binding
+
+    support_relative = 'experiments/sui-checkpoint/checkpoint_support.py'
+
+    def test_owner_is_a_kv_research_binary_and_transport_floor_is_dropped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            identities, manifest = self.replay_binding(root)
+            artifact = root / 'cargo-artifact'
+            artifact.parent.mkdir(exist_ok=True)
+            for owner in ('sui', 'tidehunter-sharded-wal'):
+                path = root / 'sources' / owner / 'Cargo.lock'
+                path.write_text('# frozen\n')
+                identities[owner]['files']['Cargo.lock'] = {
+                    'sha256': build.digest(path), 'mode': 0o644}
+            build.save(root / 'source-manifest.json', identities)
+            manifest['source_manifest_sha256'] = build.digest(root / 'source-manifest.json')
+            build.save(root / 'plan.json', dict(manifest, fabric=False, jobs=2,
+                native_features=['typed-store/tidehunter'],
+                remote_features=['sui-node/sharded-wal']))
+
+            def emitted(log, name, kind):
+                artifact.write_bytes(name.encode())
+                return artifact
+            with patch.object(build, 'bounded'), \
+                    patch.object(build, 'compiler_identity', return_value={}), \
+                    patch.object(build, 'cargo_executable', side_effect=emitted), \
+                    patch.object(build.subprocess, 'check_output', return_value=b''):
+                build.build(SimpleNamespace(output=root, target=root / 'target', deadline=60))
+            receipt = json.loads((root / 'build-manifest.json').read_text())
+            labels = [command['label'] for command in receipt['commands']]
+            self.assertEqual(labels, ['sui-node-native', 'sui-node-remote', 'rocksdb-audit',
+                                      'storage-node', 'state-audit'])
+            owner = next(c for c in receipt['commands'] if c['label'] == 'storage-node')
+            for argument in ('-p', 'kv-research', '--bin', 'kv-research', '--features', 'test-utils'):
+                self.assertIn(argument, owner['command'])
+            self.assertFalse(any('sharded_wal_bench' in argument
+                                 or 'sharded_wal_transport_bench' in argument
+                                 for c in receipt['commands'] for argument in c['command']))
+            self.assertEqual(set(receipt['binaries']), set(labels))
 
 
 class ReplaySamplingLifecycle(unittest.TestCase):
@@ -700,9 +1298,14 @@ class AggregateMetricCut(unittest.TestCase):
     generation counter or a five-partition population.
     """
 
-    def scrape(self, *, reads=10, connects=1, keyspace='store', db='store', extra=''):
+    def scrape(self, *, reads=10, connects=1, keyspace='store', db='store', extra='',
+               watermark=7, sample=1):
         db_label = f',db="{db}"' if db else ''
         return '\n'.join([
+            f'last_executed_checkpoint {watermark}',
+            f'tidehunter_adapter{{namespace="live/store",stat="local_sample_available"}} {sample}',
+            'tidehunter_adapter{namespace="live/store",stat="local_sample_age_ms"} 500',
+            'tidehunter_adapter{namespace="live/store",stat="local_sampler_stopped"} 0',
             f'tidehunter_nvmeof_live_completed_read_ops_total {reads}',
             'tidehunter_nvmeof_live_completed_read_bytes_total 4096',
             'tidehunter_nvmeof_live_read_io_samples_total 4',
@@ -721,7 +1324,8 @@ class AggregateMetricCut(unittest.TestCase):
             'index_blob_cache_fills 1',
         ]) + '\n' + extra
 
-    def wait(self, texts, *, remote=True, namespaces={'live/store'}, budget=1):
+    def wait(self, texts, *, remote=True, namespaces={'live/store'}, budget=1,
+             baseline=None, tip=7, observations=None):
         clock = [10.]
         def sleep(seconds):
             clock[0] += seconds
@@ -739,7 +1343,8 @@ class AggregateMetricCut(unittest.TestCase):
             destination = Path(directory) / 'final.prom'
             try:
                 return run.wait_for_final_metrics(object(), [], 'unused', set(namespaces),
-                    remote=remote, end=10 + budget, destination=destination)
+                    remote=remote, end=10 + budget, destination=destination,
+                    baseline=baseline, tip=tip, observations=observations)
             finally:
                 self.last_retained = destination.read_text() if destination.exists() else None
 
@@ -750,7 +1355,7 @@ class AggregateMetricCut(unittest.TestCase):
         self.assertEqual(baseline['live']['observed_partitions'], 2)
         self.assertEqual(baseline['coordinator']['databases'], ['store'])
         self.assertEqual(baseline['coordinator']['keyspaces'], ['store'])
-        contention = baseline['coordinator']['large_table_contention']['store']
+        contention = baseline['coordinator']['large_table_contention']['']['store']
         self.assertEqual(contention['count'], 2)
         self.assertEqual(contention['mean_us'], 10)
         self.assertEqual(baseline['coordinator']['index_blob_cache']['hits'], 5)
@@ -784,8 +1389,9 @@ class AggregateMetricCut(unittest.TestCase):
                                {'live/store'}, remote=True)
 
     def test_legacy_generation_counters_are_not_required_or_accepted(self):
-        text, cut = self.wait([self.scrape(), self.scrape(reads=11)])
+        text, cut = self.wait([self.scrape(reads=11)], baseline=self.scrape())
         self.assertEqual(cut['status'], 'post-certified-scrape')
+        self.assertEqual(cut['baseline_scope'], analyze.PRE_CERTIFICATION_BASELINE)
         self.assertEqual(cut['baseline']['live']['completed_read_ops'], 10)
         self.assertEqual(cut['final']['live']['completed_read_ops'], 11)
         self.assertEqual(self.last_retained, text)
@@ -798,23 +1404,75 @@ class AggregateMetricCut(unittest.TestCase):
         baseline = analyze.metric_cut(analyze.parse_metrics(self.scrape()), {'live/store'}, remote=True)
         final = analyze.metric_cut(analyze.parse_metrics(self.scrape(reads=11)), {'live/store'}, remote=True)
         cut = dict(status='post-certified-scrape', required_namespaces=['live/store'],
-                   baseline=baseline, final=final)
+                   baseline=baseline, final=final,
+                   baseline_scope=analyze.PRE_CERTIFICATION_BASELINE)
         values = analyze.parse_metrics(self.scrape(reads=11))
         analyze.validate_final_metric_cut(values, {'live/store'}, cut, remote=True)
         for change in (dict(required_namespaces=[]), dict(status='old'),
-                       dict(baseline=dict(live=baseline['live']))):
+                       dict(baseline=dict(live=baseline['live'])),
+                       dict(baseline_scope='first post-certification scrape')):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 analyze.validate_final_metric_cut(values, {'live/store'}, cut | change, remote=True)
 
+    def test_remote_cut_requires_a_pre_certification_baseline(self):
+        with self.assertRaisesRegex(ValueError, 'pre-certification baseline'):
+            self.wait([self.scrape(reads=11)])
+
     def test_wait_retains_the_last_real_response_on_no_progress(self):
         with self.assertRaises(TimeoutError):
-            self.wait([self.scrape(), self.scrape()], budget=0.5)
+            self.wait([self.scrape(), self.scrape()], baseline=self.scrape(), budget=0.5)
         self.assertEqual(self.last_retained, self.scrape())
+
+    def test_final_scrape_below_the_certified_tip_is_not_accepted(self):
+        with self.assertRaises(TimeoutError):
+            self.wait([self.scrape(watermark=6, reads=11)], baseline=self.scrape(), budget=0.5)
+        with self.assertRaisesRegex(RuntimeError, 'passed the certified tip'):
+            self.wait([self.scrape(watermark=8, reads=11)], baseline=self.scrape(), budget=0.5)
+
+    def test_final_scrape_regression_fails_the_cut(self):
+        with self.assertRaisesRegex(ValueError, 'regressed'):
+            self.wait([self.scrape(reads=9)], baseline=self.scrape())
+
+    def test_timeout_record_states_available_without_an_advance(self):
+        observations = []
+        with self.assertRaisesRegex(TimeoutError, 'observation\\(s\\), 0 unavailable'):
+            self.wait([self.scrape()], baseline=self.scrape(), budget=0.5,
+                      observations=observations)
+        self.assertTrue(observations[0]['live_available'])
+
+    def test_timeout_record_states_an_unavailable_cut(self):
+        observations = []
+        unavailable = self.scrape(keyspace='other', db='other')
+        with self.assertRaisesRegex(TimeoutError, 'observation\\(s\\), [1-9]\\d* unavailable'):
+            self.wait([unavailable], baseline=self.scrape(), budget=0.5,
+                      observations=observations)
+        self.assertTrue(observations[0]['unavailable'])
+
+    def test_observation_record_is_bounded(self):
+        text, cut = self.wait([self.scrape()] * 200 + [self.scrape(reads=11)],
+                              baseline=self.scrape(), budget=30)
+        self.assertEqual(len(cut['observations']), run.FINAL_METRIC_OBSERVATION_LIMIT)
+        self.assertEqual(cut['final']['live']['completed_read_ops'], 11)
+
+    def test_a_contended_adapter_sample_is_retried_before_acceptance(self):
+        observations = []
+        text, cut = self.wait([self.scrape(reads=11, sample=0), self.scrape(reads=11)],
+                              baseline=self.scrape(), observations=observations)
+        self.assertEqual(text, self.scrape(reads=11))
+        self.assertEqual(cut['final']['live']['completed_read_ops'], 11)
+        self.assertEqual(observations[0]['adapter_unavailable'],
+                         'live/store: no usable adapter sample (last sample 500 ms old)')
+        stopped = []
+        with self.assertRaisesRegex(TimeoutError, 'no usable adapter sample'):
+            self.wait([self.scrape(sample=0)], baseline=self.scrape(), budget=0.5,
+                      observations=stopped)
+        self.assertIn('adapter_unavailable', stopped[-1])
 
     def test_missing_coordinator_namespace_is_retried_not_accepted(self):
         with self.assertRaises(TimeoutError):
-            self.wait([self.scrape(keyspace='other', db='other'), self.scrape(keyspace='other', db='other')],
-                      namespaces={'live/store'}, budget=0.5)
+            self.wait([self.scrape(keyspace='other', db='other'),
+                       self.scrape(keyspace='other', db='other')],
+                      baseline=self.scrape(), namespaces={'live/store'}, budget=0.5)
         self.assertEqual(self.last_retained, self.scrape(keyspace='other', db='other'))
 
     def test_native_cut_needs_no_live_family(self):
@@ -832,6 +1490,282 @@ class AggregateMetricCut(unittest.TestCase):
             {'live/checkpoints', 'live/store/perpetual', 'live/store/epoch_1'})
         with self.assertRaises(ValueError):
             run.live_metric_namespaces(schema, 2)
+
+
+def owned_leader(pid):
+    """An OwnedProcess stand-in whose signals, wait and reap are local."""
+    child = object.__new__(build.OwnedProcess)
+    child.pid, child.args, child.returncode, child.reaped = pid, ['leader'], None, False
+    return child
+
+
+class ShutdownGrace(unittest.TestCase):
+    def test_every_owned_stop_uses_the_declared_grace(self):
+        self.assertEqual(run.SHUTDOWN_GRACE_SECONDS, 30)
+        self.assertEqual(run.SHUTDOWN_GRACE_SECONDS,
+                         stage3_specs.SHUTDOWN_GRACE_SECONDS)
+        with tempfile.TemporaryDirectory() as tmp:
+            owner = run.Owned(Path(tmp), {})
+            child = object.__new__(build.OwnedProcess)
+            child.name = 'remote'
+            owner.children.append(child)
+            with patch.object(build, 'stop_group', return_value={}) as stop:
+                owner.stop(child)
+            self.assertEqual(stop.call_args.kwargs['grace'],
+                             run.SHUTDOWN_GRACE_SECONDS)
+            self.assertEqual(stop.call_args.kwargs['label'], 'remote')
+            self.assertEqual(stop.call_args.kwargs['stacks'],
+                             Path(tmp) / 'remote-shutdown-stacks.txt')
+        self.assertEqual(run.Owned(Path('/unused'), {}, shutdown_grace=7).shutdown_grace, 7)
+
+    def test_a_clean_sigterm_exit_is_not_a_forced_kill(self):
+        child = owned_leader(4242)
+        sent = []
+        child.signal_group = sent.append
+        def wait(timeout):
+            child.returncode = -signal.SIGTERM
+            return child.returncode
+        def reap(timeout):
+            child.reaped = True
+            return child.returncode
+        child.wait, child.reap = wait, reap
+        record = build.stop_group(child)
+        self.assertEqual(record['signal'], 'SIGTERM')
+        self.assertEqual(record['returncode'], -signal.SIGTERM)
+        self.assertEqual(record['reaped_returncode'], -signal.SIGTERM)
+        self.assertFalse(record['sigkill'])
+        self.assertGreaterEqual(record['seconds'], 0)
+        self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
+
+    def test_a_leader_that_exits_with_a_code_keeps_that_code(self):
+        child = owned_leader(4243)
+        child.signal_group = lambda number: None
+        def wait(timeout):
+            child.returncode = 7
+            return 7
+        def reap(timeout):
+            child.reaped = True
+            return 7
+        child.wait, child.reap = wait, reap
+        record = build.stop_group(child, grace=30)
+        self.assertEqual(record['returncode'], 7)
+        self.assertEqual(record['reaped_returncode'], 7)
+        self.assertFalse(record['sigkill'])
+        self.assertIsNone(record['stacks'])
+
+    def test_a_process_ignoring_sigterm_is_killed_after_the_grace_with_stacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = root / 'proc'
+            leader = proc / '4244' / 'task' / '4244'
+            member = proc / '4245' / 'task' / '4251'
+            for task, comm, stack in ((leader, 'sui-node', 'stack-leader'),
+                                      (member, 'storage-node', 'stack-member')):
+                task.mkdir(parents=True)
+                (task.parent.parent / 'stat').write_text(
+                    f'{task.parent.parent.name} ({comm}) S 1 4244 4244 0 -1\n')
+                (task / 'comm').write_text(comm + '\n')
+                (task / 'stat').write_text(
+                    f'{task.name} ({comm}) S 1 4244 4244 0 -1 4194560\n')
+                (task / 'wchan').write_text('wait_woken\n')
+                (task / 'syscall').write_text('0 0x0 0x0\n')
+                (task / 'stack').write_text(stack + '\n')
+            destination = root / 'remote-shutdown-stacks.txt'
+            child = owned_leader(4244)
+            sent, seen = [], {}
+            def signal_group(number):
+                sent.append(number)
+                if number == signal.SIGKILL:
+                    seen['stacks_before_sigkill'] = destination.exists()
+            child.signal_group = signal_group
+            def wait(timeout):
+                raise subprocess.TimeoutExpired(child.args, timeout)
+            def reap(timeout):
+                seen['stacks_at_reap'] = destination.exists()
+                child.reaped = True
+                child.returncode = -signal.SIGKILL
+                return child.returncode
+            child.wait, child.reap = wait, reap
+            def never(command, **kwargs):
+                raise AssertionError('no thread dumper is installed')
+            record = build.stop_group(child, grace=30, stacks=destination,
+                                      label='remote', proc_root=proc,
+                                      which=lambda name: None, runner=never)
+            self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
+            self.assertTrue(record['sigkill'])
+            self.assertEqual(record['returncode'], 'killed after grace')
+            self.assertEqual(record['reaped_returncode'], -signal.SIGKILL)
+            self.assertEqual(record['stacks'], str(destination))
+            self.assertTrue(seen['stacks_before_sigkill'])
+            self.assertTrue(seen['stacks_at_reap'])
+            text = destination.read_text()
+            for expected in ('label=remote', 'group: 4244 4245', 'sui-node',
+                             'storage-node', 'stack-leader', 'stack-member'):
+                self.assertIn(expected, text)
+
+    def test_the_external_thread_dump_runs_only_when_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = root / 'proc' / '4246' / 'task' / '4246'
+            task.mkdir(parents=True)
+            (task / 'comm').write_text('sui-node\n')
+            destination = root / 'remote-shutdown-stacks.txt'
+            calls = []
+            def runner(command, **kwargs):
+                calls.append(command)
+                return SimpleNamespace(stdout=b'Thread 1 (LWP 4246)\n')
+            build.capture_shutdown_stacks(
+                4246, destination, proc_root=root / 'proc',
+                which=lambda name: '/usr/bin/gdb' if name == 'gdb' else None,
+                runner=runner)
+            self.assertEqual(calls, [['gdb', '-batch', '-p', '4246',
+                                      '-ex', 'thread apply all bt']])
+            self.assertIn('Thread 1 (LWP 4246)', destination.read_text())
+            calls.clear()
+            build.capture_shutdown_stacks(
+                4246, destination, proc_root=root / 'proc',
+                which=lambda name: None, runner=runner)
+            self.assertEqual(calls, [])
+            self.assertIn('not found', destination.read_text())
+
+    def _replay(self, root, stop_record):
+        sink = {}
+        owned = SimpleNamespace(root=root, start=lambda *args, **kwargs: object(),
+                                stop=lambda child: stop_record)
+        text = 'last_executed_checkpoint 1\n'
+        now = [0.0]
+        def monotonic():
+            now[0] += 0.1
+            return now[0]
+        clock = SimpleNamespace(monotonic=monotonic, sleep=lambda seconds: None)
+        with patch.object(run, 'time', clock), \
+                patch.object(run, 'sample',
+                             return_value={'pid': 1, 'exited': False}), \
+                patch.object(run, 'host_sample', return_value={}), \
+                patch.object(run.checkpoint, 'configuration',
+                             return_value={'metrics-address': 'unused',
+                                           'json-rpc-address': 'unused'}), \
+                patch.object(run.checkpoint, 'wait_for_rpc_indexes',
+                             return_value=(text, {})), \
+                patch.object(run.checkpoint, 'rpc',
+                             return_value={'digest': 'digest',
+                                           'sequenceNumber': 1, 'epoch': 0}), \
+                patch.object(run.checkpoint, 'replay_phases', return_value={}), \
+                patch.object(run.deployment, 'schemas',
+                             return_value={'live/store': {},
+                                           'live/store/epoch_0': {}}), \
+                patch.object(run.urllib.request, 'urlopen',
+                             side_effect=lambda *a, **k: io.BytesIO(text.encode())), \
+                patch.object(run, 'wait_for_final_metrics',
+                             return_value=(text, {'available': True})):
+            try:
+                result = run.replay(
+                    owned, 'unused', root, 'remote', 1, 'digest',
+                    {'SUI_SHARDED_WAL_SCHEMA_OUTPUT': str(root / 'schema')},
+                    [], 30, record=sink)
+            except RuntimeError as error:
+                return sink, error
+        return sink, result
+
+    def test_the_mode_result_carries_the_stop_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'remote.log').write_text('')
+            record = dict(signal='SIGTERM', returncode=-signal.SIGTERM,
+                          reaped_returncode=-signal.SIGTERM, seconds=0.25,
+                          sigkill=False, stacks=None)
+            sink, result = self._replay(root, record)
+            self.assertIs(result, sink)
+            self.assertEqual(result['shutdown'], record)
+            self.assertEqual(result['exit_code'], -signal.SIGTERM)
+
+    def test_a_nonzero_exit_is_reported_with_its_code_before_the_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'remote.log').write_text('')
+            record = dict(signal='SIGTERM', returncode=7, reaped_returncode=7,
+                          seconds=0.25, sigkill=False, stacks=None)
+            sink, error = self._replay(root, record)
+            self.assertIsInstance(error, RuntimeError)
+            self.assertIn('return code 7', str(error))
+            self.assertIn('0.250 s after SIGTERM', str(error))
+            self.assertNotIn('killed after grace', str(error))
+            self.assertEqual(sink['shutdown'], record)
+            self.assertEqual(sink['exit_code'], 7)
+
+
+class FreshnessFailureRecord(unittest.TestCase):
+    def test_a_failed_gate_saves_its_bounded_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            text = 'last_executed_checkpoint 1\n'
+            owned = SimpleNamespace(root=root, start=lambda *args, **kwargs: object())
+            def refuse(*args, **kwargs):
+                kwargs['observations'].append(dict(
+                    seconds=0.5, live_available=True, keyspaces=['store']))
+                raise TimeoutError(
+                    'final metrics freshness exceeded original replay deadline: '
+                    '1 observation(s), 0 unavailable, last []')
+            with patch.object(run, 'sample', return_value={'pid': 1, 'exited': False}), \
+                    patch.object(run, 'host_sample', return_value={}), \
+                    patch.object(run.checkpoint, 'configuration',
+                                 return_value={'metrics-address': 'unused',
+                                               'json-rpc-address': 'unused'}), \
+                    patch.object(run.checkpoint, 'wait_for_rpc_indexes',
+                                 return_value=(text, {})), \
+                    patch.object(run.checkpoint, 'rpc',
+                                 return_value={'digest': 'digest',
+                                               'sequenceNumber': 1, 'epoch': 0}), \
+                    patch.object(run.deployment, 'schemas',
+                                 return_value={'live/store': {},
+                                               'live/store/epoch_0': {}}), \
+                    patch.object(run.urllib.request, 'urlopen',
+                                 side_effect=lambda *a, **k: io.BytesIO(text.encode())), \
+                    patch.object(run, 'wait_for_final_metrics', side_effect=refuse):
+                with self.assertRaisesRegex(TimeoutError, '1 observation'):
+                    run.replay(owned, 'unused', root, 'remote', 1, 'digest',
+                               {'SUI_SHARDED_WAL_SCHEMA_OUTPUT': str(root / 'schema')},
+                               [], 30)
+            record = json.loads((root / 'remote-freshness.json').read_text())
+            self.assertEqual(record['status'], 'failed')
+            self.assertEqual(record['tip'], 1)
+            self.assertIn('1 observation', record['failure'])
+            self.assertTrue(record['observations'][0]['live_available'])
+
+    def test_replay_passes_the_last_replay_scrape_below_the_certified_tip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scrapes = ['last_executed_checkpoint 0\n', 'last_executed_checkpoint 1\n',
+                       'last_executed_checkpoint 2\n', 'last_executed_checkpoint 2\n']
+            seen = {}
+            def refuse(*args, **kwargs):
+                seen.update(baseline=kwargs['baseline'], tip=kwargs['tip'])
+                raise TimeoutError(
+                    'final metrics freshness exceeded original replay deadline: '
+                    '0 observation(s), 0 unavailable, last []')
+            owned = SimpleNamespace(root=root, start=lambda *args, **kwargs: object())
+            with patch.object(run, 'sample', return_value={'pid': 1, 'exited': False}), \
+                    patch.object(run, 'host_sample', return_value={}), \
+                    patch.object(run.checkpoint, 'configuration',
+                                 return_value={'metrics-address': 'unused',
+                                               'json-rpc-address': 'unused'}), \
+                    patch.object(run.checkpoint, 'wait_for_rpc_indexes',
+                                 return_value=(scrapes[-1], {})), \
+                    patch.object(run.checkpoint, 'rpc',
+                                 return_value={'digest': 'digest',
+                                               'sequenceNumber': 2, 'epoch': 0}), \
+                    patch.object(run.deployment, 'schemas',
+                                 return_value={'live/store': {},
+                                               'live/store/epoch_0': {}}), \
+                    patch.object(run.urllib.request, 'urlopen',
+                                 side_effect=[io.BytesIO(text.encode()) for text in scrapes]), \
+                    patch.object(run, 'wait_for_final_metrics', side_effect=refuse):
+                with self.assertRaisesRegex(TimeoutError, '0 observation'):
+                    run.replay(owned, 'unused', root, 'remote', 2, 'digest',
+                               {'SUI_SHARDED_WAL_SCHEMA_OUTPUT': str(root / 'schema')},
+                               [], 30)
+            self.assertEqual(seen['tip'], 2)
+            self.assertEqual(seen['baseline'], scrapes[1])
 
 
 class EvidenceBoundaries(unittest.TestCase):
@@ -1036,9 +1970,12 @@ class EvidenceBoundaries(unittest.TestCase):
                 current = analyze.metric_cut(analyze.parse_metrics(text), {'live/db'}, remote=remote)
                 baseline = analyze.metric_cut(analyze.parse_metrics(scrape(9) if remote else text),
                                               {'live/db'}, remote=remote) if remote else current
-                return dict(status='post-certified-scrape', required_namespaces=['live/db'],
-                            baseline=baseline, final=current, observations=[], seconds=0.,
-                            unavailable_observations=0)
+                cut = dict(status='post-certified-scrape', required_namespaces=['live/db'],
+                           baseline=baseline, final=current, observations=[], seconds=0.,
+                           unavailable_observations=0)
+                if remote:
+                    cut['baseline_scope'] = analyze.PRE_CERTIFICATION_BASELINE
+                return cut
             native_text = 'last_executed_checkpoint 1\n'
             def replay_for(cut):
                 return dict(completed_checkpoint_digest='tip', elapsed_seconds_including_startup=2,
@@ -1145,6 +2082,183 @@ class ExternalResourceBoundaries(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.validate()
 
+
+class EngineDefaults(unittest.TestCase):
+    """No cell pins a fork default unless its reviewed row declares it (F9)."""
+
+    def environment(self, **changes):
+        values = dict(tier='native', fragment_mib=1024, driver_concurrency=4,
+                      pacing_ms=0, value_cache_size=None,
+                      default_value_cache_size=1000, max_dirty_keys=1024,
+                      snapshot_written_bytes=8 << 30, max_maps=None,
+                      max_index_maps=None, index_blob_cache_min_bytes=None,
+                      index_blob_cache_bytes=0, read_profile_limit=0,
+                      native_write_profile_limit=0, mutex_count=1)
+        values.update(changes)
+        return run.runtime_environment({'PATH': '/bin', 'TH_MAX_MAPS': '99'}, **values)
+
+    def test_the_map_rows_stay_unset_and_the_mutex_row_is_pinned(self):
+        env = self.environment()
+        self.assertNotIn('TH_MAX_MAPS', env)
+        self.assertNotIn('TH_MAX_INDEX_MAPS', env)
+        self.assertEqual(env['TH_DEFAULT_MUTEX_COUNT'], '1',
+                         'the frozen fixture layout is explicit, not inherited')
+        self.assertEqual(env['TH_FRAG_SIZE'], str(1024 * deployment.MIB))
+
+    def test_a_declared_map_limit_is_written_and_validated(self):
+        env = self.environment(max_maps=3, max_index_maps=4)
+        self.assertEqual(env['TH_MAX_MAPS'], '3')
+        self.assertEqual(env['TH_MAX_INDEX_MAPS'], '4')
+        for field in ('max_maps', 'max_index_maps'):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'panics below 3'):
+                self.environment(**{field: 2})
+
+
+class FrozenMutexCount(unittest.TestCase):
+    """The replay declares the frozen fixture's keyspace layout."""
+
+    def fixture(self, root, *, mutexes=1, name='checkpoint_content', extra=None):
+        shape = (Path(root) / 'producer' / 'store' / 'live' / 'checkpoints'
+                 / 'shape_v2.yaml')
+        shape.parent.mkdir(parents=True)
+        lines = ['key_spaces:', '- inner:', '    id: 0', f'    name: {name}',
+                 '    key_indexing: !Fixed 32', f'    mutexes: {mutexes}',
+                 '    key_type: !Uniform', '      cells_per_mutex: 1']
+        if extra is not None:
+            lines += ['- inner:', '    id: 1', f'    name: {extra[0]}',
+                      f'    mutexes: {extra[1]}']
+        shape.write_text('\n'.join(lines) + '\n')
+        return Path(root)
+
+    def test_the_count_comes_from_the_checkpoint_content_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.fixture(tmp, mutexes=3, extra=('other', 7))
+            self.assertEqual(run.frozen_mutex_count(root), 3)
+
+    def test_a_shape_without_the_checkpoint_row_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.fixture(tmp, name='other')
+            with self.assertRaisesRegex(ValueError, 'checkpoint_content'):
+                run.frozen_mutex_count(root)
+
+    def test_two_shapes_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.fixture(tmp)
+            source = next((root / 'producer').rglob('shape_v2.yaml'))
+            second = (root / 'producer' / 'other' / 'live' / 'checkpoints'
+                      / 'shape_v2.yaml')
+            second.parent.mkdir(parents=True)
+            shutil.copy2(source, second)
+            with self.assertRaisesRegex(ValueError, 'exactly one'):
+                run.frozen_mutex_count(root)
+
+    def test_the_declared_range_is_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.fixture(tmp, mutexes=0)
+            with self.assertRaisesRegex(ValueError, '1..4096'):
+                run.frozen_mutex_count(root)
+
+
+class ReviewedCellAdmission(unittest.TestCase):
+    """A reviewed cell id fixes the knobs the cell may carry (F8, F25)."""
+
+    def namespace(self, cell_id, **overrides):
+        values = dict(cell_id=cell_id, durability_tier='native', fragment_mib=1024,
+                      coordinator_cache_mib=0, max_maps=None, max_index_maps=None,
+                      hold_seconds=0, checkpoints=None, lifecycle_checks=False,
+                      tail_checkpoints=64, value_cache_size=None,
+                      default_value_cache_size=1000, driver_concurrency=4,
+                      pacing_ms=0, max_dirty_keys=1024, index_blob_cache_mib=0,
+                      index_blob_cache_min_bytes=None)
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def test_each_reviewed_row_admits_its_own_knobs(self):
+        rows = {
+            'S1-0-native': dict(),
+            'S1-0-synchronous': dict(),
+            'S1-1-native': dict(lifecycle_checks=True),
+            'S1-7-cache0-native': dict(value_cache_size=0),
+            'S1-7-blob1024-native': dict(index_blob_cache_mib=1024,
+                                         index_blob_cache_min_bytes=0),
+            'M1-paced-c4-native': dict(pacing_ms=245),
+            'M2-cache128-native': dict(default_value_cache_size=128),
+            'M3-native': dict(fragment_mib=64, max_maps=3, max_index_maps=3,
+                              max_dirty_keys=16),
+            'M4-synchronous': dict(fragment_mib=64, index_blob_cache_mib=1024,
+                                   index_blob_cache_min_bytes=0),
+            'M5-hold': dict(hold_seconds=1800),
+        }
+        for cell_id, knobs in rows.items():
+            with self.subTest(cell=cell_id):
+                tier = 'synchronous' if cell_id.endswith('-synchronous') else 'native'
+                row = run.cell_admission(self.namespace(cell_id, durability_tier=tier,
+                                                        **knobs))
+                self.assertEqual(row['id'], cell_id)
+        self.assertIsNone(run.cell_admission(self.namespace(None)))
+
+    def test_a_row_refuses_a_knob_it_does_not_declare(self):
+        cases = (
+            ('S1-1-native', dict(fragment_mib=8), 'fragment-mib'),
+            ('S1-1-native', dict(coordinator_cache_mib=8), 'coordinator-cache-mib'),
+            ('S1-1-native', dict(lifecycle_checks=False), 'lifecycle-checks'),
+            ('M3-native', dict(fragment_mib=1024, max_maps=3, max_index_maps=3), 'fragment-mib'),
+            ('M3-native', dict(fragment_mib=64, max_maps=3, max_index_maps=3,
+                               max_dirty_keys=1024), 'max-dirty-keys'),
+            ('M5-hold', dict(hold_seconds=0), 'hold-seconds'),
+            ('M2-cache0-native', dict(value_cache_size=None), 'value-cache-size'),
+        )
+        for cell_id, knobs, needle in cases:
+            with self.subTest(cell=cell_id, knob=needle):
+                with self.assertRaisesRegex(ValueError, needle):
+                    run.cell_admission(self.namespace(cell_id, **knobs))
+
+    def test_a_wrong_tier_is_refused(self):
+        with self.assertRaisesRegex(ValueError, 'is a native cell, not synchronous'):
+            run.cell_admission(self.namespace('S1-1-native',
+                                              durability_tier='synchronous'))
+
+
+class HoldWindow(unittest.TestCase):
+    """M5: the certified node stays resident while its disk is sampled (F6)."""
+
+    def test_the_hold_samples_disk_and_takes_a_final_scrape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reads = iter(range(1000))
+            def disk_sample():
+                return dict(unix_ns=time.time_ns(),
+                            databases={'live/db': dict(allocated_bytes=next(reads))})
+            with patch.object(run, 'sample', return_value=dict(pid=1)), \
+                    patch.object(run.urllib.request, 'urlopen',
+                                 return_value=io.BytesIO(b'last_executed_checkpoint 3\n')):
+                hold = run.hold_node(object(), object(), [],
+                                     address='127.0.0.1:1', seconds=0.3,
+                                     disk_sample=disk_sample, interval_seconds=0.05,
+                                     destination=root / 'remote-hold.prom',
+                                     poll_seconds=0.01)
+            self.assertGreaterEqual(hold['seconds'], 0.3)
+            self.assertGreaterEqual(len(hold['disk_samples']), 2)
+            self.assertTrue(hold['disk_samples'][-1]['databases'])
+            self.assertTrue(hold['final_metrics_available'])
+            self.assertEqual(hold['requested_seconds'], 0.3)
+            self.assertEqual((root / 'remote-hold.prom').read_text(),
+                             'last_executed_checkpoint 3\n')
+            self.assertFalse(hold['triggers']['snapshot']['triggered'])
+            self.assertFalse(hold['triggers']['relocation']['triggered'])
+            self.assertIn('no external trigger', hold['triggers']['snapshot']['reason'])
+
+    def test_a_dead_node_fails_the_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(run, 'sample',
+                              return_value=dict(pid=7, exited=True, exit_code=9)):
+                with self.assertRaisesRegex(RuntimeError, 'exited with code 9'):
+                    run.hold_node(object(), object(), [], address='127.0.0.1:1',
+                                  seconds=0.2,
+                                  disk_sample=lambda: dict(databases={}),
+                                  interval_seconds=0.05,
+                                  destination=Path(tmp) / 'remote-hold.prom',
+                                  poll_seconds=0.01)
 
 
 if __name__=='__main__':

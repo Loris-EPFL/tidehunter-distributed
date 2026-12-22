@@ -20,6 +20,10 @@ TRACE_MAX_SERIALIZED_BYTES = MAX_JSON_BYTES - CPU_MAX_BYTES - OWNER_TRACE_JSON_M
 START_STATES = {}
 CPU_MAX_SAMPLES = 7200
 CPU_MAX_CPUS = 256
+# The E8 owner sampler: one 1 Hz row of data-device, refault and cache state.
+OWNER_CACHE_VMSTAT_KEYS = ('workingset_refault_file', 'pgmajfault', 'nr_inactive_file',
+                           'nr_active_file', 'nr_file_pages')
+OWNER_CACHE_MEMINFO_KEYS = ('Cached', 'MemAvailable')
 
 
 def cpu_ticks(path=Path('/proc/stat')):
@@ -103,6 +107,63 @@ def sample_cpu(directory, stat_path=Path('/proc/stat'), duration_seconds=CPU_MAX
     temporary.replace(output)
 
 
+def owner_cache_snapshot(proc=Path('/proc')):
+    """The bounded per-host state of one E8 sample."""
+    diskstats = [line for line in (proc / 'diskstats').read_text().splitlines()
+                 if ' nvme' in line]
+    vmstat = {}
+    for line in (proc / 'vmstat').read_text().splitlines():
+        name, _, rest = line.partition(' ')
+        if name in OWNER_CACHE_VMSTAT_KEYS:
+            vmstat[name] = int(rest)
+    meminfo = {}
+    for line in (proc / 'meminfo').read_text().splitlines():
+        name, _, rest = line.partition(':')
+        if name in OWNER_CACHE_MEMINFO_KEYS:
+            meminfo[name] = int(rest.split()[0])
+    return {'diskstats_nvme': diskstats, 'vmstat': vmstat, 'meminfo': meminfo}
+
+
+def sample_owner_cache(directory, duration_seconds=CPU_MAX_SAMPLES, proc=Path('/proc')):
+    """One-second owner cache rows plus the final partial interval, bounded."""
+    directory = Path(directory)
+    artifact = {'available': False, 'source': '/proc/diskstats /proc/vmstat /proc/meminfo',
+                'interval_seconds': 1,
+                'scope': 'owner sampler start to stop; includes the final partial interval',
+                'samples': [], 'truncated': False}
+    output = directory / 'owner-cache.json'
+    try:
+        (directory / 'owner-cache.ready').touch()
+        previous = time.monotonic()
+        expires = previous + duration_seconds
+        size = 0
+        for index in range(CPU_MAX_SAMPLES):
+            deadline = min(previous + 1, expires)
+            while not (directory / 'owner-cache.stop').exists() and time.monotonic() < deadline:
+                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+            snapshot = owner_cache_snapshot(proc)
+            sample = {'elapsed_seconds': time.monotonic() - previous, **snapshot}
+            size += len(json.dumps(sample)) + 2
+            if size > CPU_MAX_BYTES - 4096:
+                artifact['truncated'] = True
+                break
+            artifact['samples'].append(sample)
+            previous = time.monotonic()
+            if (directory / 'owner-cache.stop').exists():
+                break
+            if previous >= expires:
+                artifact.update(truncated=True, reason='owner cache sampling deadline expired')
+                break
+        else:
+            artifact['truncated'] = True
+        artifact['available'] = bool(artifact['samples']) and not artifact['truncated']
+    except (OSError, ValueError) as error:
+        artifact['reason'] = str(error)
+    temporary = output.with_suffix('.tmp')
+    temporary.write_text(json.dumps(artifact) + '\n')
+    temporary.replace(output)
+
+
 def _start_sampler(directory, kind, duration_seconds, args=()):
     directory = Path(directory)
     if not 0 < duration_seconds <= CPU_MAX_SAMPLES:
@@ -152,6 +213,14 @@ def start_cpu(directory, duration_seconds=CPU_MAX_SAMPLES):
 
 def stop_cpu(state):
     return _stop_sampler(state, 'owner-cpu')
+
+
+def start_cache(directory, duration_seconds=CPU_MAX_SAMPLES):
+    return _start_sampler(directory, 'owner-cache', duration_seconds)
+
+
+def stop_cache(state):
+    return _stop_sampler(state, 'owner-cache')
 
 
 def memory_snapshot(cgroup):
@@ -488,7 +557,10 @@ if __name__ == '__main__':
         sample_threads(sys.argv[2], int(sys.argv[4]), duration_seconds=float(sys.argv[3]))
     elif len(sys.argv) == 5 and sys.argv[1] == '--sample-cgroup-memory':
         sample_memory(sys.argv[2], sys.argv[4], float(sys.argv[3]))
+    elif len(sys.argv) == 4 and sys.argv[1] == '--sample-owner-cache':
+        sample_owner_cache(sys.argv[2], duration_seconds=float(sys.argv[3]))
     else:
         raise SystemExit('usage: owner_ftrace.py --sample-owner-cpu DIRECTORY DURATION_SECONDS | '
                          '--sample-thread-cpu DIRECTORY DURATION_SECONDS PID | '
-                         '--sample-cgroup-memory DIRECTORY DURATION_SECONDS CGROUP')
+                         '--sample-cgroup-memory DIRECTORY DURATION_SECONDS CGROUP | '
+                         '--sample-owner-cache DIRECTORY DURATION_SECONDS')

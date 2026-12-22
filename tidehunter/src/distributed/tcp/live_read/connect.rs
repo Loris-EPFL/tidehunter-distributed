@@ -5,8 +5,9 @@
 //! items stay private to that module through `pub(super)`.
 
 use super::TcpError;
-use super::{Grant, VersionPosition};
+use super::{GrantScope, PhysicalValueAddress};
 use crate::crc::CrcFrame;
+use crate::distributed::nvmeof::live_connect::is_transient_fabrics_rejection;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,9 @@ use std::time::{Duration, Instant};
 pub(super) enum ConnectError {
     /// The controller pool has no free slot; may clear soon.
     PoolFull(io::Error),
+    /// The pool's RDMA resource bound refused the controller before any
+    /// fabrics connect. A capacity condition, not a broken subsystem.
+    BudgetExhausted(io::Error),
     Failed(TcpError),
 }
 
@@ -21,11 +25,17 @@ pub(super) fn failed(error: impl std::fmt::Display) -> ConnectError {
     ConnectError::Failed(TcpError::component(error))
 }
 
-/// A setup that hit its deadline is transient, not a broken ring. Keep the
-/// class so a slow connect does not poison the read authority.
+/// A setup that hit its deadline or a definitive controller rejection is
+/// transient, not a broken ring. Keep the class so the read retries within its
+/// deadline without poisoning the read authority. A generic `ConnectionReset`
+/// from a control exchange is not a controller rejection.
 pub(super) fn failed_io(error: io::Error) -> ConnectError {
     if error.kind() == io::ErrorKind::TimedOut {
         ConnectError::Failed(TcpError::with_kind(error.kind(), error.to_string()))
+    } else if crate::distributed::nvmeof::live_pool::controller_budget_exhausted(&error) {
+        ConnectError::BudgetExhausted(error)
+    } else if is_transient_fabrics_rejection(&error) {
+        ConnectError::Failed(TcpError::connect_rejected(error.to_string()))
     } else {
         failed(error)
     }
@@ -47,18 +57,18 @@ pub(super) fn connect_budget(call: Instant, since: Instant, connect_timeout: Dur
 
 /// The member's in-file offset and length, checked against its grant.
 pub(super) fn member_range(
-    grant: &Grant,
-    position: &VersionPosition,
+    grant: &GrantScope,
+    position: &PhysicalValueAddress,
 ) -> Result<(u64, usize), TcpError> {
     // The position names the member frame itself: `offset` already includes the
     // batch's 8-byte CRC header and the member's descriptor offset, and `len`
     // covers the member header plus its native entry. A member never straddles
     // a WAL file, so the file index computed from it equals the batch's.
-    let bytes = grant.scope.file_bytes();
-    let offset = position.address.offset % bytes;
-    let len = position.address.len as usize;
+    let bytes = grant.file_bytes();
+    let offset = position.offset % bytes;
+    let len = position.len as usize;
     if len < CrcFrame::CRC_HEADER_LENGTH
-        || !grant.scope.covers(position)
+        || !grant.covers(position)
         || offset.checked_add(len as u64).is_none_or(|end| end > bytes)
     {
         return Err(TcpError::new("invalid cached live member geometry"));

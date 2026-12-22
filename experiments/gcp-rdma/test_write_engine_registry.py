@@ -138,6 +138,7 @@ class WriteEngineRegistryTests(unittest.TestCase):
         for selection in workflow_input.cloud_campaign.WRITE_ENGINE_SELECTIONS:
             with self.subTest(selection=selection):
                 options = {"rdma_device": "irdma0", "machine_type": "z4m-highmem-16",
+                           "lifetime_seconds": 21600,
                            "qualification_profile": "focused", "selection": selection,
                            "live_transports": ["rdma"]}
                 script = bootstrap.fleet_startup_script(*args, members=members[:3], **options)

@@ -108,6 +108,10 @@ def load_exports(ready, export_root, source_root=None):
         path = root / source_path.relative_to(source)
         manifest_data, digest = trusted_json(str(path), with_hash=True)
         m = manage.manifest(path)
+        # The writer names the image; a manifest from an older producer may
+        # omit the name, which manage.manifest reads as image.wal. Compare on
+        # that same shape, so only a real difference counts as a change.
+        manifest_data.setdefault('file', 'image.wal')
         validated = dict(m)
         validated.pop('uuid_string')
         if validated != manifest_data:
@@ -203,7 +207,11 @@ def connect(a):
         entries.append(e)
     # Default 4x128 unless both overrides are given; validated before any connection.
     requested = manage.queue_geometry_request(a)
+    poll_queues = manage.poll_queues_request(a)
+    writable = bool(getattr(a, 'writable', False))
     want = {'nr_io_queues': requested[0], 'queue_size': requested[1]}
+    if poll_queues:
+        want['nr_poll_queues'] = poll_queues
     s = {'version': 1, 'kind': 'campaign-host', 'phase': 'connecting', 'campaign_id': campaign,
          'transport': transport, 'exports': entries, 'queue_geometry_requested': want}
     directory = new_campaign_state(state_path, s)
@@ -214,12 +222,15 @@ def connect(a):
             e['status'] = 'attempted'; manage.save(directory, s)
             result = manage.host_connect(SimpleNamespace(manifest=e['manifest'], state=e['state'], transport=transport,
                 address=e['address'], service=e['service'], hostnqn=e['hostnqn'], export_target=e['target'],
-                nr_io_queues=requested[0], queue_size=requested[1]))
+                nr_io_queues=requested[0], queue_size=requested[1],
+                nr_poll_queues=poll_queues, writable=writable))
             geometry = result.get('queue_geometry')
             if (not isinstance(geometry, dict) or geometry.get('requested') != want or
-                    geometry.get('observed') != {'queue_count': requested[0] + 1, 'sqsize': requested[1] - 1}):
+                    geometry.get('observed') != {'queue_count': requested[0] + poll_queues + 1,
+                                                 'sqsize': requested[1] - 1}):
                 raise ValueError('controller queue geometry mismatch')
-            if result['hostid'] != e['hostid'] or result['phase'] != 'protected':
+            if (result['hostid'] != e['hostid']
+                    or result['phase'] != ('writable' if writable else 'protected')):
                 raise ValueError('host protection or identity mismatch')
             e['host_receipt'] = result; e['device'] = result['device']; e['status'] = 'connected'; manage.save(directory, s)
         s['phase'] = 'connected' if all(e['status'] == 'connected' for e in entries) else 'partial'
@@ -281,10 +292,13 @@ def validate_disconnect_proof(s, proof):
 def cleanup(a):
     if not a.readers_drained:
         raise ValueError('readers-drained attestation required')
-    proof = trusted_json(a.host_disconnected)
+    proof = trusted_json(a.host_disconnected) if a.host_disconnected else None
+    if proof is None and not getattr(a, 'never_connected', False):
+        raise ValueError('target cleanup requires a disconnect proof or a never-connected attestation')
     directory, s = campaign_state(absolute(a.state), 'campaign-target')
     try:
-        validate_disconnect_proof(s, proof)
+        if proof is not None:
+            validate_disconnect_proof(s, proof)
         for e in s['exports']:
             if e['status'] in ('pending', 'cleaned'):
                 continue
@@ -321,11 +335,19 @@ def main():
                            help='I/O queue count (default 4; set together with --queue-size); sysfs readback must match')
             c.add_argument('--queue-size', type=int, default=None,
                            help='I/O queue depth (default 128; set together with --nr-io-queues); sysfs readback must match')
+            c.add_argument('--nr-poll-queues', type=int, default=0,
+                           help='poll queues to request (0..4); queue_count readback includes them')
+            c.add_argument('--writable', action='store_true',
+                           help='connect a dedicated scratch namespace writable (reviewed writable floor arm)')
     for name in ('host-disconnect', 'target-cleanup'):
         c = sub.add_parser(name); c.add_argument('--state', required=True)
         c.add_argument('--readers-drained', action='store_true', required=True)
         if name == 'target-cleanup':
-            c.add_argument('--host-disconnected', required=True)
+            # A missing proof is admitted only with the explicit never-connected
+            # attestation: the controller then knows no controller was ever
+            # created for these exports.
+            c.add_argument('--host-disconnected', required=False, default=None)
+            c.add_argument('--never-connected', action='store_true')
     c = sub.add_parser('status'); c.add_argument('--state', required=True)
     c.add_argument('--kind', choices=('target', 'host'), required=True)
     a = p.parse_args()

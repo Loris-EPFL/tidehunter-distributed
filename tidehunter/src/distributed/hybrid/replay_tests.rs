@@ -8,10 +8,12 @@
 //! the owner drain. This file proves the half that decides *which* batches reach
 //! the index, in what order, and which streams are replayed at all.
 
+use super::location::{LocationTable, StreamLocation};
 use super::position::VersionPosition;
 use super::region::StreamFront;
 use super::replay::{
-    HybridReplaySource, OwnerPages, ReplayOutcome, ReplaySourceError, replay_pages,
+    HybridReplaySource, OwnerPages, ReplayOutcome, ReplaySourceError, produce_step_with_hook,
+    replay_pages, replay_start, stream_starts,
 };
 use super::table::HybridTable;
 use crate::cell::CellId;
@@ -19,7 +21,7 @@ use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::storage::{DurableBatch, aligned_replay_start};
-use crate::distributed::tcp::RecoveryPage;
+use crate::distributed::tcp::{RecoveryControl, RecoveryPage, TcpError};
 use crate::distributed::types::{
     BatchId, BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor, RecordKind,
 };
@@ -27,7 +29,9 @@ use crate::key_shape::{KeyShape, KeyType};
 use crate::wal_replay::{ReplayFrame, ReplaySource};
 use minibytes::Bytes;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::Duration;
 
 fn shape() -> KeyShape {
     KeyShape::new_single(4, 1, KeyType::uniform(1))
@@ -169,6 +173,32 @@ fn live_of(fronts: &[StreamFront]) -> Vec<(u32, u64)> {
         .collect()
 }
 
+/// The frozen location table covering every stream the test can name.
+fn locations_for(fronts: &[StreamFront], live_streams: &[(u32, u64)]) -> LocationTable {
+    let mut streams: Vec<StreamLocation> = fronts
+        .iter()
+        .map(|front| StreamLocation {
+            partition: front.partition,
+            generation: front.generation,
+        })
+        .collect();
+    for &(partition, generation) in live_streams {
+        if !streams
+            .iter()
+            .any(|stream| stream.partition == partition && stream.generation == generation)
+        {
+            streams.push(StreamLocation {
+                partition,
+                generation,
+            });
+        }
+    }
+    let mut partitions: Vec<u32> = streams.iter().map(|stream| stream.partition).collect();
+    partitions.sort_unstable();
+    partitions.dedup();
+    LocationTable::from_stored(&streams, &partitions).expect("location table")
+}
+
 /// A source with every front live, a page limit of 8 and no region cut.
 fn source<P: OwnerPages, K: FnMut(BatchVersion) -> bool>(
     pages: P,
@@ -186,7 +216,8 @@ fn source_at<P: OwnerPages, K: FnMut(BatchVersion) -> bool>(
     region_cut: BatchVersion,
 ) -> Result<HybridReplaySource<P, K>, ReplaySourceError> {
     let live = live_of(fronts);
-    HybridReplaySource::new(pages, keep, fronts, &live, region_cut, 8, 64)
+    let locations = locations_for(fronts, &live);
+    HybridReplaySource::new(pages, keep, fronts, &live, region_cut, 8, 64, &locations)
 }
 
 /// Acknowledges everything below `exclusive` in epoch 1, like a plan whose open
@@ -205,7 +236,7 @@ fn drain(
         match source.next().expect("scripted source cannot fail") {
             Some(ReplayFrame::BatchStart { position, count }) => {
                 assert!(count > 0, "an empty batch group");
-                versions.push(position.batch);
+                versions.push(position.batch());
             }
             Some(ReplayFrame::Entry { position, entry }) => {
                 assert!(
@@ -215,7 +246,7 @@ fn drain(
                     ),
                     "unexpected replayed entry"
                 );
-                versions.push(position.batch);
+                versions.push(position.batch());
             }
             None => break,
         }
@@ -383,8 +414,18 @@ fn a_front_for_a_dead_generation_is_skipped() {
     let e2 = batch_of(2, 1, &[([1, 2, 0, 0], b"kept")]);
     let pages = ScriptedPages::new().page(0, 2, 0, vec![(e2, 0)], None);
     let fronts = [front(0, 1, 0), front(0, 2, 0)];
-    let source = HybridReplaySource::new(pages, |_| true, &fronts, &[(0, 2)], NO_CUT, 8, 64)
-        .expect("source");
+    let locations = locations_for(&fronts, &[(0, 2)]);
+    let source = HybridReplaySource::new(
+        pages,
+        |_| true,
+        &fronts,
+        &[(0, 2)],
+        NO_CUT,
+        8,
+        64,
+        &locations,
+    )
+    .expect("source");
     let (frames, outcome) = drain(source);
     assert_eq!(sequences(&frames), vec![1]);
     assert_eq!(outcome.skipped_dead, 1);
@@ -396,14 +437,17 @@ fn a_live_generation_without_a_front_is_refused() {
     // Replaying without the front of a generation the manifest still retains
     // would silently drop that stream's suffix.
     let pages = ScriptedPages::new();
+    let fronts = [front(0, 1, 0)];
+    let locations = locations_for(&fronts, &[(0, 1), (0, 2)]);
     let error = HybridReplaySource::new(
         pages,
         |_| true,
-        &[front(0, 1, 0)],
+        &fronts,
         &[(0, 1), (0, 2)],
         NO_CUT,
         8,
         64,
+        &locations,
     )
     .err()
     .expect("a live generation without a front must fail");
@@ -446,6 +490,66 @@ fn unaligned_starts_are_floored_to_the_fragment() {
     assert_eq!(aligned_replay_start(128, 64), 128);
     assert_eq!(aligned_replay_start(130, 64), 128);
     assert_eq!(aligned_replay_start(130, 0), 130);
+}
+
+#[test]
+fn replay_starts_at_the_stored_frame_boundary() {
+    // 40_000 is an 8-byte frame boundary inside a 64 KiB fragment, so replay
+    // starts there, exactly as native replay starts at its snapshot's
+    // replay-from. The old fragment floor would start at 0 and re-read every
+    // stored batch of the fragment.
+    assert_eq!(
+        replay_start(40_000, 64 * 1024),
+        40_000,
+        "an aligned stored front is the replay start itself"
+    );
+    assert_eq!(
+        replay_start(64 * 1024, 64 * 1024),
+        64 * 1024,
+        "a fragment-aligned front is unchanged"
+    );
+    // A front off the frame grid cannot be a frame boundary: keep the
+    // conservative fragment floor so the owner can still prove the start by
+    // walking frames from the fragment start.
+    assert_eq!(
+        replay_start(40_003, 64 * 1024),
+        0,
+        "an unaligned front keeps the fragment floor"
+    );
+}
+
+#[test]
+fn the_replay_plan_serves_a_partitions_generations_in_version_order() {
+    // One owner retains two generations, and one stored front belongs to a
+    // generation the manifest no longer retains. A producer serves its owner's
+    // streams in plan order, so the plan must sort a partition's generations
+    // ascending: every batch of an older generation sorts below the next one's.
+    let fronts = [
+        front(1, 7, 8192),
+        front(0, 9, 4096),
+        front(1, 6, 4096),
+        front(2, 5, 4096),
+    ];
+    let live = [(1, 6), (1, 7), (0, 9)];
+    let (starts, dead) = stream_starts(&fronts, &live, 4096).expect("plan");
+    assert_eq!(
+        dead, 1,
+        "the unretained (2, 5) front is skipped: {starts:?}"
+    );
+    let order: Vec<(u32, u64)> = starts
+        .iter()
+        .map(|stream| (stream.partition, stream.generation))
+        .collect();
+    assert_eq!(
+        order,
+        vec![(0, 9), (1, 6), (1, 7)],
+        "plan groups by owner and ascends within one"
+    );
+    assert_eq!(
+        starts.iter().map(|stream| stream.from).collect::<Vec<_>>(),
+        vec![4096, 4096, 8192],
+        "each stream keeps its own stored start"
+    );
 }
 
 #[test]
@@ -521,14 +625,17 @@ fn invalid_pages_are_rejected() {
     let a1 = batch(1, &[([1, 0, 0, 0], b"a1")]);
     let a2 = batch(2, &[([2, 0, 0, 0], b"a2")]);
     let overfull = ScriptedPages::new().page(0, 1, 0, vec![(a1, 0), (a2, 128)], None);
+    let fronts = [front(0, 1, 0)];
+    let locations = locations_for(&fronts, &[(0, 1)]);
     let error = HybridReplaySource::new(
         overfull,
         |_| true,
-        &[front(0, 1, 0)],
+        &fronts,
         &[(0, 1)],
         NO_CUT,
         1,
         64,
+        &locations,
     )
     .err()
     .expect("overfull page must fail");
@@ -606,10 +713,13 @@ fn batch_anchor_drops_the_whole_batch_at_the_cutoff() {
         value_len: 2,
         checksum: MemberChecksum(0),
     };
-    let earlier = VersionPosition::member(version(1), address, 0, descriptor, 7);
-    let anchor = VersionPosition::batch_start(version(2), address);
-    let member0 = VersionPosition::member(version(2), address, 0, descriptor, 7);
-    let member1 = VersionPosition::member(version(2), address, 1, descriptor, 7);
+    let earlier = VersionPosition::member(version(1), 0, address, 0, descriptor, 7)
+        .expect("valid earlier position");
+    let anchor = VersionPosition::batch_start(version(2), 0, address).expect("valid batch start");
+    let member0 = VersionPosition::member(version(2), 0, address, 0, descriptor, 7)
+        .expect("valid member zero");
+    let member1 = VersionPosition::member(version(2), 0, address, 1, descriptor, 7)
+        .expect("valid member one");
     assert!(earlier < anchor, "the previous batch must survive");
     assert!(anchor <= member0, "the anchor must not sort after member 0");
     assert!(member0 < member1);
@@ -628,13 +738,15 @@ fn finish_rejects_a_partial_batch() {
     let source = source(pages, |_| true, &[front(0, 1, 0)]).expect("source");
     let cutoff = VersionPosition::batch_start(
         version(1),
+        0,
         PhysicalValueAddress {
             partition: 0,
             segment_generation: 1,
             offset: 0,
             len: 8,
         },
-    );
+    )
+    .expect("valid cutoff");
     let error = source
         .finish(Some(cutoff))
         .expect_err("a cutoff means half a batch reached the index");
@@ -682,8 +794,8 @@ fn a_range_clear_is_one_lone_entry_and_never_a_buffered_position() {
         ),
         "the entry must be the range clear"
     );
-    assert_eq!(position.batch, version(2));
-    assert_eq!(position.operation_index, 0, "it carries the batch anchor");
+    assert_eq!(position.batch(), version(2));
+    assert_eq!(position.operation_index(), 0, "it carries the batch anchor");
     assert!(
         source.next().expect("end of stream").is_none(),
         "no member frames follow a range clear"
@@ -767,7 +879,7 @@ fn last_writers(
             entry: WalEntry::Record(_, key, _, _),
         } = frame
         {
-            writers.insert(key.to_vec(), position.batch);
+            writers.insert(key.to_vec(), position.batch());
         }
     }
     (writers, source.finish(None).expect("clean end"))
@@ -918,6 +1030,7 @@ fn published_put(
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     let position = VersionPosition::member(
         version(sequence),
+        partition,
         PhysicalValueAddress {
             partition,
             segment_generation: 1,
@@ -937,7 +1050,8 @@ fn published_put(
             checksum: MemberChecksum(0),
         },
         crc32fast::hash(b"value"),
-    );
+    )
+    .expect("valid published position");
     table
         .insert_published(
             &[super::table::PublishedMutation {
@@ -968,6 +1082,7 @@ fn disk_after_a_store_at_cut_3(
         &super::config::HybridIndexConfig::default(),
         cuts.clone(),
         crate::metrics::Metrics::new(),
+        &[0, 1],
     )
     .expect("open table");
     for &(sequence, key, partition, offset) in puts {
@@ -990,6 +1105,7 @@ fn reopen(dir: &tempdir::TempDir, cuts: &super::loader::CutSources) -> HybridTab
         &super::config::HybridIndexConfig::default(),
         cuts.clone(),
         crate::metrics::Metrics::new(),
+        &[0, 1],
     )
     .expect("reopen table")
 }
@@ -1023,12 +1139,12 @@ fn a_stream_floor_below_the_cut_cannot_hide_a_newer_blob_entry() {
     // blob's newer one.
     let position = indexed(&table, KEY).expect("K is indexed");
     assert_eq!(
-        (position.batch, position.address.partition),
+        (position.batch(), position.location_id()),
         (version(2), 1),
         "the blob's newer entry must win over the re-read older batch"
     );
     let tail = indexed(&table, other).expect("the tail batch is applied");
-    assert_eq!(tail.batch, version(4));
+    assert_eq!(tail.batch(), version(4));
     assert_eq!(report.below_cut_skipped, 1, "v1 is read and not applied");
     assert_eq!(report.tail_batches, 1, "only v4 is the tail");
 }
@@ -1059,10 +1175,10 @@ fn an_entry_re_read_at_or_above_the_cut_is_followed_by_its_newer_entry() {
     assert_eq!(report.tail_batches, 1);
 
     let newest = indexed(&table, KEY).expect("K is indexed");
-    assert_eq!((newest.batch, newest.address.partition), (version(4), 1));
+    assert_eq!((newest.batch(), newest.location_id()), (version(4), 1));
     let from_blob = indexed(&table, z).expect("Z is in the blob");
     assert_eq!(
-        (from_blob.batch, from_blob.address.partition),
+        (from_blob.batch(), from_blob.location_id()),
         (version(1), 0)
     );
 }
@@ -1100,7 +1216,7 @@ fn the_batch_at_the_cut_is_not_in_the_blobs_and_recovery_applies_it() {
     );
     let position = indexed(&table, at_cut).expect("the batch at the cut is applied");
     assert_eq!(
-        position.batch,
+        position.batch(),
         version(3),
         "the at-cut batch is applied at its own version"
     );
@@ -1143,6 +1259,7 @@ fn a_range_clear_below_the_cut_is_skipped_and_resurrects_no_key() {
             &super::config::HybridIndexConfig::default(),
             cuts.clone(),
             crate::metrics::Metrics::new(),
+            &[0, 1],
         )
         .expect("open table");
         published_put(&table, &shape, 1, KEY, 0, 0);
@@ -1174,4 +1291,151 @@ fn a_range_clear_below_the_cut_is_skipped_and_resurrects_no_key() {
     );
     assert_eq!(report.below_cut_skipped, 1);
     assert_eq!(report.tail_batches, 0);
+}
+
+/// A one-cell shape whose dirty bound is two batch versions, so replay spills
+/// after every two-member batch.
+fn spill_shape() -> KeyShape {
+    KeyShape::new_single_config(
+        4,
+        1,
+        KeyType::uniform(1),
+        crate::key_shape::KeySpaceConfig::default().with_max_dirty_keys(2),
+    )
+}
+
+#[test]
+fn replay_spills_within_the_dirty_budget_and_reaches_the_same_index() {
+    use crate::distributed::durability::DurabilityTier;
+    use crate::wal_replay::hooks;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let shape = Arc::new(spill_shape());
+    let dir = tempdir::TempDir::new("hybrid-replay-spill").expect("scratch directory");
+    let cuts = super::loader::CutSources::new(1, DurabilityTier::Native);
+    let table = HybridTable::open(
+        dir.path(),
+        shape.clone(),
+        &super::config::HybridIndexConfig::default(),
+        cuts,
+        crate::metrics::Metrics::new(),
+        &[0, 1],
+    )
+    .expect("open table");
+
+    // Ten two-member batches: with a budget of two entries, the driver buffers
+    // one batch and spills at the next boundary. The last batch of each key
+    // wins, and every batch lands in version order.
+    const BATCHES: u64 = 8;
+    let mut pages = ScriptedPages::new();
+    let mut written = Vec::new();
+    let mut batches = Vec::new();
+    for sequence in 1..=BATCHES {
+        let key = [sequence as u8, 0, 0, 0];
+        let second = [0, sequence as u8, 0, 0];
+        written.push((key, sequence));
+        written.push((second, sequence));
+        batches.push((
+            batch(
+                sequence,
+                &[
+                    (key, format!("v{sequence}").as_bytes()),
+                    (second, format!("w{sequence}").as_bytes()),
+                ],
+            ),
+            (sequence - 1) * 128,
+        ));
+    }
+    pages = pages.page(0, 1, 0, batches, None);
+    let fronts = [front(0, 1, 0)];
+
+    let spills = Rc::new(RefCell::new(Vec::new()));
+    let log = spills.clone();
+    let hook = hooks::install(move |spill| log.borrow_mut().push(*spill));
+    let report =
+        replay_pages(&table, pages, |_| true, &fronts, &live_of(&fronts), 8, 64).expect("replay");
+    drop(hook);
+
+    let logged = spills.borrow();
+    assert!(
+        !logged.is_empty(),
+        "the replay buffered more than its budget of {} entries without spilling",
+        table.large_table().replay_buffer_budget()
+    );
+    for spill in logged.iter() {
+        assert!(
+            spill.buffered <= spill.budget,
+            "spill {} buffered {} entries, above its budget of {}",
+            spill.ordinal,
+            spill.buffered,
+            spill.budget
+        );
+    }
+    assert_eq!(
+        report.tail_batches, BATCHES,
+        "every batch is a replayed tail batch"
+    );
+    for (key, sequence) in written {
+        let position = indexed(&table, key)
+            .unwrap_or_else(|| panic!("key {key:?} written at version {sequence} is not indexed"));
+        assert_eq!(
+            position.batch(),
+            version(sequence),
+            "key {key:?} must keep its newest version"
+        );
+    }
+}
+
+#[test]
+fn cancelled_producer_releases_client_lock_before_blocking_send() {
+    let client = Arc::new(Mutex::new(()));
+    let control = Arc::new(RecoveryControl::new(Duration::from_secs(5)));
+    let (sender, receiver) = sync_channel(0);
+    let guard = client.lock().expect("test holds the partition client lock");
+    let entered = Arc::new(Barrier::new(2));
+    let proceed = Arc::new(Barrier::new(2));
+    let producer_client = Arc::clone(&client);
+    let producer_control = Arc::clone(&control);
+    let producer_entered = Arc::clone(&entered);
+    let producer_proceed = Arc::clone(&proceed);
+    let producer = std::thread::spawn(move || {
+        let _ = produce_step_with_hook(
+            producer_client.as_ref(),
+            0,
+            &sender,
+            producer_control.as_ref(),
+            |_, _| -> Result<RecoveryPage, TcpError> {
+                panic!("a cancelled recovery step must not read the client")
+            },
+            move || {
+                producer_entered.wait();
+                producer_proceed.wait();
+            },
+        );
+    });
+    drop(guard);
+    entered.wait();
+    control.cancel_with(&TcpError::with_kind(
+        std::io::ErrorKind::ConnectionAborted,
+        "peer stream failed",
+    ));
+    proceed.wait();
+    let (signal, ready) = sync_channel::<()>(1);
+    let contender_client = Arc::clone(&client);
+    let contender = std::thread::spawn(move || {
+        let _guard = contender_client
+            .as_ref()
+            .lock()
+            .expect("the partition client lock must not be poisoned");
+        let _ = signal.send(());
+    });
+    let acquired = ready.recv_timeout(Duration::from_secs(5)).is_ok();
+    drop(receiver);
+    let _ = producer.join();
+    let _ = contender.join();
+    assert!(
+        acquired,
+        "a cancelled producer must release the client lock before blocking on its rendezvous send"
+    );
 }

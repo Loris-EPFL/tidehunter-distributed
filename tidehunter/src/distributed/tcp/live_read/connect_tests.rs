@@ -75,6 +75,34 @@ fn a_connect_timeout_keeps_its_class() {
         std::io::ErrorKind::TimedOut,
         "only a deadline keeps the timeout class: {other}"
     );
+    let ConnectError::Failed(rejected) =
+        failed_io(crate::distributed::nvmeof::live_connect::definitive_rejection_for_test())
+    else {
+        panic!("a definite rejection is a failed setup, not a full pool");
+    };
+    assert_eq!(
+        rejected.kind(),
+        std::io::ErrorKind::ConnectionReset,
+        "a definitive connect rejection keeps its transient class: {rejected}"
+    );
+    assert!(
+        rejected.is_connect_rejected(),
+        "the definite rejection carries its typed marker: {rejected}"
+    );
+    let ConnectError::Failed(plain) =
+        failed_io(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+    else {
+        panic!("a plain reset is a failed setup, not a full pool");
+    };
+    assert!(
+        !plain.is_connect_rejected(),
+        "a generic control-session reset is not a connect rejection: {plain}"
+    );
+    assert_ne!(
+        plain.kind(),
+        std::io::ErrorKind::ConnectionReset,
+        "a generic reset keeps its fatal class: {plain}"
+    );
 }
 
 #[test]
@@ -84,5 +112,41 @@ fn a_spent_pool_budget_is_a_timeout() {
         error.kind(),
         std::io::ErrorKind::TimedOut,
         "a full pool at its connect deadline is a timeout: {error}"
+    );
+}
+
+#[test]
+fn a_pool_resource_bound_is_a_distinct_connect_class() {
+    use crate::distributed::nvmeof::live_pool::{
+        ControllerBudgetExhausted, ControllerResourceBudget, controller_budget_exhausted,
+    };
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry {
+        io_queues: 1,
+        queue_size: 32,
+        poll_queues: 0,
+    };
+    let error = std::io::Error::new(
+        std::io::ErrorKind::OutOfMemory,
+        ControllerBudgetExhausted {
+            geometry,
+            used: (64, 2),
+            requested: (64, 2),
+            budget: ControllerResourceBudget {
+                max_mr: 64,
+                max_qp: 2,
+            },
+        },
+    );
+    let ConnectError::BudgetExhausted(bound) = failed_io(error) else {
+        panic!("a pool resource bound must not be a generic failed setup");
+    };
+    assert_eq!(
+        bound.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "the bound keeps its error class: {bound}"
+    );
+    assert!(
+        controller_budget_exhausted(&bound),
+        "the bound keeps its typed marker: {bound}"
     );
 }

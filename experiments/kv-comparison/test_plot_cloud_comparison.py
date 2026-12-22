@@ -638,6 +638,60 @@ class DuplicateIdentityIntegrity(unittest.TestCase):
             dataset([valid])
 
 
+class TimedMeasurementIntegrity(unittest.TestCase):
+    """A duration-bound cell has no planned call count; its ceiling is not a target."""
+
+    @staticmethod
+    def timed(seconds=10.0, end="duration", ceiling=1_000_000, elapsed=None):
+        item = case()
+        metrics = item["metrics"]
+        successful = metrics["success_calls"]
+        observed = seconds if elapsed is None else elapsed
+        item["job"]["measurement_operations"] = ceiling
+        metrics.update(planned_measurement_calls=None, measurement_seconds=seconds,
+                       measurement_end=end, measurement_operation_ceiling=ceiling,
+                       elapsed_seconds=observed,
+                       success_calls_per_second=successful / observed,
+                       success_logical_keys_per_second=successful / observed,
+                       success_value_mib_per_second=successful * 64 / 1024**2 / observed)
+        return item
+
+    def test_completed_duration_bound_cell_is_accepted(self):
+        data = dataset([self.timed()])
+        self.assertEqual(len(data.cases), 1)
+
+    def test_timed_cell_that_ended_on_its_ceiling_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "wall-clock measurement evidence"):
+            dataset([self.timed(end="count")])
+        with self.assertRaisesRegex(ValueError, "wall-clock measurement evidence"):
+            dataset([self.timed(end=None)])
+
+    def test_timed_cell_shorter_than_its_bound_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "shorter than its wall-clock bound"):
+            dataset([self.timed(seconds=20.0, elapsed=10.0)])
+
+    def test_timed_offered_calls_cannot_exceed_the_job_ceiling(self):
+        item = self.timed()
+        item["metrics"]["measurement_operation_ceiling"] = 5
+        with self.assertRaisesRegex(ValueError, "job ceiling"):
+            dataset([item])
+
+
+class TierIndependentReads(unittest.TestCase):
+    def test_read_cell_joins_no_tier_and_is_labelled_independent(self):
+        read = case("tidehunter_nvme_rdma")
+        read["job"].update(durability_tier="native", read_tier_independent=True,
+                           mix={"read": 100, "put": 0, "delete": 0, "missing_read": 0,
+                                "get_many": 0, "put_batch": 0})
+        write = case("tidehunter_nvme_rdma")
+        write["case_id"] = write["job"]["case_id"] = "tidehunter_nvme_rdma-write-concurrent-r0"
+        write["job"].update(durability_tier="synchronous", cohort="primary_rf1",
+                            profile="write-concurrent", value_size=8192,
+                            mix={"read": 0, "put": 100, "delete": 0, "missing_read": 0,
+                                 "get_many": 0, "put_batch": 0})
+        data = dataset([read, write])
+        self.assertEqual(len(data.cases), 2)
+
 class NvmeTcpEvidenceReporting(unittest.TestCase):
     def test_live_route_is_distinct_from_sealed_and_evidence_preserved(self):
         live = case("tidehunter_nvme_tcp")
@@ -840,6 +894,35 @@ class NvmeTcpEvidenceReporting(unittest.TestCase):
         self.assertEqual({row["backend"] for row in control["panels"][0]["series"]}, {"native"})
         self.assertEqual({row["backend"] for row in diagnostic["panels"][0]["series"]}, {"tidehunter_nvme_tcp"})
         self.assertEqual(plots.evidence_appendix(data)[0]["job"]["sealed_dataset"]["instrumentation"], "none")
+
+
+class ContractModesInPlotData(unittest.TestCase):
+    def test_the_csv_header_and_default_rows_record_the_modes(self):
+        data = dataset([case()])
+        figure = {"name": "contract", "planned_repeats": 1,
+                  "aggregation": "median", "variation": "none",
+                  "panels": [{"id": "p", "series": [{"label": "native", "points": [{
+                      "metric": "api_ns", "visibility": "native", "recovery": "native",
+                      "observations": [{"value": 1}]}]}]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            plots.export_data([figure], plots.coverage(data), output)
+            with (output / "plot-data.csv").open(newline="") as stream:
+                reader = csv.DictReader(stream)
+                self.assertIn("visibility", reader.fieldnames)
+                self.assertIn("recovery", reader.fieldnames)
+                rows = [row for row in reader if row["figure"] == "contract"]
+        self.assertTrue(rows, "the fixture must export the contract row")
+        self.assertEqual({row["visibility"] for row in rows}, {"native"},
+                         "an absent mode must read as the native default")
+        self.assertEqual({row["recovery"] for row in rows}, {"native"})
+
+    def test_a_mode_change_within_one_dataset_is_refused(self):
+        backend = "tidehunter_nvme_tcp"
+        first, second = case(backend, 0), case(backend, 1)
+        second["job"]["visibility"] = "global_prefix"
+        with self.assertRaisesRegex(ValueError, "visibility or recovery contract changes"):
+            dataset([first, second])
 
 
 if __name__ == "__main__":

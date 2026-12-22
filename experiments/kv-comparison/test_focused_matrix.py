@@ -21,26 +21,37 @@ class FocusedMatrixTests(unittest.TestCase):
         self.assertEqual(len(jobs), 18)
         self.assertEqual(Counter(j["group"] for j in jobs), {"G24C": 6, "G24W": 8, "G24N": 4})
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
-                         "c80e079b256fad0c765dc66fec387cdb7bac160c90aa0747ac184347cb5bbed4")
+                         "1614f7de371b6127d0691a3141c9bc44bc51b32a56ec6bbd7405ab686d630be7")
         self.assertEqual([j["case_id"] for j in jobs[:3]],
                          ["G24C-r0-96a4d5f39a2d0c9116a5", "G24C-r0-1ced882cfac5c1ff87ec",
-                          "G24C-r0-3f5a4655a3f093b70a38"])
+                          "G24C-r0-fd8357c344941c377dc2"])
         for job, source in zip(jobs, sources):
             self.assertEqual({k: v for k, v in job.items() if k not in ("case_id", "selection")},
                              {k: v for k, v in source.items() if k not in ("case_id", "selection")})
             self.assertFalse(job["mix"]["read"] and job["mix"]["put"])
             self.assertEqual(job["selection"], "nvmeof_reads_geometry_rest2")
 
-    def test_g24_cache_allowance_matches_dataset_cache_arms(self):
+    def test_g24_cache_allowance_covers_the_dataset_cache_arms(self):
         for selection in ("nvmeof_reads_geometry", "nvmeof_reads_geometry_rest", "nvmeof_reads_geometry_rest2"):
             jobs = campaign.make_focused_matrix(selection)
-            self.assertEqual(sum("coordinator_read_memory_allowance_bytes" in j for j in jobs), 2)
-            for job in jobs:
-                if "coordinator_read_memory_allowance_bytes" in job:
-                    self.assertEqual(job["group"], "G24C")
-                    self.assertGreaterEqual(job["coordinator_cache_bytes"], job["keys"] * job["value_size"])
-                    self.assertEqual(job["coordinator_read_memory_allowance_bytes"],
-                                     512 * 1024**2 + job["coordinator_cache_bytes"])
+            # The prepare step derives the allowance from the coordinator host,
+            # so no cell carries a stale plan-time number.
+            self.assertEqual(sum("coordinator_read_memory_allowance_bytes" in j for j in jobs), 0)
+            arms = [j for j in jobs if j["group"] == "G24C"
+                    and j["coordinator_cache_bytes"] >= j["keys"] * j["value_size"]]
+            self.assertEqual(len(arms), 2)
+            for job in arms:
+                allowance = campaign.coordinator_read_allowance_bytes(
+                    owners=job["owner_count"], read_lanes=job.get("read_lanes"),
+                    coordinator_cpus=None,
+                    requests=job.get("live_max_inflight_requests",
+                                     campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS),
+                    poll_queues=job.get("live_poll_queues", 0),
+                    cache_bytes=job["coordinator_cache_bytes"])
+                self.assertGreaterEqual(
+                    allowance, job["coordinator_cache_bytes"] + campaign.READ_PENDING_BYTES)
+                # The reviewed 16 GiB coordinator host keeps three quarters free.
+                self.assertLessEqual(allowance, 16 * 1024**3 * 3 // 4)
 
     def test_every_focused_key_sweep_matches_runtime_rule(self):
         for selection in campaign.FOCUSED_COUNTS:
@@ -141,7 +152,7 @@ class FocusedMatrixTests(unittest.TestCase):
                   if j["group"] in ("G24C", "G24M", "G24W", "G24N")]
         self.assertEqual(len(jobs), 20)
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
-                         "b5db99b28d0faf8386e5b885e25c55d50b74f732e9b220ef552bd6c90a761935")
+                         "c2dca3767f92ad198cc2b4529b21a964032829dace6dd432a383ac9c9488305e")
         for actual, source in zip(jobs, parent):
             self.assertEqual({k: v for k, v in actual.items() if k not in ("selection", "case_id")},
                              {k: v for k, v in source.items() if k not in ("selection", "case_id")})
@@ -171,7 +182,7 @@ class FocusedMatrixTests(unittest.TestCase):
         self.assertEqual(Counter(j["group"] for j in jobs),
                          campaign._FOCUSED_GROUP_COUNTS["nvmeof_reads_geometry"])
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
-                         "c27b1598f34949d642d3cc518985a2f92f5c388e77e2742da9ce780ce8b41aea")
+                         "1bd52092a5575a1d90ed20d22fd338266faa5a5520d5c48984e3d8b4ce460e62")
         for job in jobs:
             self.assertEqual(job["live_max_inflight_requests"], 128)
             if "live_leased_write_window" in job:

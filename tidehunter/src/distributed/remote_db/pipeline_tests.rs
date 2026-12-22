@@ -62,6 +62,9 @@ pub(super) fn live_config(tier: DurabilityTier) -> LiveClientConfig {
         polled_writes: false,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
+        archive_read_io_cap: None,
     }
 }
 
@@ -92,16 +95,34 @@ pub(super) fn coordinator_config(
         endpoints: Vec::new(),
         tls,
         timeout: PROGRESS_CAP,
+        admission_timeout: None,
         max_admitted_batches: max_batches,
         max_pending_batches: 64,
         max_pending_bytes: 1024 * 1024,
+        inbox_spin_us: 0,
+        ack_spin_us: 0,
         owner_append_occupancy: DEFAULT_OWNER_APPEND_OCCUPANCY,
         pipelined_writes: true,
         leased_submit_redrain: true,
+        target_inflight: None,
+        max_wait_us: 0,
+        leased_min_batches_per_frame: 2.0,
+        // The fixture keeps the earlier publication default (single-writer,
+        // adaptive seal, no deferred finalize) as the A/B control; the engine
+        // default is now parallel publication. `.parallel()` opts in.
+        leased_seal_mode: LeasedSealMode::Adaptive,
+        publication_combine_budget_us: 0,
+        publication_defer_finalize: false,
+        parallel_publication: false,
+        tracker_linger_us: 200,
         read_cache_bytes: 64 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
         read_lanes: Some(2),
+        read_grants_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_LANE,
+        read_pins_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_PINS_PER_LANE,
+        max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
         pin_read_lanes: false,
+        cpu_dma_latency: false,
         max_pending_reads: 256,
         max_pending_read_bytes: 64 * 1024 * 1024,
         write_profile_limit: 0,
@@ -110,8 +131,19 @@ pub(super) fn coordinator_config(
         resume_transient_writes: true,
         live_nvme: live_config(DurabilityTier::Native),
         durable_cut: Default::default(),
+        recovery: Default::default(),
+        visibility: Default::default(),
+        frame_packing: Default::default(),
         index: Default::default(),
     }
+}
+
+/// Test-only switch: when `TH_TEST_PARALLEL_PUBLICATION` is set in the
+/// environment, every fixture-built coordinator config turns parallel
+/// publication on. The production default is untouched, and this function
+/// is compiled only under `cfg(test)` with the rest of the module.
+pub(super) fn test_parallel_publication() -> bool {
+    std::env::var_os("TH_TEST_PARALLEL_PUBLICATION").is_some()
 }
 
 /// Owner host whose databases use the ordinary-file live target fixture; the
@@ -178,6 +210,8 @@ pub(super) struct Fixture {
     pub(super) startups: Vec<(NodeConfig, TlsFiles, TcpListener)>,
     pub(super) host_configs: Vec<OwnerHostConfig>,
     pub(super) temp: tempdir::TempDir,
+    pub(super) limits: TcpLimits,
+    pub(super) pool_budget: Option<crate::distributed::nvmeof::live_pool::ControllerResourceBudget>,
 }
 
 impl Fixture {
@@ -199,6 +233,32 @@ impl Fixture {
         group_max_batches: u32,
     ) -> Self {
         Self::new_with_config(max_batches, shape, group_max_batches, |_| {})
+    }
+
+    /// Opt one test into the earlier read visibility (`global_prefix`). Absent,
+    /// a fixture opens in the default `native` mode. Call before `open`.
+    pub(super) fn global_prefix(mut self) -> Self {
+        self.config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
+        self
+    }
+
+    /// Opt one test into parallel publication: harvesters publish their own
+    /// frames on their threads and the actor is an off-path tracker. Call
+    /// before `open`. Absent, the fixture keeps the single-writer A/B
+    /// control; the engine default is now parallel publication.
+    pub(super) fn parallel(mut self) -> Self {
+        self.config.parallel_publication = true;
+        self
+    }
+
+    /// Opt out of the parallel tracker's timed linger park: zero the linger
+    /// window so the tracker commits to an indefinite park right after a pass.
+    /// A gating-wake test pins the tracker sleeping to isolate the wake source
+    /// under test; the linger timeout would otherwise wake the tracker every
+    /// window and mask it. Call before `open`.
+    pub(super) fn no_linger(mut self) -> Self {
+        self.config.tracker_linger_us = 0;
+        self
     }
 
     /// Opt one test into the synchronous tier: for tests whose assertions need
@@ -242,6 +302,52 @@ impl Fixture {
         configure: impl FnOnce(&mut RemoteDatabaseConfig),
         configure_node: impl Fn(&mut NodeConfig),
     ) -> Self {
+        Self::new_with_root_and_limits(
+            temp,
+            owner_count,
+            max_batches,
+            shape,
+            group_max_batches,
+            configure,
+            configure_node,
+            owner_limits(),
+        )
+    }
+
+    /// A fixture whose owner servers negotiate `limits` (for example a small
+    /// `max_frame_bytes` to force archive map paging).
+    pub(super) fn new_with_limits(
+        owner_count: usize,
+        max_batches: usize,
+        shape: KeyShape,
+        group_max_batches: u32,
+        configure: impl FnOnce(&mut RemoteDatabaseConfig),
+        configure_node: impl Fn(&mut NodeConfig),
+        limits: TcpLimits,
+    ) -> Self {
+        Self::new_with_root_and_limits(
+            tempdir::TempDir::new("remote-pipeline-mtls").unwrap(),
+            owner_count,
+            max_batches,
+            shape,
+            group_max_batches,
+            configure,
+            configure_node,
+            limits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_root_and_limits(
+        temp: tempdir::TempDir,
+        owner_count: usize,
+        max_batches: usize,
+        shape: KeyShape,
+        group_max_batches: u32,
+        configure: impl FnOnce(&mut RemoteDatabaseConfig),
+        configure_node: impl Fn(&mut NodeConfig),
+        limits: TcpLimits,
+    ) -> Self {
         assert!((1..=16).contains(&owner_count));
         let tier = DurabilityTier::Native;
         let certs = shared_tls::certificates(&temp.path().join("tls"), owner_count).unwrap();
@@ -258,6 +364,9 @@ impl Fixture {
             },
         );
         configure(&mut config);
+        if test_parallel_publication() {
+            config.parallel_publication = true;
+        }
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut hosts = Vec::new();
         let mut host_configs = Vec::new();
@@ -296,7 +405,7 @@ impl Fixture {
             let serving = Arc::clone(&host);
             let stop = Arc::clone(&shutdown);
             servers.push(thread::spawn(move || {
-                serving.serve(listener, tls, owner_limits(), stop)
+                serving.serve(listener, tls, limits, stop)
             }));
             hosts.push(host);
             host_configs.push(host_config);
@@ -329,7 +438,33 @@ impl Fixture {
             startups,
             host_configs,
             temp,
+            limits,
+            pool_budget: None,
         }
+    }
+
+    /// A fixture whose coordinator pool uses an injected initiator device
+    /// budget, so a test can exercise the archive budget gate before connect.
+    pub(super) fn new_with_budget(
+        owner_count: usize,
+        max_batches: usize,
+        shape: KeyShape,
+        group_max_batches: u32,
+        configure: impl FnOnce(&mut RemoteDatabaseConfig),
+        configure_node: impl Fn(&mut NodeConfig),
+        budget: crate::distributed::nvmeof::live_pool::ControllerResourceBudget,
+    ) -> Self {
+        let mut fixture = Self::new_with_root(
+            tempdir::TempDir::new("remote-pipeline-mtls").unwrap(),
+            owner_count,
+            max_batches,
+            shape,
+            group_max_batches,
+            configure,
+            configure_node,
+        );
+        fixture.pool_budget = Some(budget);
+        fixture
     }
 
     pub(super) fn authority(&self) -> PathBuf {
@@ -355,6 +490,7 @@ impl Fixture {
     pub(super) fn restart_owners(&mut self) -> Result<(), TcpError> {
         self.shutdown.store(false, Ordering::Release);
         let database = self.config.storage.database;
+        let limits = self.limits;
         for (host_config, (_, tls, listener)) in self.host_configs.iter().zip(&self.startups) {
             let host = open_live_fixture_host(host_config.clone())?;
             let node = host.database(&database).ok_or_else(|| {
@@ -371,7 +507,7 @@ impl Fixture {
             let listener = listener.try_clone()?;
             let stop = self.shutdown.clone();
             self.servers.push(thread::spawn(move || {
-                serving.serve(listener, tls, owner_limits(), stop)
+                serving.serve(listener, tls, limits, stop)
             }));
             self.hosts.push(host);
             self.nodes.push(node);
@@ -389,11 +525,16 @@ impl Fixture {
         &self,
         config: RemoteDatabaseConfig,
     ) -> Result<RemoteDatabase, LocalDbError> {
-        RemoteDatabase::open_local_live_fixture(
-            &self.temp.path().join("authority"),
-            &self.shape,
-            config,
-        )
+        let path = self.temp.path().join("authority");
+        match self.pool_budget {
+            Some(budget) => RemoteDatabase::open_local_live_fixture_with_budget(
+                &path,
+                &self.shape,
+                config,
+                budget,
+            ),
+            None => RemoteDatabase::open_local_live_fixture(&path, &self.shape, config),
+        }
     }
 
     pub(super) fn operation(&self, partition: u32, seed: u64) -> [u8; 16] {
@@ -576,6 +717,23 @@ fn settle_publication(db: &RemoteDatabase, expected: &[u64]) {
             );
             thread::yield_now();
         }
+    }
+}
+
+/// Wait until the actor finished the insert of `sequence` (progress wait, not
+/// a timing measurement): a live read of its members is then valid.
+fn settle_publication_sequence(db: &RemoteDatabase, epoch: u64, sequence: u64) {
+    let version = BatchVersion { epoch, sequence };
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while !db.core.is_published(version) {
+        db.core
+            .ensure_healthy()
+            .expect("the publication actor failed");
+        assert!(
+            Instant::now() < deadline,
+            "batch {sequence} was not published"
+        );
+        thread::yield_now();
     }
 }
 
@@ -967,10 +1125,14 @@ fn sparse_publication_retains_bounded_window_until_earlier_prefix_publishes() {
     assert_eq!(pending.slots, 4);
     assert_eq!(retained, 4);
     assert_eq!(unpublished, 2);
-    // Deviation (M) from native: reads resolve at the publication cut, so the
-    // completed later batch is invisible until the blocked prefix publishes;
-    // its rows appear after `drain` below.
-    assert!(later_value.unwrap().is_none());
+    // Native visibility: the completed later batch is inserted, so a live read
+    // sees it while the blocked first owner keeps the prefix below it (the
+    // prefix view is covered in `scenario_tests/visibility.rs`).
+    assert_eq!(
+        later_value.unwrap().unwrap().as_ref(),
+        &[3; 32],
+        "native: the independent batch is readable beyond the blocked prefix"
+    );
     assert_eq!(retry.unwrap(), version);
     assert!(conflicting_retry.is_err());
     assert!(excess.is_err());
@@ -1046,10 +1208,14 @@ fn conflicting_and_transitive_batches_wait_for_their_whole_predecessors() {
         assert!(!before.0 && !before.1 && !before.2);
         assert!(before.3.unwrap().is_none());
         assert!(before.4.unwrap().is_none());
-        // Deviation (M) from native: reads resolve at the publication cut, so
-        // the later batch is invisible until the blocked prefix publishes.
-        assert!(before.5.unwrap().is_none());
-        assert!(before.6.unwrap().is_none());
+        // Native visibility: the two independent batches are inserted, so a
+        // live read sees them while the blocked prefix stays below them.
+        let epoch = db.epoch();
+        for sequence in [3u64, 4] {
+            settle_publication_sequence(&db, epoch, sequence);
+        }
+        assert_eq!(value(&mut db, 10), Some(vec![10; 32]));
+        assert_eq!(value(&mut db, 11), Some(vec![11; 32]));
         db.drain().unwrap();
         assert_eq!(value(&mut db, 10), Some(vec![10; 32]));
         assert_eq!(value(&mut db, 11), Some(vec![11; 32]));
@@ -1103,12 +1269,19 @@ fn distinct_keys_with_same_native_reduction_cannot_publish_out_of_order() {
         vec![vec![second.sequence, second.sequence + 1]]
     );
     let second_published = db.core.is_published(second);
-    let independent = db.get(KeySpace(0), &other_key);
+    let independent = {
+        settle_publication_sequence(&db, db.epoch(), second.sequence + 1);
+        db.get(KeySpace(0), &other_key)
+    };
     drop(held);
     assert!(!second_published);
-    // Deviation (M) from native: reads resolve at the publication cut, so the
-    // later batch is invisible until the blocked prefix publishes.
-    assert!(independent.unwrap().is_none());
+    // Native visibility: the independent batch is inserted, so a live read
+    // sees it while the same-reduction dependent stays deferred.
+    assert_eq!(
+        independent.unwrap().unwrap().as_ref(),
+        &[3; 32],
+        "native: the independent batch is readable beyond the blocked prefix"
+    );
     db.drain().unwrap();
     assert_eq!(
         db.get(KeySpace(0), &other_key).unwrap().unwrap().as_ref(),
@@ -1251,13 +1424,17 @@ fn drain_refills_a_ready_node_while_the_first_logical_group_is_stalled() {
         2
     );
     assert_eq!(db.core.published_next(), 0);
-    // Deviation (M) from native: native applies each write to the index at
-    // insert time (db.rs:590-611, :655-670) and reads resolve directly
-    // (db.rs:685-711), so it has no asynchronously-published state. The hybrid
-    // resolves reads at the publication cut to keep prefix order, so these
-    // durable batches are invisible until the prefix publishes below.
+    // Native visibility (the default): a batch is readable once its own insert
+    // completes, as native applies each write at insert time, so these durable
+    // batches behind the unresolved prefix are visible while the first logical
+    // group is still held. `global_prefix` hides them until the prefix crosses
+    // (see `write_core/scenario_tests/visibility.rs`).
+    let epoch = db.epoch();
+    for sequence in 2..6u64 {
+        settle_publication_sequence(&db, epoch, sequence);
+    }
     for key in 2..6u32 {
-        assert_eq!(value(&mut db, key), None);
+        assert_eq!(value(&mut db, key), Some(vec![key as u8; 32]));
     }
     let (entered, entering) = mpsc::sync_channel(1);
     db.core.test_hooks.lock().drain_wait_entered = Some(entered);
@@ -1996,11 +2173,15 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
         vec![vec![11, 12, 13, 14]]
     );
     assert_eq!(db.core.published_next(), 0);
-    // Deviation (M) from native: reads resolve at the publication cut, so a
-    // durable batch behind the unresolved prefix is invisible (see
-    // `drain_refills_a_ready_node_while_the_first_logical_group_is_stalled`).
+    // Native visibility: the completed batch on the independent owner is
+    // inserted, so it is readable while the held owner keeps the prefix below
+    // it (see `drain_refills_a_ready_node_while_the_first_logical_group_is_stalled`).
+    let epoch = db.epoch();
+    for sequence in 11..15u64 {
+        settle_publication_sequence(&db, epoch, sequence);
+    }
     for key in 0..4u32 {
-        assert_eq!(value(&mut db, 200 + key), None);
+        assert_eq!(value(&mut db, 200 + key), Some(vec![key as u8; 32]));
     }
     for key in 0..11u32 {
         assert_eq!(value(&mut db, key), None);
@@ -2048,6 +2229,11 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
         complete_owner(&db, 0, &(0..11).collect::<Vec<_>>()),
         vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10]]
     );
+    // `visible_prefix` samples the published floor (the checkpoint cut), which
+    // a parallel tracker advances in batches. Settle so the floor has crossed
+    // the batches `complete_owner` just published before asserting full
+    // coverage; in single-writer mode the actor has already crossed them.
+    db.core.wait_settled().unwrap();
     assert_eq!(visible_prefix(&db), 11);
     assert_eq!(db.core.clients[0].queue.snapshot(), (12, 12, vec![]));
     assert_eq!(

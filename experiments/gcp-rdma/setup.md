@@ -221,6 +221,66 @@ remain required; powering off does not delete a VM or its boot disk. This
 reduces idle compute cost when the workstation loses credentials after a run;
 it does not replace the deadline for failures before durable export.
 
+#### Guest idle stop, short deadlines and the credential gate
+
+Every guest stops itself when the campaign is idle, so an expired workstation
+login cannot leave compute running. The idle window is `idle_stop_seconds` in
+`runtime.json` (default 1800, allowed 60 to 3600). Thirty minutes covers the
+5-7 minute input staging of one dispatch and an operator pause. The coordinator
+is idle only when no mailbox request is running and no admitted driver script
+under `<package_root>/source/` is active. A dispatched orchestrator request
+counts as activity for its whole duration; the request's own timeout bounds a
+hung request. The coordinator writes `runs/RUN/poweroff/heartbeat.json` while it
+is not idle. The owners do not scan their own processes; they stop when that
+heartbeat is stale, because the owner process groups are detached and only the
+coordinator knows whether more work is coming. An
+explicit operator takeover defers the idle stop, as it defers the terminal
+stop. Idle decisions are per-guest objects under `runs/RUN/poweroff/decisions/`.
+The guard is a separate systemd unit (`tidehunter-idle-RUN`) that the bootstrap
+starts next to the worker. It reads the worker's local SQLite mailbox state and
+the pending request objects, so it survives a worker crash and keeps
+`gcp_worker.py` out of the image recipe hash.
+
+A guest stop is `systemctl poweroff` from the guest OS. Compute Engine then sets
+the VM to `TERMINATED` and releases the compute resources; disk charges
+continue. `instanceTerminationAction=DELETE` applies only to preemption and to
+automatic termination by `terminationTime` or `maxRunDuration`; it does not
+apply to a guest stop. A stop also clears the scheduled termination timestamp,
+so the boot disk remains until the operator runs `delete`. The absolute
+deadline is still a guest stop: the bootstrap installs an `--on-calendar` unit
+that powers off at `deadline_utc`, and the worker does the same after its loop.
+The provider DELETE remains the backstop when the guest cannot run. A stopped
+guest can be restarted on the same boot disk: the bootstrap reuses an installed
+package whose source snapshot matches the admitted checksum and skips
+extraction, and the worker re-verifies the package manifest before it serves.
+The relevant limits are in the [stop documentation](https://cloud.google.com/compute/docs/instances/stop-start-instance#stop-vm-guest-os)
+and the [run-time limit documentation](https://cloud.google.com/compute/docs/instances/limit-vm-runtime).
+
+Fleets use one window per stage: five hours for stage 1, six for stage 2 and
+two for stage 3. `gcp_manual_compute.py create` takes exactly one of `--hours`
+or `--deadline <UTC ISO 8601>`; it has no shorter default, because a stage is
+sized to finish inside its window. The mailbox bounds every stage request by the
+remaining fleet deadline, so each stage's window is the fleet deadline. There
+is no supported in-place extension on a RUNNING VM:
+`gcloud compute instances set-scheduling` accepts `--termination-time` only on a
+`TERMINATED` VM ([reference](https://cloud.google.com/sdk/gcloud/reference/compute/instances/set-scheduling)),
+and `gcloud compute instances update` requires a `RESTART` for every scheduling
+property ([updatable properties](https://cloud.google.com/compute/docs/instances/update-instance-properties#updatable-properties));
+a Local SSD instance cannot take a restart-requiring update while it runs. A
+longer stage therefore uses a fresh fleet.
+
+Every paid step (requalify, create, and each stage dispatch) calls
+`gcp_api.require_paid_credentials`. It mints a user token with
+`gcloud auth print-access-token` and a delegated bench-guest token with IAM
+Credentials. It refuses to continue when either mint fails or the delegated
+token expires within the 60-second refresh margin. It writes a receipt with the
+issue time and token hashes, never the tokens: `<state>.credentials.json` for
+create, `credentials-gate.json` next to the fleet state for a stage, and
+`<output>-credentials-gate.json` for requalify or campaign. Run
+`gcloud auth login` immediately before every paid stage. A cached access token
+is not proof that the refresh credential is usable; the incident's `invalid_rapt`
+required an interactive login.
+
 The pre-suite headroom probe creates 45 writable disposable sparse-file
 namespaces on each of five owners, with unique NQNs and host ACLs. The coordinator
 requests 1x32 queues, checks sysfs 2/31, and samples MR/QP/CQ/PD every 15
@@ -376,9 +436,14 @@ execute=...)` with the persisted parent identity. It does not require a GitHub
 terminal workflow. Each run keeps its own lease throughout preparation,
 physical qualification and benchmarking; failure does not start a replacement.
 The CAS admission sums all active reservations (including the legacy run)
-against `config.active_run_limit_cents` (default 14500 cents). The existing
-weekly ledger is a separate guard; cleaning a run releases active exposure,
-not its weekly reservation.
+against the campaign cap/watch-stop remaining after measured spend (derived
+from the admitted budget document; `config.active_run_limit_cents`, when set,
+can only tighten it). Two reviewed windows can therefore run side by side on
+separate fleets: each lease reserves its whole fleet ceiling, and a second
+launch is refused before any compute resource unless spent + both live
+ceilings remain within the cap/watch stop. The existing weekly ledger is a
+separate guard; cleaning a run releases active exposure, not its weekly
+reservation.
 
 The reviewed spec can set `reservation_hours` to an integer from 2 to 6
 (default 6). It scales the conservative compute quote and per-run ceiling,
@@ -617,28 +682,816 @@ lease-ahead and polled writes. It uses the same hosts, reservation, expiry and c
 `nvmeof_path_fix`). Its first 8 cases are canaries; the fourth stops the run when its cold read is not
 device-served.
 
-### Sui replay over NVMe-oF on the compact fleet (`sui_nvmeof_compact`, manual only)
+### Sui replay over NVMe-oF on the three-host fleet (`manual_sui.py`, manual only)
 
-The manual launcher admits reviewed Sui specifications (`manual_sui.REVIEWED_SUI_SPECS`). The original compact spec uses two hosts,
-four cells (owner RPC verbs and live NVMe/RDMA, each with the `original_default` and the `harness`
-contract), `per_owner` export, default queue geometry, owner history `wal_replay`. The package is the
-focused KV package plus the Sui archive and the verification archive. Seal order: stage 1 (KV build),
-stage 2 (KV package and qualification), stage 3 (`prepare.py --sui ... --sui-nvmeof`, in the build image
-with the host Cargo and rustup homes, offline; it needs a clean engine checkout at the sealed revision).
-The launcher uploads the fixture (`checkpoint-fixtures/sui-genesis-1775/fixture.tar.gz`, SHA-256
-`7eb43b71435547939760598e541d13b9a77f722c5a9d0f8c8ee5bd583b751f15`) at staging and pins its generation
-in the runtime copy of the specification. Both guests load the NVMe and RDMA modules and revalidate the
-live pair proof before a replay. The result object is `<fleet run id>/results/sui-results.tar.gz`.
+`experiments/gcp-rdma/manual_sui.py` is the Sui launcher for one coordinator and
+two owners. It prepares the external deployment with the frozen
+`prepare_external.py`, installs each owner archive in the same absolute guest
+root on its host, starts both owner process groups through `gcloud compute ssh`,
+runs the frozen `run.py` with `--external-config`, `--external-resources` and
+`--external-stage-dir`, answers `resources-required` with sampled per-PID
+`/proc` evidence, and stops only the groups it started. The stage markers and
+the resource contract are the same ones the external flow already documents.
 
-The Sui-only retry spec `sui_nvmeof_harness_synchronous` keeps the same layout,
-fixture, export mode, queue geometry, deadlines and package qualification. It
-selects only the `harness` / `synchronous` / `engine_default` cells: r01 owner
-RPC verbs, then r02 live NVMe/RDMA. It has no KV selection, KV matrix or KV
-controller archive. The exact reviewed spec binds admission; there is no separate
-Sui matrix hash pin. Each cell exports `cell-spec.json`, and owner receipts retain
-the explicit contract and tier. Never infer the contract from the cell number.
-The local seal still verifies both contracts when it builds the Sui package;
-that qualification is not an extra cloud replay.
+Prerequisites: a frozen build (`build.py prepare` and `build.py build`), a
+native schema exported by a source-identical local run
+(`<output>/experiment/native-schema`), the fixture, three hosts in one zone, and
+the guest RDMA/kernel admission below. The run output, external config
+directory and stage directory must be fresh; the launcher refuses an existing
+stage marker and finishes with `launcher-receipt.json`.
+
+The run data root is `/mnt/tidehunter-kv-comparison/<run-id>`.
+`gcp_worker.prepare_storage` formats the guest local NVMe SSD and mounts it
+there at `ready`. The drivers default every on-host data path under it: the
+campaign tree at `campaign`, the owner guest root at `guest`, the stage-3 guest
+root at `stage3-guest`, and the native store at `native`. A paid run refuses a
+declared root outside this directory. Before the first cell, the mailbox
+executor runs a gate on every guest: `findmnt` must prove that the root is a
+mount point whose source is an admitted local NVMe device and not the boot
+disk, and every declared path must resolve inside it. A cell whose identity
+carries another data device reruns instead of being skipped.
+
+```sh
+python3 experiments/gcp-rdma/manual_sui.py \
+  --build /absolute/owned/checkpoint-build \
+  --fixture /absolute/checkpoint-fixtures/sui-genesis-1775/fixture \
+  --schema /absolute/local-run/experiment/native-schema \
+  --output /absolute/cloud-run \
+  --guest-root /mnt/tidehunter-kv-comparison/<run-id>/guest \
+  --fleet-state /absolute/fleet-stage1.json \
+  --fleet-config experiments/gcp-rdma/config.json \
+  --transport tcp --live-transport rdma --durability-tier native \
+  --cell-id S1-0-native --stage stage1 \
+  --bucket-prefix gs://mysten-research-bench-artifacts/$CAMPAIGN \
+  --ledger /absolute/campaign-ledger.json
+```
+
+`manual_sui.py --list [stage1|stage2]` prints the reviewed rows; a campaign run
+needs a reviewed `--cell-id`, and the launcher refuses any other id when
+`--bucket-prefix` is set. A reviewed row fixes `--fragment-mib`,
+`--coordinator-cache-mib` and `--hold-seconds`, so pass a different value only
+for a row that declares it (M3 and M4 declare 64 MiB). The admission cell exists
+per tier: `S1-0-native` and `S1-0-synchronous`, where the synchronous one is the
+first FUA write path on this image.
+
+Launcher options end at `--`; everything after it is passed to `run.py`
+unchanged, including `--driver-concurrency`, `--pacing-ms`, `--checkpoints`,
+`--value-cache-size`, `--default-value-cache-size`, `--max-dirty-keys`,
+`--snapshot-written-bytes`, `--max-maps` and
+`--index-blob-cache-min-bytes`. Pacing needs a
+`SUI_CHECKPOINT_EXECUTION_PACING_MS` hook in the frozen Sui fork; without it
+`run.py` refuses a paced cell instead of claiming one. A limited
+`--checkpoints N` replay still verifies the complete frozen source and reuses
+its digest at N for the paired native and remote replays.
+
+### W1 controller loss inside a replay cell (`--controller-loss`)
+
+`--controller-loss <mid-frame|after-adoption|during-flush>` turns one replay
+into an S1-4 or M7 cell. The launcher starts the replay unchanged, then waits
+for the point on an observed live sample. The injector's own precondition and
+every point need a completed checkpoint, so a sample counts only when the
+checkpoint watermark is at least 1. The point itself is the edge of the live
+counter the engine exports for that moment:
+
+| Point | Observed edge |
+|---|---|
+| `mid-frame` | `tidehunter_nvmeof_live_completed_write_ops_total` advanced |
+| `after-adoption` | an adoption exchange counter advanced |
+| `during-flush` | `leased_flushes_total` or `leased_flush_covered_frames_total` advanced |
+
+Sampling is one second by default
+(`--controller-loss-probe-seconds`), and the wait is bounded by
+`--controller-loss-gate-timeout` (default: `2 * --deadline + 600 s`, because the
+paired native replay may run the whole deadline first). A point that
+is never observed fails the cell with its whole sample series; it never injects
+at an unproven time.
+
+When the point fires, the launcher runs the package `fault_inject.py` on the
+host that holds the controller, through the same executor as every other guest
+command. That host is the coordinator by default, because the coordinator is
+the only NVMe-oF initiator in this deployment; `--controller-loss-host`
+overrides it for a rehearsal. The target is owner `--controller-loss-owner`
+(default 1) at the owner's live service window; `--controller-loss-nqn` pins
+one exact target instead.
+
+The cell id is `S1-4-<point>-<tier>` for `--stage stage1` and
+`M7-<point>-<tier>` for `--stage stage2`; the launcher derives it, refuses a
+mismatch, and hashes the point into the cell's config hash so a changed point
+reruns the cell. It passes only when the replay completes, the audit is equal,
+the injector reports typed recovery (reconnect, write progress, identical
+readback, no fail-stop, no new data-plane error), and a new verified controller
+connection followed the loss. The gate series and the injector record travel as
+cell evidence under `controller-loss/`.
+
+```sh
+python3 experiments/gcp-rdma/manual_sui.py --stage stage2 \
+  --cell-id M7-mid-frame-native --controller-loss mid-frame \
+  --transport tcp \
+  --fleet-state $STATE2 --fleet-config experiments/gcp-rdma/config.json \
+  --build $CAMPAIGN_ROOT/build --fixture $FIXTURE --schema $SCHEMA \
+  --output $CAMPAIGN_ROOT/stage2/M7-mid-frame-native \
+  --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest --coordinator $RUN-0 \
+  --owners $RUN-1,$RUN-2 --durability-tier native \
+  --bucket-prefix gs://mysten-research-bench-artifacts/$CAMPAIGN \
+  --ledger $CAMPAIGN_ROOT/campaign-ledger.json
+```
+
+`mid-frame` and `after-adoption` both fire on the real workload: a leased frame
+completion is recorded per completed write I/O, and the coordinator submits an
+adoption of the written prefix as soon as delivered receipts advance it.
+
+`during-flush` can only fire when the write path submits a covering namespace
+flush. That needs a frame at or above `leased_flush_min_frame_bytes` (64 KiB)
+on the Synchronous tier; the Native tier acknowledges every frame at
+completion and never flushes, so a Native `during-flush` cell fails closed on
+the observation, and a replayed checkpoint group smaller than 64 KiB does the
+same on Synchronous. A cell whose point is not reachable therefore fails closed
+instead of claiming the point.
+
+Resume: keep one stable `--ledger /absolute/campaign-ledger.json`. The launcher
+records the cell (`--cell-id`) as running before it prepares or installs
+anything, and marks it passed only after the results, receipt and evidence
+files exist and their sizes and SHA-256 values are verified. It always merges
+the bucket ledger, so a passed cell whose build, fixture, schema or knob hash
+still matches is skipped before any host is touched; a changed hash or a
+failed/interrupted entry reruns in a fresh attempt tree. Use a new `--output`
+for a rerun and the same ledger. `run.py` records the cell id in
+`results.json`.
+
+Stage 3 uses `experiments/sui-checkpoint/stage3_campaign.py` with the same
+campaign ledger and the same bucket prefix. It regenerates the 72 specs when
+they are absent, archives any previous database and output under
+`stage3/stale/`, and runs only planned cells. `--mode cluster` needs
+`--bucket-prefix`, the owner hosts and the run fleet state; `--guest-root` and
+`--native-root` default to `<data root>/stage3-guest` and `<data root>/native`.
+The two tier preparations are made on the coordinator host from `--build` and
+`--schema`. The campaign never passes `--external`, because the driver prepares
+both tiers itself from the fleet state. Phase A (the arm-B
+synchronous probe) runs first, `--calibrate` runs the three phase-B cells
+once and freezes the counts, and `--skip-probe` skips phase A explicitly.
+`--mode rehearsal` runs the local fixture and needs `--allow-local-ledger`.
+`--allow-local-ledger` is the only local-rehearsal escape; it never uploads.
+
+```sh
+python3 experiments/sui-checkpoint/stage3_campaign.py \
+  --mode rehearsal --root /absolute/stage3-campaign \
+  --binary /absolute/kv-research --allow-local-ledger \
+  --only S3-A1-c16-native-cache0
+
+python3 experiments/sui-checkpoint/stage3_campaign.py \
+  --mode cluster --root /absolute/stage3root \
+  --binary /absolute/build/binaries/storage-node \
+  --build /absolute/build --schema /absolute/native-schema \
+  --external-database live/checkpoints \
+  --guest-root /mnt/tidehunter-kv-comparison/$RUN/stage3-guest \
+  --native-root /mnt/tidehunter-kv-comparison/$RUN/native \
+  --owners H1,H2 --native-host H1 \
+  --fleet-state /absolute/fleet-stage3.json \
+  --fleet-config experiments/gcp-rdma/config.json \
+  --bucket-prefix gs://mysten-research-bench-artifacts/$CAMPAIGN \
+  --ledger /absolute/campaign-ledger.json --calibrate
+```
+
+`--from <cell-id>` shifts the plan, `--continue-on-failure` keeps measuring
+after a failed cell (the default stops), and every non-reference spec is
+`-cache0`; the two `-cache1000` read-only cells are the plan's cache-on pair
+(S3-C1 distributed at C=16, S3-C2 native at C=8).
+`backend.options.value_cache_size` carries the same count into
+the distributed and native keyspace configuration.
+
+The Sui campaign's three stages do not use `manual_campaign.py`. That module
+remains the KV/NVMe-oF fleet orchestrator. Stage 1 and stage 2 are driven by
+`manual_sui.py` on the three Sui hosts (fault and mechanism cells by
+`fault_cells.py`), and stage 3 is driven by `stage3_campaign.py` on the same
+hosts; every driver writes the one campaign ledger at
+`<prefix>/campaign-ledger.json`.
+
+The retired compact six-VM Sui spec (`sui_nvmeof_compact`,
+`sui_nvmeof_harness_synchronous`) is not used by the campaign. The three-stage
+campaign uses this launcher for stages 1 and 2 and the `stage3_specs.py` set for
+stage 3.
+
+### Three-host fleet resources for the Sui campaign (`gcp_manual_compute.py`)
+
+This section states what each fleet operation guarantees and how the package is
+sealed. The operator checklist below is the only place that lists the per-stage
+commands.
+
+`gcp_manual_compute.py` owns the fleet that `manual_sui.py` assumes exists. It
+creates one placement policy and two or three hosts, then verifies or deletes
+exactly those resources. It never retries a create that has an unknown outcome.
+
+The fleet run identity is derived from the campaign, never chosen:
+
+```sh
+python3 -c 'import sys; sys.path.insert(0,"experiments/gcp-rdma"); import gcp_manual_compute as m; print(m.fleet_run_id(sys.argv[1]))' campaign-hybrid-sui-2026-11-25
+# bench-68bbf96a569f1513
+```
+
+Hosts are `<run_id>-0` (H0: coordinator, Sui node, producer, driver), `-1` and
+`-2` (H1, H2: owners and NVMe-oF targets). Every host carries the labels
+`campaign`, `bench-run` and `bench-source` and the boot disk carries a token in
+its description, so a delete cannot remove a foreign resource.
+
+The fixed body of each host, printed by `--dry-run`:
+
+| Field | Value |
+| --- | --- |
+| Machine | `z4m-highmem-16` with its mandatory bundled Local SSD |
+| Boot disk | one 80 GiB `hyperdisk-balanced`, `NVME`, `boot`, `autoDelete` |
+| Network | `default` (GVNIC) and `falcon-rdma-us-central1-a` (IRDMA), no external address |
+| Link MTU | Falcon IP MTU 8,896 B; RDMA verbs `active_mtu` 4,096 B |
+| Service account | `bench-guest@mysten-research.iam.gserviceaccount.com`, `cloud-platform` |
+| Placement | `<run_id>-placement`, `COLLOCATED`, `maxDistance 3` |
+| Lifetime | `terminationTime` = deadline, `instanceTerminationAction` = `DELETE`, no restart on failure |
+
+Example shell setup for the campaign:
+
+```sh
+CAMPAIGN=campaign-hybrid-sui-2026-11-25
+RUN=bench-68bbf96a569f1513
+CAMPAIGN_ROOT=/absolute/checkpoint-work/cluster-campaign-2026-11-25
+SUI=/absolute/sui-checkout
+NVMET_FIX=/absolute/checkpoint-work/benchmark-results/pinned-artifacts/nvmet-fix
+```
+
+The operator checklist later defines `STATE1`, `STATE2` and `STATE3`, one per
+stage fleet.
+
+#### Package and bundle, sealed once
+
+The worker admits scripts only from the sealed package and re-verifies the seal
+at boot. The Sui workload runs from the `build.py` bundle, and `run.py` binds
+its own harness sources to that bundle's `source-manifest.json`, so a bundle
+from another revision is refused. Two packagings therefore exist by design.
+
+The package must carry the pinned `nvmet.ko`, because `mailbox_exec.publish`
+refuses a Sui campaign package whose receipt has no nvmet fix and the guest
+gate loads that module before the worker starts. Seal it with
+`--nvmet-fix-prefix`. A package receipt without the fix also fails the
+`create --package` admission, so no host is rented for it.
+
+`--nvmet-fix-prefix` must name a directory that holds exactly the four admitted
+files, because `kernel_fix.validate_prefix` rejects any other entry. The pinned
+artifact directory also keeps `README.md` and `rpms/`, so stage the four files
+first and check the module hash:
+
+```sh
+NVMET_FIX=/absolute/checkpoint-work/cluster-campaign-2026-11-25/nvmet-fix-prefix
+mkdir -p $NVMET_FIX
+cp /absolute/checkpoint-work/benchmark-results/pinned-artifacts/nvmet-fix/\
+{nvmet.ko,abi-admission.json,source.json,partial-nowait-read.patch} $NVMET_FIX/
+sha256sum $NVMET_FIX/nvmet.ko   # 5ba7b96c3b232e7fc0d1200b674d6210324d87ed406f8b51f4b323609ccc233a
+```
+
+A reseal writes a fresh output directory, because `prepare.py` refuses an
+existing one. This attempt used `package3`, `build-guest3` and
+`build-guest-target`; the checklist's `PACKAGE` and `BUILD` name them. The build
+image carries no Rust toolchain of its own, so mount the workstation's rustup
+home and pin the workspace toolchain (1.96.1).
+
+```sh
+NEW_PACKAGE=$CAMPAIGN_ROOT/package3
+NEW_BUILD=$CAMPAIGN_ROOT/build-guest3
+NEW_TARGET=$CAMPAIGN_ROOT/build-guest-target
+python3 -c 'import json,sys; sys.path.insert(0,"experiments/gcp-rdma"); import manual_campaign as m; json.dump(m.REVIEWED_SPECS["nvmeof_path_compact"],open(sys.argv[1],"x"),sort_keys=True,indent=2)' $CAMPAIGN_ROOT/package-spec.json
+python3 -c 'import json,sys; sys.path.insert(0,"experiments/gcp-rdma"); import mailbox_exec; json.dump(mailbox_exec.sui_spec(2,["native","tidehunter_nvme_rdma"]),open(sys.argv[1],"x"),sort_keys=True,indent=2)' $CAMPAIGN_ROOT/runtime-spec.json
+docker build -f experiments/gcp-rdma/Dockerfile.build -t tidehunter-gcp-build experiments/gcp-rdma
+python3 experiments/gcp-rdma/prepare.py --engine "$PWD" --revision "$(git rev-parse HEAD)" \
+  --output $NEW_PACKAGE --spec $CAMPAIGN_ROOT/package-spec.json \
+  --deadline 14400 --build-container tidehunter-gcp-build \
+  --nvmet-fix-prefix $NVMET_FIX
+cp $CAMPAIGN_ROOT/package-spec.json $NEW_PACKAGE/spec.json
+sha256sum $NEW_PACKAGE/package/manifest.json
+# the Sui bundle, built in the same guest-ABI container (glibc 2.34)
+BUILD_CONTAINER=(docker run --rm --user "$(id -u):$(id -g)"
+  -e HOME="$HOME" -e PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+  -e CARGO_BUILD_JOBS=2 -e RUSTUP_TOOLCHAIN=1.96.1
+  -v "$HOME:$HOME" -v "$PWD:/work" -v "$CAMPAIGN_ROOT:/campaign" -v "$SUI:/sui"
+  -w /work tidehunter-gcp-build:latest)
+"${BUILD_CONTAINER[@]}" python3 experiments/sui-checkpoint/build.py prepare \
+  --sui /sui --engine /work --output /campaign/$(basename $NEW_BUILD) --jobs 2
+"${BUILD_CONTAINER[@]}" python3 experiments/sui-checkpoint/build.py build \
+  --output /campaign/$(basename $NEW_BUILD) \
+  --target /campaign/$(basename $NEW_TARGET) --deadline 10800
+# bind the manifest to that exact bundle (local only; it must run before any cell
+# is recorded, because it refuses a ledger that already holds a cell)
+python3 experiments/gcp-rdma/campaign_manifest.py \
+  --directory $CAMPAIGN_ROOT --build $NEW_BUILD
+```
+
+`--print-upload` prints the two exact `gcloud storage cp` commands for the
+manifest and the ledger, each with
+`--impersonate-service-account=bench-guest@mysten-research.iam.gserviceaccount.com`
+and `--if-generation-match=0`; it runs nothing. Upload the manifest before the
+first rented host, and the ledger only when its bucket copy does not exist.
+
+#### Fleet operations
+
+`create` admits the image first and refuses a fleet when `config.json` has no
+current receipt (see "Image requalification" below). Every host boots one
+identity-bound *gate* script and nothing else. With `--package` the command also
+publishes `runs/$RUN/package.tar`, `package.json` and `runtime.json`, admits the
+guest identities and releases every gate; without `--package` the gates stay
+shut, which is the shape the qualification fleet uses.
+
+`verify` reads only. It checks `COLLOCATED` with `maxDistance 3`, the DELETE
+expiry, both network interfaces, the boot disk identity and the guest-visible
+readback. A second `create` on the same state reuses verified hosts and refuses
+any other campaign, host count, source or deadline.
+
+`ready` waits for `runs/$RUN/qualification/<host>/worker-ready.json` on every
+host and prints the formatted Local SSD evidence. It then reads `uname -r` and
+`/sys/module/nvmet/srcversion` on every host and refuses unless the release is
+`5.14.0-687.49.1+2.1.el9_8_ciq.x86_64` and the loaded module is the pinned one
+(srcversion `9F99AF855591751D53D463D`, build ID `61aabd36…`, the identity the
+worker recorded from `admit_nvmet_fix`). The image also carries kernel
+`687.42.1`, so this read is the only proof that a guest booted the reviewed
+release. The identity is written to the fleet state under `kernel_admission` and
+uploaded as `runs/$RUN/qualification/kernel-admission.json`. The guest bootstrap
+installs the package read-only under `/mnt/tidehunter/$RUN/package`, formats and mounts
+the bundled 14,000 GiB Local SSD with the reviewed `largefile4` profile at
+`/mnt/tidehunter-kv-comparison/$RUN` (`gcp_worker.prepare_storage`), loads the
+pinned `nvmet.ko` from the package (`gcp_runtime.admit_nvmet_fix`) and starts
+the mailbox worker under `systemd` with the run deadline as `RuntimeMaxSec`. No
+SSH step exists: the guests have no external address and IAP is not enabled.
+
+`delete` removes the three hosts, their boot disks and the placement policy,
+then proves each absence. It also removes the boot disks of hosts that the idle
+guard or the deadline powered off: a guest stop leaves the VM `TERMINATED` and
+clears its scheduled termination time, so only `delete` frees the disk. The
+idle guard writes `runs/$RUN/poweroff/needs-delete/<instance-id>.json` before it
+powers off, and `verify` and `delete` print that marker list as `needs_delete`;
+a nonempty list means a boot disk may still bill. A
+`cleanup incomplete` error is not success: keep the state file, because the next
+`delete` resumes from the recorded intents and finishes the deletion.
+
+#### Stage windows and the ledger
+
+Each stage runs on its own fleet with its own window: stage 1 five hours,
+stage 2 six hours, stage 3 two hours. `create` takes exactly one of `--hours`
+or `--deadline`, and takes `--stage` (stage1, stage2, stage3). Before the first
+host it records the window ceiling as the immutable receipt
+`budget/reservations/<run-id>/<stage>.json` and refuses when `spent_usd` plus
+every receipt would cross the campaign cap. `delete` writes
+`budget/spend/<run-id>/<stage>.json` with the elapsed estimate, or keeps the
+reserved ceiling when no receipt exists. A stage whose window was already
+spent cannot reserve again under the same run id; a fresh attempt needs a fresh
+campaign id. There is no supported in-place
+extension on a RUNNING VM, so
+a longer stage needs a fresh fleet with a fresh window; the idle guard bounds a
+fleet that the operator abandons. Every driver loads the bucket ledger, merges
+it, and skips a passed cell with the same config hash, so a rerun never repeats
+a passed cell and `--resume` is not needed.
+
+### Operator checklist for one campaign run
+
+Three fleets run the three stages: stage 1 five hours, stage 2 six hours,
+stage 3 two hours. Delete a fleet and verify its absence before the next
+create, because a fleet serves one window and there is no in-place extension
+on a running VM. Every command runs on the workstation; the mailbox executor
+submits the work to the hosts, so no step needs SSH, IAP or a route to the
+internal addresses.
+
+Run `gcloud auth login` immediately before every paid step: stage 0, each
+create and each stage dispatch. Those commands mint a user token and a
+delegated bench-guest token and refuse to start when either mint fails, so a
+cached token is not proof that the refresh credential works. Each writes a
+receipt: `<state>.credentials.json` for create, `credentials-gate.json` next to
+the fleet state for a stage, and `<output>-credentials-gate.json` for requalify
+or campaign.
+
+Variables for every command below:
+
+```sh
+CAMPAIGN=campaign-hybrid-sui-2026-11-25
+RUN=bench-68bbf96a569f1513            # gcp_manual_compute.fleet_run_id(CAMPAIGN)
+CAMPAIGN_ROOT=/absolute/checkpoint-work/cluster-campaign-2026-11-25
+PACKAGE=$CAMPAIGN_ROOT/package3             # resealed from this tip, nvmet fix inside
+BUILD=$CAMPAIGN_ROOT/build-guest3           # guest ABI 2.34, bound in campaign-manifest.json
+FIXTURE=/absolute/checkpoint-fixtures/sui-genesis-1775/fixture
+SCHEMA=$CAMPAIGN_ROOT/schema-run/experiment/native-schema
+BUCKET=gs://mysten-research-bench-artifacts/$CAMPAIGN
+LEDGER=$CAMPAIGN_ROOT/campaign-ledger.json
+STATE1=$CAMPAIGN_ROOT/fleet-stage1.json
+STATE2=$CAMPAIGN_ROOT/fleet-stage2.json
+STATE3=$CAMPAIGN_ROOT/fleet-stage3.json
+# The guest local SSD mounted for this run; every campaign and cell path is here.
+DATA_ROOT=/mnt/tidehunter-kv-comparison/$RUN
+# The revision the package was sealed at, never the current checkout's HEAD:
+# `create` refuses a --revision that differs from package-receipt.json and a
+# checkout that differs from the sealed closure.
+REVISION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_revision"])' $PACKAGE/package-receipt.json)
+```
+
+#### 0. Image receipt (skip while the pinned receipt is admitted)
+
+`config.json` pins a focused receipt. This check prints the image id and passes
+whenever that receipt is admitted; then skip the two commands after it.
+
+```sh
+python3 -c 'import json,sys; sys.path.insert(0,"experiments/gcp-rdma"); import gcp_manual_compute as m; print(m.admit_image(json.load(open("experiments/gcp-rdma/config.json")))["id"])'
+```
+
+Only when that check refuses, requalify on its own three-host fleet, mint the
+receipt from the two uploaded diagnostics and pin it:
+
+```sh
+gcloud auth login
+python3 /absolute/qualify/requalify.py
+python3 experiments/gcp-rdma/gcp_image_receipt.py --spec /absolute/qualify/receipt-input.json \
+  --output /absolute/qualify/image-receipt.json --qualification-profile focused
+python3 experiments/gcp-rdma/gcp_image_receipt.py --spec /absolute/qualify/receipt-input.json \
+  --output /absolute/qualify/image-receipt.json --qualification-profile focused \
+  --config experiments/gcp-rdma/config.json --bucket mysten-research-bench-artifacts \
+  --object runs/<qualify run id>/qualification/image-receipt.json --generation <generation>
+```
+
+#### 1. Stage-1 fleet (5 h)
+
+```sh
+gcloud auth login
+python3 experiments/gcp-rdma/gcp_manual_compute.py create \
+  --campaign $CAMPAIGN --state $STATE1 --hosts 3 --hours 5 --stage stage1 \
+  --package $PACKAGE --spec $CAMPAIGN_ROOT/runtime-spec.json \
+  --revision "$REVISION" \
+  --guest-root /mnt/tidehunter-kv-comparison/$RUN
+python3 experiments/gcp-rdma/gcp_manual_compute.py verify --state $STATE1
+python3 experiments/gcp-rdma/gcp_manual_compute.py ready --state $STATE1
+```
+
+`--package` derives the source SHA-256 from the package receipt, so do not pass
+`--source-sha256`. Add `--dry-run` to print the three bodies and write nothing.
+`create` prints the fleet with each internal and RDMA address, and it refuses a
+package whose receipt carries no nvmet fix. `ready` refuses a host that runs
+another kernel or the stock `nvmet` module, and records both in the fleet state
+and in `runs/$RUN/qualification/kernel-admission.json`. Evidence: the fleet
+state, `<state>.credentials.json`, `runs/$RUN/package.tar`, `package.json`,
+`runtime.json` and one gate per host; then `worker-ready.json` per host with its
+Local SSD evidence.
+
+#### 2. Stage-1 cells
+
+`manual_sui.py --list stage1` prints the reviewed rows: cell id, tier, declared
+`fragment_mib`, coordinator cache, map limits, hold and run arguments. Pass the
+listed id and the same run arguments; the launcher refuses a row whose declared
+knobs differ.
+
+```sh
+python3 experiments/gcp-rdma/manual_sui.py --list stage1
+```
+
+```sh
+for stage in stage1 stage2; do
+  python3 experiments/gcp-rdma/manual_sui.py --list $stage
+  python3 experiments/gcp-rdma/fault_cells.py --list $stage
+done
+```
+
+Stage 1 has 16 `manual_sui.py` cells and 18 `fault_cells.py` cells (S1-2S 4,
+S1-3S 2, S1-5S 8, S1-6S 4); stage 2 has the rows `--list stage2` prints. Every
+row is one cell: pass its id as `--cell-id` (manual_sui) or `--cell`
+(fault_cells), its `tier` as `--durability-tier` when the driver does not derive
+it, and its `run` column after `--` on manual_sui. `S1-4` and `M7` rows also
+take `--controller-loss <point>`; `S1-5S` rows are the plan's `M8` view and are
+recorded once, in stage 1. The examples below show one row of each kind; the
+loop above is the authoritative list.
+
+```sh
+gcloud auth login
+python3 experiments/gcp-rdma/manual_sui.py --stage stage1 --cell-id S1-0-native \
+  --transport tcp \
+  --fleet-state $STATE1 --fleet-config experiments/gcp-rdma/config.json \
+  --build $BUILD --fixture $FIXTURE --schema $SCHEMA \
+  --output $CAMPAIGN_ROOT/stage1/S1-0-native --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest \
+  --coordinator $RUN-0 --owners $RUN-1,$RUN-2 \
+  --bucket-prefix $BUCKET --ledger $LEDGER
+
+python3 experiments/gcp-rdma/manual_sui.py --stage stage1 \
+  --cell-id S1-0-synchronous --durability-tier synchronous \
+  --transport tcp \
+  --fleet-state $STATE1 --fleet-config experiments/gcp-rdma/config.json \
+  --build $BUILD --fixture $FIXTURE --schema $SCHEMA \
+  --output $CAMPAIGN_ROOT/stage1/S1-0-synchronous \
+  --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest \
+  --coordinator $RUN-0 --owners $RUN-1,$RUN-2 \
+  --bucket-prefix $BUCKET --ledger $LEDGER
+
+python3 experiments/gcp-rdma/manual_sui.py --stage stage1 \
+  --cell-id S1-1-native --durability-tier native \
+  --transport tcp \
+  --fleet-state $STATE1 --fleet-config experiments/gcp-rdma/config.json \
+  --build $BUILD --fixture $FIXTURE --schema $SCHEMA \
+  --output $CAMPAIGN_ROOT/stage1/S1-1-native --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest \
+  --coordinator $RUN-0 --owners $RUN-1,$RUN-2 \
+  --bucket-prefix $BUCKET --ledger $LEDGER \
+  -- --lifecycle-checks --tail-checkpoints 64
+
+python3 experiments/gcp-rdma/manual_sui.py --stage stage1 \
+  --cell-id S1-4-mid-frame-native --controller-loss mid-frame \
+  --durability-tier native \
+  --transport tcp \
+  --fleet-state $STATE1 --fleet-config experiments/gcp-rdma/config.json \
+  --build $BUILD --fixture $FIXTURE --schema $SCHEMA \
+  --output $CAMPAIGN_ROOT/stage1/S1-4-mid-frame-native \
+  --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest \
+  --coordinator $RUN-0 --owners $RUN-1,$RUN-2 \
+  --bucket-prefix $BUCKET --ledger $LEDGER
+
+python3 experiments/gcp-rdma/fault_cells.py --cell S1-2S-publication-native \
+  --transport tcp \
+  --fleet-state $STATE1 --fleet-config experiments/gcp-rdma/config.json \
+  --build $BUILD --fixture $FIXTURE --schema $SCHEMA \
+  --output $CAMPAIGN_ROOT/stage1/S1-2S-publication-native \
+  --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest --coordinator $RUN-0 --owners $RUN-1,$RUN-2 \
+  --bucket-prefix $BUCKET --ledger $LEDGER
+```
+
+Give every knob once, to the launcher: do not repeat `--owners`,
+`--durability-tier`, `--fragment-mib`, `--coordinator-cache-mib`,
+`--shard-cache-mib`, `--write-profile-limit` or `--resident-reads` after `--`.
+The runner pins the frozen keyspace layout itself: it reads the fixture's
+`checkpoint_content` shape and sets `TH_DEFAULT_MUTEX_COUNT` from it (1 in this
+fixture), because the engine refuses a reopen that declares another count. The
+value is recorded in the result knobs and is not an operator knob.
+`--zone` belongs to `--gcloud-ssh` only; a campaign run takes the zone from the
+fleet state. No `--resume` is needed: the bucket ledger is always merged and a
+passed cell with the same config hash is skipped. `fault_cells.py --dry-run`
+prints one plan without a host.
+
+#### 3. Delete stage 1 and verify
+
+```sh
+python3 experiments/gcp-rdma/gcp_manual_compute.py delete --state $STATE1
+gcloud compute instances list --filter="name~^$RUN-" --format='value(name)'
+gcloud compute disks list --filter="name~^$RUN-" --format='value(name)'
+gcloud beta compute resource-policies list --regions=us-central1 \
+  --filter="name=$RUN-placement" --format='value(name)'
+gcloud compute instances list --filter="labels.campaign=$CAMPAIGN" --format='value(name)'
+```
+
+`delete` removes the hosts, their boot disks and the placement policy, then
+proves each absence. This includes hosts that the idle guard or the deadline
+powered off: a guest stop leaves the VM `TERMINATED` and clears its scheduled
+termination time, so the delete is the only step that frees the boot disk. All
+four list commands must return no row. A `cleanup incomplete` error is not
+success; keep the state file, because the next `delete` resumes from its
+recorded intents.
+
+#### 4. Stage-2 fleet (6 h)
+
+```sh
+gcloud auth login
+python3 experiments/gcp-rdma/gcp_manual_compute.py create \
+  --campaign $CAMPAIGN --state $STATE2 --hosts 3 --hours 6 --stage stage2 \
+  --package $PACKAGE --spec $CAMPAIGN_ROOT/runtime-spec.json \
+  --revision "$REVISION" \
+  --guest-root /mnt/tidehunter-kv-comparison/$RUN
+python3 experiments/gcp-rdma/gcp_manual_compute.py verify --state $STATE2
+python3 experiments/gcp-rdma/gcp_manual_compute.py ready --state $STATE2
+```
+
+#### 5. Stage-2 cells
+
+The mechanism cells are `fault_cells.py` cells (`M6-*`, `M9-*`, `M13-*`), and
+the remaining reviewed rows are `manual_sui.py --list stage2` cells.
+`fault_cells.py --list stage2` prints every mechanism cell id; run every row it
+prints, and every `manual_sui.py --list stage2` row, before deleting the fleet.
+`M8` is the alias view of the stage-1 `S1-5S` cell set and has no stage-2 run.
+`M3` and `M4` declare a 64 MiB fragment and their own run arguments, so pass
+both:
+
+```sh
+gcloud auth login
+python3 experiments/gcp-rdma/fault_cells.py --cell M6-w1-c16 \
+  --transport tcp \
+  --fleet-state $STATE2 --fleet-config experiments/gcp-rdma/config.json \
+  --build $BUILD --fixture $FIXTURE --schema $SCHEMA \
+  --output $CAMPAIGN_ROOT/stage2/M6-w1-c16 \
+  --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest --coordinator $RUN-0 --owners $RUN-1,$RUN-2 \
+  --bucket-prefix $BUCKET --ledger $LEDGER
+
+python3 experiments/gcp-rdma/manual_sui.py --stage stage2 --cell-id M3-native \
+  --durability-tier native --fragment-mib 64 \
+  --transport tcp \
+  --fleet-state $STATE2 --fleet-config experiments/gcp-rdma/config.json \
+  --build $BUILD --fixture $FIXTURE --schema $SCHEMA \
+  --output $CAMPAIGN_ROOT/stage2/M3-native --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest \
+  --coordinator $RUN-0 --owners $RUN-1,$RUN-2 \
+  --bucket-prefix $BUCKET --ledger $LEDGER \
+  -- --max-dirty-keys 16 --max-maps 3 --max-index-maps 3
+
+python3 experiments/gcp-rdma/manual_sui.py --stage stage2 --cell-id M4-native \
+  --durability-tier native --fragment-mib 64 \
+  --transport tcp \
+  --fleet-state $STATE2 --fleet-config experiments/gcp-rdma/config.json \
+  --build $BUILD --fixture $FIXTURE --schema $SCHEMA \
+  --output $CAMPAIGN_ROOT/stage2/M4-native --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest \
+  --coordinator $RUN-0 --owners $RUN-1,$RUN-2 \
+  --bucket-prefix $BUCKET --ledger $LEDGER \
+  -- --index-blob-cache-mib 1024 --index-blob-cache-min-bytes 0
+
+python3 experiments/gcp-rdma/manual_sui.py --stage stage2 --cell-id M5-hold \
+  --hold-seconds 1800 --disk-sample-seconds 10 \
+  --transport tcp \
+  --fleet-state $STATE2 --fleet-config experiments/gcp-rdma/config.json \
+  --build $BUILD --fixture $FIXTURE --schema $SCHEMA \
+  --output $CAMPAIGN_ROOT/stage2/M5-hold --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest \
+  --coordinator $RUN-0 --owners $RUN-1,$RUN-2 \
+  --bucket-prefix $BUCKET --ledger $LEDGER
+```
+
+The hold cell keeps the measured node resident for its declared 1800 s after the
+certified cut and samples the disk every 10 s; a shorter hold is refused.
+
+#### 6. Delete stage 2 and verify
+
+```sh
+python3 experiments/gcp-rdma/gcp_manual_compute.py delete --state $STATE2
+gcloud compute instances list --filter="name~^$RUN-" --format='value(name)'
+gcloud compute disks list --filter="name~^$RUN-" --format='value(name)'
+gcloud beta compute resource-policies list --regions=us-central1 \
+  --filter="name=$RUN-placement" --format='value(name)'
+gcloud compute instances list --filter="labels.campaign=$CAMPAIGN" --format='value(name)'
+```
+
+#### 7. Stage-3 fleet (2 h)
+
+```sh
+gcloud auth login
+python3 experiments/gcp-rdma/gcp_manual_compute.py create \
+  --campaign $CAMPAIGN --state $STATE3 --hosts 3 --hours 2 --stage stage3 \
+  --package $PACKAGE --spec $CAMPAIGN_ROOT/runtime-spec.json \
+  --revision "$REVISION" \
+  --guest-root /mnt/tidehunter-kv-comparison/$RUN
+python3 experiments/gcp-rdma/gcp_manual_compute.py verify --state $STATE3
+python3 experiments/gcp-rdma/gcp_manual_compute.py ready --state $STATE3
+```
+
+#### 8. Stage-3 cells
+
+```sh
+gcloud auth login
+python3 experiments/sui-checkpoint/stage3_campaign.py \
+  --mode cluster --root $CAMPAIGN_ROOT/stage3root \
+  --binary $BUILD/binaries/storage-node \
+  --build $BUILD --schema $SCHEMA \
+  --external-database live/checkpoints \
+  --guest-root /mnt/tidehunter-kv-comparison/$RUN/stage3-guest \
+  --native-root /mnt/tidehunter-kv-comparison/$RUN/native \
+  --owners $RUN-1,$RUN-2 --native-host $RUN-1 \
+  --fleet-state $STATE3 --fleet-config experiments/gcp-rdma/config.json \
+  --bucket-prefix $BUCKET --ledger $LEDGER --calibrate
+```
+
+H0 prepares the two tier externals from `--build` and `--schema`; do not pass
+`--external`, and do not pass `--zone`, because the executor takes the zone
+from the fleet state. `--calibrate` runs the three phase-B cells once and
+freezes the counts; the phase-A probe runs first unless `--skip-probe` is given.
+`--mode rehearsal` keeps the local fixture and needs `--allow-local-ledger`; it
+never uploads.
+
+#### 9. Delete stage 3 and verify
+
+```sh
+python3 experiments/gcp-rdma/gcp_manual_compute.py delete --state $STATE3
+gcloud compute instances list --filter="name~^$RUN-" --format='value(name)'
+gcloud compute disks list --filter="name~^$RUN-" --format='value(name)'
+gcloud beta compute resource-policies list --regions=us-central1 \
+  --filter="name=$RUN-placement" --format='value(name)'
+gcloud compute instances list --filter="labels.campaign=$CAMPAIGN" --format='value(name)'
+```
+
+#### 10. Resume from another machine
+
+The bucket ledger is authoritative. Download it, then a driver on the new
+workstation merges it on start and on every save:
+
+```sh
+gcloud storage cp $BUCKET/campaign-ledger.json $LEDGER \
+  --impersonate-service-account=bench-guest@mysten-research.iam.gserviceaccount.com
+```
+
+Evidence layout: `<prefix>/<stage>/evidence/<cell>/attempt-<n>/<name>` for
+summaries and `<prefix>/<stage>/raw/<cell>/attempt-<n>/<name>` for samples.
+Retain `raw/` for 90 days only; keep `evidence/` and the ledger. A failed cell
+uploads its evidence and a `failed` ledger entry, so a retry writes
+`attempt-<n+1>` in a fresh output tree.
+
+The launcher stages each local input through the bucket once per run under a
+digest-addressed key: the build bundle (1.1 GB), the fixture (752 MB), the
+native schema, the external preparations and the storage binary. A later cell
+reuses the key when its digest matches.
+
+### Local idle-stop rehearsal
+
+The free rehearsal runs the real worker and the real idle decision in three
+Rocky 9 containers. Only the ACPI poweroff is a recorded action inside each
+container.
+
+```sh
+python3 experiments/gcp-rdma/rehearse_fleet.py --cells idle_stop \
+  --build $BUILD --package $PACKAGE --work $CAMPAIGN_ROOT/rehearsal-idle
+```
+
+The command uses a 60-second test window. It PASSes only when a dispatched
+request longer than the window keeps all three containers up, and when all
+three record `poweroff_idle` after the request ends and the window expires. A
+full rehearsal keeps the production 1800-second window unless `--idle-seconds`
+is given explicitly.
+
+### Image requalification for the campaign fleet
+
+`config.json` pins `qualification_profile: "focused"`. The image
+`bench-img-3012611b9ce24218-image` (numeric ID `1937849582956621267`) carries a
+focused receipt at `runs/bench-2eb0f277d21a4328/qualification/image-receipt.json`
+(generation `1795663306159264`, sha `2e1bfe33…`), and
+`gcp_image.admit_image` accepts it while `gcp_image.recipe_hashes()` still
+matches that receipt. The recipe hash covers `gcp_image_prepare.py`,
+`gcp_image_qualify.py` and `gcp_worker.py`; any change to one of those three
+files forces a new qualification run before a new fleet. Stage 0 of the
+checklist is the admission check: run it, and requalify only when it refuses.
+
+The one-fleet path is the reviewed orchestrator: it boots a fleet with the
+qualification gate, qualifies every member, starts the ordinary worker, admits
+the receipt, and then (unless `qualification_only` is set) runs the suite on the
+same hosts. Qualification-only spends the minimum: `PREPARATION_SECONDS` (900 s
+cap) plus the pair phase (480 s) plus teardown, about 30 minutes of a
+`z4m-highmem-16` fleet. It admits one reviewed hour (`QUALIFICATION_SECONDS`),
+not the Q0 suite's four-hour window, and the fleet bootstrap starts
+`gcp_poweroff.py serve-idle` from the same runtime after the worker, so a dead
+laptop stops the fleet at the idle window instead of `terminationTime`. The full
+Q0 suite on the same fleet is roughly USD 39-48.
+
+```sh
+python3 -c 'import json,sys; sys.path.insert(0,"experiments/gcp-rdma"); import manual_campaign as m; json.dump(m.q0_spec(json.loads(open(sys.argv[2]).read())),open(sys.argv[1],"x"),sort_keys=True,indent=2)' \
+  /absolute/qualify/q0-spec.json /absolute/qualify/case-binaries.json
+python3 -c 'import json,sys; sys.path.insert(0,"experiments/gcp-rdma"); import manual_campaign as m; print(m.q0_quote(json.loads(open(sys.argv[1]).read()))["surcharge_cents"])' \
+  /absolute/qualify/q0-spec.json
+```
+
+`q0_spec` binds the fixed workload to the sealed case binaries; `q0_quote`
+prints the surcharge the run requires. The package must be the focused seal from
+the package section above, built at the same revision.
+
+```sh
+python3 /absolute/qualify/requalify.py
+```
+
+Where `requalify.py` is this exact call, kept as a file so the arguments are
+reviewable before the fleet exists:
+
+```python
+import asyncio, json, subprocess, sys
+sys.path.insert(0, 'experiments/gcp-rdma')
+import manual_campaign as m
+
+config = json.loads(open('experiments/gcp-rdma/config.json').read())
+spec = json.loads(open('/absolute/qualify/q0-spec.json').read())
+quote = m.q0_quote(spec)
+
+
+async def execute(argv):                      # gcloud argv without 'gcloud'
+    done = subprocess.run(['gcloud', *argv], capture_output=True, text=True, timeout=600)
+    return {'exit_code': done.returncode, 'stdout': done.stdout, 'stderr': done.stderr}
+
+
+asyncio.run(m.run(
+    config, package_dir='/absolute/cluster-campaign-2026-11-25/package',
+    revision=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+    spec=spec, wheels=[{'path': WHEEL_PATH, 'sha256': WHEEL_SHA256}],
+    base_image='projects/mysten-research/global/images/bench-img-3012611b9ce24218-image',
+    base_image_id='1937849582956621267', rdma_device='irdma0',
+    output='/absolute/qualify/run', execute=execute,
+    surcharge_cents=quote['surcharge_cents'], qualification_only=True))
+```
+
+The run prints its parent and child run ids, writes
+`runs/<run>/qualification/image-receipt.json` in the bucket, and records
+`qualified` in the state file before tearing the fleet down and releasing the
+lease. Nothing about it needs SSH: the gate script and
+`gcp_qualify_bootstrap.fleet_startup_script` fetch the package and the pair plan
+from the bucket, run the reciprocal perftest and the focused proofs on the
+guests, and publish the evidence the receipt is minted from.
+
+Then pin the receipt in `config.json`. Every later campaign fleet is refused
+until this step is done, because `create` admits the image before it creates a
+host.
+
+```sh
+python3 experiments/gcp-rdma/gcp_image_receipt.py \
+  --spec /absolute/qualify/receipt-input.json \
+  --output /absolute/qualify/image-receipt.json --qualification-profile focused \
+  --config experiments/gcp-rdma/config.json \
+  --bucket mysten-research-bench-artifacts \
+  --object runs/<qualify run id>/qualification/image-receipt.json \
+  --generation <uploaded generation>
+```
+
+`--config` writes `image`, `image_qualification` and `qualification_profile`
+from the receipt and refuses stale recipes, a foreign bucket, a different image
+or a malformed generation. The pair must stay alive until the receipt is
+written; `qualification_only` does that inside one run, before teardown.
 
 For an explicitly manual dirty checkout, keep preparation output and the
 specification outside the checkout. Generate the exact reviewed specification,
@@ -810,7 +1663,11 @@ GitHub activation remains `false`. No VM or other cloud resource was created.
 
 The Falcon network omits `mtu`; that is consistent with its documented
 profile-controlled 8,896-byte default. Admission accepts omission only with the
-configured zonal Falcon profile and rejects a conflicting explicit MTU.
+configured zonal Falcon profile and rejects a conflicting explicit MTU. That
+8,896-byte value is the IP/VPC MTU. The RDMA verbs MTU is a separate limit: the
+verbs port reports maximum and active `active_mtu` 4,096 B (`ibv_devinfo -v`,
+`ib_send_lat` `Mtu : 4096[B]`), so a bandwidth model uses 4,096 B for a verbs
+message and 8,896 B for IP traffic.
 Private Google Access belongs on the ordinary subnet, **not** the Falcon
 subnet: the live Falcon profile explicitly blocks that feature.
 

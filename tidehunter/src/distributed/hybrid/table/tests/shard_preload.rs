@@ -18,6 +18,16 @@
 //! fail at `loads == 1` with `loaded 4` (total shards = 4).
 
 use super::{HybridTable, PublishedMutation, RelocationApply, member_offset, position, version};
+
+/// Re-points `position` at the member frame that `position(sequence, offset)`
+/// names, mirroring the old `.moved_to(position(...).address)` test call.
+fn repoint(source: VersionPosition, sequence: u64, offset: u64) -> VersionPosition {
+    let target = position(sequence, offset);
+    source
+        .moved_to(target.location_id(), target.offset(), target.len())
+        .expect("valid moved position")
+}
+
 use crate::cell::CellId;
 use crate::context::{ReadType, WalEntryKind};
 use crate::distributed::codec::RecordKind;
@@ -126,6 +136,7 @@ impl ShardedFixture {
             &config,
             cuts.clone(),
             Metrics::new(),
+            &[0],
         )
         .expect("open sharded table");
         let ks = table.shape().iter_ks().next().expect("one keyspace").id();
@@ -203,7 +214,7 @@ impl ShardedFixture {
         self.table
             .get(self.ks, &spaced_key(seed), cut)
             .expect("lookup")
-            .map(|found| found.address.offset)
+            .map(|found| found.offset())
     }
 }
 
@@ -216,7 +227,7 @@ fn sharded_cell_relocation_loads_only_the_needed_shard_and_preserves_other_shard
     let untouched_left = fixture.shard_min_seed(0);
     let untouched_right = fixture.shard_min_seed(2);
     let old = fixture.expected_position(target_seed);
-    let moved = old.moved_to(position(u64::from(target_seed), 50_000).address);
+    let moved = repoint(old, u64::from(target_seed), 50_000);
     let targets = [(0u32, 1u64, 20_000u64)];
 
     let loads_before = index_loads(&fixture.table, fixture.ks);
@@ -337,30 +348,30 @@ fn sharded_cell_relocation_caches_shards_for_unsorted_updates_and_skips_l0_and_o
         (
             reduced_key(&fixture.table, fixture.ks, &spaced_key(s1_a)),
             old_s1_a,
-            old_s1_a.moved_to(position(u64::from(s1_a), 61_000).address),
+            repoint(old_s1_a, u64::from(s1_a), 61_000),
         ),
         (
             reduced_key(&fixture.table, fixture.ks, &spaced_key(s2_a)),
             old_s2_a,
-            old_s2_a.moved_to(position(u64::from(s2_a), 62_000).address),
+            repoint(old_s2_a, u64::from(s2_a), 62_000),
         ),
         (
             reduced_key(&fixture.table, fixture.ks, &spaced_key(s1_b)),
             old_s1_b,
-            old_s1_b.moved_to(position(u64::from(s1_b), 63_000).address),
+            repoint(old_s1_b, u64::from(s1_b), 63_000),
         ),
         (
             reduced_key(&fixture.table, fixture.ks, &spaced_key(s0_l0)),
             old_s0_l0,
-            old_s0_l0.moved_to(position(u64::from(s0_l0), 64_000).address),
+            repoint(old_s0_l0, u64::from(s0_l0), 64_000),
         ),
         // Out-of-target: `old_s0_out` is at `member_offset(initial_offset(s0_out))`,
         // but we give an expectation with offset above target end so it must be
         // skipped with zero shard reads.
         (
             reduced_key(&fixture.table, fixture.ks, &spaced_key(s0_out)),
-            old_s0_out.moved_to(position(u64::from(s0_out), 40_000).address),
-            old_s0_out.moved_to(position(u64::from(s0_out), 65_000).address),
+            repoint(old_s0_out, u64::from(s0_out), 40_000),
+            repoint(old_s0_out, u64::from(s0_out), 65_000),
         ),
     ];
     let targets = [(0u32, 1u64, 20_000u64)];
@@ -439,7 +450,7 @@ fn sharded_cell_shadowed_unexamined_and_drop_removed_keep_narrow_loads_and_witne
             RelocationApply::Repoint(&[(
                 reduced_key(&fixture.table, fixture.ks, &spaced_key(s1_min)),
                 stale_expected,
-                stale_expected.moved_to(position(u64::from(s1_min), 70_000).address),
+                repoint(stale_expected, u64::from(s1_min), 70_000),
             )]),
             &targets,
         )
@@ -455,7 +466,7 @@ fn sharded_cell_shadowed_unexamined_and_drop_removed_keep_narrow_loads_and_witne
         "stale shard expectation must be reported: {shadowed:?}"
     );
     assert!(
-        shadowed[0].0.same_physical(&stale_expected) && shadowed[0].1 == s1_actual.batch,
+        shadowed[0].0.same_physical(&stale_expected) && shadowed[0].1 == s1_actual.batch(),
         "stale shard expectation must report shard entry's version: {shadowed:?}"
     );
     let state = fixture.table.large_table().entry_state_for_test(
@@ -480,7 +491,7 @@ fn sharded_cell_shadowed_unexamined_and_drop_removed_keep_narrow_loads_and_witne
             RelocationApply::Repoint(&[(
                 reduced_key(&fixture.table, fixture.ks, &gap_raw),
                 gap_expected,
-                gap_expected.moved_to(position(2, 71_000).address),
+                repoint(gap_expected, 2, 71_000),
             )]),
             &targets,
         )
@@ -517,7 +528,7 @@ fn sharded_cell_shadowed_unexamined_and_drop_removed_keep_narrow_loads_and_witne
             RelocationApply::Repoint(&[(
                 reduced_key(&fixture.table, fixture.ks, &absent_in_s1_raw),
                 absent_expected,
-                absent_expected.moved_to(position(3, 72_000).address),
+                repoint(absent_expected, 3, 72_000),
             )]),
             &targets,
         )
@@ -540,7 +551,7 @@ fn sharded_cell_shadowed_unexamined_and_drop_removed_keep_narrow_loads_and_witne
 
     // (d) A re-point on a sharded cell keeps narrow shard loading (matching
     // native `lift_shard_entries`).
-    let moved_s1 = s1_actual.moved_to(position(u64::from(s1_min), 73_000).address);
+    let moved_s1 = repoint(s1_actual, u64::from(s1_min), 73_000);
     let loads_before = index_loads(&fixture.table, fixture.ks);
     let shadowed = fixture
         .table
@@ -591,7 +602,7 @@ fn sharded_cell_shadowed_unexamined_and_drop_removed_keep_narrow_loads_and_witne
             RelocationApply::Repoint(&[(
                 reduced_key(&fixture.table, fixture.ks, &spaced_key(s1_min)),
                 dropped_expected,
-                dropped_expected.moved_to(position(4, 74_000).address),
+                repoint(dropped_expected, 4, 74_000),
             )]),
             &targets,
         )
@@ -631,6 +642,7 @@ fn unexamined_witness_at_the_serving_epoch_start_keeps_the_published_cut() {
         &HybridIndexConfig::default(),
         cuts,
         Metrics::new(),
+        &[0],
     )
     .expect("open table");
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();
@@ -666,7 +678,7 @@ fn unexamined_witness_at_the_serving_epoch_start_keeps_the_published_cut() {
     // (a) A live cell, with an expectation for a key it does not hold.
     let absent_expected = position(1, 500);
     assert!(
-        absent_expected.batch < epoch_start,
+        absent_expected.batch() < epoch_start,
         "premise: the expectation is below the serving epoch's start"
     );
     let shadowed = table
@@ -676,7 +688,7 @@ fn unexamined_witness_at_the_serving_epoch_start_keeps_the_published_cut() {
             RelocationApply::Repoint(&[(
                 reduced_key(&table, ks, &spaced_key(11)),
                 absent_expected,
-                absent_expected.moved_to(position(1, 60_000).address),
+                repoint(absent_expected, 1, 60_000),
             )]),
             &targets,
         )
@@ -704,7 +716,7 @@ fn unexamined_witness_at_the_serving_epoch_start_keeps_the_published_cut() {
             RelocationApply::Repoint(&[(
                 reduced_key(&table, ks, &spaced_key(11)),
                 dropped_expected,
-                dropped_expected.moved_to(position(1, 61_000).address),
+                repoint(dropped_expected, 1, 61_000),
             )]),
             &targets,
         )

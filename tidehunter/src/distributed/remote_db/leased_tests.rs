@@ -7,6 +7,7 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod failed_merged_frame;
+mod sync_tier;
 
 pub(super) fn worker(fixture: &Fixture, client: Client) -> (ClientWorker, Arc<AtomicBool>) {
     worker_with_capacity(fixture, client, 16)
@@ -40,10 +41,44 @@ fn worker_with_failure_context(
         first_failure,
         (completion.clone(), completion),
         true,
+        None,
+        LeasedSealPolicy {
+            mode: LeasedSealMode::Adaptive,
+            ..LeasedSealPolicy::default()
+        },
+    )
+}
+
+/// The same worker with an explicit inbox spin budget, for the spin tests.
+fn worker_with_spin(
+    fixture: &Fixture,
+    client: Client,
+    capacity: usize,
+    inbox_spin: Duration,
+) -> (ClientWorker, Arc<AtomicBool>) {
+    let max_pending = capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW);
+    let completion = write_core::test_completion::TestCompletion::new(max_pending);
+    worker_with_completion_spin(
+        fixture,
+        client,
+        capacity,
+        Arc::new(std::sync::OnceLock::new()),
+        (completion.clone(), completion),
+        true,
+        None,
+        LeasedSealPolicy {
+            mode: LeasedSealMode::Adaptive,
+            ..LeasedSealPolicy::default()
+        },
+        inbox_spin,
     )
 }
 
 /// `completion` is the test reply sink and the route the worker calls.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test helper: each argument is one independent worker knob a test sets directly"
+)]
 fn worker_with_completion(
     fixture: &Fixture,
     client: Client,
@@ -54,6 +89,40 @@ fn worker_with_completion(
         Arc<dyn write_core::completion::AppendCompletion>,
     ),
     leased_submit_redrain: bool,
+    before_submit: Option<SubmitSeam>,
+    seal: LeasedSealPolicy,
+) -> (ClientWorker, Arc<AtomicBool>) {
+    worker_with_completion_spin(
+        fixture,
+        client,
+        capacity,
+        first_failure,
+        completion,
+        leased_submit_redrain,
+        before_submit,
+        seal,
+        Duration::ZERO,
+    )
+}
+
+/// `worker_with_completion` with an explicit inbox spin budget.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test helper: each argument is one independent worker knob a test sets directly"
+)]
+fn worker_with_completion_spin(
+    fixture: &Fixture,
+    client: Client,
+    capacity: usize,
+    first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
+    completion: (
+        Arc<write_core::test_completion::TestCompletion>,
+        Arc<dyn write_core::completion::AppendCompletion>,
+    ),
+    leased_submit_redrain: bool,
+    before_submit: Option<SubmitSeam>,
+    seal: LeasedSealPolicy,
+    inbox_spin: Duration,
 ) -> (ClientWorker, Arc<AtomicBool>) {
     let (sink, route) = completion;
     let failure = Arc::new(AtomicBool::new(false));
@@ -74,8 +143,11 @@ fn worker_with_completion(
                 max_pending,
                 crate::distributed::tcp::APPEND_COMMAND_WINDOW,
                 leased_submit_redrain,
+                seal,
+                inbox_spin,
             )
             .unwrap(),
+            before_submit,
         },
         route,
         Arc::new(AllocationView::new(1)),
@@ -88,31 +160,63 @@ fn worker_with_completion(
     (worker, failure)
 }
 
-/// Test completion route that runs one action in the worker's first durable
-/// callback. The worker releases replies after the drain at the top of its
-/// turn and before that turn's frame submission, so the action runs exactly
-/// between the two.
-struct ActOnFirstDurable {
-    sink: Arc<write_core::test_completion::TestCompletion>,
-    action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-impl write_core::completion::AppendCompletion for ActOnFirstDurable {
-    fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>) {
-        self.sink.durable(owner, batches);
-        if let Some(action) = self.action.lock().take() {
-            action();
+/// The opt-in inbox spin replaces a park with a re-check. A worker started with
+/// a generous budget is still spinning when the batch lands, so the batch is
+/// drained without a park and the hit is counted.
+#[test]
+fn a_worker_spinning_on_its_inbox_drains_a_batch_without_a_park() {
+    let fixture = Fixture::new(DurabilityTier::Native, 128 * 1024);
+    let client = fixture.writer();
+    let (worker, failure) = worker_with_spin(&fixture, client, 16, Duration::from_secs(30));
+    // Enqueue until one batch lands inside the worker's spin. The first batches
+    // only drive it into the idle branch; with a 30 s budget one of them must
+    // meet the spin, so a full loop means the spin itself is broken.
+    for sequence in 0..50u64 {
+        if fixture.metrics.snapshot().counts.leased_inbox_spin_hits >= 1 {
+            break;
         }
+        let reply = worker
+            .enqueue(1, vec![fixture.batch(sequence)])
+            .expect("queued");
+        let receipts = reply
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the spun worker answers")
+            .expect("the write succeeds");
+        assert_eq!(receipts.len(), 1);
     }
-
-    fn failed(&self, owner: u32, sequences: &[u64], error: LocalDbError) {
-        self.sink.failed(owner, sequences, error);
-    }
+    let counts = fixture.metrics.snapshot().counts;
+    assert!(
+        counts.leased_inbox_spin_hits >= 1,
+        "the spin drained an entry: hits {} skips {}",
+        counts.leased_inbox_spin_hits,
+        counts.leased_inbox_spin_skips
+    );
+    assert!(!failure.load(Ordering::Acquire));
 }
 
-/// A group that becomes READY after the top-of-turn drain: with the
-/// pre-submit re-drain it joins that turn's frame; without it, it waits for
-/// the next frame, as the single drain did before the re-drain existed.
+/// Without a budget the worker parks as before, so neither spin counter moves.
+#[test]
+fn a_worker_without_a_spin_budget_records_no_spin() {
+    let fixture = Fixture::new(DurabilityTier::Native, 128 * 1024);
+    let client = fixture.writer();
+    let (worker, failure) = worker_with_spin(&fixture, client, 16, Duration::ZERO);
+    let reply = worker.enqueue(1, vec![fixture.batch(0)]).expect("queued");
+    let receipts = reply
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the parked worker answers")
+        .expect("the write succeeds");
+    assert_eq!(receipts.len(), 1);
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(counts.leased_inbox_spin_hits, 0);
+    assert_eq!(counts.leased_inbox_spin_skips, 0);
+    assert!(!failure.load(Ordering::Acquire));
+}
+
+/// A group that becomes READY after the top-of-turn drain but before the frame
+/// is formed: with the pre-submit re-drain it joins that turn's frame; without
+/// it, it waits for the next frame, as the single drain did before the re-drain
+/// existed. The seam runs in exactly that window, in the turn that is about to
+/// submit, because the frame submission now precedes the reply release (F1a).
 #[test]
 fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
     for redrain in [true, false] {
@@ -124,17 +228,19 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
         let sink = write_core::test_completion::TestCompletion::new(
             capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
         );
-        let route = Arc::new(ActOnFirstDurable {
-            sink: sink.clone(),
-            action: Mutex::new(None),
-        });
+        let seam = SubmitSeam::default();
         let (worker, failure) = worker_with_completion(
             &fixture,
             client,
             capacity,
             Arc::new(std::sync::OnceLock::new()),
-            (sink.clone(), route.clone()),
+            (sink.clone(), sink.clone()),
             redrain,
+            Some(seam.clone()),
+            LeasedSealPolicy {
+                mode: LeasedSealMode::Adaptive,
+                ..LeasedSealPolicy::default()
+            },
         );
         let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
         let first = worker.enqueue(1, vec![batches[0].clone()]).unwrap();
@@ -145,24 +251,31 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
             thread::yield_now();
         }
         let mut guard = worker.client.lock();
-        // The next turn drains batch 1 and stops at ALLOCATED batch 2. Its
-        // release of flight 1 then makes batch 2 READY.
+        // The next turn drains batch 1 and stops at ALLOCATED batch 2. The seam
+        // then makes batch 2 READY before that turn forms its frame, so only the
+        // re-drain can carry it into the frame.
         let second = worker.enqueue(1, vec![batches[1].clone()]).unwrap();
         let third = sink.register(&batches[2..]).unwrap();
         let late = batches[2].clone();
         let (owner_sequence, _) = worker.queue.reserve(|| late.version().sequence);
         let queue = Arc::clone(&worker.queue);
-        *route.action.lock() = Some(Box::new(move || {
-            queue.ready(owner_sequence, late.version().sequence, late);
-        }));
+        seam.arm(move || {
+            queue.ready(owner_sequence, late.version().sequence, late, false);
+        });
         guard.leased_test_release_held();
         drop(guard);
         for (batch, reply) in batches.iter().zip([first, second, third]) {
-            let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let receipts = reply
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the released flight replies")
+                .expect("the released flight succeeds");
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0].appended().version(), batch.version());
         }
-        assert!(route.action.lock().is_none());
+        assert!(
+            seam.take().is_none(),
+            "the seam must run in exactly one submitting turn: redrain={redrain}"
+        );
         assert_eq!(
             *worker.accounting.formed_groups.lock(),
             [[0], [1], [2]],
@@ -269,9 +382,12 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
         })))
         .unwrap();
     let (second_owner, _) = worker.queue.reserve(|| second.version().sequence);
-    worker
-        .queue
-        .ready(second_owner, second.version().sequence, second.clone());
+    worker.queue.ready(
+        second_owner,
+        second.version().sequence,
+        second.clone(),
+        false,
+    );
     let (entered, parked) = mpsc::sync_channel(1);
     let sender = worker.sender.as_ref().unwrap();
     sender.observe_full_park(entered);
@@ -292,7 +408,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     // fills the bounded channel. READY must wake without a channel permit.
     worker
         .queue
-        .ready(first_owner, first.version().sequence, first.clone());
+        .ready(first_owner, first.version().sequence, first.clone(), false);
     assert!(matches!(
         sender.try_send(Command::QueueReady),
         Err(mpsc::TrySendError::Full(_))
@@ -339,7 +455,7 @@ fn full_local_controls_keep_driving_pending_adoption() {
         .node
         .log_for_test(1)
         .pause_live(LivePausePoint::FrameProbe);
-    client.submit_leased_adoption().unwrap();
+    client.submit_leased_adoption(true).unwrap();
     let (worker, failure) = worker_with_capacity(&fixture, client, 1);
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
     let guard = worker.client.lock();
@@ -498,7 +614,10 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
 #[test]
 fn leased_worker_harvests_last_adoption_while_idle() {
     let fixture = Fixture::new(DurabilityTier::Native, 16384);
-    let (worker, failure) = worker(&fixture, fixture.writer());
+    let mut client = fixture.writer();
+    // One request per frame: this test covers the idle harvest, not coalescing.
+    client.leased_test_coalesce_every_frame();
+    let (worker, failure) = worker(&fixture, client);
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
     // Progress wait on adoption counters.
     let deadline = Instant::now() + PROGRESS_CAP;
@@ -521,6 +640,7 @@ fn leased_worker_failed_adoption_and_digest_mismatch_poison_while_idle() {
     for bad_token in [false, true] {
         let fixture = Fixture::new(DurabilityTier::Native, 16384);
         let mut client = fixture.writer();
+        client.leased_test_coalesce_every_frame();
         client.leased_test_corrupt_adoption(bad_token);
         let (worker, failure) = worker(&fixture, client);
         receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
@@ -559,7 +679,7 @@ fn leased_measurement_gate_observations_keep_warm_extent() {
             .unwrap()[0];
         // Complete the warmup driver's prelease and adoption before the gate.
         for _ in 0..2 {
-            client.submit_leased_adoption().unwrap();
+            client.submit_leased_adoption(true).unwrap();
             client.wait_leased_control(&mut Vec::new(), None).unwrap();
         }
         let (worker, failure) = worker(&fixture, client);
@@ -756,6 +876,8 @@ fn leased_worker_completes_flight_while_adoption_pending_without_timer_wait() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 64 * 1024);
     let mut client = fixture.writer();
     client.leased_test_set_window(1);
+    // An adoption per frame keeps one request pending for the whole test.
+    client.leased_test_coalesce_every_frame();
     let (entered, release) = fixture
         .node
         .log_for_test(1)
@@ -827,6 +949,9 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
         );
         let database = fixture.open();
         let client = database.core.clients[0].client.clone();
+        // One request per frame: the wait below covers the shutdown close, not
+        // the coalescing threshold.
+        client.lock().leased_test_coalesce_every_frame();
         let operation = fixture.operation(0, 0);
         database
             .write_batch(
@@ -952,6 +1077,160 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
     }
 }
 
+#[test]
+fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
+    use super::pipeline_tests::{Fixture as DatabaseFixture, LIVE_HOST_NQN};
+    use crate::distributed::nvmeof::NvmeofTransport;
+    use crate::distributed::nvmeof::live_connect::{ControllerAdoption, LiveConnectTarget};
+    use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
+    use crate::key_shape::KeyType;
+    let fixture = DatabaseFixture::new_with_root(
+        tempdir::TempDir::new("leased-drain-idle").unwrap(),
+        1,
+        4096,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        8,
+        |config| {
+            config.storage.batch_limits.max_operations = 8;
+            config.storage.batch_limits.max_encoded_bytes = 8192;
+            config.storage.group_limits.max_encoded_bytes = 16376;
+            config.storage.fragment_bytes = 16384;
+            config.storage.wal_file_bytes = 32768;
+            config.storage.max_reference_metadata_bytes = 64 * 1024 * 1024;
+            config.timeout = Duration::from_secs(5);
+            config.max_admitted_batches = 16;
+            config.max_pending_batches = 16;
+            config.max_pending_bytes = 4 * 1024 * 1024;
+            config.owner_append_occupancy = 1;
+            config.read_cache_bytes = 0;
+            config.read_memory_allowance_bytes = 64 * 1024 * 1024;
+            config.read_lanes = Some(1);
+            config.max_pending_reads = 4;
+            config.max_pending_read_bytes = 128 * 1024;
+            config.live_nvme.leased_write_window = Some(1);
+            config.live_nvme.leased_flush_min_frame_bytes = 0;
+            config.live_nvme.max_inflight_requests = 4;
+            config.live_nvme.max_inflight_bytes = 128 * 1024;
+            config.live_nvme.connect_timeout_ms = 1000;
+            config.live_nvme.io_timeout_ms = 1000;
+        },
+        |_| {},
+    );
+    let database = fixture.open();
+    let client = database.core.clients[0].client.clone();
+    client.lock().leased_test_coalesce_every_frame();
+    let operation = fixture.operation(0, 0);
+    database
+        .write_batch(
+            operation,
+            vec![Mutation::Put {
+                keyspace: KeySpace(0),
+                key: b"key1"[..].into(),
+                value: vec![0; 32].into(),
+            }],
+        )
+        .unwrap();
+    let metrics = database.core.live_metrics.as_ref().unwrap().clone();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        if metrics.snapshot().counts.adoption_async_exchanges == 1
+            && !client.lock().leased_adoption_pending()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let pool = database.core.live_pool.as_ref().expect("live pool");
+    let busy_key = pool
+        .entry_keys()
+        .into_iter()
+        .next()
+        .expect("the writer's controller is cached");
+    let busy_lease = pool
+        .hold_entry_lease(&busy_key)
+        .expect("the writer's controller lease is cached");
+    let healthy_target = LiveConnectTarget {
+        nqn: "nqn.2026-01.test:healthy-idle".into(),
+        uuid: [9; 16],
+        nsid: 1,
+        bytes: 4096,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: Default::default(),
+    };
+    let healthy_path = fixture.temp.path().join("healthy-wal");
+    std::fs::File::create(&healthy_path)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    pool.register_local_target(&healthy_target, LiveNamespaceAccess::ReadOnly, healthy_path)
+        .unwrap();
+    let (healthy_lease, _, _) = pool
+        .acquire_file(
+            &healthy_target,
+            LIVE_HOST_NQN,
+            [1; 16],
+            LiveNamespaceAccess::ReadOnly,
+            ControllerAdoption::Adopt {
+                owner_incarnation: None,
+            },
+            deadline,
+            (0, 1, 0),
+        )
+        .unwrap();
+    drop(healthy_lease);
+    assert!(
+        pool.entry_keys().contains(&healthy_target.nqn),
+        "the healthy idle controller is cached before shutdown"
+    );
+    let (entered, draining) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::sync_channel(1);
+    {
+        let mut client = client.lock();
+        client.leased_test_fail_write(-libc::EIO);
+        client.leased_test_pause_drain(entered, resume);
+    }
+    database.core.test_hooks.lock().skip_shutdown_checkpoint = true;
+    database.core.reads.poison();
+    thread::scope(|scope| {
+        let shutdown = scope.spawn(|| {
+            database
+                .core
+                .shutdown_with(|_| panic!("a failed close must not seal"))
+        });
+        draining.recv_timeout(PROGRESS_CAP).unwrap();
+        let mut guard = client
+            .try_lock_for(Duration::from_secs(1))
+            .expect("shutdown drain must release the client mutex");
+        assert!(guard.take_failed_live_writer().is_none());
+        guard.close_live_writer(&mut Vec::new(), None).unwrap();
+        drop(guard);
+        release.send(()).unwrap();
+        let error = shutdown.join().unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("live writer drain failed"),
+            "{error}"
+        );
+    });
+    let keys_after = pool.entry_keys();
+    assert!(
+        !keys_after.contains(&healthy_target.nqn),
+        "the healthy idle controller is closed despite the failed writer drain"
+    );
+    assert!(
+        keys_after.contains(&busy_key),
+        "the failed writer's controller is retained for recovery"
+    );
+    assert!(
+        pool.is_closing(),
+        "the drain-failed shutdown closes the pool to new acquisitions"
+    );
+    drop(busy_lease);
+}
+
 /// Local-file io_uring profile, not a hardware NVMe-oF measurement.
 #[test]
 #[ignore = "allocates a 10 GiB WAL file; requires at least 11 GiB free"]
@@ -1072,7 +1351,10 @@ fn leased_rotation_profile_native_geometry() {
 fn leased_worker_closes_old_extent_and_preleases_while_appends_continue() {
     use crate::distributed::storage::LivePausePoint;
     let fixture = Fixture::new(DurabilityTier::Native, 16384);
-    let (worker, failure) = worker(&fixture, fixture.writer());
+    let mut client = fixture.writer();
+    // Per-frame adoption keeps the receipt count an exact frame count.
+    client.leased_test_coalesce_every_frame();
+    let (worker, failure) = worker(&fixture, client);
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
     // Progress wait on the prelease state.
     let deadline = Instant::now() + PROGRESS_CAP;
@@ -1155,6 +1437,225 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
     }
 }
 
+/// S6 gate: at a higher caller occupancy the policy keeps `K_target` frames
+/// in flight, so one more READY cohort waits for a completion instead of
+/// opening another frame. The transport window alone would admit four.
+#[test]
+fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.leased_test_set_window(4);
+    client.leased_test_hold_completions(&[1, 2]);
+    let capacity = 16;
+    let sink = write_core::test_completion::TestCompletion::new(
+        capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
+    );
+    let policy = LeasedSealPolicy {
+        target_inflight: Some(2),
+        max_wait_us: 0,
+        min_batches_per_frame: 2.0,
+        // The K_target floor under test is the §5.5 adaptive policy; the
+        // engine default is now work-conserving.
+        mode: LeasedSealMode::Adaptive,
+    };
+    let (worker, failure) = worker_with_completion(
+        &fixture,
+        client,
+        capacity,
+        Arc::new(std::sync::OnceLock::new()),
+        (sink.clone(), sink.clone()),
+        true,
+        None,
+        policy,
+    );
+    let mut replies = Vec::new();
+    // Four READY groups form one frame: the device is busy and `K_target` is
+    // at least two, so this frame seals at once. The client lock keeps the
+    // worker from forming a frame before all four are READY.
+    let guard = worker.client.lock();
+    for sequence in 0..4 {
+        replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
+    }
+    drop(guard);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fixture
+        .metrics
+        .snapshot()
+        .counts
+        .leased_slots_in_flight_samples
+        < 1
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the first frame was never submitted: {:?}",
+            fixture.metrics.snapshot().counts
+        );
+        thread::yield_now();
+    }
+    // Four more arrive with the first frame still in flight. `K_target` rises
+    // to two, so one further frame seals and the device is full.
+    for sequence in 4..8 {
+        replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
+    }
+    while fixture.metrics.snapshot().counts.max_leased_in_flight < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the adaptive target never admitted the second frame: {:?}",
+            fixture.metrics.snapshot().counts
+        );
+        thread::yield_now();
+    }
+    // A third cohort must wait for a completion: at `K_target` an unfull
+    // frame does not seal, so no third frame is in flight.
+    for sequence in 8..12 {
+        replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
+    }
+    worker.client.lock().leased_test_release_held();
+    for (sequence, reply) in replies.into_iter().enumerate() {
+        let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(
+            receipts[0].appended().version(),
+            fixture.batch(sequence as u64).version(),
+            "release order differs at batch {sequence}"
+        );
+    }
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        counts.max_leased_in_flight, 2,
+        "the adaptive target admitted more frames than its bound"
+    );
+    drop(worker);
+    assert!(!failure.load(Ordering::Acquire));
+}
+
+/// S3 gate: the slot ring keeps K = 2 frames in flight with one submitter and
+/// resumes submission as soon as the release walk frees a slot. This is the
+/// in-process source of the campaign counters `max_leased_in_flight` and
+/// `leased_slots_in_flight_mean = leased_slots_in_flight / samples`.
+#[test]
+fn leased_worker_reports_two_slot_window_and_seal_shape() {
+    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+        let fixture = Fixture::new(tier, 64 * 1024);
+        let mut client = fixture.writer();
+        client.leased_test_set_window(2);
+        client.leased_test_single_batch_groups();
+        client.leased_test_hold_completions(&[1, 2]);
+        let (worker, failure) = worker(&fixture, client);
+        let guard = worker.client.lock();
+        let replies: Vec<_> = (0..4)
+            .map(|sequence| worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap())
+            .collect();
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Peak occupancy and its per-submission sample are two atomic updates;
+        // wait until both name the submitted frames before comparing.
+        while {
+            let counts = fixture.metrics.snapshot().counts;
+            !(counts.max_leased_in_flight >= 2 && counts.leased_slots_in_flight_samples >= 2)
+        } {
+            assert!(
+                Instant::now() < deadline,
+                "the two-slot window never filled: {:?}",
+                fixture.metrics.snapshot().counts
+            );
+            thread::yield_now();
+        }
+        let counts = fixture.metrics.snapshot().counts;
+        assert_eq!(
+            counts.max_leased_in_flight, 2,
+            "the window admitted more frames than its bound"
+        );
+        assert_eq!(
+            counts.leased_slots_in_flight_samples, 2,
+            "occupancy was not sampled once per submitted frame"
+        );
+        assert_eq!(
+            counts.leased_slots_in_flight, 3,
+            "inflight occupancy after each submit is 1, 2"
+        );
+        assert_eq!(counts.leased_frames, 0, "a frame released before its front");
+        assert_eq!(
+            counts.leased_seal_members, 2,
+            "each single-group frame reports one member"
+        );
+        assert_eq!(counts.max_leased_seal_members, 1);
+        worker.client.lock().leased_test_release_held();
+        for (sequence, reply) in replies.into_iter().enumerate() {
+            let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(
+                receipts[0].appended().version(),
+                fixture.batch(sequence as u64).version(),
+                "release order differs at frame {sequence}"
+            );
+        }
+        assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 4);
+        drop(worker);
+        assert!(!failure.load(Ordering::Acquire));
+    }
+}
+
+/// S2 decouples submit from harvest: with K = 4 and only the front frame's
+/// completion held, the worker seals frames 2..4 while frame 1 is outstanding,
+/// and no frame is released until the front completes, because release is the
+/// contiguous prefix and never the completed set.
+#[test]
+fn leased_window_submits_ahead_of_a_held_front_and_releases_in_prefix_order() {
+    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+        let fixture = Fixture::new(tier, 64 * 1024);
+        let mut client = fixture.writer();
+        client.leased_test_set_window(4);
+        client.leased_test_single_batch_groups();
+        // Only frame 1 is held: frames 2..4 complete out of order, which is
+        // exactly the state the prefix release must not acknowledge past.
+        client.leased_test_hold_completions(&[1]);
+        let (worker, failure) = worker(&fixture, client);
+        let guard = worker.client.lock();
+        let replies: Vec<_> = (0..4)
+            .map(|n| worker.enqueue(1, vec![fixture.batch(n)]).unwrap())
+            .collect();
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Peak occupancy and its per-submission sample are separate relaxed
+        // updates. Wait until both name all four frames, not only the peak.
+        while {
+            let counts = fixture.metrics.snapshot().counts;
+            !(counts.max_leased_in_flight >= 4 && counts.leased_slots_in_flight_samples >= 4)
+        } {
+            assert!(
+                Instant::now() < deadline,
+                "the window never filled behind the held front: {:?}",
+                fixture.metrics.snapshot().counts
+            );
+            thread::yield_now();
+        }
+        let held = fixture.metrics.snapshot().counts;
+        assert_eq!(held.leased_frames, 0, "a frame released past a held front");
+        assert_eq!(
+            held.leased_slots_in_flight_samples, 4,
+            "every frame was submitted once"
+        );
+        assert_eq!(
+            held.leased_slots_in_flight, 10,
+            "inflight occupancy after each submit is 1, 2, 3, 4"
+        );
+        for reply in &replies {
+            assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+        worker.client.lock().leased_test_release_held();
+        for (sequence, reply) in replies.into_iter().enumerate() {
+            let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(
+                receipts[0].appended().version(),
+                fixture.batch(sequence as u64).version(),
+                "release order differs at frame {sequence}"
+            );
+        }
+        assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 4);
+        drop(worker);
+        assert!(!failure.load(Ordering::Acquire));
+    }
+}
+
 #[test]
 fn leased_worker_without_window_reaches_credit_bound_and_preserves_admission_order() {
     for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
@@ -1170,9 +1671,18 @@ fn leased_worker_without_window_reaches_credit_bound_and_preserves_admission_ord
             .map(|sequence| worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap())
             .collect();
         drop(guard);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while fixture.metrics.snapshot().counts.max_leased_in_flight < 16 {
-            assert!(Instant::now() < deadline);
+        // The event is the 16th leased flight becoming in flight; the bound
+        // only fails a stalled worker, so it is generous against host load.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let in_flight = fixture.metrics.snapshot().counts.max_leased_in_flight;
+            if in_flight >= 16 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the credit bound is reached: max_leased_in_flight {in_flight} of 16"
+            );
             thread::yield_now();
         }
         for reply in &replies {
@@ -1254,4 +1764,23 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
             released_prefix
         );
     }
+}
+
+#[test]
+fn leased_worker_flushes_a_retained_prefix_to_admit_a_legal_large_frame() {
+    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let mut client = fixture.writer_without_ahead();
+    // The production client resumes writes; shrink only the retained budget so
+    // a 4 KiB prefix blocks the next legal 8 KiB frame.
+    client.set_resume_writes(true, None);
+    client.leased_test_set_resume_retention(10 * 1024);
+    let (worker, failure) = worker(&fixture, client);
+    receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
+    // Normally this frame defers below both coalescing triggers. The deferral
+    // must ask the worker for the flush that frees the retained prefix; before
+    // that request this reply never arrived.
+    receive(worker.enqueue(1, vec![fixture.big_batch(1)]).unwrap()).unwrap();
+    assert!(!failure.load(Ordering::Acquire));
+    assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 2);
+    drop(worker);
 }

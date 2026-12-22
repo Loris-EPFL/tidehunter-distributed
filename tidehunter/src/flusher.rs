@@ -279,35 +279,47 @@ impl<P: IndexPosition, H: FlusherHost<P>> IndexFlusherThread<P, H> {
                     let Some(db) = self.db.upgrade() else {
                         return;
                     };
-
-                    let ks_context = db.ks_context(command.ks);
-                    let is_relocation =
-                        matches!(command.flush_kind, FlushKind::ForceRelocate { .. });
-                    if let Some((original_index, new_levels)) =
-                        handle_command(&*db, &command, ks_context, RelocationFlush::None)
-                    {
-                        // Failpoint between the flush work and its visible
-                        // completion: lets tests pause here to interleave
-                        // writes with an in-flight flush deterministically.
-                        db.before_flush_completion();
-                        if is_relocation {
-                            db.update_relocated_index(command.ks, command.cell, new_levels);
-                        } else {
-                            db.update_flushed_index(
-                                command.ks,
-                                command.cell,
-                                original_index,
-                                new_levels,
-                            );
-                        }
-                    }
-
+                    complete_command(&*db, command);
                     self.metrics
                         .flush_time_mcs
                         .with_label_values(&[&self.thread_id.to_string()])
                         .inc_by(now.elapsed().as_micros() as u64);
                 }
             }
+        }
+    }
+}
+
+/// Complete one queued flush: perform its work, release the command's shared
+/// dirty `Arc`, and only then publish the result to the cell.
+///
+/// The release is essential for ArcCow::make_mut on completion: if the
+/// command's `FlushKind::Flush { dirty }` stayed alive across
+/// `update_flushed_index`, `self.data` and `original_index` would have a
+/// second owner and every no-concurrent-write flush would deep-clone the whole
+/// cell index just before discarding its processed entries.
+pub(crate) fn complete_command<P: IndexPosition, H: FlusherHost<P>>(
+    db: &H,
+    command: IndexFlushCommand<P>,
+) {
+    let ks_context = db.ks_context(command.ks);
+    let is_relocation = matches!(&command.flush_kind, FlushKind::ForceRelocate { .. });
+    let outcome = handle_command(db, &command, ks_context, RelocationFlush::None);
+    let IndexFlushCommand {
+        ks,
+        cell,
+        flush_kind,
+    } = command;
+    drop(flush_kind);
+    if let Some((original_index, new_levels)) = outcome {
+        // Failpoint between the flush work and its visible completion: lets
+        // tests pause here to interleave writes with an in-flight flush
+        // deterministically.
+        db.before_flush_completion();
+        if is_relocation {
+            db.update_relocated_index(ks, cell, new_levels);
+        } else {
+            db.update_flushed_index(ks, cell, original_index, new_levels);
         }
     }
 }

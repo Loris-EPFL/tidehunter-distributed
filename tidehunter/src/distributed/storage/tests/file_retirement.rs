@@ -547,6 +547,134 @@ fn a_gracefully_sealed_stream_retired_through_the_sealed_path_reopens_at_the_con
     );
 }
 
+/// The front reader answers an empty range without proving a boundary.
+///
+/// The coordinator's retained-generation row is the owner's durable end,
+/// which can sit inside the last fragment of a file the stream already
+/// retired. Nothing lies above that end, so there is no uncovered batch for a
+/// boundary proof to protect; the page must be empty. The retained-generation
+/// suite saw the old fragment-floor walk here as `owner replay page:
+/// Invalid("replay position is not a frame boundary")` on the open that trims
+/// the covered generation.
+///
+/// Negative control (mutation run): scan the resolved start with
+/// `StartProof::Walk`; the front read walks the retired fragment floor and
+/// fails with the same `Invalid(FRAME_BOUNDARY)` instead of the empty page.
+#[test]
+fn a_front_at_a_retired_sealed_end_replays_nothing() {
+    let (temp, config, log) = fixture();
+    fill(&log, &config, 0, 5);
+    log.persist_appended().unwrap();
+    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
+    drop(log);
+    let path = temp.path().join("stream");
+    let control = recover(&path, &config);
+    let end = control.appended_frontier();
+    assert!(
+        !end.is_multiple_of(config.fragment_bytes),
+        "premise: the sealed end {end} lies inside its last fragment"
+    );
+    control.retire_wal_files(&[0, FILE, 2 * FILE]).unwrap();
+    drop(control);
+    let recovered = recover(&path, &config);
+    assert_eq!(
+        recovered.appended_frontier(),
+        end,
+        "the recovered end is the sealed end"
+    );
+    let floor = end / config.fragment_bytes * config.fragment_bytes;
+    assert!(
+        recovered.is_retired(floor / FILE * FILE).unwrap(),
+        "premise: the fragment floor {floor} lies in a retired file"
+    );
+    let page = recovered
+        .replay_page_from_front(end, 4, usize::MAX, 0, None)
+        .unwrap_or_else(|error| {
+            panic!("a front at the sealed end {end} replays nothing: {error:?}")
+        });
+    assert!(
+        page.groups.is_empty(),
+        "a front at the end returns no group: {} groups",
+        page.groups.len()
+    );
+    assert_eq!(page.next, None, "the sealed end is final");
+    // The strict reader keeps its contract: it proves a cursor from its
+    // fragment's first byte, and a retired floor cannot be read.
+    assert!(
+        matches!(
+            recovered.replay_page(end, 3, usize::MAX, 0),
+            Err(StorageError::Invalid(FRAME_BOUNDARY))
+        ),
+        "the strict reader still refuses the retired floor"
+    );
+}
+
+/// A front inside a retired interval resumes at the interval's end.
+///
+/// Retirement is authorized by a durable watermark at or above the interval
+/// end (`RetirementWitness::replay_from`), so every batch below that end is
+/// represented by the stored index. A stale row inside the interval therefore
+/// has no uncovered batch below the end and must not fail the open.
+///
+/// Negative control (mutation run): restore the hard error for `skip > front`;
+/// this read fails with `Invalid(FRAME_BOUNDARY)`.
+#[test]
+fn a_front_inside_a_retired_interval_resumes_at_its_end() {
+    let (temp, config, log) = fixture();
+    fill(&log, &config, 0, 6);
+    log.persist_appended().unwrap();
+    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
+    drop(log);
+    let path = temp.path().join("stream");
+    let control = recover(&path, &config);
+    let end = control.appended_frontier();
+    control.retire_wal_files(&[0]).unwrap();
+    drop(control);
+    let recovered = recover(&path, &config);
+    assert_eq!(recovered.appended_frontier(), end, "the recovered end");
+    assert!(
+        recovered.is_retired(0).unwrap(),
+        "premise: file 0 is retired"
+    );
+    assert!(
+        end > FILE,
+        "premise: the stream holds data above the retired interval"
+    );
+    // Eight bytes into the retired file 0's fragment, whose full span lies
+    // below the durable watermark: the start proof walks the fragment floor
+    // instead of accepting the front as a boundary, and the page must resume
+    // at file 1.
+    let page = recovered
+        .replay_page_from_front(config.fragment_bytes + 8, 8, usize::MAX, 0, None)
+        .unwrap_or_else(|error| {
+            panic!("a front inside the retired interval 0..{FILE} resumes at {FILE}: {error:?}")
+        });
+    // Member offsets start above their group's frame start, so every batch of
+    // the retired interval lies below FILE and every replayed one above.
+    let offsets: Vec<u64> = page
+        .groups
+        .iter()
+        .flat_map(|group| {
+            group
+                .receipts
+                .iter()
+                .map(|receipt| receipt.address().offset)
+        })
+        .collect();
+    assert!(
+        !offsets.is_empty(),
+        "the page resumes above the retired interval"
+    );
+    assert!(
+        offsets.iter().all(|offset| *offset >= FILE),
+        "no batch of the retired interval is replayed: {offsets:?}"
+    );
+    assert!(
+        offsets.windows(2).all(|pair| pair[0] < pair[1]),
+        "the page is in stream order: {offsets:?}"
+    );
+}
+
 /// A graceful seal whose root `synced_end` lies above the data end, with the
 /// tail file NOT retired, reopens: the SEAL records the scanned end and the
 /// A'2 floor never applies (a SEAL record exists), so "sealed inventory no

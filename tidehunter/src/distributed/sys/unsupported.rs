@@ -34,6 +34,25 @@ pub(crate) fn eventfd() -> io::Result<OwnedFd> {
     Err(unsupported())
 }
 
+pub(crate) fn consume_eventfd(_fd: RawFd) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// No eventfd exists on this target.
+pub(crate) fn signal_eventfd(_fd: RawFd) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// No Linux wait exists here, so the wake is never polled.
+pub(crate) fn wait_readable(_fd: RawFd, _timeout: Duration) -> io::Result<bool> {
+    Err(unsupported())
+}
+
+/// No kernel io_uring exists here, so no timed wait is supported.
+pub(crate) fn timed_wait_supported() -> bool {
+    false
+}
+
 pub(crate) fn set_thread_affinity(_cpu: usize) -> io::Result<()> {
     Err(unsupported())
 }
@@ -47,12 +66,62 @@ pub(crate) fn allocate(_file: &File, _len: u64) -> io::Result<()> {
     Err(unsupported())
 }
 
+pub(crate) fn drop_page_cache(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// The io_uring features this ring was created with. No ring exists here, so
+/// none is present.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RingFeatures {
+    pub(crate) iopoll: bool,
+    pub(crate) ext_arg: bool,
+}
+
 /// Uninhabited: [`Ring::new`] always fails, so no other method can run.
 pub(crate) enum Ring {}
 
 impl Ring {
     pub(crate) fn new(_entries: u32, _polled: bool) -> io::Result<Self> {
         Err(unsupported())
+    }
+
+    pub(crate) fn features(&self) -> RingFeatures {
+        match *self {}
+    }
+
+    pub(crate) fn register_files_sparse(&self, _nr: u32) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "io_uring unsupported",
+        ))
+    }
+
+    pub(crate) fn register_files_update(
+        &self,
+        _offset: u32,
+        _files: &[RawFd],
+    ) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "io_uring unsupported",
+        ))
+    }
+
+    pub(crate) fn register_files(&self, _files: &[RawFd]) -> io::Result<()> {
+        match *self {}
+    }
+
+    /// # Safety
+    /// Same contract as the Linux ring; this method cannot run.
+    #[expect(dead_code, reason = "fixed-buffer submissions await the Main decision")]
+    pub(crate) unsafe fn register_buffers(&self, _bufs: &[libc::iovec]) -> io::Result<()> {
+        match *self {}
+    }
+
+    #[expect(dead_code, reason = "pairs with `register_buffers`")]
+    pub(crate) fn unregister_buffers(&self) -> io::Result<()> {
+        match *self {}
     }
 
     pub(crate) fn register_eventfd(&self, _fd: RawFd) -> io::Result<()> {

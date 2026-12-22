@@ -21,6 +21,12 @@ impl LiveGroupBudget {
     /// Size of an empty group: header only.
     pub(crate) const EMPTY_PAYLOAD: usize = crate::distributed::group::GROUP_HEADER_LEN;
 
+    /// Batches one frame admits. A frame that already carries this many
+    /// cannot grow, so the next member would not fit.
+    pub(crate) const fn max_batches(&self) -> usize {
+        self.max_batches
+    }
+
     /// Counters of a group after adding `extra`, or `None` if it would exceed the
     /// owner's reservation limits (batch count, payload, aligned frame size).
     pub(crate) fn extend(
@@ -89,13 +95,12 @@ impl Client {
     }
 }
 
+#[cfg(test)]
 pub(super) fn record_write_io(
     counters: &crate::distributed::nvmeof::live_metrics::LiveNvmeCounters,
     before: &crate::distributed::nvmeof::live_io::LiveIoStats,
     after: &crate::distributed::nvmeof::live_io::LiveIoStats,
 ) {
-    use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
-    let ns = |n: u128| n.min(u64::MAX as u128) as u64;
     counters.record_write(
         after
             .completed_write_ops
@@ -104,6 +109,20 @@ pub(super) fn record_write_io(
             .completed_write_bytes
             .saturating_sub(before.completed_write_bytes),
     );
+    record_write_timing(counters, before, after);
+}
+
+/// Publish the submit and completion timing stages of one harvested pass.
+///
+/// Callers publish error-pass counts without timing: a failed leased write
+/// must not add queue, submit or completion latency samples.
+pub(super) fn record_write_timing(
+    counters: &crate::distributed::nvmeof::live_metrics::LiveNvmeCounters,
+    before: &crate::distributed::nvmeof::live_io::LiveIoStats,
+    after: &crate::distributed::nvmeof::live_io::LiveIoStats,
+) {
+    use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
+    let ns = |n: u128| n.min(u64::MAX as u128) as u64;
     counters.record_write_submit_calls(after.submit_calls.saturating_sub(before.submit_calls));
     let submissions = after.submissions.saturating_sub(before.submissions);
     if submissions != 0 {

@@ -59,7 +59,10 @@ impl Harness {
     }
 
     fn fail_after_one_fence(&self) {
-        assert!(self.open_with(OpenInterruption::AfterFences(1)).is_err());
+        assert_injected(
+            self.open_with(OpenInterruption::AfterFences(1)),
+            "injected coordinator interruption during partial fencing",
+        );
     }
 
     fn manifest(&self) -> AuthorityManifest {
@@ -242,6 +245,36 @@ fn reservation_folds_the_previous_reservation_and_never_reuses_a_generation() {
     );
     assert_eq!(exhausted.generations, before.generations);
     assert_eq!(exhausted.next_generation, u64::MAX);
+
+    let mut over_cap = manifest.clone();
+    over_cap.next_generation = u64::from(u32::MAX) + 1;
+    let before = over_cap.clone();
+    assert!(
+        reserve(&mut over_cap, [0xab; 16])
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds the u32 position cap")
+    );
+    assert_eq!(over_cap.generations, before.generations);
+    assert_eq!(over_cap.next_generation, before.next_generation);
+
+    // The last representable generation is accepted; the next reservation is
+    // refused before mutating the manifest.
+    let mut at_cap = manifest.clone();
+    at_cap.next_generation = u64::from(u32::MAX);
+    assert_eq!(
+        reserve(&mut at_cap, [0xab; 16]).unwrap(),
+        u64::from(u32::MAX)
+    );
+    let before = at_cap.clone();
+    assert!(
+        reserve(&mut at_cap, [0xab; 16])
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds the u32 position cap")
+    );
+    assert_eq!(at_cap.generations, before.generations);
+    assert_eq!(at_cap.next_generation, before.next_generation);
 }
 
 #[test]
@@ -262,6 +295,35 @@ fn a_trim_is_one_manifest_replacement_with_no_index_root() {
     cleared.trim_pending = None;
     assert_eq!(ids(&cleared), vec![2]);
     validate(&cleared).unwrap();
+}
+
+/// The injected checkpoint must be the failure a crash test observes; an
+/// unrelated open error must not pass for it and leave the durable state the
+/// assertions below do not expect.
+fn assert_injected(result: Result<RemoteDatabase, LocalDbError>, marker: &str) {
+    match result {
+        Ok(_) => panic!("expected the injected failure {marker:?}, but the open succeeded"),
+        Err(error) => assert!(
+            error.message().contains(marker),
+            "expected the injected failure {marker:?}, got {error}"
+        ),
+    }
+}
+
+/// The error the maintenance step injects at `point`.
+fn trim_marker(point: TrimCrash) -> &'static str {
+    match point {
+        TrimCrash::AfterArchiveRetire => "injected coordinator crash after archive retire",
+        TrimCrash::AfterArchiveRetireRequest => {
+            "injected coordinator crash after archive retire request"
+        }
+        TrimCrash::BeforeCommit => "injected coordinator crash before trim commit",
+        TrimCrash::AfterCommit => "injected coordinator crash after trim commit",
+        TrimCrash::AfterOwnerAcks(_) => {
+            "injected coordinator crash after owner trim acknowledgements"
+        }
+        TrimCrash::BeforeClear => "injected coordinator crash before trim intent clear",
+    }
 }
 
 fn cycles(synchronous: bool, cycles: usize, failed: usize) {
@@ -344,10 +406,9 @@ fn coordinator_crash_cuts_before_and_during_reservation_and_fencing() {
     for synchronous in [false, true] {
         // After the reservation is durable, before any fence.
         let harness = Harness::seeded(synchronous);
-        assert!(
-            harness
-                .open_with(OpenInterruption::AfterReservation)
-                .is_err()
+        assert_injected(
+            harness.open_with(OpenInterruption::AfterReservation),
+            "injected interruption after reservation",
         );
         let manifest = harness.manifest();
         assert_eq!(reserved(&manifest), vec![3]);
@@ -372,14 +433,20 @@ fn coordinator_crash_cuts_before_and_during_reservation_and_fencing() {
 
         // After the open-time cut record, before Served(g).
         let harness = Harness::seeded(synchronous);
-        assert!(harness.open_with(OpenInterruption::AfterCutRecord).is_err());
+        assert_injected(
+            harness.open_with(OpenInterruption::AfterCutRecord),
+            "injected interruption after cut record",
+        );
         assert_eq!(reserved(&harness.manifest()), vec![3]);
         assert_eq!(harness.high_waters(), vec![3, 3]);
         assert_recovered(&harness);
 
         // After Served(g), before any trim: g is never aborted or reused.
         let harness = Harness::seeded(synchronous);
-        assert!(harness.open_with(OpenInterruption::AfterServed).is_err());
+        assert_injected(
+            harness.open_with(OpenInterruption::AfterServed),
+            "injected interruption after served",
+        );
         let manifest = harness.manifest();
         assert_eq!(ids(&manifest), vec![1, 2, 3]);
         assert!(
@@ -407,30 +474,28 @@ fn coordinator_crash_cuts_inside_the_trim_transaction() {
     {
         for point in points {
             let harness = Harness::seeded_with(synchronous, seed);
-            assert!(harness.open_with(OpenInterruption::Trim(point)).is_err());
+            assert_injected(
+                harness.open_with(OpenInterruption::Trim(point)),
+                trim_marker(point),
+            );
             let manifest = harness.manifest();
             let owners = harness.owner_generations();
-            match point {
-                TrimCrash::BeforeCommit => {
-                    assert_eq!(ids(&manifest), vec![1, 2, 3]);
-                    assert_eq!(manifest.trim_pending, None);
-                    assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
-                }
-                TrimCrash::AfterCommit => {
-                    // The exclusion and the pending trim are durable together;
-                    // generation 2 is never planned for default replay again.
-                    assert_eq!(ids(&manifest), vec![1, 3]);
-                    assert_eq!(manifest.trim_pending, Some(2));
-                    assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
-                }
-                TrimCrash::AfterOwnerAcks(1) => {
-                    assert_eq!(manifest.trim_pending, Some(2));
-                    assert_eq!(owners, vec![vec![1, 3], vec![1, 2, 3]]);
-                }
-                TrimCrash::AfterOwnerAcks(_) | TrimCrash::BeforeClear => {
-                    assert_eq!(manifest.trim_pending, Some(2));
-                    assert_eq!(owners, vec![vec![1, 3]; 2]);
-                }
+            if point == TrimCrash::BeforeCommit {
+                assert_eq!(ids(&manifest), vec![1, 2, 3]);
+                assert_eq!(manifest.trim_pending, None);
+                assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
+            } else if point == TrimCrash::AfterCommit {
+                // The exclusion and the pending trim are durable together;
+                // generation 2 is never planned for default replay again.
+                assert_eq!(ids(&manifest), vec![1, 3]);
+                assert_eq!(manifest.trim_pending, Some(2));
+                assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
+            } else if point == TrimCrash::AfterOwnerAcks(1) {
+                assert_eq!(manifest.trim_pending, Some(2));
+                assert_eq!(owners, vec![vec![1, 3], vec![1, 2, 3]]);
+            } else {
+                assert_eq!(manifest.trim_pending, Some(2));
+                assert_eq!(owners, vec![vec![1, 3]; 2]);
             }
             assert_recovered(&harness);
         }

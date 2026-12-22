@@ -1,0 +1,1501 @@
+fair campaign plan: profile cloud-fit, 328 cells, 8 windows
+
+fair_cloudfit_mem_1: 2 x z4m-highmem-16 (1 owners, 1 SSD/host), reserve 5 h, modeled 4.23 h, estimate $40.15, ceiling $40.29, 67 cells
+  fair_cloudfit_mem_1-q1-read-uniform-s64-c1-o1-r0-7d0e4947a5dbc686cc44
+  fair_cloudfit_mem_1-q1-read-uniform-s64-c8-o1-r0-91b5577ce731284be239
+  fair_cloudfit_mem_1-q1-read-zipf99-s64-c1-o1-r0-e01f330b8c42f66819c2
+  fair_cloudfit_mem_1-q1-read-zipf99-s64-c8-o1-r0-96960b9f94812cef63fd
+  fair_cloudfit_mem_1-q1-put-new-s64-c1-o1-r0-b2b00a70777250fba09f
+  fair_cloudfit_mem_1-q1-put-new-s64-c1-o1-pack-r0-5ac3bef4c81a13c5d07c
+  fair_cloudfit_mem_1-q1-put-new-s64-c8-o1-r0-a9035ef7196f48a28da8
+  fair_cloudfit_mem_1-q1-put-new-s64-c8-o1-pack-r0-713041fe419b100c7049
+  fair_cloudfit_mem_1-q1-mixed-50-50-s64-c1-o1-r0-fe0ec97e7286cde8672b
+  fair_cloudfit_mem_1-q1-mixed-50-50-s64-c8-o1-r0-b06864246d800fb594ec
+  fair_cloudfit_mem_1-q1-get-many-32-s64-c1-o1-r0-35464d3a2f0ea49cea78
+  fair_cloudfit_mem_1-q1-get-many-32-s64-c8-o1-r0-5095252dec3abcbc5be3
+  fair_cloudfit_mem_1-q1-read-uniform-s512-c1-o1-r0-c8553a3767d6fa2b9552
+  fair_cloudfit_mem_1-q1-read-uniform-s512-c8-o1-r0-f8cf80d932778c2471eb
+  fair_cloudfit_mem_1-q1-read-zipf99-s512-c1-o1-r0-0f5a55f7345031a65d25
+  fair_cloudfit_mem_1-q1-read-zipf99-s512-c8-o1-r0-21dcccf5bfd537491be5
+  fair_cloudfit_mem_1-q1-put-new-s512-c1-o1-r0-540cc974ffe3858c3dee
+  fair_cloudfit_mem_1-q1-put-new-s512-c8-o1-r0-5d6ef7dc346aa51c8762
+  fair_cloudfit_mem_1-q1-mixed-50-50-s512-c1-o1-r0-f155a13369a43cfcb854
+  fair_cloudfit_mem_1-q1-mixed-50-50-s512-c8-o1-r0-5da14415d0915cc51a9f
+  fair_cloudfit_mem_1-q1-get-many-32-s512-c1-o1-r0-1d1dc777d9b121358e02
+  fair_cloudfit_mem_1-q1-get-many-32-s512-c8-o1-r0-47d3e83005a8a457adfa
+  fair_cloudfit_mem_1-q1-read-uniform-s1024-c1-o1-r0-a07a8d1dcab16f3e3694
+  fair_cloudfit_mem_1-q1-read-uniform-s1024-c8-o1-r0-cb46fc4755472f8d0b9e
+  fair_cloudfit_mem_1-q1-read-zipf99-s1024-c1-o1-r0-5d85131b9aa213af30e4
+  fair_cloudfit_mem_1-q1-read-zipf99-s1024-c8-o1-r0-28a0458d22951ec3fd38
+  fair_cloudfit_mem_1-q1-put-new-s1024-c1-o1-r0-f19008cf5f76a0df3b79
+  fair_cloudfit_mem_1-q1-put-new-s1024-c1-o1-pack-r0-a0aae80fe6c9027add91
+  fair_cloudfit_mem_1-q1-put-new-s1024-c8-o1-r0-f559cb3439db329842cc
+  fair_cloudfit_mem_1-q1-put-new-s1024-c8-o1-pack-r0-146425415660db50fc72
+  fair_cloudfit_mem_1-q1-mixed-50-50-s1024-c1-o1-r0-96cacfcb0ab22b7e82ca
+  fair_cloudfit_mem_1-q1-mixed-50-50-s1024-c8-o1-r0-fa016bcf56930706f4f1
+  fair_cloudfit_mem_1-q1-get-many-32-s1024-c1-o1-r0-01f955087878fe0997fa
+  fair_cloudfit_mem_1-q1-get-many-32-s1024-c8-o1-r0-0e47009a42c202f8f1f3
+  fair_cloudfit_mem_1-q1-read-uniform-s8192-c1-o1-r0-8142b1d4af3ea84e9930
+  fair_cloudfit_mem_1-q1-read-uniform-s8192-c8-o1-r0-c05f1da14644392f7311
+  fair_cloudfit_mem_1-q1-read-zipf99-s8192-c1-o1-r0-39b5249d073f94c50ba6
+  fair_cloudfit_mem_1-q1-read-zipf99-s8192-c8-o1-r0-6d595960249666129039
+  fair_cloudfit_mem_1-q1-put-new-s8192-c1-o1-r0-dbcc7dc6ea518b010cf4
+  fair_cloudfit_mem_1-q1-put-new-s8192-c8-o1-r0-88767f6507d80928d091
+  fair_cloudfit_mem_1-q1-mixed-50-50-s8192-c1-o1-r0-935524b6e10fa6175eaa
+  fair_cloudfit_mem_1-q1-mixed-50-50-s8192-c8-o1-r0-36a4eb605119c85c70bf
+  fair_cloudfit_mem_1-q1-get-many-32-s8192-c1-o1-r0-77ca10e5d185853e09ef
+  fair_cloudfit_mem_1-q1-get-many-32-s8192-c8-o1-r0-5a4c4f4c8f590447dee0
+  fair_cloudfit_mem_1-q2-read-1k-10000-o1-r0-ff7670a1b7a430090236
+  fair_cloudfit_mem_1-q2-read-1k-20000-o1-r0-178e1243a4ec4d1de015
+  fair_cloudfit_mem_1-q2-read-1k-50000-o1-r0-1734d4cca051b7c4cfc5
+  fair_cloudfit_mem_1-q2-read-1k-100000-o1-r0-efaed31499de1f54d756
+  fair_cloudfit_mem_1-q2-put-new-64-10000-o1-r0-aadaa5c2b0bf4de54016
+  fair_cloudfit_mem_1-q2-put-new-64-10000-o1-pack-r0-a157e3c897b21a249183
+  fair_cloudfit_mem_1-q2-put-new-64-20000-o1-r0-6a61ef861069aa3976a4
+  fair_cloudfit_mem_1-q2-put-new-64-20000-o1-pack-r0-ab624a938b4e44ac8175
+  fair_cloudfit_mem_1-q2-put-new-64-50000-o1-r0-ad42dcf327500434f15b
+  fair_cloudfit_mem_1-q2-put-new-64-50000-o1-pack-r0-ea0b73b077e33f4fa157
+  fair_cloudfit_mem_1-q2-put-new-64-100000-o1-r0-cef5ff8be67d29f5222d
+  fair_cloudfit_mem_1-q2-put-new-64-100000-o1-pack-r0-800694fd817c32145898
+  fair_cloudfit_mem_1-q5-put-batch32-c1-r0-1d153d33678b9dfcce54
+  fair_cloudfit_mem_1-q5-put-batch32-c4-r0-b7d8e2e3c11c09a5b1c2
+  fair_cloudfit_mem_1-q5-put-batch32-c8-r0-b60bc26eaa004b612e5d
+  fair_cloudfit_mem_1-q5-put-batch32-c16-r0-d0660e255ff15b0d54c2
+  fair_cloudfit_mem_1-q5-put-batch256-c1-r0-82c28c83931e580475f8
+  fair_cloudfit_mem_1-q5-put-batch256-c4-r0-857563798d2021f24a29
+  fair_cloudfit_mem_1-q5-put-batch256-c8-r0-bfb4023fc484ab9a87b3
+  fair_cloudfit_mem_1-q5-put-batch256-c16-r0-4b74d0cc5ba809a75728
+  fair_cloudfit_mem_1-q6-replay-k1-o1-r0-cfa6d115306ac7662c43
+  fair_cloudfit_mem_1-q6-replay-k2-o1-r0-b7f7aae873aaf510138d
+  fair_cloudfit_mem_1-q6-replay-k4-o1-r0-2c76312d59746a720ab1
+fair_cloudfit_mem_1: 2 x z4m-highmem-16 (1 owners, 1 SSD/host), reserve 2 h, modeled 0.18 h, estimate $7.52, ceiling $16.12, 1 cells
+  fair_cloudfit_mem_1-q6-replay-k8-o1-r0-c06e66640b9dd397a1c0
+fair_cloudfit_mem_2: 3 x z4m-highmem-16 (2 owners, 1 SSD/host), reserve 5 h, modeled 3.33 h, estimate $49.29, ceiling $60.42, 48 cells
+  fair_cloudfit_mem_2-q1-read-uniform-s64-c1-o2-r0-790969470bc8641326b0
+  fair_cloudfit_mem_2-q1-read-uniform-s64-c8-o2-r0-b0f9012bf20eba9f6839
+  fair_cloudfit_mem_2-q1-read-zipf99-s64-c1-o2-r0-b25defc0fd3a9b66560d
+  fair_cloudfit_mem_2-q1-read-zipf99-s64-c8-o2-r0-831a887fa6ac4ef749cd
+  fair_cloudfit_mem_2-q1-put-new-s64-c1-o2-r0-b38151dfe0b6701bec59
+  fair_cloudfit_mem_2-q1-put-new-s64-c8-o2-r0-cfc88deb5982798debf1
+  fair_cloudfit_mem_2-q1-mixed-50-50-s64-c1-o2-r0-abf58d11f73fdf1eb628
+  fair_cloudfit_mem_2-q1-mixed-50-50-s64-c8-o2-r0-4a3324367ae3f2f028aa
+  fair_cloudfit_mem_2-q1-get-many-32-s64-c1-o2-r0-8119c42eaa51b22b281b
+  fair_cloudfit_mem_2-q1-get-many-32-s64-c8-o2-r0-2c2f6d6010918529abc2
+  fair_cloudfit_mem_2-q1-read-uniform-s512-c1-o2-r0-1e617e63ef3d4c3e73ab
+  fair_cloudfit_mem_2-q1-read-uniform-s512-c8-o2-r0-e3362b737c43d46efad1
+  fair_cloudfit_mem_2-q1-read-zipf99-s512-c1-o2-r0-6f3c20c9ee8bc25a0b6a
+  fair_cloudfit_mem_2-q1-read-zipf99-s512-c8-o2-r0-76b88601d921d8221d44
+  fair_cloudfit_mem_2-q1-put-new-s512-c1-o2-r0-1d6e85f4d8b85d7ef907
+  fair_cloudfit_mem_2-q1-put-new-s512-c8-o2-r0-f6725aae36d1a8a6ce8a
+  fair_cloudfit_mem_2-q1-mixed-50-50-s512-c1-o2-r0-0739edb07d075139dfce
+  fair_cloudfit_mem_2-q1-mixed-50-50-s512-c8-o2-r0-99e6208381b0e5b352dd
+  fair_cloudfit_mem_2-q1-get-many-32-s512-c1-o2-r0-edce5a2e7f87c192c350
+  fair_cloudfit_mem_2-q1-get-many-32-s512-c8-o2-r0-227d6bca13fbab156355
+  fair_cloudfit_mem_2-q1-read-uniform-s1024-c1-o2-r0-97d72b07cd7cbb016ff7
+  fair_cloudfit_mem_2-q1-read-uniform-s1024-c8-o2-r0-19a3d451d6d11528b2bc
+  fair_cloudfit_mem_2-q1-read-zipf99-s1024-c1-o2-r0-ce908ae05a840aa3fa24
+  fair_cloudfit_mem_2-q1-read-zipf99-s1024-c8-o2-r0-55dc0bd9f4c8a2d6d483
+  fair_cloudfit_mem_2-q1-put-new-s1024-c1-o2-r0-f600f1942431333fe312
+  fair_cloudfit_mem_2-q1-put-new-s1024-c8-o2-r0-6c4a97c5d11e4ec71d4e
+  fair_cloudfit_mem_2-q1-mixed-50-50-s1024-c1-o2-r0-a820b5857845b1b5acb6
+  fair_cloudfit_mem_2-q1-mixed-50-50-s1024-c8-o2-r0-7dabe63d7ab73a3d4006
+  fair_cloudfit_mem_2-q1-get-many-32-s1024-c1-o2-r0-7bb5f92be70cd9a47500
+  fair_cloudfit_mem_2-q1-get-many-32-s1024-c8-o2-r0-93d6f740a99a383854aa
+  fair_cloudfit_mem_2-q1-read-uniform-s8192-c1-o2-r0-bab15b0708d4c9374bdb
+  fair_cloudfit_mem_2-q1-read-uniform-s8192-c8-o2-r0-572b9e9547e1a802f4dd
+  fair_cloudfit_mem_2-q1-read-zipf99-s8192-c1-o2-r0-cc835b02d735f068d4ce
+  fair_cloudfit_mem_2-q1-read-zipf99-s8192-c8-o2-r0-fee14a72e103cbff0838
+  fair_cloudfit_mem_2-q1-put-new-s8192-c1-o2-r0-1c7e5986bed72265b48f
+  fair_cloudfit_mem_2-q1-put-new-s8192-c8-o2-r0-ac856a57d9f2e13a42a2
+  fair_cloudfit_mem_2-q1-mixed-50-50-s8192-c1-o2-r0-fc1e88ff505addc1a3b6
+  fair_cloudfit_mem_2-q1-mixed-50-50-s8192-c8-o2-r0-c6e2f4b8aaee32775781
+  fair_cloudfit_mem_2-q1-get-many-32-s8192-c1-o2-r0-13e4807a381977224128
+  fair_cloudfit_mem_2-q1-get-many-32-s8192-c8-o2-r0-31e1ab6b84cf0aadfdbb
+  fair_cloudfit_mem_2-q2-read-1k-10000-o2-r0-d179457fcb16a301233e
+  fair_cloudfit_mem_2-q2-read-1k-20000-o2-r0-f1d17d6bef0219a12911
+  fair_cloudfit_mem_2-q2-read-1k-50000-o2-r0-e3bd9d2ebf07db488bcf
+  fair_cloudfit_mem_2-q2-read-1k-100000-o2-r0-a6bca603e23ce89b16e6
+  fair_cloudfit_mem_2-q6-replay-k1-o2-r0-91f7b998441a2b426124
+  fair_cloudfit_mem_2-q6-replay-k2-o2-r0-4cebcfa50bf133100daa
+  fair_cloudfit_mem_2-q6-replay-k4-o2-r0-9d5b51e44f0b9b16e5c4
+  fair_cloudfit_mem_2-q6-replay-k8-o2-r0-ebaee7859313627ee28a
+fair_cloudfit_mem_5: 6 x z4m-highmem-16 (5 owners, 1 SSD/host), reserve 5 h, modeled 3.54 h, estimate $103.57, ceiling $120.84, 52 cells
+  fair_cloudfit_mem_5-q1-read-uniform-s64-c1-o5-r0-b32b17ca194eb7d47c70
+  fair_cloudfit_mem_5-q1-read-uniform-s64-c8-o5-r0-f15b915b483e7ae8b2bd
+  fair_cloudfit_mem_5-q1-read-zipf99-s64-c1-o5-r0-a85f2696ac3f2856fc05
+  fair_cloudfit_mem_5-q1-read-zipf99-s64-c8-o5-r0-1e5f5183da0a8f8be4e6
+  fair_cloudfit_mem_5-q1-put-new-s64-c1-o5-r0-57aa81bdcbed94c603b5
+  fair_cloudfit_mem_5-q1-put-new-s64-c1-o5-pack-r0-1175dc0ac0b9ca96a02a
+  fair_cloudfit_mem_5-q1-put-new-s64-c8-o5-r0-c8d973c6a1c4fa50c599
+  fair_cloudfit_mem_5-q1-put-new-s64-c8-o5-pack-r0-60ed7498b3d08806bd1e
+  fair_cloudfit_mem_5-q1-mixed-50-50-s64-c1-o5-r0-900785146f7096b4ce63
+  fair_cloudfit_mem_5-q1-mixed-50-50-s64-c8-o5-r0-9f084ceb1a18dca02b10
+  fair_cloudfit_mem_5-q1-get-many-32-s64-c1-o5-r0-cef20293b348c9a35661
+  fair_cloudfit_mem_5-q1-get-many-32-s64-c8-o5-r0-20b8e568ef88c5752651
+  fair_cloudfit_mem_5-q1-read-uniform-s512-c1-o5-r0-141bc4f7bc36c37ab274
+  fair_cloudfit_mem_5-q1-read-uniform-s512-c8-o5-r0-bdc0f59c22551c2fc7c2
+  fair_cloudfit_mem_5-q1-read-zipf99-s512-c1-o5-r0-e140b4dbc66182af2ca8
+  fair_cloudfit_mem_5-q1-read-zipf99-s512-c8-o5-r0-aac9c28a0798f9221107
+  fair_cloudfit_mem_5-q1-put-new-s512-c1-o5-r0-cbf72ef91a7c8cc5ceb3
+  fair_cloudfit_mem_5-q1-put-new-s512-c8-o5-r0-2fe343bbc15cd7401fe2
+  fair_cloudfit_mem_5-q1-mixed-50-50-s512-c1-o5-r0-69d7b9d449dff2c7e416
+  fair_cloudfit_mem_5-q1-mixed-50-50-s512-c8-o5-r0-245efc4faee2b3bc61d4
+  fair_cloudfit_mem_5-q1-get-many-32-s512-c1-o5-r0-76a4b3782cfbfc421974
+  fair_cloudfit_mem_5-q1-get-many-32-s512-c8-o5-r0-67d8387fe18cefab5be1
+  fair_cloudfit_mem_5-q1-read-uniform-s1024-c1-o5-r0-fa6452df92088c2b7949
+  fair_cloudfit_mem_5-q1-read-uniform-s1024-c8-o5-r0-1aab69e7ac2afe6b7dee
+  fair_cloudfit_mem_5-q1-read-zipf99-s1024-c1-o5-r0-7fb632c1a2ca37ae34f0
+  fair_cloudfit_mem_5-q1-read-zipf99-s1024-c8-o5-r0-6049f76462260d99753b
+  fair_cloudfit_mem_5-q1-put-new-s1024-c1-o5-r0-8295c38dd4c687691f39
+  fair_cloudfit_mem_5-q1-put-new-s1024-c1-o5-pack-r0-d9f72743b64c16d049b7
+  fair_cloudfit_mem_5-q1-put-new-s1024-c8-o5-r0-25ac2a738829eaf08478
+  fair_cloudfit_mem_5-q1-put-new-s1024-c8-o5-pack-r0-9311492100c3042c51c4
+  fair_cloudfit_mem_5-q1-mixed-50-50-s1024-c1-o5-r0-a36a4a1f66e05e5be7ac
+  fair_cloudfit_mem_5-q1-mixed-50-50-s1024-c8-o5-r0-8808802df084966dfe19
+  fair_cloudfit_mem_5-q1-get-many-32-s1024-c1-o5-r0-c3ead2bb5ab923f5a01f
+  fair_cloudfit_mem_5-q1-get-many-32-s1024-c8-o5-r0-e0808c96b80dc23a581f
+  fair_cloudfit_mem_5-q1-read-uniform-s8192-c1-o5-r0-93f8e5cc6ad6dc9cd12c
+  fair_cloudfit_mem_5-q1-read-uniform-s8192-c8-o5-r0-f44913f986ea71463290
+  fair_cloudfit_mem_5-q1-read-zipf99-s8192-c1-o5-r0-65130a97a5af36299d2a
+  fair_cloudfit_mem_5-q1-read-zipf99-s8192-c8-o5-r0-4d217bef6866c88a33f8
+  fair_cloudfit_mem_5-q1-put-new-s8192-c1-o5-r0-56cca486ab2c94d19105
+  fair_cloudfit_mem_5-q1-put-new-s8192-c8-o5-r0-07f89c8f82476ea55455
+  fair_cloudfit_mem_5-q1-mixed-50-50-s8192-c1-o5-r0-6f1c290a72bede8faa15
+  fair_cloudfit_mem_5-q1-mixed-50-50-s8192-c8-o5-r0-5ec70ad9217697f7aef2
+  fair_cloudfit_mem_5-q1-get-many-32-s8192-c1-o5-r0-5b96e0309e5b1d639e79
+  fair_cloudfit_mem_5-q1-get-many-32-s8192-c8-o5-r0-3ca72f9fd617b3837528
+  fair_cloudfit_mem_5-q2-read-1k-10000-o5-r0-4fde1dceedc601829d7c
+  fair_cloudfit_mem_5-q2-read-1k-20000-o5-r0-38593bb14265df352318
+  fair_cloudfit_mem_5-q2-read-1k-50000-o5-r0-5bab7892286f05923ca6
+  fair_cloudfit_mem_5-q2-read-1k-100000-o5-r0-56f1e678c8e636da1aab
+  fair_cloudfit_mem_5-q6-replay-k1-o5-r0-36ef56c67df738bbebef
+  fair_cloudfit_mem_5-q6-replay-k2-o5-r0-1643995f893b057f8ce1
+  fair_cloudfit_mem_5-q6-replay-k4-o5-r0-d9ff8ce95a6111f649b1
+  fair_cloudfit_mem_5-q6-replay-k8-o5-r0-aa1ccd5d7eaba38bdd72
+fair_cloudfit_q4_5: 6 x z4m-highmem-16 (5 owners, 1 SSD/host), reserve 2 h, modeled 0.11 h, estimate $20.79, ceiling $48.34, 2 cells
+  fair_cloudfit_q4_5-q4-read-1k-c1-o5-r0-195cdbbd58cddbebe9c8
+  fair_cloudfit_q4_5-q4-read-1k-c8-o5-r0-280f99033f65136f15f6
+fair_cloudfit_mem_native: 1 x z4m-highmem-16 (0 owners, 1 SSD/host), reserve 5 h, modeled 4.22 h, estimate $20.03, ceiling $20.15, 112 cells
+  fair_cloudfit_mem_native-q1-read-uniform-s64-c1-o1-native-r0-9d7bae3e760aa734c063
+  fair_cloudfit_mem_native-q1-read-uniform-s64-c1-o2-native-r0-8f6f454be4c6ab8dcabb
+  fair_cloudfit_mem_native-q1-read-uniform-s64-c1-o5-native-r0-cfdb3d84aa1b448779b6
+  fair_cloudfit_mem_native-q1-read-uniform-s64-c8-o1-native-r0-6ebeedd4c718ee205cf6
+  fair_cloudfit_mem_native-q1-read-uniform-s64-c8-o2-native-r0-3eb5c7ba1593ffa29ac0
+  fair_cloudfit_mem_native-q1-read-uniform-s64-c8-o5-native-r0-eb1b76a56b9186b0d8b9
+  fair_cloudfit_mem_native-q1-read-zipf99-s64-c1-o1-native-r0-5c00047696a8fef415e1
+  fair_cloudfit_mem_native-q1-read-zipf99-s64-c1-o2-native-r0-42d980e8b24fafdb0353
+  fair_cloudfit_mem_native-q1-read-zipf99-s64-c1-o5-native-r0-d3ad39f086971a95f280
+  fair_cloudfit_mem_native-q1-read-zipf99-s64-c8-o1-native-r0-06d9212466f0537bb7d5
+  fair_cloudfit_mem_native-q1-read-zipf99-s64-c8-o2-native-r0-27cbde63c937a01c088b
+  fair_cloudfit_mem_native-q1-read-zipf99-s64-c8-o5-native-r0-cd270b876e2e1d7a6c73
+  fair_cloudfit_mem_native-q1-put-new-s64-c1-o1-native-r0-26cbe46f87a7c6398fb6
+  fair_cloudfit_mem_native-q1-put-new-s64-c1-o2-native-r0-3a56b6f22a42b1f2400e
+  fair_cloudfit_mem_native-q1-put-new-s64-c1-o5-native-r0-2e4e86628c550df3c52a
+  fair_cloudfit_mem_native-q1-put-new-s64-c8-o1-native-r0-1d2d7b25e27784f6211b
+  fair_cloudfit_mem_native-q1-put-new-s64-c8-o2-native-r0-43b40f76914898a51ba4
+  fair_cloudfit_mem_native-q1-put-new-s64-c8-o5-native-r0-1c8ea411e6e555bbfc0b
+  fair_cloudfit_mem_native-q1-mixed-50-50-s64-c1-o1-native-r0-666964fa8c668f74c8a1
+  fair_cloudfit_mem_native-q1-mixed-50-50-s64-c1-o2-native-r0-8c1556ab87fcdae327bd
+  fair_cloudfit_mem_native-q1-mixed-50-50-s64-c1-o5-native-r0-9d8b1a394a91cccd8252
+  fair_cloudfit_mem_native-q1-mixed-50-50-s64-c8-o1-native-r0-debda1f72a64b3f30426
+  fair_cloudfit_mem_native-q1-mixed-50-50-s64-c8-o2-native-r0-f1ba046d78eba77ecd7d
+  fair_cloudfit_mem_native-q1-mixed-50-50-s64-c8-o5-native-r0-d6bdf184ae804d302561
+  fair_cloudfit_mem_native-q1-get-many-32-s64-c1-o1-native-r0-2b5876a3a6cae8e255a7
+  fair_cloudfit_mem_native-q1-get-many-32-s64-c1-o2-native-r0-73b317a9178063b85096
+  fair_cloudfit_mem_native-q1-get-many-32-s64-c1-o5-native-r0-e8f8afe3ff3d992ded28
+  fair_cloudfit_mem_native-q1-get-many-32-s64-c8-o1-native-r0-bac3114a0d3c3eaba3be
+  fair_cloudfit_mem_native-q1-get-many-32-s64-c8-o2-native-r0-a2e1a70cce374bc108ed
+  fair_cloudfit_mem_native-q1-get-many-32-s64-c8-o5-native-r0-97ff5c9cca69188ccfda
+  fair_cloudfit_mem_native-q1-read-uniform-s512-c1-o1-native-r0-8230d2c4a94be875483c
+  fair_cloudfit_mem_native-q1-read-uniform-s512-c1-o2-native-r0-fec67f91cff44f7f4200
+  fair_cloudfit_mem_native-q1-read-uniform-s512-c1-o5-native-r0-3fec75bfbe8edbdc3fc1
+  fair_cloudfit_mem_native-q1-read-uniform-s512-c8-o1-native-r0-c6512e5e4d11600b4194
+  fair_cloudfit_mem_native-q1-read-uniform-s512-c8-o2-native-r0-8ac3de1efa552617a0e1
+  fair_cloudfit_mem_native-q1-read-uniform-s512-c8-o5-native-r0-010701933677ed22968f
+  fair_cloudfit_mem_native-q1-read-zipf99-s512-c1-o1-native-r0-097e3ad399292d7e3653
+  fair_cloudfit_mem_native-q1-read-zipf99-s512-c1-o2-native-r0-af8028e1e91f702b22c4
+  fair_cloudfit_mem_native-q1-read-zipf99-s512-c1-o5-native-r0-f6b216c518047abdbc53
+  fair_cloudfit_mem_native-q1-read-zipf99-s512-c8-o1-native-r0-8adc4e1ef7a48c8a9e60
+  fair_cloudfit_mem_native-q1-read-zipf99-s512-c8-o2-native-r0-81a78e89cc45687f5460
+  fair_cloudfit_mem_native-q1-read-zipf99-s512-c8-o5-native-r0-9ac9e27ea053226a4481
+  fair_cloudfit_mem_native-q1-put-new-s512-c1-o1-native-r0-1d97ad1719121802c327
+  fair_cloudfit_mem_native-q1-put-new-s512-c1-o2-native-r0-278aa28049c8ece255c6
+  fair_cloudfit_mem_native-q1-put-new-s512-c1-o5-native-r0-d39a6b66f5226282f99c
+  fair_cloudfit_mem_native-q1-put-new-s512-c8-o1-native-r0-72151ae8c7dd5a432f75
+  fair_cloudfit_mem_native-q1-put-new-s512-c8-o2-native-r0-31f1074c9603245a82a0
+  fair_cloudfit_mem_native-q1-put-new-s512-c8-o5-native-r0-a9394cb0a5ff09b9d1ee
+  fair_cloudfit_mem_native-q1-mixed-50-50-s512-c1-o1-native-r0-48d5d4022afe3f98cdc6
+  fair_cloudfit_mem_native-q1-mixed-50-50-s512-c1-o2-native-r0-5598f158d44bcf414a52
+  fair_cloudfit_mem_native-q1-mixed-50-50-s512-c1-o5-native-r0-1f51a9f7ee1910398092
+  fair_cloudfit_mem_native-q1-mixed-50-50-s512-c8-o1-native-r0-c76986e38f9de0428ff4
+  fair_cloudfit_mem_native-q1-mixed-50-50-s512-c8-o2-native-r0-afd37e3b8134be26ed96
+  fair_cloudfit_mem_native-q1-mixed-50-50-s512-c8-o5-native-r0-156988f7c0711c03e95b
+  fair_cloudfit_mem_native-q1-get-many-32-s512-c1-o1-native-r0-486f66be2ab562db0993
+  fair_cloudfit_mem_native-q1-get-many-32-s512-c1-o2-native-r0-93e26d63ecf342ff52c0
+  fair_cloudfit_mem_native-q1-get-many-32-s512-c1-o5-native-r0-abfba3871d163b628f51
+  fair_cloudfit_mem_native-q1-get-many-32-s512-c8-o1-native-r0-37ae17d4a9d2db2afceb
+  fair_cloudfit_mem_native-q1-get-many-32-s512-c8-o2-native-r0-be5d91869c1d883c017c
+  fair_cloudfit_mem_native-q1-get-many-32-s512-c8-o5-native-r0-5e67999eb02b841e5947
+  fair_cloudfit_mem_native-q1-read-uniform-s1024-c1-o1-native-r0-71543e484b399df2ddc6
+  fair_cloudfit_mem_native-q1-read-uniform-s1024-c1-o2-native-r0-ef450c5c2c281b1f05d0
+  fair_cloudfit_mem_native-q1-read-uniform-s1024-c1-o5-native-r0-da58ce6db78d207d1065
+  fair_cloudfit_mem_native-q1-read-uniform-s1024-c8-o1-native-r0-7e6d3818bd91704e6bbb
+  fair_cloudfit_mem_native-q1-read-uniform-s1024-c8-o2-native-r0-8796a277df1776b8afbe
+  fair_cloudfit_mem_native-q1-read-uniform-s1024-c8-o5-native-r0-00c901636442c4dc2616
+  fair_cloudfit_mem_native-q1-read-zipf99-s1024-c1-o1-native-r0-760df55e50125733840f
+  fair_cloudfit_mem_native-q1-read-zipf99-s1024-c1-o2-native-r0-0a15d53ac2785b6abca3
+  fair_cloudfit_mem_native-q1-read-zipf99-s1024-c1-o5-native-r0-7d32b1061fd171119e37
+  fair_cloudfit_mem_native-q1-read-zipf99-s1024-c8-o1-native-r0-38b025ece4631bbe64e1
+  fair_cloudfit_mem_native-q1-read-zipf99-s1024-c8-o2-native-r0-996b5d3a06dd491f8971
+  fair_cloudfit_mem_native-q1-read-zipf99-s1024-c8-o5-native-r0-f7d73d7521522378f125
+  fair_cloudfit_mem_native-q1-put-new-s1024-c1-o1-native-r0-bfe15f83869e19d0429f
+  fair_cloudfit_mem_native-q1-put-new-s1024-c1-o2-native-r0-698ca97ba2651fdb93e2
+  fair_cloudfit_mem_native-q1-put-new-s1024-c1-o5-native-r0-45b2308afce8a30dabf8
+  fair_cloudfit_mem_native-q1-put-new-s1024-c8-o1-native-r0-492673a62819be795969
+  fair_cloudfit_mem_native-q1-put-new-s1024-c8-o2-native-r0-fbcf6e97c69fbde2ee35
+  fair_cloudfit_mem_native-q1-put-new-s1024-c8-o5-native-r0-516712b9d76e783d676d
+  fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c1-o1-native-r0-a1c565cecfd09e7faaa0
+  fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c1-o2-native-r0-c511bfdcc9cc35dff879
+  fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c1-o5-native-r0-01ab601d2d5cdc8265ad
+  fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c8-o1-native-r0-5e325ac7fe05dec90bca
+  fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c8-o2-native-r0-b1036dde9d7a4ec0efd0
+  fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c8-o5-native-r0-ee767555094f51d73ef0
+  fair_cloudfit_mem_native-q1-get-many-32-s1024-c1-o1-native-r0-64276cbc8213179e3ac2
+  fair_cloudfit_mem_native-q1-get-many-32-s1024-c1-o2-native-r0-b4e831b23f1c6b1d8ff4
+  fair_cloudfit_mem_native-q1-get-many-32-s1024-c1-o5-native-r0-a07660bc772d4e68ca77
+  fair_cloudfit_mem_native-q1-get-many-32-s1024-c8-o1-native-r0-42f2846308fc90803a59
+  fair_cloudfit_mem_native-q1-get-many-32-s1024-c8-o2-native-r0-e11f41df634a1945b285
+  fair_cloudfit_mem_native-q1-get-many-32-s1024-c8-o5-native-r0-7e0a95d324548ff12b99
+  fair_cloudfit_mem_native-q1-read-uniform-s8192-c1-o1-native-r0-8c53ffbd95aa8c4b31ce
+  fair_cloudfit_mem_native-q1-read-uniform-s8192-c1-o2-native-r0-713864206fcc4eb12a4a
+  fair_cloudfit_mem_native-q1-read-uniform-s8192-c1-o5-native-r0-b3b562ffb53523b795f2
+  fair_cloudfit_mem_native-q1-read-uniform-s8192-c8-o1-native-r0-55871b9609f3dae73ab1
+  fair_cloudfit_mem_native-q1-read-uniform-s8192-c8-o2-native-r0-b0794a1e057fcd2712d1
+  fair_cloudfit_mem_native-q1-read-uniform-s8192-c8-o5-native-r0-8d3c309d90cfbbc0282f
+  fair_cloudfit_mem_native-q1-read-zipf99-s8192-c1-o1-native-r0-fd29112602d1f41486ab
+  fair_cloudfit_mem_native-q1-read-zipf99-s8192-c1-o2-native-r0-ce66f2c0c55cd85e2a41
+  fair_cloudfit_mem_native-q1-read-zipf99-s8192-c1-o5-native-r0-05a43351a4433676cc42
+  fair_cloudfit_mem_native-q1-read-zipf99-s8192-c8-o1-native-r0-ad7e04e4f8ccf49c673d
+  fair_cloudfit_mem_native-q1-read-zipf99-s8192-c8-o2-native-r0-9dbd7d53cbab988335d1
+  fair_cloudfit_mem_native-q1-read-zipf99-s8192-c8-o5-native-r0-af5657770f13f4c1c963
+  fair_cloudfit_mem_native-q1-put-new-s8192-c1-o1-native-r0-416e55f53fc4d05a0c12
+  fair_cloudfit_mem_native-q1-put-new-s8192-c1-o2-native-r0-b6809948bdbbe0628fe9
+  fair_cloudfit_mem_native-q1-put-new-s8192-c1-o5-native-r0-dbbfcb4bd080e81b9e37
+  fair_cloudfit_mem_native-q1-put-new-s8192-c8-o1-native-r0-bcb1f3131b7709778f6f
+  fair_cloudfit_mem_native-q1-put-new-s8192-c8-o2-native-r0-c24efe074238d9b27de1
+  fair_cloudfit_mem_native-q1-put-new-s8192-c8-o5-native-r0-3c01c249c16e86f42a38
+  fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c1-o1-native-r0-ad258e43f5a107fcd135
+  fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c1-o2-native-r0-e1d0c72b802aeb670fd4
+  fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c1-o5-native-r0-53b072e636950ef8c7a9
+  fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c8-o1-native-r0-48cac8df96a8fcd64a2d
+fair_cloudfit_mem_native: 1 x z4m-highmem-16 (0 owners, 1 SSD/host), reserve 5 h, modeled 3.76 h, estimate $18.18, ceiling $20.15, 44 cells
+  fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c8-o2-native-r0-6ecfc47bdc0a211e2c79
+  fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c8-o5-native-r0-02c30aab44bab76f2eed
+  fair_cloudfit_mem_native-q1-get-many-32-s8192-c1-o1-native-r0-64f8189076c61e07080f
+  fair_cloudfit_mem_native-q1-get-many-32-s8192-c1-o2-native-r0-e20d0f216778927f9db1
+  fair_cloudfit_mem_native-q1-get-many-32-s8192-c1-o5-native-r0-eefb0312a159cbfde65b
+  fair_cloudfit_mem_native-q1-get-many-32-s8192-c8-o1-native-r0-b555016ea095d10156ce
+  fair_cloudfit_mem_native-q1-get-many-32-s8192-c8-o2-native-r0-343546956e6f68d72829
+  fair_cloudfit_mem_native-q1-get-many-32-s8192-c8-o5-native-r0-415d15abb9df80bce342
+  fair_cloudfit_mem_native-q2-read-1k-10000-o1-native-r0-dfdd8884f84519fcece0
+  fair_cloudfit_mem_native-q2-read-1k-10000-o2-native-r0-f9323de306ffe06bd4e7
+  fair_cloudfit_mem_native-q2-read-1k-10000-o5-native-r0-56a3e0c40f5bca481082
+  fair_cloudfit_mem_native-q2-read-1k-20000-o1-native-r0-565e2f5c19f5a2f58f8c
+  fair_cloudfit_mem_native-q2-read-1k-20000-o2-native-r0-94c973b8ead3b7048aba
+  fair_cloudfit_mem_native-q2-read-1k-20000-o5-native-r0-4f36a404b0a65da4e0c6
+  fair_cloudfit_mem_native-q2-read-1k-50000-o1-native-r0-dde99a9f8c1038fbc8f5
+  fair_cloudfit_mem_native-q2-read-1k-50000-o2-native-r0-a5cacd44cb520eebabfe
+  fair_cloudfit_mem_native-q2-read-1k-50000-o5-native-r0-2c111813a89e56cb17cd
+  fair_cloudfit_mem_native-q2-read-1k-100000-o1-native-r0-f32548de7f24fa91a4e9
+  fair_cloudfit_mem_native-q2-read-1k-100000-o2-native-r0-6a163af59e2395550586
+  fair_cloudfit_mem_native-q2-read-1k-100000-o5-native-r0-5ee1b85b123b7f81a8cf
+  fair_cloudfit_mem_native-q2-put-new-64-10000-o1-native-r0-ced146802fe81561a7cb
+  fair_cloudfit_mem_native-q2-put-new-64-20000-o1-native-r0-7d6ea83729d3bba17865
+  fair_cloudfit_mem_native-q2-put-new-64-50000-o1-native-r0-e3af5934ce10f9551ed6
+  fair_cloudfit_mem_native-q2-put-new-64-100000-o1-native-r0-0341f057d28fac357799
+  fair_cloudfit_mem_native-q5-put-batch32-c1-native-r0-41571ecca2cd8b5f9d13
+  fair_cloudfit_mem_native-q5-put-batch32-c4-native-r0-51b32c0bf758c94b2437
+  fair_cloudfit_mem_native-q5-put-batch32-c8-native-r0-ee04c0a091598df7e794
+  fair_cloudfit_mem_native-q5-put-batch32-c16-native-r0-d5fe97cffc92dba7e304
+  fair_cloudfit_mem_native-q5-put-batch256-c1-native-r0-6e570df35bda99956efe
+  fair_cloudfit_mem_native-q5-put-batch256-c4-native-r0-458b497b3dd8b272cdad
+  fair_cloudfit_mem_native-q5-put-batch256-c8-native-r0-1bc62ef483b6bdc329fd
+  fair_cloudfit_mem_native-q5-put-batch256-c16-native-r0-ab292548f58fb1a8dac9
+  fair_cloudfit_mem_native-q6-replay-k1-o1-native-r0-3f3dee9bb19b9d111fde
+  fair_cloudfit_mem_native-q6-replay-k1-o2-native-r0-0576654befd843f5c5bf
+  fair_cloudfit_mem_native-q6-replay-k1-o5-native-r0-f05dc0374a9028982f8b
+  fair_cloudfit_mem_native-q6-replay-k2-o1-native-r0-812b447729a101748249
+  fair_cloudfit_mem_native-q6-replay-k2-o2-native-r0-a317c090ad6d77ae5522
+  fair_cloudfit_mem_native-q6-replay-k2-o5-native-r0-d9d3ae6eec90cd34156b
+  fair_cloudfit_mem_native-q6-replay-k4-o1-native-r0-7ca0d1563770cf03d758
+  fair_cloudfit_mem_native-q6-replay-k4-o2-native-r0-060cba2baccd10467273
+  fair_cloudfit_mem_native-q6-replay-k4-o5-native-r0-af71144cc69f8858279d
+  fair_cloudfit_mem_native-q6-replay-k8-o1-native-r0-0826b8abddc5701e2120
+  fair_cloudfit_mem_native-q6-replay-k8-o2-native-r0-71aa9dc436edb9688f1d
+  fair_cloudfit_mem_native-q6-replay-k8-o5-native-r0-5ee6c4b976ca3da939a2
+fair_cloudfit_q4_native: 1 x z4m-highmem-16 (0 owners, 1 SSD/host), reserve 2 h, modeled 0.07 h, estimate $3.32, ceiling $8.07, 2 cells
+  fair_cloudfit_q4_native-q4-read-1k-c1-o5-native-r0-8d504dce5ec7f1b62f0e
+  fair_cloudfit_q4_native-q4-read-1k-c8-o5-native-r0-b8dda2205b1d7ad1a0c9
+
+per question (cell time only, no window overhead):
+  q1: 248 cells, 31.8 host-hours, USD 128.86
+  q2: 36 cells, 5.0 host-hours, USD 20.40
+  q4: 4 cells, 0.7 host-hours, USD 2.98
+  q5: 16 cells, 1.0 host-hours, USD 4.04
+  q6: 24 cells, 10.3 host-hours, USD 41.44
+
+per fleet:
+  fair_cloudfit_mem_1: 2 windows, 2 hosts, 14.0 reserved host-hours, USD 47.67 estimated, 68 cells
+  fair_cloudfit_mem_2: 1 windows, 3 hosts, 15.0 reserved host-hours, USD 49.29 estimated, 48 cells
+  fair_cloudfit_mem_5: 1 windows, 6 hosts, 30.0 reserved host-hours, USD 103.57 estimated, 52 cells
+  fair_cloudfit_q4_5: 1 windows, 6 hosts, 12.0 reserved host-hours, USD 20.79 estimated, 2 cells
+  fair_cloudfit_mem_native: 2 windows, 1 hosts, 10.0 reserved host-hours, USD 38.21 estimated, 156 cells
+  fair_cloudfit_q4_native: 1 windows, 1 hosts, 2.0 reserved host-hours, USD 3.32 estimated, 2 cells
+
+total 83.0 reserved host-hours, USD 262.85 estimated, USD 334.38 worst-case ceiling, fits USD 290 stop: True
+frame packing arm: 12 cells, 4.0 host-hours, USD 14.84 estimated
+{
+  "admitted_ceiling_cents": 33438,
+  "admitted_ceiling_usd": 334.38,
+  "budget": {
+    "cap_usd": 300.0,
+    "fits": true,
+    "stop_usd": 290.0
+  },
+  "cells": 328,
+  "estimated_cents": 26285,
+  "estimated_usd": 262.85,
+  "first_refused_window": null,
+  "image_receipt": {
+    "minted_by": "fair_cloudfit_mem_1",
+    "pinned_by": [
+      "fair_cloudfit_mem_native",
+      "fair_cloudfit_mem_native",
+      "fair_cloudfit_q4_native"
+    ]
+  },
+  "launchable_cells": 328,
+  "launchable_windows": 8,
+  "pack_cells": [
+    "fair_cloudfit_mem_1-q1-put-new-s1024-c1-o1-pack-r0-a0aae80fe6c9027add91",
+    "fair_cloudfit_mem_1-q1-put-new-s1024-c8-o1-pack-r0-146425415660db50fc72",
+    "fair_cloudfit_mem_1-q1-put-new-s64-c1-o1-pack-r0-5ac3bef4c81a13c5d07c",
+    "fair_cloudfit_mem_1-q1-put-new-s64-c8-o1-pack-r0-713041fe419b100c7049",
+    "fair_cloudfit_mem_1-q2-put-new-64-10000-o1-pack-r0-a157e3c897b21a249183",
+    "fair_cloudfit_mem_1-q2-put-new-64-100000-o1-pack-r0-800694fd817c32145898",
+    "fair_cloudfit_mem_1-q2-put-new-64-20000-o1-pack-r0-ab624a938b4e44ac8175",
+    "fair_cloudfit_mem_1-q2-put-new-64-50000-o1-pack-r0-ea0b73b077e33f4fa157",
+    "fair_cloudfit_mem_5-q1-put-new-s1024-c1-o5-pack-r0-d9f72743b64c16d049b7",
+    "fair_cloudfit_mem_5-q1-put-new-s1024-c8-o5-pack-r0-9311492100c3042c51c4",
+    "fair_cloudfit_mem_5-q1-put-new-s64-c1-o5-pack-r0-1175dc0ac0b9ca96a02a",
+    "fair_cloudfit_mem_5-q1-put-new-s64-c8-o5-pack-r0-60ed7498b3d08806bd1e"
+  ],
+  "pack_delta": {
+    "cells": 12,
+    "estimated_cents": 1484,
+    "host_hours": 4
+  },
+  "per_question": {
+    "q1": {
+      "cells": 248,
+      "estimated_cents": 12886,
+      "host_hours": 31.757839922417958
+    },
+    "q2": {
+      "cells": 36,
+      "estimated_cents": 2040,
+      "host_hours": 5.020050243022852
+    },
+    "q4": {
+      "cells": 4,
+      "estimated_cents": 298,
+      "host_hours": 0.7361556689620169
+    },
+    "q5": {
+      "cells": 16,
+      "estimated_cents": 404,
+      "host_hours": 0.9773850279556869
+    },
+    "q6": {
+      "cells": 24,
+      "estimated_cents": 4144,
+      "host_hours": 10.26666666666667
+    }
+  },
+  "profile": "cloud-fit",
+  "questions": [
+    "q1",
+    "q2",
+    "q4",
+    "q5",
+    "q6"
+  ],
+  "relocation": {
+    "batch_bytes": "2 x fragment_bytes",
+    "distributed_source": "tidehunter/src/config.rs per owner; tidehunter/src/distributed/hybrid/config.rs for the coordinator index",
+    "index_min_occupancy_pct": 15,
+    "max_reclaim_pct": 5,
+    "native_source": "tidehunter/src/config.rs",
+    "request": "none",
+    "strategy": "WalBased",
+    "stripe_bytes": 68719476736
+  },
+  "total_ceiling_cents": 33438,
+  "total_ceiling_usd": 334.38,
+  "total_host_hours": 83,
+  "windows": [
+    {
+      "budget": {
+        "cap_cents": 30000,
+        "ceiling_cents": 4029,
+        "estimated_cents": 4015,
+        "remaining_cents": 24985,
+        "spent_cents": 0,
+        "stop_cents": 29000,
+        "total_cents": 4015
+      },
+      "case_count": 67,
+      "cases": [
+        "fair_cloudfit_mem_1-q1-read-uniform-s64-c1-o1-r0-7d0e4947a5dbc686cc44",
+        "fair_cloudfit_mem_1-q1-read-uniform-s64-c8-o1-r0-91b5577ce731284be239",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s64-c1-o1-r0-e01f330b8c42f66819c2",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s64-c8-o1-r0-96960b9f94812cef63fd",
+        "fair_cloudfit_mem_1-q1-put-new-s64-c1-o1-r0-b2b00a70777250fba09f",
+        "fair_cloudfit_mem_1-q1-put-new-s64-c1-o1-pack-r0-5ac3bef4c81a13c5d07c",
+        "fair_cloudfit_mem_1-q1-put-new-s64-c8-o1-r0-a9035ef7196f48a28da8",
+        "fair_cloudfit_mem_1-q1-put-new-s64-c8-o1-pack-r0-713041fe419b100c7049",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s64-c1-o1-r0-fe0ec97e7286cde8672b",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s64-c8-o1-r0-b06864246d800fb594ec",
+        "fair_cloudfit_mem_1-q1-get-many-32-s64-c1-o1-r0-35464d3a2f0ea49cea78",
+        "fair_cloudfit_mem_1-q1-get-many-32-s64-c8-o1-r0-5095252dec3abcbc5be3",
+        "fair_cloudfit_mem_1-q1-read-uniform-s512-c1-o1-r0-c8553a3767d6fa2b9552",
+        "fair_cloudfit_mem_1-q1-read-uniform-s512-c8-o1-r0-f8cf80d932778c2471eb",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s512-c1-o1-r0-0f5a55f7345031a65d25",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s512-c8-o1-r0-21dcccf5bfd537491be5",
+        "fair_cloudfit_mem_1-q1-put-new-s512-c1-o1-r0-540cc974ffe3858c3dee",
+        "fair_cloudfit_mem_1-q1-put-new-s512-c8-o1-r0-5d6ef7dc346aa51c8762",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s512-c1-o1-r0-f155a13369a43cfcb854",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s512-c8-o1-r0-5da14415d0915cc51a9f",
+        "fair_cloudfit_mem_1-q1-get-many-32-s512-c1-o1-r0-1d1dc777d9b121358e02",
+        "fair_cloudfit_mem_1-q1-get-many-32-s512-c8-o1-r0-47d3e83005a8a457adfa",
+        "fair_cloudfit_mem_1-q1-read-uniform-s1024-c1-o1-r0-a07a8d1dcab16f3e3694",
+        "fair_cloudfit_mem_1-q1-read-uniform-s1024-c8-o1-r0-cb46fc4755472f8d0b9e",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s1024-c1-o1-r0-5d85131b9aa213af30e4",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s1024-c8-o1-r0-28a0458d22951ec3fd38",
+        "fair_cloudfit_mem_1-q1-put-new-s1024-c1-o1-r0-f19008cf5f76a0df3b79",
+        "fair_cloudfit_mem_1-q1-put-new-s1024-c1-o1-pack-r0-a0aae80fe6c9027add91",
+        "fair_cloudfit_mem_1-q1-put-new-s1024-c8-o1-r0-f559cb3439db329842cc",
+        "fair_cloudfit_mem_1-q1-put-new-s1024-c8-o1-pack-r0-146425415660db50fc72",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s1024-c1-o1-r0-96cacfcb0ab22b7e82ca",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s1024-c8-o1-r0-fa016bcf56930706f4f1",
+        "fair_cloudfit_mem_1-q1-get-many-32-s1024-c1-o1-r0-01f955087878fe0997fa",
+        "fair_cloudfit_mem_1-q1-get-many-32-s1024-c8-o1-r0-0e47009a42c202f8f1f3",
+        "fair_cloudfit_mem_1-q1-read-uniform-s8192-c1-o1-r0-8142b1d4af3ea84e9930",
+        "fair_cloudfit_mem_1-q1-read-uniform-s8192-c8-o1-r0-c05f1da14644392f7311",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s8192-c1-o1-r0-39b5249d073f94c50ba6",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s8192-c8-o1-r0-6d595960249666129039",
+        "fair_cloudfit_mem_1-q1-put-new-s8192-c1-o1-r0-dbcc7dc6ea518b010cf4",
+        "fair_cloudfit_mem_1-q1-put-new-s8192-c8-o1-r0-88767f6507d80928d091",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s8192-c1-o1-r0-935524b6e10fa6175eaa",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s8192-c8-o1-r0-36a4eb605119c85c70bf",
+        "fair_cloudfit_mem_1-q1-get-many-32-s8192-c1-o1-r0-77ca10e5d185853e09ef",
+        "fair_cloudfit_mem_1-q1-get-many-32-s8192-c8-o1-r0-5a4c4f4c8f590447dee0",
+        "fair_cloudfit_mem_1-q2-read-1k-10000-o1-r0-ff7670a1b7a430090236",
+        "fair_cloudfit_mem_1-q2-read-1k-20000-o1-r0-178e1243a4ec4d1de015",
+        "fair_cloudfit_mem_1-q2-read-1k-50000-o1-r0-1734d4cca051b7c4cfc5",
+        "fair_cloudfit_mem_1-q2-read-1k-100000-o1-r0-efaed31499de1f54d756",
+        "fair_cloudfit_mem_1-q2-put-new-64-10000-o1-r0-aadaa5c2b0bf4de54016",
+        "fair_cloudfit_mem_1-q2-put-new-64-10000-o1-pack-r0-a157e3c897b21a249183",
+        "fair_cloudfit_mem_1-q2-put-new-64-20000-o1-r0-6a61ef861069aa3976a4",
+        "fair_cloudfit_mem_1-q2-put-new-64-20000-o1-pack-r0-ab624a938b4e44ac8175",
+        "fair_cloudfit_mem_1-q2-put-new-64-50000-o1-r0-ad42dcf327500434f15b",
+        "fair_cloudfit_mem_1-q2-put-new-64-50000-o1-pack-r0-ea0b73b077e33f4fa157",
+        "fair_cloudfit_mem_1-q2-put-new-64-100000-o1-r0-cef5ff8be67d29f5222d",
+        "fair_cloudfit_mem_1-q2-put-new-64-100000-o1-pack-r0-800694fd817c32145898",
+        "fair_cloudfit_mem_1-q5-put-batch32-c1-r0-1d153d33678b9dfcce54",
+        "fair_cloudfit_mem_1-q5-put-batch32-c4-r0-b7d8e2e3c11c09a5b1c2",
+        "fair_cloudfit_mem_1-q5-put-batch32-c8-r0-b60bc26eaa004b612e5d",
+        "fair_cloudfit_mem_1-q5-put-batch32-c16-r0-d0660e255ff15b0d54c2",
+        "fair_cloudfit_mem_1-q5-put-batch256-c1-r0-82c28c83931e580475f8",
+        "fair_cloudfit_mem_1-q5-put-batch256-c4-r0-857563798d2021f24a29",
+        "fair_cloudfit_mem_1-q5-put-batch256-c8-r0-bfb4023fc484ab9a87b3",
+        "fair_cloudfit_mem_1-q5-put-batch256-c16-r0-4b74d0cc5ba809a75728",
+        "fair_cloudfit_mem_1-q6-replay-k1-o1-r0-cfa6d115306ac7662c43",
+        "fair_cloudfit_mem_1-q6-replay-k2-o1-r0-b7f7aae873aaf510138d",
+        "fair_cloudfit_mem_1-q6-replay-k4-o1-r0-2c76312d59746a720ab1"
+      ],
+      "family": "mem",
+      "fleet": "fair_cloudfit_mem_1",
+      "host_hours": 10,
+      "hosts": 2,
+      "launchable": true,
+      "local_ssd_gib": 28000,
+      "local_ssds": 1,
+      "machine": "z4m-highmem-16",
+      "modeled_hours": 4.23395823861868,
+      "modeled_seconds": 15242.249659027248,
+      "native": false,
+      "owners": 1,
+      "reservation_hours": 5,
+      "skip_case_ids": [
+        "fair_cloudfit_mem_1-q6-replay-k8-o1-r0-c06e66640b9dd397a1c0"
+      ],
+      "spec": {
+        "backends": [
+          "tidehunter_nvme_rdma"
+        ],
+        "case_deadline_seconds": 1800,
+        "case_telemetry": true,
+        "continue_on_case_failure": true,
+        "direct_control_arm": true,
+        "export_reserve_seconds": 900,
+        "hard_deadline_seconds": 18000,
+        "host_setup": {
+          "apply": true,
+          "coordinator_page_cache_bytes": null,
+          "dirty_background_bytes": 536870912,
+          "dirty_bytes": 2147483648,
+          "owner_page_cache_bytes": null,
+          "twin_page_cache_bytes": null
+        },
+        "job_count": 68,
+        "keys": 4096,
+        "machine_type": "z4m-highmem-16",
+        "matrix_sha256": "f11a735eb76182a5f29c26a51f4d551fed2a29cabbd875977e62a2982912ca65",
+        "max_cases": 68,
+        "max_failed_cases": 0,
+        "mode": "standard-with-live-nvmeof",
+        "owner_hosts": 1,
+        "repeats": 1,
+        "reservation_hours": 5,
+        "schema_version": 1,
+        "seed": 1775,
+        "selection": "fair_cloudfit_mem_1",
+        "suite": "kv"
+      }
+    },
+    {
+      "budget": {
+        "cap_cents": 30000,
+        "ceiling_cents": 1612,
+        "estimated_cents": 752,
+        "remaining_cents": 24233,
+        "spent_cents": 4015,
+        "stop_cents": 29000,
+        "total_cents": 4767
+      },
+      "case_count": 1,
+      "cases": [
+        "fair_cloudfit_mem_1-q6-replay-k8-o1-r0-c06e66640b9dd397a1c0"
+      ],
+      "family": "mem",
+      "fleet": "fair_cloudfit_mem_1",
+      "host_hours": 4,
+      "hosts": 2,
+      "launchable": true,
+      "local_ssd_gib": 28000,
+      "local_ssds": 1,
+      "machine": "z4m-highmem-16",
+      "modeled_hours": 0.18333333333333332,
+      "modeled_seconds": 660,
+      "native": false,
+      "owners": 1,
+      "reservation_hours": 2,
+      "skip_case_ids": [
+        "fair_cloudfit_mem_1-q1-read-uniform-s64-c1-o1-r0-7d0e4947a5dbc686cc44",
+        "fair_cloudfit_mem_1-q1-read-uniform-s64-c8-o1-r0-91b5577ce731284be239",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s64-c1-o1-r0-e01f330b8c42f66819c2",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s64-c8-o1-r0-96960b9f94812cef63fd",
+        "fair_cloudfit_mem_1-q1-put-new-s64-c1-o1-r0-b2b00a70777250fba09f",
+        "fair_cloudfit_mem_1-q1-put-new-s64-c1-o1-pack-r0-5ac3bef4c81a13c5d07c",
+        "fair_cloudfit_mem_1-q1-put-new-s64-c8-o1-r0-a9035ef7196f48a28da8",
+        "fair_cloudfit_mem_1-q1-put-new-s64-c8-o1-pack-r0-713041fe419b100c7049",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s64-c1-o1-r0-fe0ec97e7286cde8672b",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s64-c8-o1-r0-b06864246d800fb594ec",
+        "fair_cloudfit_mem_1-q1-get-many-32-s64-c1-o1-r0-35464d3a2f0ea49cea78",
+        "fair_cloudfit_mem_1-q1-get-many-32-s64-c8-o1-r0-5095252dec3abcbc5be3",
+        "fair_cloudfit_mem_1-q1-read-uniform-s512-c1-o1-r0-c8553a3767d6fa2b9552",
+        "fair_cloudfit_mem_1-q1-read-uniform-s512-c8-o1-r0-f8cf80d932778c2471eb",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s512-c1-o1-r0-0f5a55f7345031a65d25",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s512-c8-o1-r0-21dcccf5bfd537491be5",
+        "fair_cloudfit_mem_1-q1-put-new-s512-c1-o1-r0-540cc974ffe3858c3dee",
+        "fair_cloudfit_mem_1-q1-put-new-s512-c8-o1-r0-5d6ef7dc346aa51c8762",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s512-c1-o1-r0-f155a13369a43cfcb854",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s512-c8-o1-r0-5da14415d0915cc51a9f",
+        "fair_cloudfit_mem_1-q1-get-many-32-s512-c1-o1-r0-1d1dc777d9b121358e02",
+        "fair_cloudfit_mem_1-q1-get-many-32-s512-c8-o1-r0-47d3e83005a8a457adfa",
+        "fair_cloudfit_mem_1-q1-read-uniform-s1024-c1-o1-r0-a07a8d1dcab16f3e3694",
+        "fair_cloudfit_mem_1-q1-read-uniform-s1024-c8-o1-r0-cb46fc4755472f8d0b9e",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s1024-c1-o1-r0-5d85131b9aa213af30e4",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s1024-c8-o1-r0-28a0458d22951ec3fd38",
+        "fair_cloudfit_mem_1-q1-put-new-s1024-c1-o1-r0-f19008cf5f76a0df3b79",
+        "fair_cloudfit_mem_1-q1-put-new-s1024-c1-o1-pack-r0-a0aae80fe6c9027add91",
+        "fair_cloudfit_mem_1-q1-put-new-s1024-c8-o1-r0-f559cb3439db329842cc",
+        "fair_cloudfit_mem_1-q1-put-new-s1024-c8-o1-pack-r0-146425415660db50fc72",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s1024-c1-o1-r0-96cacfcb0ab22b7e82ca",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s1024-c8-o1-r0-fa016bcf56930706f4f1",
+        "fair_cloudfit_mem_1-q1-get-many-32-s1024-c1-o1-r0-01f955087878fe0997fa",
+        "fair_cloudfit_mem_1-q1-get-many-32-s1024-c8-o1-r0-0e47009a42c202f8f1f3",
+        "fair_cloudfit_mem_1-q1-read-uniform-s8192-c1-o1-r0-8142b1d4af3ea84e9930",
+        "fair_cloudfit_mem_1-q1-read-uniform-s8192-c8-o1-r0-c05f1da14644392f7311",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s8192-c1-o1-r0-39b5249d073f94c50ba6",
+        "fair_cloudfit_mem_1-q1-read-zipf99-s8192-c8-o1-r0-6d595960249666129039",
+        "fair_cloudfit_mem_1-q1-put-new-s8192-c1-o1-r0-dbcc7dc6ea518b010cf4",
+        "fair_cloudfit_mem_1-q1-put-new-s8192-c8-o1-r0-88767f6507d80928d091",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s8192-c1-o1-r0-935524b6e10fa6175eaa",
+        "fair_cloudfit_mem_1-q1-mixed-50-50-s8192-c8-o1-r0-36a4eb605119c85c70bf",
+        "fair_cloudfit_mem_1-q1-get-many-32-s8192-c1-o1-r0-77ca10e5d185853e09ef",
+        "fair_cloudfit_mem_1-q1-get-many-32-s8192-c8-o1-r0-5a4c4f4c8f590447dee0",
+        "fair_cloudfit_mem_1-q2-read-1k-10000-o1-r0-ff7670a1b7a430090236",
+        "fair_cloudfit_mem_1-q2-read-1k-20000-o1-r0-178e1243a4ec4d1de015",
+        "fair_cloudfit_mem_1-q2-read-1k-50000-o1-r0-1734d4cca051b7c4cfc5",
+        "fair_cloudfit_mem_1-q2-read-1k-100000-o1-r0-efaed31499de1f54d756",
+        "fair_cloudfit_mem_1-q2-put-new-64-10000-o1-r0-aadaa5c2b0bf4de54016",
+        "fair_cloudfit_mem_1-q2-put-new-64-10000-o1-pack-r0-a157e3c897b21a249183",
+        "fair_cloudfit_mem_1-q2-put-new-64-20000-o1-r0-6a61ef861069aa3976a4",
+        "fair_cloudfit_mem_1-q2-put-new-64-20000-o1-pack-r0-ab624a938b4e44ac8175",
+        "fair_cloudfit_mem_1-q2-put-new-64-50000-o1-r0-ad42dcf327500434f15b",
+        "fair_cloudfit_mem_1-q2-put-new-64-50000-o1-pack-r0-ea0b73b077e33f4fa157",
+        "fair_cloudfit_mem_1-q2-put-new-64-100000-o1-r0-cef5ff8be67d29f5222d",
+        "fair_cloudfit_mem_1-q2-put-new-64-100000-o1-pack-r0-800694fd817c32145898",
+        "fair_cloudfit_mem_1-q5-put-batch32-c1-r0-1d153d33678b9dfcce54",
+        "fair_cloudfit_mem_1-q5-put-batch32-c4-r0-b7d8e2e3c11c09a5b1c2",
+        "fair_cloudfit_mem_1-q5-put-batch32-c8-r0-b60bc26eaa004b612e5d",
+        "fair_cloudfit_mem_1-q5-put-batch32-c16-r0-d0660e255ff15b0d54c2",
+        "fair_cloudfit_mem_1-q5-put-batch256-c1-r0-82c28c83931e580475f8",
+        "fair_cloudfit_mem_1-q5-put-batch256-c4-r0-857563798d2021f24a29",
+        "fair_cloudfit_mem_1-q5-put-batch256-c8-r0-bfb4023fc484ab9a87b3",
+        "fair_cloudfit_mem_1-q5-put-batch256-c16-r0-4b74d0cc5ba809a75728",
+        "fair_cloudfit_mem_1-q6-replay-k1-o1-r0-cfa6d115306ac7662c43",
+        "fair_cloudfit_mem_1-q6-replay-k2-o1-r0-b7f7aae873aaf510138d",
+        "fair_cloudfit_mem_1-q6-replay-k4-o1-r0-2c76312d59746a720ab1"
+      ],
+      "spec": {
+        "backends": [
+          "tidehunter_nvme_rdma"
+        ],
+        "case_deadline_seconds": 1800,
+        "case_telemetry": true,
+        "continue_on_case_failure": true,
+        "direct_control_arm": true,
+        "export_reserve_seconds": 900,
+        "hard_deadline_seconds": 7200,
+        "host_setup": {
+          "apply": true,
+          "coordinator_page_cache_bytes": null,
+          "dirty_background_bytes": 536870912,
+          "dirty_bytes": 2147483648,
+          "owner_page_cache_bytes": null,
+          "twin_page_cache_bytes": null
+        },
+        "job_count": 68,
+        "keys": 4096,
+        "machine_type": "z4m-highmem-16",
+        "matrix_sha256": "f11a735eb76182a5f29c26a51f4d551fed2a29cabbd875977e62a2982912ca65",
+        "max_cases": 68,
+        "max_failed_cases": 0,
+        "mode": "standard-with-live-nvmeof",
+        "owner_hosts": 1,
+        "repeats": 1,
+        "reservation_hours": 2,
+        "schema_version": 1,
+        "seed": 1775,
+        "selection": "fair_cloudfit_mem_1",
+        "suite": "kv"
+      }
+    },
+    {
+      "budget": {
+        "cap_cents": 30000,
+        "ceiling_cents": 6042,
+        "estimated_cents": 4929,
+        "remaining_cents": 19304,
+        "spent_cents": 4767,
+        "stop_cents": 29000,
+        "total_cents": 9696
+      },
+      "case_count": 48,
+      "cases": [
+        "fair_cloudfit_mem_2-q1-read-uniform-s64-c1-o2-r0-790969470bc8641326b0",
+        "fair_cloudfit_mem_2-q1-read-uniform-s64-c8-o2-r0-b0f9012bf20eba9f6839",
+        "fair_cloudfit_mem_2-q1-read-zipf99-s64-c1-o2-r0-b25defc0fd3a9b66560d",
+        "fair_cloudfit_mem_2-q1-read-zipf99-s64-c8-o2-r0-831a887fa6ac4ef749cd",
+        "fair_cloudfit_mem_2-q1-put-new-s64-c1-o2-r0-b38151dfe0b6701bec59",
+        "fair_cloudfit_mem_2-q1-put-new-s64-c8-o2-r0-cfc88deb5982798debf1",
+        "fair_cloudfit_mem_2-q1-mixed-50-50-s64-c1-o2-r0-abf58d11f73fdf1eb628",
+        "fair_cloudfit_mem_2-q1-mixed-50-50-s64-c8-o2-r0-4a3324367ae3f2f028aa",
+        "fair_cloudfit_mem_2-q1-get-many-32-s64-c1-o2-r0-8119c42eaa51b22b281b",
+        "fair_cloudfit_mem_2-q1-get-many-32-s64-c8-o2-r0-2c2f6d6010918529abc2",
+        "fair_cloudfit_mem_2-q1-read-uniform-s512-c1-o2-r0-1e617e63ef3d4c3e73ab",
+        "fair_cloudfit_mem_2-q1-read-uniform-s512-c8-o2-r0-e3362b737c43d46efad1",
+        "fair_cloudfit_mem_2-q1-read-zipf99-s512-c1-o2-r0-6f3c20c9ee8bc25a0b6a",
+        "fair_cloudfit_mem_2-q1-read-zipf99-s512-c8-o2-r0-76b88601d921d8221d44",
+        "fair_cloudfit_mem_2-q1-put-new-s512-c1-o2-r0-1d6e85f4d8b85d7ef907",
+        "fair_cloudfit_mem_2-q1-put-new-s512-c8-o2-r0-f6725aae36d1a8a6ce8a",
+        "fair_cloudfit_mem_2-q1-mixed-50-50-s512-c1-o2-r0-0739edb07d075139dfce",
+        "fair_cloudfit_mem_2-q1-mixed-50-50-s512-c8-o2-r0-99e6208381b0e5b352dd",
+        "fair_cloudfit_mem_2-q1-get-many-32-s512-c1-o2-r0-edce5a2e7f87c192c350",
+        "fair_cloudfit_mem_2-q1-get-many-32-s512-c8-o2-r0-227d6bca13fbab156355",
+        "fair_cloudfit_mem_2-q1-read-uniform-s1024-c1-o2-r0-97d72b07cd7cbb016ff7",
+        "fair_cloudfit_mem_2-q1-read-uniform-s1024-c8-o2-r0-19a3d451d6d11528b2bc",
+        "fair_cloudfit_mem_2-q1-read-zipf99-s1024-c1-o2-r0-ce908ae05a840aa3fa24",
+        "fair_cloudfit_mem_2-q1-read-zipf99-s1024-c8-o2-r0-55dc0bd9f4c8a2d6d483",
+        "fair_cloudfit_mem_2-q1-put-new-s1024-c1-o2-r0-f600f1942431333fe312",
+        "fair_cloudfit_mem_2-q1-put-new-s1024-c8-o2-r0-6c4a97c5d11e4ec71d4e",
+        "fair_cloudfit_mem_2-q1-mixed-50-50-s1024-c1-o2-r0-a820b5857845b1b5acb6",
+        "fair_cloudfit_mem_2-q1-mixed-50-50-s1024-c8-o2-r0-7dabe63d7ab73a3d4006",
+        "fair_cloudfit_mem_2-q1-get-many-32-s1024-c1-o2-r0-7bb5f92be70cd9a47500",
+        "fair_cloudfit_mem_2-q1-get-many-32-s1024-c8-o2-r0-93d6f740a99a383854aa",
+        "fair_cloudfit_mem_2-q1-read-uniform-s8192-c1-o2-r0-bab15b0708d4c9374bdb",
+        "fair_cloudfit_mem_2-q1-read-uniform-s8192-c8-o2-r0-572b9e9547e1a802f4dd",
+        "fair_cloudfit_mem_2-q1-read-zipf99-s8192-c1-o2-r0-cc835b02d735f068d4ce",
+        "fair_cloudfit_mem_2-q1-read-zipf99-s8192-c8-o2-r0-fee14a72e103cbff0838",
+        "fair_cloudfit_mem_2-q1-put-new-s8192-c1-o2-r0-1c7e5986bed72265b48f",
+        "fair_cloudfit_mem_2-q1-put-new-s8192-c8-o2-r0-ac856a57d9f2e13a42a2",
+        "fair_cloudfit_mem_2-q1-mixed-50-50-s8192-c1-o2-r0-fc1e88ff505addc1a3b6",
+        "fair_cloudfit_mem_2-q1-mixed-50-50-s8192-c8-o2-r0-c6e2f4b8aaee32775781",
+        "fair_cloudfit_mem_2-q1-get-many-32-s8192-c1-o2-r0-13e4807a381977224128",
+        "fair_cloudfit_mem_2-q1-get-many-32-s8192-c8-o2-r0-31e1ab6b84cf0aadfdbb",
+        "fair_cloudfit_mem_2-q2-read-1k-10000-o2-r0-d179457fcb16a301233e",
+        "fair_cloudfit_mem_2-q2-read-1k-20000-o2-r0-f1d17d6bef0219a12911",
+        "fair_cloudfit_mem_2-q2-read-1k-50000-o2-r0-e3bd9d2ebf07db488bcf",
+        "fair_cloudfit_mem_2-q2-read-1k-100000-o2-r0-a6bca603e23ce89b16e6",
+        "fair_cloudfit_mem_2-q6-replay-k1-o2-r0-91f7b998441a2b426124",
+        "fair_cloudfit_mem_2-q6-replay-k2-o2-r0-4cebcfa50bf133100daa",
+        "fair_cloudfit_mem_2-q6-replay-k4-o2-r0-9d5b51e44f0b9b16e5c4",
+        "fair_cloudfit_mem_2-q6-replay-k8-o2-r0-ebaee7859313627ee28a"
+      ],
+      "family": "mem",
+      "fleet": "fair_cloudfit_mem_2",
+      "host_hours": 15,
+      "hosts": 3,
+      "launchable": true,
+      "local_ssd_gib": 42000,
+      "local_ssds": 1,
+      "machine": "z4m-highmem-16",
+      "modeled_hours": 3.329295634665988,
+      "modeled_seconds": 11985.464284797556,
+      "native": false,
+      "owners": 2,
+      "reservation_hours": 5,
+      "skip_case_ids": [],
+      "spec": {
+        "backends": [
+          "tidehunter_nvme_rdma"
+        ],
+        "case_deadline_seconds": 1800,
+        "case_telemetry": true,
+        "continue_on_case_failure": true,
+        "direct_control_arm": true,
+        "export_reserve_seconds": 900,
+        "hard_deadline_seconds": 18000,
+        "host_setup": {
+          "apply": true,
+          "coordinator_page_cache_bytes": null,
+          "dirty_background_bytes": 536870912,
+          "dirty_bytes": 2147483648,
+          "owner_page_cache_bytes": null,
+          "twin_page_cache_bytes": null
+        },
+        "job_count": 48,
+        "keys": 4096,
+        "machine_type": "z4m-highmem-16",
+        "matrix_sha256": "ff7883df9019830c6263e271d5a82093f072d4c4ee7874f74c87b107eeb21c0b",
+        "max_cases": 48,
+        "max_failed_cases": 0,
+        "mode": "standard-with-live-nvmeof",
+        "owner_hosts": 2,
+        "repeats": 1,
+        "reservation_hours": 5,
+        "schema_version": 1,
+        "seed": 1775,
+        "selection": "fair_cloudfit_mem_2",
+        "suite": "kv"
+      }
+    },
+    {
+      "budget": {
+        "cap_cents": 30000,
+        "ceiling_cents": 12084,
+        "estimated_cents": 10357,
+        "remaining_cents": 8947,
+        "spent_cents": 9696,
+        "stop_cents": 29000,
+        "total_cents": 20053
+      },
+      "case_count": 52,
+      "cases": [
+        "fair_cloudfit_mem_5-q1-read-uniform-s64-c1-o5-r0-b32b17ca194eb7d47c70",
+        "fair_cloudfit_mem_5-q1-read-uniform-s64-c8-o5-r0-f15b915b483e7ae8b2bd",
+        "fair_cloudfit_mem_5-q1-read-zipf99-s64-c1-o5-r0-a85f2696ac3f2856fc05",
+        "fair_cloudfit_mem_5-q1-read-zipf99-s64-c8-o5-r0-1e5f5183da0a8f8be4e6",
+        "fair_cloudfit_mem_5-q1-put-new-s64-c1-o5-r0-57aa81bdcbed94c603b5",
+        "fair_cloudfit_mem_5-q1-put-new-s64-c1-o5-pack-r0-1175dc0ac0b9ca96a02a",
+        "fair_cloudfit_mem_5-q1-put-new-s64-c8-o5-r0-c8d973c6a1c4fa50c599",
+        "fair_cloudfit_mem_5-q1-put-new-s64-c8-o5-pack-r0-60ed7498b3d08806bd1e",
+        "fair_cloudfit_mem_5-q1-mixed-50-50-s64-c1-o5-r0-900785146f7096b4ce63",
+        "fair_cloudfit_mem_5-q1-mixed-50-50-s64-c8-o5-r0-9f084ceb1a18dca02b10",
+        "fair_cloudfit_mem_5-q1-get-many-32-s64-c1-o5-r0-cef20293b348c9a35661",
+        "fair_cloudfit_mem_5-q1-get-many-32-s64-c8-o5-r0-20b8e568ef88c5752651",
+        "fair_cloudfit_mem_5-q1-read-uniform-s512-c1-o5-r0-141bc4f7bc36c37ab274",
+        "fair_cloudfit_mem_5-q1-read-uniform-s512-c8-o5-r0-bdc0f59c22551c2fc7c2",
+        "fair_cloudfit_mem_5-q1-read-zipf99-s512-c1-o5-r0-e140b4dbc66182af2ca8",
+        "fair_cloudfit_mem_5-q1-read-zipf99-s512-c8-o5-r0-aac9c28a0798f9221107",
+        "fair_cloudfit_mem_5-q1-put-new-s512-c1-o5-r0-cbf72ef91a7c8cc5ceb3",
+        "fair_cloudfit_mem_5-q1-put-new-s512-c8-o5-r0-2fe343bbc15cd7401fe2",
+        "fair_cloudfit_mem_5-q1-mixed-50-50-s512-c1-o5-r0-69d7b9d449dff2c7e416",
+        "fair_cloudfit_mem_5-q1-mixed-50-50-s512-c8-o5-r0-245efc4faee2b3bc61d4",
+        "fair_cloudfit_mem_5-q1-get-many-32-s512-c1-o5-r0-76a4b3782cfbfc421974",
+        "fair_cloudfit_mem_5-q1-get-many-32-s512-c8-o5-r0-67d8387fe18cefab5be1",
+        "fair_cloudfit_mem_5-q1-read-uniform-s1024-c1-o5-r0-fa6452df92088c2b7949",
+        "fair_cloudfit_mem_5-q1-read-uniform-s1024-c8-o5-r0-1aab69e7ac2afe6b7dee",
+        "fair_cloudfit_mem_5-q1-read-zipf99-s1024-c1-o5-r0-7fb632c1a2ca37ae34f0",
+        "fair_cloudfit_mem_5-q1-read-zipf99-s1024-c8-o5-r0-6049f76462260d99753b",
+        "fair_cloudfit_mem_5-q1-put-new-s1024-c1-o5-r0-8295c38dd4c687691f39",
+        "fair_cloudfit_mem_5-q1-put-new-s1024-c1-o5-pack-r0-d9f72743b64c16d049b7",
+        "fair_cloudfit_mem_5-q1-put-new-s1024-c8-o5-r0-25ac2a738829eaf08478",
+        "fair_cloudfit_mem_5-q1-put-new-s1024-c8-o5-pack-r0-9311492100c3042c51c4",
+        "fair_cloudfit_mem_5-q1-mixed-50-50-s1024-c1-o5-r0-a36a4a1f66e05e5be7ac",
+        "fair_cloudfit_mem_5-q1-mixed-50-50-s1024-c8-o5-r0-8808802df084966dfe19",
+        "fair_cloudfit_mem_5-q1-get-many-32-s1024-c1-o5-r0-c3ead2bb5ab923f5a01f",
+        "fair_cloudfit_mem_5-q1-get-many-32-s1024-c8-o5-r0-e0808c96b80dc23a581f",
+        "fair_cloudfit_mem_5-q1-read-uniform-s8192-c1-o5-r0-93f8e5cc6ad6dc9cd12c",
+        "fair_cloudfit_mem_5-q1-read-uniform-s8192-c8-o5-r0-f44913f986ea71463290",
+        "fair_cloudfit_mem_5-q1-read-zipf99-s8192-c1-o5-r0-65130a97a5af36299d2a",
+        "fair_cloudfit_mem_5-q1-read-zipf99-s8192-c8-o5-r0-4d217bef6866c88a33f8",
+        "fair_cloudfit_mem_5-q1-put-new-s8192-c1-o5-r0-56cca486ab2c94d19105",
+        "fair_cloudfit_mem_5-q1-put-new-s8192-c8-o5-r0-07f89c8f82476ea55455",
+        "fair_cloudfit_mem_5-q1-mixed-50-50-s8192-c1-o5-r0-6f1c290a72bede8faa15",
+        "fair_cloudfit_mem_5-q1-mixed-50-50-s8192-c8-o5-r0-5ec70ad9217697f7aef2",
+        "fair_cloudfit_mem_5-q1-get-many-32-s8192-c1-o5-r0-5b96e0309e5b1d639e79",
+        "fair_cloudfit_mem_5-q1-get-many-32-s8192-c8-o5-r0-3ca72f9fd617b3837528",
+        "fair_cloudfit_mem_5-q2-read-1k-10000-o5-r0-4fde1dceedc601829d7c",
+        "fair_cloudfit_mem_5-q2-read-1k-20000-o5-r0-38593bb14265df352318",
+        "fair_cloudfit_mem_5-q2-read-1k-50000-o5-r0-5bab7892286f05923ca6",
+        "fair_cloudfit_mem_5-q2-read-1k-100000-o5-r0-56f1e678c8e636da1aab",
+        "fair_cloudfit_mem_5-q6-replay-k1-o5-r0-36ef56c67df738bbebef",
+        "fair_cloudfit_mem_5-q6-replay-k2-o5-r0-1643995f893b057f8ce1",
+        "fair_cloudfit_mem_5-q6-replay-k4-o5-r0-d9ff8ce95a6111f649b1",
+        "fair_cloudfit_mem_5-q6-replay-k8-o5-r0-aa1ccd5d7eaba38bdd72"
+      ],
+      "family": "mem",
+      "fleet": "fair_cloudfit_mem_5",
+      "host_hours": 30,
+      "hosts": 6,
+      "launchable": true,
+      "local_ssd_gib": 84000,
+      "local_ssds": 1,
+      "machine": "z4m-highmem-16",
+      "modeled_hours": 3.535665517018929,
+      "modeled_seconds": 12728.395861268144,
+      "native": false,
+      "owners": 5,
+      "reservation_hours": 5,
+      "skip_case_ids": [],
+      "spec": {
+        "backends": [
+          "tidehunter_nvme_rdma"
+        ],
+        "case_deadline_seconds": 1800,
+        "case_telemetry": true,
+        "continue_on_case_failure": true,
+        "direct_control_arm": true,
+        "export_reserve_seconds": 900,
+        "hard_deadline_seconds": 18000,
+        "host_setup": {
+          "apply": true,
+          "coordinator_page_cache_bytes": null,
+          "dirty_background_bytes": 536870912,
+          "dirty_bytes": 2147483648,
+          "owner_page_cache_bytes": null,
+          "twin_page_cache_bytes": null
+        },
+        "job_count": 52,
+        "keys": 4096,
+        "machine_type": "z4m-highmem-16",
+        "matrix_sha256": "4ed8a9e826561d903432751d4db09e1e4bf78e8da908a1e8d212587fa5f19315",
+        "max_cases": 52,
+        "max_failed_cases": 0,
+        "mode": "standard-with-live-nvmeof",
+        "owner_hosts": 5,
+        "repeats": 1,
+        "reservation_hours": 5,
+        "schema_version": 1,
+        "seed": 1775,
+        "selection": "fair_cloudfit_mem_5",
+        "suite": "kv"
+      }
+    },
+    {
+      "budget": {
+        "cap_cents": 30000,
+        "ceiling_cents": 4834,
+        "estimated_cents": 2079,
+        "remaining_cents": 6868,
+        "spent_cents": 20053,
+        "stop_cents": 29000,
+        "total_cents": 22132
+      },
+      "case_count": 2,
+      "cases": [
+        "fair_cloudfit_q4_5-q4-read-1k-c1-o5-r0-195cdbbd58cddbebe9c8",
+        "fair_cloudfit_q4_5-q4-read-1k-c8-o5-r0-280f99033f65136f15f6"
+      ],
+      "family": "q4",
+      "fleet": "fair_cloudfit_q4_5",
+      "host_hours": 12,
+      "hosts": 6,
+      "launchable": true,
+      "local_ssd_gib": 84000,
+      "local_ssds": 1,
+      "machine": "z4m-highmem-16",
+      "modeled_hours": 0.1104097318927571,
+      "modeled_seconds": 397.47503481392556,
+      "native": false,
+      "owners": 5,
+      "reservation_hours": 2,
+      "skip_case_ids": [],
+      "spec": {
+        "backends": [
+          "tidehunter_nvme_rdma"
+        ],
+        "case_deadline_seconds": 1800,
+        "case_telemetry": true,
+        "continue_on_case_failure": true,
+        "direct_control_arm": true,
+        "export_reserve_seconds": 900,
+        "hard_deadline_seconds": 7200,
+        "host_setup": {
+          "apply": true,
+          "coordinator_page_cache_bytes": null,
+          "dirty_background_bytes": 67108864,
+          "dirty_bytes": 268435456,
+          "owner_page_cache_bytes": 429496729,
+          "twin_page_cache_bytes": 2147483648
+        },
+        "job_count": 2,
+        "keys": 4096,
+        "machine_type": "z4m-highmem-16",
+        "matrix_sha256": "856e673c8e9b9fe20c755cbb0c4ecef2f9de29470410bfb8ff5f2d979c61e5d6",
+        "max_cases": 2,
+        "max_failed_cases": 0,
+        "mode": "standard-with-live-nvmeof",
+        "owner_hosts": 5,
+        "repeats": 1,
+        "reservation_hours": 2,
+        "schema_version": 1,
+        "seed": 1775,
+        "selection": "fair_cloudfit_q4_5",
+        "suite": "kv"
+      }
+    },
+    {
+      "budget": {
+        "cap_cents": 30000,
+        "ceiling_cents": 2015,
+        "estimated_cents": 2003,
+        "remaining_cents": 4865,
+        "spent_cents": 22132,
+        "stop_cents": 29000,
+        "total_cents": 24135
+      },
+      "case_count": 112,
+      "cases": [
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c1-o1-native-r0-9d7bae3e760aa734c063",
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c1-o2-native-r0-8f6f454be4c6ab8dcabb",
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c1-o5-native-r0-cfdb3d84aa1b448779b6",
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c8-o1-native-r0-6ebeedd4c718ee205cf6",
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c8-o2-native-r0-3eb5c7ba1593ffa29ac0",
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c8-o5-native-r0-eb1b76a56b9186b0d8b9",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c1-o1-native-r0-5c00047696a8fef415e1",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c1-o2-native-r0-42d980e8b24fafdb0353",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c1-o5-native-r0-d3ad39f086971a95f280",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c8-o1-native-r0-06d9212466f0537bb7d5",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c8-o2-native-r0-27cbde63c937a01c088b",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c8-o5-native-r0-cd270b876e2e1d7a6c73",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c1-o1-native-r0-26cbe46f87a7c6398fb6",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c1-o2-native-r0-3a56b6f22a42b1f2400e",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c1-o5-native-r0-2e4e86628c550df3c52a",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c8-o1-native-r0-1d2d7b25e27784f6211b",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c8-o2-native-r0-43b40f76914898a51ba4",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c8-o5-native-r0-1c8ea411e6e555bbfc0b",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c1-o1-native-r0-666964fa8c668f74c8a1",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c1-o2-native-r0-8c1556ab87fcdae327bd",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c1-o5-native-r0-9d8b1a394a91cccd8252",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c8-o1-native-r0-debda1f72a64b3f30426",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c8-o2-native-r0-f1ba046d78eba77ecd7d",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c8-o5-native-r0-d6bdf184ae804d302561",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c1-o1-native-r0-2b5876a3a6cae8e255a7",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c1-o2-native-r0-73b317a9178063b85096",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c1-o5-native-r0-e8f8afe3ff3d992ded28",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c8-o1-native-r0-bac3114a0d3c3eaba3be",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c8-o2-native-r0-a2e1a70cce374bc108ed",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c8-o5-native-r0-97ff5c9cca69188ccfda",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c1-o1-native-r0-8230d2c4a94be875483c",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c1-o2-native-r0-fec67f91cff44f7f4200",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c1-o5-native-r0-3fec75bfbe8edbdc3fc1",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c8-o1-native-r0-c6512e5e4d11600b4194",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c8-o2-native-r0-8ac3de1efa552617a0e1",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c8-o5-native-r0-010701933677ed22968f",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c1-o1-native-r0-097e3ad399292d7e3653",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c1-o2-native-r0-af8028e1e91f702b22c4",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c1-o5-native-r0-f6b216c518047abdbc53",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c8-o1-native-r0-8adc4e1ef7a48c8a9e60",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c8-o2-native-r0-81a78e89cc45687f5460",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c8-o5-native-r0-9ac9e27ea053226a4481",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c1-o1-native-r0-1d97ad1719121802c327",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c1-o2-native-r0-278aa28049c8ece255c6",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c1-o5-native-r0-d39a6b66f5226282f99c",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c8-o1-native-r0-72151ae8c7dd5a432f75",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c8-o2-native-r0-31f1074c9603245a82a0",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c8-o5-native-r0-a9394cb0a5ff09b9d1ee",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c1-o1-native-r0-48d5d4022afe3f98cdc6",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c1-o2-native-r0-5598f158d44bcf414a52",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c1-o5-native-r0-1f51a9f7ee1910398092",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c8-o1-native-r0-c76986e38f9de0428ff4",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c8-o2-native-r0-afd37e3b8134be26ed96",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c8-o5-native-r0-156988f7c0711c03e95b",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c1-o1-native-r0-486f66be2ab562db0993",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c1-o2-native-r0-93e26d63ecf342ff52c0",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c1-o5-native-r0-abfba3871d163b628f51",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c8-o1-native-r0-37ae17d4a9d2db2afceb",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c8-o2-native-r0-be5d91869c1d883c017c",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c8-o5-native-r0-5e67999eb02b841e5947",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c1-o1-native-r0-71543e484b399df2ddc6",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c1-o2-native-r0-ef450c5c2c281b1f05d0",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c1-o5-native-r0-da58ce6db78d207d1065",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c8-o1-native-r0-7e6d3818bd91704e6bbb",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c8-o2-native-r0-8796a277df1776b8afbe",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c8-o5-native-r0-00c901636442c4dc2616",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c1-o1-native-r0-760df55e50125733840f",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c1-o2-native-r0-0a15d53ac2785b6abca3",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c1-o5-native-r0-7d32b1061fd171119e37",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c8-o1-native-r0-38b025ece4631bbe64e1",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c8-o2-native-r0-996b5d3a06dd491f8971",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c8-o5-native-r0-f7d73d7521522378f125",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c1-o1-native-r0-bfe15f83869e19d0429f",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c1-o2-native-r0-698ca97ba2651fdb93e2",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c1-o5-native-r0-45b2308afce8a30dabf8",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c8-o1-native-r0-492673a62819be795969",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c8-o2-native-r0-fbcf6e97c69fbde2ee35",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c8-o5-native-r0-516712b9d76e783d676d",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c1-o1-native-r0-a1c565cecfd09e7faaa0",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c1-o2-native-r0-c511bfdcc9cc35dff879",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c1-o5-native-r0-01ab601d2d5cdc8265ad",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c8-o1-native-r0-5e325ac7fe05dec90bca",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c8-o2-native-r0-b1036dde9d7a4ec0efd0",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c8-o5-native-r0-ee767555094f51d73ef0",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c1-o1-native-r0-64276cbc8213179e3ac2",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c1-o2-native-r0-b4e831b23f1c6b1d8ff4",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c1-o5-native-r0-a07660bc772d4e68ca77",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c8-o1-native-r0-42f2846308fc90803a59",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c8-o2-native-r0-e11f41df634a1945b285",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c8-o5-native-r0-7e0a95d324548ff12b99",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c1-o1-native-r0-8c53ffbd95aa8c4b31ce",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c1-o2-native-r0-713864206fcc4eb12a4a",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c1-o5-native-r0-b3b562ffb53523b795f2",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c8-o1-native-r0-55871b9609f3dae73ab1",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c8-o2-native-r0-b0794a1e057fcd2712d1",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c8-o5-native-r0-8d3c309d90cfbbc0282f",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c1-o1-native-r0-fd29112602d1f41486ab",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c1-o2-native-r0-ce66f2c0c55cd85e2a41",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c1-o5-native-r0-05a43351a4433676cc42",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c8-o1-native-r0-ad7e04e4f8ccf49c673d",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c8-o2-native-r0-9dbd7d53cbab988335d1",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c8-o5-native-r0-af5657770f13f4c1c963",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c1-o1-native-r0-416e55f53fc4d05a0c12",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c1-o2-native-r0-b6809948bdbbe0628fe9",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c1-o5-native-r0-dbbfcb4bd080e81b9e37",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c8-o1-native-r0-bcb1f3131b7709778f6f",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c8-o2-native-r0-c24efe074238d9b27de1",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c8-o5-native-r0-3c01c249c16e86f42a38",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c1-o1-native-r0-ad258e43f5a107fcd135",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c1-o2-native-r0-e1d0c72b802aeb670fd4",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c1-o5-native-r0-53b072e636950ef8c7a9",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c8-o1-native-r0-48cac8df96a8fcd64a2d"
+      ],
+      "family": "mem",
+      "fleet": "fair_cloudfit_mem_native",
+      "host_hours": 5,
+      "hosts": 1,
+      "launchable": true,
+      "local_ssd_gib": 14000,
+      "local_ssds": 1,
+      "machine": "z4m-highmem-16",
+      "modeled_hours": 4.223075074612166,
+      "modeled_seconds": 15203.070268603797,
+      "native": true,
+      "owners": 0,
+      "reservation_hours": 5,
+      "skip_case_ids": [
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c8-o2-native-r0-6ecfc47bdc0a211e2c79",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c8-o5-native-r0-02c30aab44bab76f2eed",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c1-o1-native-r0-64f8189076c61e07080f",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c1-o2-native-r0-e20d0f216778927f9db1",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c1-o5-native-r0-eefb0312a159cbfde65b",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c8-o1-native-r0-b555016ea095d10156ce",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c8-o2-native-r0-343546956e6f68d72829",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c8-o5-native-r0-415d15abb9df80bce342",
+        "fair_cloudfit_mem_native-q2-read-1k-10000-o1-native-r0-dfdd8884f84519fcece0",
+        "fair_cloudfit_mem_native-q2-read-1k-10000-o2-native-r0-f9323de306ffe06bd4e7",
+        "fair_cloudfit_mem_native-q2-read-1k-10000-o5-native-r0-56a3e0c40f5bca481082",
+        "fair_cloudfit_mem_native-q2-read-1k-20000-o1-native-r0-565e2f5c19f5a2f58f8c",
+        "fair_cloudfit_mem_native-q2-read-1k-20000-o2-native-r0-94c973b8ead3b7048aba",
+        "fair_cloudfit_mem_native-q2-read-1k-20000-o5-native-r0-4f36a404b0a65da4e0c6",
+        "fair_cloudfit_mem_native-q2-read-1k-50000-o1-native-r0-dde99a9f8c1038fbc8f5",
+        "fair_cloudfit_mem_native-q2-read-1k-50000-o2-native-r0-a5cacd44cb520eebabfe",
+        "fair_cloudfit_mem_native-q2-read-1k-50000-o5-native-r0-2c111813a89e56cb17cd",
+        "fair_cloudfit_mem_native-q2-read-1k-100000-o1-native-r0-f32548de7f24fa91a4e9",
+        "fair_cloudfit_mem_native-q2-read-1k-100000-o2-native-r0-6a163af59e2395550586",
+        "fair_cloudfit_mem_native-q2-read-1k-100000-o5-native-r0-5ee1b85b123b7f81a8cf",
+        "fair_cloudfit_mem_native-q2-put-new-64-10000-o1-native-r0-ced146802fe81561a7cb",
+        "fair_cloudfit_mem_native-q2-put-new-64-20000-o1-native-r0-7d6ea83729d3bba17865",
+        "fair_cloudfit_mem_native-q2-put-new-64-50000-o1-native-r0-e3af5934ce10f9551ed6",
+        "fair_cloudfit_mem_native-q2-put-new-64-100000-o1-native-r0-0341f057d28fac357799",
+        "fair_cloudfit_mem_native-q5-put-batch32-c1-native-r0-41571ecca2cd8b5f9d13",
+        "fair_cloudfit_mem_native-q5-put-batch32-c4-native-r0-51b32c0bf758c94b2437",
+        "fair_cloudfit_mem_native-q5-put-batch32-c8-native-r0-ee04c0a091598df7e794",
+        "fair_cloudfit_mem_native-q5-put-batch32-c16-native-r0-d5fe97cffc92dba7e304",
+        "fair_cloudfit_mem_native-q5-put-batch256-c1-native-r0-6e570df35bda99956efe",
+        "fair_cloudfit_mem_native-q5-put-batch256-c4-native-r0-458b497b3dd8b272cdad",
+        "fair_cloudfit_mem_native-q5-put-batch256-c8-native-r0-1bc62ef483b6bdc329fd",
+        "fair_cloudfit_mem_native-q5-put-batch256-c16-native-r0-ab292548f58fb1a8dac9",
+        "fair_cloudfit_mem_native-q6-replay-k1-o1-native-r0-3f3dee9bb19b9d111fde",
+        "fair_cloudfit_mem_native-q6-replay-k1-o2-native-r0-0576654befd843f5c5bf",
+        "fair_cloudfit_mem_native-q6-replay-k1-o5-native-r0-f05dc0374a9028982f8b",
+        "fair_cloudfit_mem_native-q6-replay-k2-o1-native-r0-812b447729a101748249",
+        "fair_cloudfit_mem_native-q6-replay-k2-o2-native-r0-a317c090ad6d77ae5522",
+        "fair_cloudfit_mem_native-q6-replay-k2-o5-native-r0-d9d3ae6eec90cd34156b",
+        "fair_cloudfit_mem_native-q6-replay-k4-o1-native-r0-7ca0d1563770cf03d758",
+        "fair_cloudfit_mem_native-q6-replay-k4-o2-native-r0-060cba2baccd10467273",
+        "fair_cloudfit_mem_native-q6-replay-k4-o5-native-r0-af71144cc69f8858279d",
+        "fair_cloudfit_mem_native-q6-replay-k8-o1-native-r0-0826b8abddc5701e2120",
+        "fair_cloudfit_mem_native-q6-replay-k8-o2-native-r0-71aa9dc436edb9688f1d",
+        "fair_cloudfit_mem_native-q6-replay-k8-o5-native-r0-5ee6c4b976ca3da939a2"
+      ],
+      "spec": {
+        "backends": [
+          "native"
+        ],
+        "case_deadline_seconds": 1800,
+        "case_telemetry": true,
+        "continue_on_case_failure": true,
+        "direct_control_arm": true,
+        "export_reserve_seconds": 900,
+        "hard_deadline_seconds": 18000,
+        "host_setup": {
+          "apply": true,
+          "coordinator_page_cache_bytes": null,
+          "dirty_background_bytes": 536870912,
+          "dirty_bytes": 2147483648,
+          "owner_page_cache_bytes": null,
+          "twin_page_cache_bytes": null
+        },
+        "job_count": 156,
+        "keys": 4096,
+        "machine_type": "z4m-highmem-16",
+        "matrix_sha256": "60d7b454ae9b4783975ce9c17f828e1d35522c04836683bd5bf6ec0334e293bd",
+        "max_cases": 156,
+        "max_failed_cases": 0,
+        "mode": "native-twin",
+        "native_twin": {
+          "native_wal_geometry": "native_default"
+        },
+        "owner_hosts": 0,
+        "repeats": 1,
+        "reservation_hours": 5,
+        "schema_version": 1,
+        "seed": 1775,
+        "selection": "fair_cloudfit_mem_native",
+        "suite": "kv"
+      }
+    },
+    {
+      "budget": {
+        "cap_cents": 30000,
+        "ceiling_cents": 2015,
+        "estimated_cents": 1818,
+        "remaining_cents": 3047,
+        "spent_cents": 24135,
+        "stop_cents": 29000,
+        "total_cents": 25953
+      },
+      "case_count": 44,
+      "cases": [
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c8-o2-native-r0-6ecfc47bdc0a211e2c79",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c8-o5-native-r0-02c30aab44bab76f2eed",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c1-o1-native-r0-64f8189076c61e07080f",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c1-o2-native-r0-e20d0f216778927f9db1",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c1-o5-native-r0-eefb0312a159cbfde65b",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c8-o1-native-r0-b555016ea095d10156ce",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c8-o2-native-r0-343546956e6f68d72829",
+        "fair_cloudfit_mem_native-q1-get-many-32-s8192-c8-o5-native-r0-415d15abb9df80bce342",
+        "fair_cloudfit_mem_native-q2-read-1k-10000-o1-native-r0-dfdd8884f84519fcece0",
+        "fair_cloudfit_mem_native-q2-read-1k-10000-o2-native-r0-f9323de306ffe06bd4e7",
+        "fair_cloudfit_mem_native-q2-read-1k-10000-o5-native-r0-56a3e0c40f5bca481082",
+        "fair_cloudfit_mem_native-q2-read-1k-20000-o1-native-r0-565e2f5c19f5a2f58f8c",
+        "fair_cloudfit_mem_native-q2-read-1k-20000-o2-native-r0-94c973b8ead3b7048aba",
+        "fair_cloudfit_mem_native-q2-read-1k-20000-o5-native-r0-4f36a404b0a65da4e0c6",
+        "fair_cloudfit_mem_native-q2-read-1k-50000-o1-native-r0-dde99a9f8c1038fbc8f5",
+        "fair_cloudfit_mem_native-q2-read-1k-50000-o2-native-r0-a5cacd44cb520eebabfe",
+        "fair_cloudfit_mem_native-q2-read-1k-50000-o5-native-r0-2c111813a89e56cb17cd",
+        "fair_cloudfit_mem_native-q2-read-1k-100000-o1-native-r0-f32548de7f24fa91a4e9",
+        "fair_cloudfit_mem_native-q2-read-1k-100000-o2-native-r0-6a163af59e2395550586",
+        "fair_cloudfit_mem_native-q2-read-1k-100000-o5-native-r0-5ee1b85b123b7f81a8cf",
+        "fair_cloudfit_mem_native-q2-put-new-64-10000-o1-native-r0-ced146802fe81561a7cb",
+        "fair_cloudfit_mem_native-q2-put-new-64-20000-o1-native-r0-7d6ea83729d3bba17865",
+        "fair_cloudfit_mem_native-q2-put-new-64-50000-o1-native-r0-e3af5934ce10f9551ed6",
+        "fair_cloudfit_mem_native-q2-put-new-64-100000-o1-native-r0-0341f057d28fac357799",
+        "fair_cloudfit_mem_native-q5-put-batch32-c1-native-r0-41571ecca2cd8b5f9d13",
+        "fair_cloudfit_mem_native-q5-put-batch32-c4-native-r0-51b32c0bf758c94b2437",
+        "fair_cloudfit_mem_native-q5-put-batch32-c8-native-r0-ee04c0a091598df7e794",
+        "fair_cloudfit_mem_native-q5-put-batch32-c16-native-r0-d5fe97cffc92dba7e304",
+        "fair_cloudfit_mem_native-q5-put-batch256-c1-native-r0-6e570df35bda99956efe",
+        "fair_cloudfit_mem_native-q5-put-batch256-c4-native-r0-458b497b3dd8b272cdad",
+        "fair_cloudfit_mem_native-q5-put-batch256-c8-native-r0-1bc62ef483b6bdc329fd",
+        "fair_cloudfit_mem_native-q5-put-batch256-c16-native-r0-ab292548f58fb1a8dac9",
+        "fair_cloudfit_mem_native-q6-replay-k1-o1-native-r0-3f3dee9bb19b9d111fde",
+        "fair_cloudfit_mem_native-q6-replay-k1-o2-native-r0-0576654befd843f5c5bf",
+        "fair_cloudfit_mem_native-q6-replay-k1-o5-native-r0-f05dc0374a9028982f8b",
+        "fair_cloudfit_mem_native-q6-replay-k2-o1-native-r0-812b447729a101748249",
+        "fair_cloudfit_mem_native-q6-replay-k2-o2-native-r0-a317c090ad6d77ae5522",
+        "fair_cloudfit_mem_native-q6-replay-k2-o5-native-r0-d9d3ae6eec90cd34156b",
+        "fair_cloudfit_mem_native-q6-replay-k4-o1-native-r0-7ca0d1563770cf03d758",
+        "fair_cloudfit_mem_native-q6-replay-k4-o2-native-r0-060cba2baccd10467273",
+        "fair_cloudfit_mem_native-q6-replay-k4-o5-native-r0-af71144cc69f8858279d",
+        "fair_cloudfit_mem_native-q6-replay-k8-o1-native-r0-0826b8abddc5701e2120",
+        "fair_cloudfit_mem_native-q6-replay-k8-o2-native-r0-71aa9dc436edb9688f1d",
+        "fair_cloudfit_mem_native-q6-replay-k8-o5-native-r0-5ee6c4b976ca3da939a2"
+      ],
+      "family": "mem",
+      "fleet": "fair_cloudfit_mem_native",
+      "host_hours": 5,
+      "hosts": 1,
+      "launchable": true,
+      "local_ssd_gib": 14000,
+      "local_ssds": 1,
+      "machine": "z4m-highmem-16",
+      "modeled_hours": 3.7624036354354353,
+      "modeled_seconds": 13544.653087567567,
+      "native": true,
+      "owners": 0,
+      "reservation_hours": 5,
+      "skip_case_ids": [
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c1-o1-native-r0-9d7bae3e760aa734c063",
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c1-o2-native-r0-8f6f454be4c6ab8dcabb",
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c1-o5-native-r0-cfdb3d84aa1b448779b6",
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c8-o1-native-r0-6ebeedd4c718ee205cf6",
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c8-o2-native-r0-3eb5c7ba1593ffa29ac0",
+        "fair_cloudfit_mem_native-q1-read-uniform-s64-c8-o5-native-r0-eb1b76a56b9186b0d8b9",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c1-o1-native-r0-5c00047696a8fef415e1",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c1-o2-native-r0-42d980e8b24fafdb0353",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c1-o5-native-r0-d3ad39f086971a95f280",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c8-o1-native-r0-06d9212466f0537bb7d5",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c8-o2-native-r0-27cbde63c937a01c088b",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s64-c8-o5-native-r0-cd270b876e2e1d7a6c73",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c1-o1-native-r0-26cbe46f87a7c6398fb6",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c1-o2-native-r0-3a56b6f22a42b1f2400e",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c1-o5-native-r0-2e4e86628c550df3c52a",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c8-o1-native-r0-1d2d7b25e27784f6211b",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c8-o2-native-r0-43b40f76914898a51ba4",
+        "fair_cloudfit_mem_native-q1-put-new-s64-c8-o5-native-r0-1c8ea411e6e555bbfc0b",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c1-o1-native-r0-666964fa8c668f74c8a1",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c1-o2-native-r0-8c1556ab87fcdae327bd",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c1-o5-native-r0-9d8b1a394a91cccd8252",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c8-o1-native-r0-debda1f72a64b3f30426",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c8-o2-native-r0-f1ba046d78eba77ecd7d",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s64-c8-o5-native-r0-d6bdf184ae804d302561",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c1-o1-native-r0-2b5876a3a6cae8e255a7",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c1-o2-native-r0-73b317a9178063b85096",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c1-o5-native-r0-e8f8afe3ff3d992ded28",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c8-o1-native-r0-bac3114a0d3c3eaba3be",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c8-o2-native-r0-a2e1a70cce374bc108ed",
+        "fair_cloudfit_mem_native-q1-get-many-32-s64-c8-o5-native-r0-97ff5c9cca69188ccfda",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c1-o1-native-r0-8230d2c4a94be875483c",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c1-o2-native-r0-fec67f91cff44f7f4200",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c1-o5-native-r0-3fec75bfbe8edbdc3fc1",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c8-o1-native-r0-c6512e5e4d11600b4194",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c8-o2-native-r0-8ac3de1efa552617a0e1",
+        "fair_cloudfit_mem_native-q1-read-uniform-s512-c8-o5-native-r0-010701933677ed22968f",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c1-o1-native-r0-097e3ad399292d7e3653",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c1-o2-native-r0-af8028e1e91f702b22c4",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c1-o5-native-r0-f6b216c518047abdbc53",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c8-o1-native-r0-8adc4e1ef7a48c8a9e60",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c8-o2-native-r0-81a78e89cc45687f5460",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s512-c8-o5-native-r0-9ac9e27ea053226a4481",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c1-o1-native-r0-1d97ad1719121802c327",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c1-o2-native-r0-278aa28049c8ece255c6",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c1-o5-native-r0-d39a6b66f5226282f99c",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c8-o1-native-r0-72151ae8c7dd5a432f75",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c8-o2-native-r0-31f1074c9603245a82a0",
+        "fair_cloudfit_mem_native-q1-put-new-s512-c8-o5-native-r0-a9394cb0a5ff09b9d1ee",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c1-o1-native-r0-48d5d4022afe3f98cdc6",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c1-o2-native-r0-5598f158d44bcf414a52",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c1-o5-native-r0-1f51a9f7ee1910398092",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c8-o1-native-r0-c76986e38f9de0428ff4",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c8-o2-native-r0-afd37e3b8134be26ed96",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s512-c8-o5-native-r0-156988f7c0711c03e95b",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c1-o1-native-r0-486f66be2ab562db0993",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c1-o2-native-r0-93e26d63ecf342ff52c0",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c1-o5-native-r0-abfba3871d163b628f51",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c8-o1-native-r0-37ae17d4a9d2db2afceb",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c8-o2-native-r0-be5d91869c1d883c017c",
+        "fair_cloudfit_mem_native-q1-get-many-32-s512-c8-o5-native-r0-5e67999eb02b841e5947",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c1-o1-native-r0-71543e484b399df2ddc6",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c1-o2-native-r0-ef450c5c2c281b1f05d0",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c1-o5-native-r0-da58ce6db78d207d1065",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c8-o1-native-r0-7e6d3818bd91704e6bbb",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c8-o2-native-r0-8796a277df1776b8afbe",
+        "fair_cloudfit_mem_native-q1-read-uniform-s1024-c8-o5-native-r0-00c901636442c4dc2616",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c1-o1-native-r0-760df55e50125733840f",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c1-o2-native-r0-0a15d53ac2785b6abca3",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c1-o5-native-r0-7d32b1061fd171119e37",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c8-o1-native-r0-38b025ece4631bbe64e1",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c8-o2-native-r0-996b5d3a06dd491f8971",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s1024-c8-o5-native-r0-f7d73d7521522378f125",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c1-o1-native-r0-bfe15f83869e19d0429f",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c1-o2-native-r0-698ca97ba2651fdb93e2",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c1-o5-native-r0-45b2308afce8a30dabf8",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c8-o1-native-r0-492673a62819be795969",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c8-o2-native-r0-fbcf6e97c69fbde2ee35",
+        "fair_cloudfit_mem_native-q1-put-new-s1024-c8-o5-native-r0-516712b9d76e783d676d",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c1-o1-native-r0-a1c565cecfd09e7faaa0",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c1-o2-native-r0-c511bfdcc9cc35dff879",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c1-o5-native-r0-01ab601d2d5cdc8265ad",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c8-o1-native-r0-5e325ac7fe05dec90bca",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c8-o2-native-r0-b1036dde9d7a4ec0efd0",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s1024-c8-o5-native-r0-ee767555094f51d73ef0",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c1-o1-native-r0-64276cbc8213179e3ac2",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c1-o2-native-r0-b4e831b23f1c6b1d8ff4",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c1-o5-native-r0-a07660bc772d4e68ca77",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c8-o1-native-r0-42f2846308fc90803a59",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c8-o2-native-r0-e11f41df634a1945b285",
+        "fair_cloudfit_mem_native-q1-get-many-32-s1024-c8-o5-native-r0-7e0a95d324548ff12b99",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c1-o1-native-r0-8c53ffbd95aa8c4b31ce",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c1-o2-native-r0-713864206fcc4eb12a4a",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c1-o5-native-r0-b3b562ffb53523b795f2",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c8-o1-native-r0-55871b9609f3dae73ab1",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c8-o2-native-r0-b0794a1e057fcd2712d1",
+        "fair_cloudfit_mem_native-q1-read-uniform-s8192-c8-o5-native-r0-8d3c309d90cfbbc0282f",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c1-o1-native-r0-fd29112602d1f41486ab",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c1-o2-native-r0-ce66f2c0c55cd85e2a41",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c1-o5-native-r0-05a43351a4433676cc42",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c8-o1-native-r0-ad7e04e4f8ccf49c673d",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c8-o2-native-r0-9dbd7d53cbab988335d1",
+        "fair_cloudfit_mem_native-q1-read-zipf99-s8192-c8-o5-native-r0-af5657770f13f4c1c963",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c1-o1-native-r0-416e55f53fc4d05a0c12",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c1-o2-native-r0-b6809948bdbbe0628fe9",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c1-o5-native-r0-dbbfcb4bd080e81b9e37",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c8-o1-native-r0-bcb1f3131b7709778f6f",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c8-o2-native-r0-c24efe074238d9b27de1",
+        "fair_cloudfit_mem_native-q1-put-new-s8192-c8-o5-native-r0-3c01c249c16e86f42a38",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c1-o1-native-r0-ad258e43f5a107fcd135",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c1-o2-native-r0-e1d0c72b802aeb670fd4",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c1-o5-native-r0-53b072e636950ef8c7a9",
+        "fair_cloudfit_mem_native-q1-mixed-50-50-s8192-c8-o1-native-r0-48cac8df96a8fcd64a2d"
+      ],
+      "spec": {
+        "backends": [
+          "native"
+        ],
+        "case_deadline_seconds": 1800,
+        "case_telemetry": true,
+        "continue_on_case_failure": true,
+        "direct_control_arm": true,
+        "export_reserve_seconds": 900,
+        "hard_deadline_seconds": 18000,
+        "host_setup": {
+          "apply": true,
+          "coordinator_page_cache_bytes": null,
+          "dirty_background_bytes": 536870912,
+          "dirty_bytes": 2147483648,
+          "owner_page_cache_bytes": null,
+          "twin_page_cache_bytes": null
+        },
+        "job_count": 156,
+        "keys": 4096,
+        "machine_type": "z4m-highmem-16",
+        "matrix_sha256": "60d7b454ae9b4783975ce9c17f828e1d35522c04836683bd5bf6ec0334e293bd",
+        "max_cases": 156,
+        "max_failed_cases": 0,
+        "mode": "native-twin",
+        "native_twin": {
+          "native_wal_geometry": "native_default"
+        },
+        "owner_hosts": 0,
+        "repeats": 1,
+        "reservation_hours": 5,
+        "schema_version": 1,
+        "seed": 1775,
+        "selection": "fair_cloudfit_mem_native",
+        "suite": "kv"
+      }
+    },
+    {
+      "budget": {
+        "cap_cents": 30000,
+        "ceiling_cents": 807,
+        "estimated_cents": 332,
+        "remaining_cents": 2715,
+        "spent_cents": 25953,
+        "stop_cents": 29000,
+        "total_cents": 26285
+      },
+      "case_count": 2,
+      "cases": [
+        "fair_cloudfit_q4_native-q4-read-1k-c1-o5-native-r0-8d504dce5ec7f1b62f0e",
+        "fair_cloudfit_q4_native-q4-read-1k-c8-o5-native-r0-b8dda2205b1d7ad1a0c9"
+      ],
+      "family": "q4",
+      "fleet": "fair_cloudfit_q4_native",
+      "host_hours": 2,
+      "hosts": 1,
+      "launchable": true,
+      "local_ssd_gib": 14000,
+      "local_ssds": 1,
+      "machine": "z4m-highmem-16",
+      "modeled_hours": 0.07369727760547433,
+      "modeled_seconds": 265.31019937970757,
+      "native": true,
+      "owners": 0,
+      "reservation_hours": 2,
+      "skip_case_ids": [],
+      "spec": {
+        "backends": [
+          "native"
+        ],
+        "case_deadline_seconds": 1800,
+        "case_telemetry": true,
+        "continue_on_case_failure": true,
+        "direct_control_arm": true,
+        "export_reserve_seconds": 900,
+        "hard_deadline_seconds": 7200,
+        "host_setup": {
+          "apply": true,
+          "coordinator_page_cache_bytes": null,
+          "dirty_background_bytes": 67108864,
+          "dirty_bytes": 268435456,
+          "owner_page_cache_bytes": 429496729,
+          "twin_page_cache_bytes": 2147483648
+        },
+        "job_count": 2,
+        "keys": 4096,
+        "machine_type": "z4m-highmem-16",
+        "matrix_sha256": "2128636a8d55546805611b0181f7a8f569f8e5031e9b60e3e87453e37e9131cd",
+        "max_cases": 2,
+        "max_failed_cases": 0,
+        "mode": "native-twin",
+        "native_twin": {
+          "native_wal_geometry": "native_default"
+        },
+        "owner_hosts": 0,
+        "repeats": 1,
+        "reservation_hours": 2,
+        "schema_version": 1,
+        "seed": 1775,
+        "selection": "fair_cloudfit_q4_native",
+        "suite": "kv"
+      }
+    }
+  ]
+}

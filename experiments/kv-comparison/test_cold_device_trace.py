@@ -176,6 +176,56 @@ class CollectorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 trace.resolve_device(root, sysblock)
 
+    def test_queue_device_handles_plain_partition_and_dm(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data = root / 'data'
+            data.mkdir()
+            st = data.stat().st_dev
+            disk = root / 'devices' / 'nvme0n1'
+            (disk / 'slaves').mkdir(parents=True)
+            (disk / 'queue').mkdir()
+            (disk / 'dev').write_text('259:0')
+            (disk / 'queue' / 'read_ahead_kb').write_text('128')
+            partition = disk / 'nvme0n1p1'
+            partition.mkdir()
+            (partition / 'partition').write_text('1')
+            (partition / 'dev').write_text('259:1')
+            dm = root / 'devices' / 'dm-0'
+            (dm / 'slaves').mkdir(parents=True)
+            (dm / 'dev').write_text('253:0')
+            (dm / 'slaves' / 'nvme0n1').symlink_to(disk)
+            dm_partition = root / 'devices' / 'dm-1'
+            (dm_partition / 'slaves').mkdir(parents=True)
+            (dm_partition / 'dev').write_text('253:1')
+            (dm_partition / 'slaves' / 'nvme0n1p1').symlink_to(partition)
+            for name, node, device in (('plain', disk, '259:0'),
+                                       ('partition', partition, '259:0'),
+                                       ('dm', dm, '259:0'),
+                                       ('dm_partition', dm_partition, '259:0')):
+                sysblock = root / ('sysblock-' + name)
+                sysblock.mkdir()
+                (sysblock / f'{os.major(st)}:{os.minor(st)}').symlink_to(node)
+                mapped = trace.resolve_queue_device(data, sysblock)
+                self.assertEqual(mapped['device'], device)
+                self.assertEqual(mapped['queue_path'], str(disk / 'queue' / 'read_ahead_kb'))
+                self.assertEqual(mapped['sysfs_path'], str(disk))
+            ambiguous = root / 'devices' / 'dm-2'
+            (ambiguous / 'slaves').mkdir(parents=True)
+            (ambiguous / 'dev').write_text('253:2')
+            other = root / 'devices' / 'nvme1n1'
+            (other / 'slaves').mkdir(parents=True)
+            (other / 'dev').write_text('259:2')
+            (other / 'queue').mkdir()
+            (other / 'queue' / 'read_ahead_kb').write_text('128')
+            (ambiguous / 'slaves' / 'nvme0n1').symlink_to(disk)
+            (ambiguous / 'slaves' / 'nvme1n1').symlink_to(other)
+            sysblock = root / 'sysblock-ambiguous'
+            sysblock.mkdir()
+            (sysblock / f'{os.major(st)}:{os.minor(st)}').symlink_to(ambiguous)
+            with self.assertRaisesRegex(ValueError, 'ambiguous'):
+                trace.resolve_queue_device(data, sysblock)
+
     def test_startup_ring_admission_is_bounded_before_creation(self):
         bound = trace.startup_ring_bound('quiet trace_buf_size=1M', '0-3,8', 4096)
         self.assertEqual(bound['possible_cpus'], 5)

@@ -11,7 +11,11 @@ pub enum CellId {
     Bytes(CellIdBytesContainer),
 }
 
-pub type CellIdBytesContainer = SmallVec<[u8; 16]>;
+/// The inline capacity covers every prefix the distributed keyspaces use: the
+/// largest is Sui's `from_prefix_bits(140)` digest cell at 18 bytes (and the
+/// marker table's is 10). A larger prefix spills to the heap exactly as
+/// before, so the container stays correct for any `KeyType`.
+pub type CellIdBytesContainer = SmallVec<[u8; 24]>;
 
 impl CellId {
     const CELL_ID_INTEGER: u8 = 0;

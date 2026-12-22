@@ -160,6 +160,9 @@ pub fn prepare_external_case(
             ready_file: node_root.join("ready"),
             stop_file: node_root.join("stop"),
             durability,
+            // The generated case leaves the process-wide request off; a caller
+            // that wants it sets the key in the launch document.
+            cpu_dma_latency: false,
             launch_nonce: String::new(),
         };
         fs::write(
@@ -194,23 +197,41 @@ pub fn prepare_external_case(
         endpoints,
         tls: client_tls,
         timeout: Duration::from_secs(10),
+        admission_timeout: None,
         max_admitted_batches,
         max_pending_batches: 128,
         max_pending_bytes: 64 * 1024 * 1024,
+        inbox_spin_us: 0,
+        ack_spin_us: 0,
         owner_append_occupancy: RemoteDatabaseConfig::DEFAULT_OWNER_APPEND_OCCUPANCY,
         live_nvme,
         pipelined_writes: true,
         leased_submit_redrain: true,
+        target_inflight: None,
+        max_wait_us: 0,
+        leased_min_batches_per_frame: 2.0,
+        leased_seal_mode: Default::default(),
+        publication_combine_budget_us: 0,
+        publication_defer_finalize: false,
+        parallel_publication: false,
+        tracker_linger_us: 200,
         read_cache_bytes: 8 * 1024 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
         read_lanes,
+        read_grants_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_LANE,
+        read_pins_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_PINS_PER_LANE,
+        max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
         pin_read_lanes: false,
+        cpu_dma_latency: false,
         max_pending_reads: 256,
         max_pending_read_bytes: 64 * 1024 * 1024,
         write_profile_limit: 0,
         coordinator_lease_ms: 5_000,
         resume_transient_writes: true,
         durable_cut: Default::default(),
+        recovery: Default::default(),
+        visibility: Default::default(),
+        frame_packing: Default::default(),
         index: Default::default(),
     };
     fs::write(
@@ -242,6 +263,10 @@ struct NodeLaunch {
     r1_events: Option<tidehunter::distributed::r1_events::R1EventConfig>,
     #[serde(default)]
     durability: DurabilityConfig,
+    /// Hold a zero CPU DMA latency request for this process. Absent means off.
+    /// Enabling it fails startup if the device cannot be opened or written.
+    #[serde(default)]
+    cpu_dma_latency: bool,
     /// Fresh per start (the controller writes it); the owner echoes it in its receipt so a
     /// stale receipt is recognizable.
     #[serde(default)]
@@ -383,6 +408,119 @@ fn qualified_live_target_shutdown(
         })
 }
 
+/// Signals this owner turns into the stop-file condition.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShutdownSignal {
+    Terminate,
+    Interrupt,
+}
+
+#[cfg(target_os = "linux")]
+impl ShutdownSignal {
+    fn from_raw(signal: libc::c_int) -> Option<Self> {
+        match signal {
+            libc::SIGTERM => Some(Self::Terminate),
+            libc::SIGINT => Some(Self::Interrupt),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Terminate => "sigterm",
+            Self::Interrupt => "sigint",
+        }
+    }
+}
+
+/// Records one shutdown request. Only the first request owns the shutdown;
+/// a later signal is logged and ignored so it can neither restart nor abort
+/// the teardown already in progress.
+#[cfg(target_os = "linux")]
+fn request_shutdown(shutdown: &AtomicBool, source: &str) -> bool {
+    if shutdown.swap(true, Ordering::Release) {
+        println!("storage_node_shutdown=already_started source={source} action=ignored");
+        false
+    } else {
+        println!("storage_node_shutdown=started source={source}");
+        true
+    }
+}
+
+/// The set holding only the signals a storage owner handles gracefully.
+#[cfg(target_os = "linux")]
+fn shutdown_signal_set() -> io::Result<libc::sigset_t> {
+    // Zeroed storage is already a valid `sigset_t`; `sigemptyset` (and
+    // `pthread_sigmask` below) may write only the leading words, so the
+    // remaining bytes stay initialized instead of becoming uninitialized
+    // padding read by `assume_init`.
+    let mut set = std::mem::MaybeUninit::<libc::sigset_t>::zeroed();
+    // SAFETY: `set` points to writable, aligned storage for one `sigset_t`;
+    // `sigemptyset` writes its leading words and retains no pointer to it.
+    let emptied = unsafe { libc::sigemptyset(set.as_mut_ptr()) };
+    if emptied != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: zeroed storage is a valid `sigset_t` and `sigemptyset` succeeded.
+    let mut set = unsafe { set.assume_init() };
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: `set` is an initialized `sigset_t`; `sigaddset` writes only
+        // that set and retains no pointer to it.
+        let added = unsafe { libc::sigaddset(&mut set, signal) };
+        if added != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(set)
+}
+
+/// Blocks SIGTERM and SIGINT in the calling thread. Threads created afterwards
+/// inherit the mask, so only the monitor consumes them and the kernel's default
+/// termination action cannot interrupt teardown after `host.serve` returns.
+#[cfg(target_os = "linux")]
+fn block_shutdown_signals() -> io::Result<()> {
+    let set = shutdown_signal_set()?;
+    // SAFETY: `set` is an initialized signal set valid for the call; the old
+    // set pointer is null and `pthread_sigmask` retains no pointer to it.
+    let error = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    Ok(())
+}
+
+/// Dedicated thread that turns SIGTERM/SIGINT into the stop-file condition.
+/// It never returns: after the first request the process is already tearing
+/// down, and every later signal is only logged.
+#[cfg(target_os = "linux")]
+fn spawn_signal_stop_monitor(shutdown: Arc<AtomicBool>) -> io::Result<std::thread::JoinHandle<()>> {
+    let set = shutdown_signal_set()?;
+    std::thread::Builder::new()
+        .name("owner-signal-monitor".into())
+        .spawn(move || {
+            loop {
+                // SAFETY: `set` is initialized and lives for the whole thread;
+                // the siginfo and timeout pointers are null, so `sigtimedwait`
+                // blocks until a signal in `set` is pending and writes nothing.
+                let signal =
+                    unsafe { libc::sigtimedwait(&set, std::ptr::null_mut(), std::ptr::null()) };
+                if signal < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    println!("storage_node_signal_monitor_error={error}");
+                    return;
+                }
+                let Some(signal) = ShutdownSignal::from_raw(signal) else {
+                    continue;
+                };
+                request_shutdown(&shutdown, signal.label());
+            }
+        })
+}
+
 /// Must run before normal CLI parsing in either example executable.
 pub fn maybe_run_storage_node() -> Result<bool> {
     let mut args = std::env::args().skip(1);
@@ -434,6 +572,18 @@ pub fn maybe_run_storage_node() -> Result<bool> {
     if args.next().is_some() {
         return Err(io::Error::other("unexpected node arguments").into());
     }
+    // Blocked before any owner thread exists: every thread created afterwards
+    // inherits the mask, so the kernel's default SIGTERM/SIGINT action cannot
+    // end the process while exports are being revoked. The monitor below is
+    // the only consumer and turns either signal into the stop-file condition.
+    #[cfg(target_os = "linux")]
+    block_shutdown_signals()?;
+    // Shared by the stop-file monitor, the signal monitor and `host.serve`.
+    // Creating it before the host opens lets a signal that arrives during
+    // startup stop the listener as soon as it is bound.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let _signal_monitor = spawn_signal_stop_monitor(Arc::clone(&shutdown))?;
     // If a controller is killed, its children must not remain as orphan servers.
     #[cfg(target_os = "linux")]
     {
@@ -451,6 +601,12 @@ pub fn maybe_run_storage_node() -> Result<bool> {
     }
     let launch_bytes = fs::read(&file)?;
     let config: NodeLaunch = serde_yaml::from_slice(&launch_bytes)?;
+    // The request belongs to the process and is never released. An enabled
+    // request that cannot start fails startup instead of falling back to idle
+    // exit.
+    if config.cpu_dma_latency {
+        tidehunter::distributed::pm_qos::hold_process_request()?;
+    }
     let metrics = Metrics::new_in_enabled(&prometheus::Registry::new(), false);
     let partition = config.partition;
     let owner_events =
@@ -489,7 +645,6 @@ pub fn maybe_run_storage_node() -> Result<bool> {
     fs::write(&pending_ready, address.to_string())?;
     fs::rename(pending_ready, &config.ready_file)?;
     println!("storage_node_pid={} address={address}", std::process::id());
-    let shutdown = Arc::new(AtomicBool::new(false));
     let monitor_shutdown = shutdown.clone();
     let stop_file = config.stop_file.clone();
     let monitor = std::thread::spawn(move || {
@@ -524,76 +679,84 @@ pub fn maybe_run_storage_node() -> Result<bool> {
                 .collect()
         })
         .unwrap_or_default();
-    if cleanup.is_err() || !targets.is_empty() {
-        use blake2::{Blake2b512, Digest};
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt;
-        let complete = !targets.is_empty()
-            && targets
-                .iter()
-                .all(|(_, stats)| qualified_live_target_shutdown(result.is_ok(), Some(stats)));
-        let launch_hash: String = Blake2b512::digest(&launch_bytes)
+    // Every owner host is a live-target owner, so the shutdown record is
+    // published even when no routed database owned a target. The record is
+    // the teardown evidence: an empty `targets` list states that nothing was
+    // left to revoke, exactly as a drained database leaves nothing. Live
+    // admission still requires at least one routed database, so this record
+    // cannot stand in for a qualification that never provisioned one.
+    use blake2::{Blake2b512, Digest};
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let serve_ok = result.is_ok();
+    // Zero targets is a complete shutdown: every target this process owned
+    // (none) released its namespaces.
+    let complete = cleanup.is_ok()
+        && serve_ok
+        && targets
             .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let process_stat = fs::read_to_string("/proc/self/stat")?;
-        let process_start_ticks = process_stat
-            .rsplit_once(')')
-            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
-            .ok_or_else(|| io::Error::other("missing process start time"))?
-            .parse::<u64>()?;
-        let (wal_prewrite_bytes, wal_prewrite_ns, wal_prewrite_files) = host.wal_prewrite_stats();
-        let proof = serde_json::json!({
-            "schema_version": 2,
-            "scope": "kernel_live_target_shutdown",
-            "complete": complete,
-            "launch_blake2b512": launch_hash,
-            "owner": {
-                "partition": partition,
-                "root": config.host.root,
-            },
-            "process_id": std::process::id(),
-            "process_start_ticks": process_start_ticks,
-            // One entry per routed database that owned a live target.
-            "targets": targets
-                .iter()
-                .map(|(database, stats)| serde_json::json!({
-                    "database": database,
-                    "target": stats,
-                }))
-                .collect::<Vec<_>>(),
-            "preparation": {
-                "wal_prewrite_bytes": wal_prewrite_bytes,
-                "wal_prewrite_ns": wal_prewrite_ns,
-                "wal_prewrite_files": wal_prewrite_files,
-            },
-            // Exports a request created inline while its caller waited.
-            "inline_exports": host.live_inline_export_stats(),
-            "serve_error": result.as_ref().err().map(ToString::to_string),
-            "cleanup_error": cleanup.as_ref().err().map(ToString::to_string),
-        });
-        let path = Path::new(&file).with_extension("live-target-shutdown.json");
-        let pending = path.with_extension(format!("pending-{}", rand::random::<u64>()));
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&pending)?;
-        output.write_all(&serde_json::to_vec_pretty(&proof)?)?;
-        output.sync_all()?;
-        fs::rename(&pending, &path)?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::File::open(parent)?.sync_all()?;
-        result
-            .as_ref()
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        cleanup?;
-        if !complete {
-            return Err(io::Error::other("live target shutdown was not qualified").into());
-        }
+            .all(|(_, stats)| qualified_live_target_shutdown(serve_ok, Some(stats)));
+    let launch_hash: String = Blake2b512::digest(&launch_bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let process_stat = fs::read_to_string("/proc/self/stat")?;
+    let process_start_ticks = process_stat
+        .rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+        .ok_or_else(|| io::Error::other("missing process start time"))?
+        .parse::<u64>()?;
+    let (wal_prewrite_bytes, wal_prewrite_ns, wal_prewrite_files) = host.wal_prewrite_stats();
+    let proof = serde_json::json!({
+        "schema_version": 2,
+        "scope": "kernel_live_target_shutdown",
+        "complete": complete,
+        "launch_blake2b512": launch_hash,
+        "owner": {
+            "partition": partition,
+            "root": config.host.root,
+        },
+        "process_id": std::process::id(),
+        "process_start_ticks": process_start_ticks,
+        // One entry per routed database that owned a live target.
+        "targets": targets
+            .iter()
+            .map(|(database, stats)| serde_json::json!({
+                "database": database,
+                "target": stats,
+            }))
+            .collect::<Vec<_>>(),
+        "preparation": {
+            "wal_prewrite_bytes": wal_prewrite_bytes,
+            "wal_prewrite_ns": wal_prewrite_ns,
+            "wal_prewrite_files": wal_prewrite_files,
+        },
+        // Exports a request created inline while its caller waited.
+        "inline_exports": host.live_inline_export_stats(),
+        "serve_error": result.as_ref().err().map(ToString::to_string),
+        "cleanup_error": cleanup.as_ref().err().map(ToString::to_string),
+    });
+    let path = Path::new(&file).with_extension("live-target-shutdown.json");
+    let pending = path.with_extension(format!("pending-{}", rand::random::<u64>()));
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&pending)?;
+    output.write_all(&serde_json::to_vec_pretty(&proof)?)?;
+    output.sync_all()?;
+    fs::rename(&pending, &path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::File::open(parent)?.sync_all()?;
+    result
+        .as_ref()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    cleanup?;
+    if !complete {
+        return Err(io::Error::other("live target shutdown was not qualified").into());
     }
     result?;
     evidence?;
@@ -604,109 +767,13 @@ pub fn maybe_run_storage_node() -> Result<bool> {
 }
 
 #[cfg(test)]
-mod durability_receipt_tests {
-    use super::{
-        DurabilityConfig, OwnerReceipt, ReceiptDurability, durability_file, publish_synced,
-        read_owner_receipt,
-    };
-    use tidehunter::distributed::durability::DurabilityTier;
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "tcp-cluster-{name}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    fn receipt(partition: u32, tier: DurabilityTier) -> OwnerReceipt {
-        OwnerReceipt {
-            partition,
-            address: "127.0.0.1:9400".to_owned(),
-            launch_nonce: "nonce".to_owned(),
-            pid: 1,
-            boot_id: "boot".to_owned(),
-            started_unix_ns: 5,
-            durability: ReceiptDurability::of(DurabilityConfig::with_tier(tier)),
-        }
-    }
-
-    #[test]
-    fn owner_receipt_round_trips_and_a_missing_file_fails_closed() {
-        let directory = scratch("receipt");
-        let receipt_path = durability_file(&directory.join("ready"));
-        assert!(read_owner_receipt(&receipt_path).is_err());
-        let written = receipt(2, DurabilityTier::Synchronous);
-        publish_synced(&receipt_path, &serde_json::to_vec(&written).unwrap()).unwrap();
-        assert_eq!(read_owner_receipt(&receipt_path).unwrap(), written);
-        // The temporary name is gone: a reader sees only complete receipts.
-        assert!(!receipt_path.with_extension("pending").exists());
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn an_incomplete_receipt_is_never_read_as_the_native_default() {
-        let directory = scratch("incomplete");
-        let path = durability_file(&directory.join("ready"));
-        let mut value = serde_json::to_value(receipt(0, DurabilityTier::Synchronous)).unwrap();
-        let cases = [
-            serde_json::json!({}),
-            {
-                let mut missing_tier = value.clone();
-                missing_tier["durability"] = serde_json::json!({});
-                missing_tier
-            },
-            {
-                let mut missing_age = value.clone();
-                missing_age["durability"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("max_unsynced_age_ms");
-                missing_age
-            },
-            {
-                let mut missing_identity = value.clone();
-                missing_identity
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("partition");
-                missing_identity
-            },
-        ];
-        for case in cases {
-            publish_synced(&path, &serde_json::to_vec(&case).unwrap()).unwrap();
-            assert!(read_owner_receipt(&path).is_err(), "{case}");
-        }
-        value["unexpected"] = serde_json::json!(1);
-        publish_synced(&path, &serde_json::to_vec(&value).unwrap()).unwrap();
-        assert!(read_owner_receipt(&path).is_err());
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-}
+#[path = "tcp_cluster/durability_receipt_tests.rs"]
+mod durability_receipt_tests;
 
 #[cfg(test)]
-mod live_shutdown_tests {
-    use super::qualified_live_target_shutdown;
-    use tidehunter::distributed::nvmeof::LiveTargetStats;
+#[path = "tcp_cluster/live_shutdown_tests.rs"]
+mod live_shutdown_tests;
 
-    #[test]
-    fn shutdown_requires_clean_counters() {
-        let mut stats = LiveTargetStats::default();
-        assert!(qualified_live_target_shutdown(true, Some(&stats)));
-        assert!(!qualified_live_target_shutdown(false, Some(&stats)));
-        assert!(!qualified_live_target_shutdown(true, None));
-        stats.owned_namespace_count = 1;
-        assert!(!qualified_live_target_shutdown(true, Some(&stats)));
-        stats.owned_namespace_count = 0;
-        stats.errors = 1;
-        assert!(!qualified_live_target_shutdown(true, Some(&stats)));
-        stats.errors = 0;
-        stats.fixture_only = true;
-        assert!(!qualified_live_target_shutdown(true, Some(&stats)));
-    }
-}
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tcp_cluster/signal_stop_tests.rs"]
+mod signal_stop_tests;

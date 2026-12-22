@@ -2,6 +2,7 @@
 import copy
 import csv
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -100,6 +101,15 @@ class MultiOwnerTests(unittest.TestCase):
         job['owner_count'] = 2
         with self.assertRaises(ValueError):
             campaign.active_owner_count(job)
+        # The local single-host rehearsal states that its cells are not
+        # reviewed fleet cases; the paid-fleet admission is unchanged.
+        with patch.dict(os.environ, {'TH_LOCAL_UNREVIEWED_CELLS': '1'}):
+            for count in (1, 2, 5):
+                self.assertEqual(campaign.active_owner_count({**job, 'owner_count': count}),
+                                 count)
+            for count in (0, 3):
+                with self.assertRaises(ValueError):
+                    campaign.active_owner_count({**job, 'owner_count': count})
 
     def test_physical_fleet_selects_only_its_topology(self):
         for hosts, expected, selection in ((1, 8, "nvmeof_m3_t1"), (2, 8, "nvmeof_m3_t2_2"), (5, 8, "nvmeof_m3_t2_5")):

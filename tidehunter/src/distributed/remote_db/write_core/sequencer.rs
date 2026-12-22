@@ -1,9 +1,12 @@
 use super::super::{CompleteBatch, MutationVersion, NativePublicationRouting};
 use super::Dependency;
+use super::core::PendingExtent;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
-use parking_lot::{Condvar, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::lock_metrics::{LockClass, ProbedMutex};
+use parking_lot::Condvar;
+use smallvec::SmallVec;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 const SHIFT: u32 = 5;
@@ -20,9 +23,15 @@ pub(super) enum Resolution {
     Published = 4,
     Aborted = 5,
     Unknown = 6,
+    /// Parallel publication only: a harvester has claimed this durable
+    /// generation (`Durable -> Inserting` bounded CAS) and is inserting its
+    /// index row. Not a resolved state: the tracker cursor and `resolved()`
+    /// skip it until the `Inserting -> Published` Release CAS lands. Absent
+    /// from default-mode publication, which never claims.
+    Inserting = 7,
 }
 
-/// Prepared before READY, with no publisher lock held. The owner worker receives
+/// Prepared before READY, with no publication state held. The owner worker receives
 /// its own batch handle; this payload stays with the logical generation until its
 /// authenticated native-index publication.
 pub(super) struct SlotPublication {
@@ -35,7 +44,25 @@ pub(super) struct SlotData {
     pub(super) id: BatchId,
     pub(super) digest: Option<PayloadDigest>,
     pub(super) predecessors: Vec<u64>,
-    pub(super) keys: Vec<Dependency>,
+    /// Parallel publication only: sequences that parked on this generation
+    /// (same-key order). One edge per dependent, even though both the owner
+    /// thread and the tracker may reach the gate for it before the claim
+    /// arbitrates: the gate checks membership under this slot's guard. This
+    /// generation's publisher takes the list under the same guard when it
+    /// resolves, so each dependent is woken exactly once. Empty in default
+    /// mode, which tracks dependents in the publication state under the
+    /// publication lock.
+    pub(super) dependents: Vec<u64>,
+    /// Parallel publication only: the extent this generation recorded at its
+    /// insert, written by the harvester under the slot guard before its
+    /// `Inserting -> Published` Release CAS and consumed by the tracker's
+    /// cursor crossing. The crossing is the only reader: the slot cannot be
+    /// reused before the tracker's `complete_resolve` sets FINALIZED at the
+    /// crossing, so the payload cannot be reset under the tracker. `None` in
+    /// default mode, which keeps pending extents in the publication state's
+    /// map.
+    pub(super) pending: Option<PendingExtent>,
+    pub(super) keys: SmallVec<[Dependency; 2]>,
     pub(super) receipt: Option<DurableBatch>,
     pub(super) publication: Option<SlotPublication>,
     pub(super) last_mutation: Option<MutationVersion>,
@@ -53,9 +80,27 @@ pub(super) struct SlotData {
     pub(super) outcome: Option<Result<BatchVersion, LocalDbError>>,
 }
 
+impl Slot {
+    /// Publishes that this generation's caller-visible outcome is installed.
+    /// Every install site calls it immediately after writing `data.outcome`,
+    /// under the slot guard, so a spun caller that sees it takes the guard and
+    /// finds the outcome. `Release` publishes the outcome write.
+    pub(super) fn mark_outcome_installed(&self) {
+        self.outcome_ready.store(true, Ordering::Release);
+    }
+}
+
 pub(super) struct Slot {
     state: AtomicU64,
-    pub(super) data: Mutex<SlotData>,
+    /// Set (Release) once `data.outcome` is installed, cleared when the slot is
+    /// allocated again. A caller's opt-in acknowledgement spin reads it without
+    /// the data guard; the guard is still taken to read the outcome, so this is
+    /// a wake-up hint and never the authority for what the outcome is.
+    outcome_ready: AtomicBool,
+    /// The generation payload and its caller-visible outcome. Two to three
+    /// acquisitions per put, so its class times every hold; a section that
+    /// parks on `done` takes it through `lock_parking`.
+    pub(super) data: ProbedMutex<SlotData>,
     pub(super) done: Condvar,
 }
 
@@ -82,19 +127,25 @@ impl Sequencer {
             slots: (0..capacity)
                 .map(|_| Slot {
                     state: AtomicU64::new(0),
-                    data: Mutex::new(SlotData {
-                        id: BatchId {
-                            database: [0; 16],
-                            operation: [0; 16],
+                    outcome_ready: AtomicBool::new(false),
+                    data: ProbedMutex::new(
+                        SlotData {
+                            id: BatchId {
+                                database: [0; 16],
+                                operation: [0; 16],
+                            },
+                            digest: None,
+                            predecessors: Vec::new(),
+                            dependents: Vec::new(),
+                            keys: SmallVec::new(),
+                            receipt: None,
+                            outcome: None,
+                            publication: None,
+                            pending: None,
+                            last_mutation: None,
                         },
-                        digest: None,
-                        predecessors: Vec::new(),
-                        keys: Vec::new(),
-                        receipt: None,
-                        outcome: None,
-                        publication: None,
-                        last_mutation: None,
-                    }),
+                        LockClass::SequencerSlot,
+                    ),
                     done: Condvar::new(),
                 })
                 .collect(),
@@ -118,6 +169,8 @@ impl Sequencer {
         data.id = id;
         data.digest = None;
         data.predecessors.clear();
+        data.dependents.clear();
+        data.pending = None;
         data.keys.clear();
         data.receipt = None;
         data.outcome = None;
@@ -125,6 +178,7 @@ impl Sequencer {
         data.last_mutation = None;
         // Release publishes the matching generation only after clearing all old
         // metadata. Admission plus AcqRel allocation orders the previous reuse.
+        slot.outcome_ready.store(false, Ordering::Relaxed);
         slot.state.store(
             (sequence << SHIFT) | Resolution::Allocated as u64,
             Ordering::Release,
@@ -170,6 +224,7 @@ impl Sequencer {
             4 => Some(Resolution::Published),
             5 => Some(Resolution::Aborted),
             6 => Some(Resolution::Unknown),
+            7 => Some(Resolution::Inserting),
             _ => None,
         }
     }
@@ -212,6 +267,41 @@ impl Sequencer {
         Err(LocalDbError::new(
             "write slot resolution changed repeatedly",
         ))
+    }
+
+    /// Parallel publication: a bounded claim of one durable generation.
+    /// CAS `Durable -> Inserting`. `Ok(true)` is the winner, which owns the
+    /// index insert and the `Inserting -> Published` release; `Ok(false)`
+    /// means this generation is no longer `Durable` (already claimed,
+    /// resolved, or reused), and the caller does nothing — each sequence is
+    /// published exactly once. The retry count is bounded, so the CAS loop is
+    /// finite.
+    ///
+    /// SeqCst matches [`Self::transition`]: the word carries the generation
+    /// tag and the RELEASED/FINALIZED bits the retirement protocol reads, and
+    /// the CAS changes only the resolution bits, preserving those bits.
+    pub(super) fn claim(&self, sequence: u64) -> Result<bool, LocalDbError> {
+        let slot = self.slot(sequence);
+        for _ in 0..3 {
+            let state = slot.state.load(Ordering::SeqCst);
+            if state >> SHIFT != sequence || state & RESOLUTION != Resolution::Durable as u64 {
+                // Not a durable generation of this sequence: the loser does nothing.
+                return Ok(false);
+            }
+            if slot
+                .state
+                .compare_exchange(
+                    state,
+                    (state & !RESOLUTION) | Resolution::Inserting as u64,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                return Ok(true);
+            }
+        }
+        Err(LocalDbError::new("write slot claim changed repeatedly"))
     }
 
     pub(super) fn complete_release(&self, sequence: u64) -> usize {
@@ -262,13 +352,58 @@ impl Sequencer {
         retired
     }
 
+    /// [`Self::wait`], but first spins up to `spin` for the outcome flag.
+    ///
+    /// The spin pays off when the outcome lands in the next few microseconds;
+    /// it costs CPU otherwise, so the budget comes from configuration and is
+    /// zero by default. A hit still reads the outcome under the slot guard:
+    /// the flag only tells the caller that parking is unnecessary.
+    pub(super) fn wait_spinning(
+        &self,
+        version: BatchVersion,
+        deadline: Instant,
+        spin: std::time::Duration,
+        counters: Option<&crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>,
+    ) -> Result<BatchVersion, LocalDbError> {
+        if !spin.is_zero() {
+            const CLOCK_STRIDE: u32 = 256;
+            let until = Instant::now() + spin;
+            let slot = self.slot(version.sequence);
+            let mut hit = false;
+            // The budget bounds the spin; the clock is sampled every
+            // `CLOCK_STRIDE` iterations so the loop is mostly loads and pauses.
+            let mut iteration = 0u32;
+            loop {
+                // Acquire pairs with the install site's Release, so a hit makes
+                // the guarded outcome read observe the installed outcome.
+                if slot.outcome_ready.load(Ordering::Acquire) {
+                    hit = true;
+                    break;
+                }
+                if iteration.is_multiple_of(CLOCK_STRIDE) && Instant::now() >= until {
+                    break;
+                }
+                iteration = iteration.saturating_add(1);
+                std::hint::spin_loop();
+            }
+            if let Some(counters) = counters {
+                if hit {
+                    counters.record_leased_ack_spin_hit();
+                } else {
+                    counters.record_leased_ack_spin_skip();
+                }
+            }
+        }
+        self.wait(version, deadline)
+    }
+
     pub(super) fn wait(
         &self,
         version: BatchVersion,
         deadline: Instant,
     ) -> Result<BatchVersion, LocalDbError> {
         let slot = self.slot(version.sequence);
-        let mut data = slot.data.lock();
+        let mut data = slot.data.lock_parking();
         loop {
             // The caller's unreleased credit pins this generation during every
             // predicate check and condvar wait; the mutex orders outcome writes.

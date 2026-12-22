@@ -732,15 +732,16 @@ fn config_defaults_to_native_and_parses_from_yaml() {
 fn durable_cut_config_defaults_and_rejects_removed_recovery_modes() {
     use super::DurableCutConfig;
     let default = DurableCutConfig::default();
-    assert_eq!(
-        (default.lag_ms, default.lag_bytes),
-        (1000, 64 * 1024 * 1024)
-    );
+    assert_eq!((default.lag_ms, default.lag_bytes), (1000, None));
+    // The default byte trigger is one owner fragment per owner.
+    assert_eq!(default.lag_bytes_for(5, 128 << 20), 5 * (128 << 20));
     assert!(default.is_default() && default.validate().is_ok());
     let empty: DurableCutConfig = serde_yaml::from_str("{}").unwrap();
     assert_eq!(empty, default);
     let parsed: DurableCutConfig = serde_yaml::from_str("lag_ms: 5\nlag_bytes: 7\n").unwrap();
-    assert_eq!((parsed.lag_ms, parsed.lag_bytes), (5, 7));
+    assert_eq!((parsed.lag_ms, parsed.lag_bytes), (5, Some(7)));
+    // An explicit value overrides the fragment default.
+    assert_eq!(parsed.lag_bytes_for(5, 128 << 20), 7);
     assert!(!parsed.is_default());
     for invalid in ["lag_ms: 0", "lag_bytes: 0", "lag_ms: 3600001"] {
         let config: DurableCutConfig = serde_yaml::from_str(invalid).unwrap();
@@ -953,5 +954,94 @@ fn seeded_crash_model_checkpoints_reference_only_synced_positions() {
     assert!(
         control_violations > 0,
         "the appended-frontier control never violated the invariant"
+    );
+}
+
+/// A barrier demand runs one round even with nothing appended above the synced
+/// frontier, that round consumes the demand, and a later flush round is an
+/// ordinary one.
+#[test]
+fn barrier_demand_runs_one_round_and_is_consumed() {
+    let frontier = Frontier::with_config(lazy(1000, 8)).unwrap();
+    let (rounds_tx, rounds) = mpsc::channel();
+    let worker = Arc::clone(&frontier);
+    let syncer = Syncer::spawn("barrier-demand", Arc::clone(&frontier), move |end| {
+        let barrier = worker.take_barrier_demand().is_some();
+        let _ = rounds_tx.send((end, barrier));
+        Ok(())
+    })
+    .unwrap();
+    // Nothing is appended: the demand still runs one round, and that round is
+    // the barrier round.
+    assert_eq!(frontier.request_barrier_sync().unwrap(), (1000, 1));
+    let (end, barrier) = rounds.recv_timeout(LIMIT).expect("the barrier round ran");
+    assert_eq!(
+        (end, barrier),
+        (1000, true),
+        "the demand must select the barrier policy"
+    );
+    // The next round is an ordinary one: the demand was consumed, not re-raised.
+    frontier.publish_appended(1050, 1).unwrap();
+    assert_eq!(frontier.request_sync().unwrap(), 1050);
+    let (end, barrier) = rounds.recv_timeout(LIMIT).expect("the flush round ran");
+    assert_eq!(
+        (end, barrier),
+        (1050, false),
+        "one round consumes the demand"
+    );
+    drop(syncer);
+}
+
+/// A barrier raise carries an epoch, and the round that consumes the demand
+/// serves every raise up to its take. The served high-water only moves
+/// forward; a parked nudge waits for its own epoch to be served.
+#[test]
+fn barrier_epochs_track_raises_and_served_rounds() {
+    let frontier = Frontier::with_config(lazy(1000, 8)).unwrap();
+    assert_eq!(frontier.barriers_served(), 0);
+    // Two raises before any round: the flag carries one demand, the count
+    // carries both.
+    let (target, first) = frontier.request_barrier_sync().unwrap();
+    let (_, second) = frontier.request_barrier_sync().unwrap();
+    assert_eq!((target, first, second), (1000, 1, 2));
+    // The consuming round serves both raises: its take reads the count at
+    // consume time.
+    let epoch = frontier
+        .take_barrier_demand()
+        .expect("the demand is queued");
+    assert_eq!(epoch, 2);
+    frontier.note_barrier_served(epoch);
+    assert_eq!(frontier.barriers_served(), 2);
+    // A lower epoch never regresses the high-water.
+    frontier.note_barrier_served(1);
+    assert_eq!(frontier.barriers_served(), 2);
+    // A round with no queued demand serves nothing.
+    assert_eq!(frontier.take_barrier_demand(), None);
+    // An unraised epoch stays unserved: a waiter for it keeps waiting.
+    let (_, third) = frontier.request_barrier_sync().unwrap();
+    assert_eq!(third, 3);
+    assert!(frontier.barriers_served() < third);
+}
+
+/// A failed or ended syncer refuses a barrier demand instead of letting the
+/// caller wait for a round that can never run.
+#[test]
+fn barrier_demand_refuses_a_failed_or_ended_syncer() {
+    let failed = Frontier::with_config(lazy(0, 8)).unwrap();
+    failed.fail("injected");
+    assert_eq!(
+        failed.request_barrier_sync(),
+        Err(FrontierError::Failed),
+        "a failed frontier can never run a barrier round"
+    );
+
+    let ended = Frontier::with_config(lazy(0, 8)).unwrap();
+    let syncer = Syncer::spawn("ended-syncer", Arc::clone(&ended), |_| Ok(())).unwrap();
+    syncer.shutdown().unwrap();
+    assert!(ended.syncer_exited(), "shutdown joins the syncer");
+    assert_eq!(
+        ended.request_barrier_sync(),
+        Err(FrontierError::Stopped),
+        "an ended syncer can never run a barrier round"
     );
 }

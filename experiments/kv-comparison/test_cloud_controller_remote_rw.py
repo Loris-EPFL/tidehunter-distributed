@@ -19,6 +19,9 @@ class CompactReadLifecycleTests(unittest.TestCase):
             for job in jobs:
                 with self.subTest(selection=selection, case=job["case_id"]), tempfile.TemporaryDirectory() as tmp:
                     config = config_fixture()
+                    # The reviewed cells reserve up to 6 GiB of read cache, so
+                    # they need the reviewed 16 GiB coordinator host.
+                    config["fleet"]["client_memory_mib"] = 16384
                     config["spec"].update(mode="focused", selection=selection,
                                           backends=["native", "tidehunter_nvme_rdma"])
                     runtime = controller.Controller.__new__(controller.Controller)
@@ -47,8 +50,9 @@ class CompactReadLifecycleTests(unittest.TestCase):
                     self.assertNotIn("owner_read_workers", prep)
 
     def test_cache_coordinator_allowance_is_independent_of_owner_allowance(self):
-        jobs = [j for j in controller.cloud_campaign.make_focused_matrix("nvmeof_reads_geometry")
-                if "coordinator_read_memory_allowance_bytes" in j]
+        # A declared coordinator allowance rides with any live read job.
+        jobs = [dict(job, coordinator_read_memory_allowance_bytes=2048 * 1024**2)
+                for job in controller.cloud_campaign.make_focused_matrix("nvmeof_reads_geometry")[:2]]
         self.assertEqual(len(jobs), 2)
         for job in jobs:
             self.assertNotIn("owner_read_memory_allowance_bytes", job)
@@ -67,8 +71,8 @@ class CompactReadLifecycleTests(unittest.TestCase):
         runtime.config = config_fixture()
         runtime.config["spec"].update(mode="focused", selection="nvmeof_reads_geometry",
                                       backends=["native", "tidehunter_nvme_rdma"])
-        job = next(j for j in controller.cloud_campaign.make_focused_matrix("nvmeof_reads_geometry")
-                   if "coordinator_read_memory_allowance_bytes" in j)
+        job = dict(controller.cloud_campaign.make_focused_matrix("nvmeof_reads_geometry")[0],
+                   coordinator_read_memory_allowance_bytes=2048 * 1024**2)
         for value in (True, 512 * 1024**2 - 1, 16 * 1024**3 + 1):
             with self.subTest(value=value), self.assertRaisesRegex(controller.SafetyError, "512 MiB"):
                 runtime.prepare_tide(dict(job, coordinator_read_memory_allowance_bytes=value), Path("/tmp"))

@@ -414,6 +414,19 @@ impl CompleteBatch {
         Self::decode_canonical(shape, encoded.into_boxed_slice().into(), limits)
     }
 
+    /// Decode a zero-copy window of an already owned immutable buffer (a group
+    /// payload). The caller keeps the owner alive; keys and values stay slices
+    /// of it. No copy, allocation or extra pass is added here, and every
+    /// validation `decode` performs still runs.
+    pub(crate) fn decode_shared(
+        shape: &KeyShape,
+        encoded: Bytes,
+        limits: BatchLimits,
+    ) -> Result<Self, CodecError> {
+        check_encoded_len(encoded.len(), limits)?;
+        Self::decode_canonical(shape, encoded, limits)
+    }
+
     // Only owned immutable payloads enter this parser. It does not call the
     // native trusted-local parser, whose unchecked input can panic.
     fn decode_canonical(
@@ -843,31 +856,6 @@ fn native_member<'a>(encoded: &'a [u8], descriptor: &RecordDescriptor) -> &'a [u
         ..descriptor.offset as usize + descriptor.len as usize]
 }
 
-/// BLAKE2b-256 complete-batch hasher used for root and retry identity.
-struct PayloadHasher(blake2b_simd::State);
-
-impl PayloadHasher {
-    fn new() -> Self {
-        Self(blake2b_simd::Params::new().hash_length(32).to_state())
-    }
-
-    fn update(&mut self, bytes: impl AsRef<[u8]>) {
-        self.0.update(bytes.as_ref());
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "blake2b_simd is configured for a 32-byte digest, so the conversion cannot fail"
-    )]
-    fn finalize(self) -> [u8; 32] {
-        self.0
-            .finalize()
-            .as_bytes()
-            .try_into()
-            .expect("configured 32-byte BLAKE2b output")
-    }
-}
-
 fn member_checksum(
     id: BatchId,
     version: BatchVersion,
@@ -895,12 +883,18 @@ fn member_checksum(
     MemberChecksum(crc.finalize())
 }
 
+/// Complete-batch IEEE CRC-32, the same accidental-corruption check native
+/// TideHunter uses for its WAL frames. Identity comes from the batch id, version
+/// and address generation that every comparison of this value also checks; the
+/// remaining 28 bytes of the field stay zero.
 fn record_digest(encoded: &[u8]) -> PayloadDigest {
-    let mut hash = PayloadHasher::new();
-    hash.update(b"tidehunter-complete-batch-v2\0");
-    hash.update(&encoded[..DIGEST_OFFSET]);
-    hash.update(&encoded[HEADER_LEN..]);
-    PayloadDigest(hash.finalize())
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(b"tidehunter-complete-batch-v3\0");
+    crc.update(&encoded[..DIGEST_OFFSET]);
+    crc.update(&encoded[HEADER_LEN..]);
+    let mut digest = [0; 32];
+    digest[..4].copy_from_slice(&crc.finalize().to_be_bytes());
+    PayloadDigest(digest)
 }
 
 fn check_count(count: usize, limits: BatchLimits) -> Result<(), CodecError> {
@@ -1015,7 +1009,7 @@ pub enum CodecError {
     InvalidFormat,
     InvalidMutation,
     InvalidReference,
-    /// Whole-batch BLAKE2b payload digest mismatch.
+    /// Whole-batch CRC-32 payload digest mismatch.
     DigestMismatch,
     /// Per-member canonical CRC-32 mismatch.
     ChecksumMismatch,

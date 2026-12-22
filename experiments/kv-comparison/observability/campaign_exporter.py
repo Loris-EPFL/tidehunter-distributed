@@ -19,6 +19,11 @@ OWNER_SLICE_CGROUP = re.compile(r"/kvowners[0-9a-f]{24}\.slice/kvcloud-[A-Za-z0-
 
 MAX_SELECTION = 1024 * 1024
 MAX_CGROUP_FILE = 256 * 1024
+# Bound on the projected read-diagnostic payload. The raw start/end boundary snapshots
+# are projected out first: they carry the producer's live route/fence lists (bounded at
+# MAX_ROUTES = MAX_FENCES = 1024 per snapshot) and are retained in the artifact and in
+# read-evidence/read-evidence.json, never consumed by these metrics.
+MAX_READ_DIAGNOSTIC_BYTES = 256 * 1024
 # Match the admitted physical owner fleet layouts (pinned in tests).
 SEALED_OWNER_COUNTS = (1, 2, 4, 5)
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
@@ -52,6 +57,9 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "grant_hits", "grant_misses", "grant_evictions", "copy_bytes_avoided",
     "lease_exchanges", "leased_frames",
     "leased_bytes", "leased_skip_markers", "extents_leased", "adoption_async_exchanges",
+    # Frame shape: exact encoded bytes before block rounding and the user
+    # payload bytes of released frames (padding and amplification evidence).
+    "leased_frame_encoded_bytes", "leased_payload_bytes",
     "adoption_sync_exchanges", "fua_writes", "leased_failed_writes", "leased_short_writes",
     "leased_timed_out_writes", "leased_full_writes", "failed_write_ops", "short_write_ops",
     "short_write_bytes", "adoption_history_full_settles",
@@ -60,9 +68,21 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "lease_reserve_ns", "lease_namespace_sync_ns", "lease_publish_ns", "lease_profile_samples",
     "adopt_owner_ns", "adopt_close_scan_ns", "adopt_close_scan_bytes", "adopt_profile_samples",
     "extent_preleases", "extent_switch_waits", "leased_eventfd_unavailable",
-    "leased_worker_waits", "leased_worker_wait_timeouts",
+    "leased_worker_waits", "leased_worker_wait_timeouts", "leased_worker_wait_polls",
+    "leased_worker_spin_hits", "leased_worker_spin_skips",
+    # Opt-in hand-off spins: worker inbox and caller ack, hit and skip.
+    "leased_inbox_spin_hits", "leased_inbox_spin_skips",
+    "leased_ack_spin_hits", "leased_ack_spin_skips",
     "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
-    "read_lane_pin_failures",
+    "leased_flush_bytes",
+    "leased_page_bytes", "leased_pages", "leased_packed_overlapped_writes",
+    "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
+    "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
+    "leased_copy_lane_jobs", "leased_copy_inline",
+    "read_lane_pin_failures", "lane_poll_unsupported_grants",
+    # Read-path io_uring enter calls (submit, wait or a polled reap); the
+    # monotonic syscall count that shows the merged inline submit+wait.
+    "read_enters",
     # Sync-overhead fix (d2c19c4): packing and owner-drain counters. All are monotonic event
     # counts (fetch_add in live_metrics.rs), so they are measurement deltas, not gauges.
     "leased_frame_batches", "write_submit_calls", "owner_drains", "owner_drain_batches",
@@ -72,11 +92,98 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "leased_submit_ready_left_full_batches", "leased_deferred_submits",
     # W1 write resume: monotonic attempt, rewrite, frame and refusal counts
     # (fetch_add in live_metrics.rs), so they are measurement deltas too.
-    "resume_attempts", "resume_rewrites", "resume_frames", "resume_refused")
-LIVE_NVMEOF_EXTRA_STAGES = ("delivery", "controller_connect", "controller_disconnect", "leased_write",
+    "resume_attempts", "resume_rewrites", "resume_frames", "resume_refused",
+    # Publication actor (hand-off lag, busy time, passes, the caller's floor
+    # wait) and the leased frame shape (members per frame, window occupancy),
+    # the adoption request queue wait, the control wait behind an adoption and
+    # the readable wait. All are monotonic sums or counts in live_metrics.rs.
+    "publication_lag_ns", "publication_lag_samples", "actor_busy_ns",
+    "actor_busy_samples", "actor_passes", "actor_spin_hits", "actor_parks",
+    "inline_installs", "inline_drained_messages", "inline_fallback_queue_nonempty",
+    "inline_fallback_actor_draining", "inline_fallback_lock_busy",
+    "inline_fallback_not_frontier", "floor_wait_ns", "floor_wait_samples",
+    "floor_wait_parks", "leased_seal_members", "leased_seal_samples",
+    "leased_slots_in_flight", "leased_slots_in_flight_samples",
+    "adoption_queue_wait_ns",
+    "adoption_queue_wait_samples", "adoption_queue_deferrals",
+    # Adoption coalescing: frames carried by a submitted `through` frontier and
+    # the number of such requests (monotonic counts in live_metrics.rs).
+    "adoption_frontier_frames", "adoption_frontier_samples",
+    "control_adoption_waits", "control_adoption_wait_ns",
+    "wait_readable_ns", "wait_readable_samples",
+    # Native visibility (default): live resolutions that resolved again behind
+    # the batch fence, the batch member-loop hold and a live read's park on the
+    # insert gate, and acknowledgements that needed no floor wait. Monotonic
+    # counts in live_metrics.rs.
+    "native_fence_reresolves", "native_insert_hold_ns", "native_insert_hold_samples",
+    "native_insert_park_ns", "native_insert_park_samples", "native_ack_waits_avoided",
+    # Read controller loss: the verified-lost read resumes (monotonic event count).
+    "read_controller_resumes",
+    # Always-on lock evidence (kv-research `lock_metrics.rs` delta block):
+    # acquisitions, contended acquisitions, their blocking wait and the sampled
+    # hold of every instrumented lock class. Extra, not required: an artifact
+    # recorded before the classes existed stays readable.
+    "lock_lane_driver_acquisitions", "lock_lane_driver_contended", "lock_lane_driver_wait_ns", "lock_lane_driver_hold_ns", "lock_lane_driver_hold_samples",
+    "lock_lane_ring_acquisitions", "lock_lane_ring_contended", "lock_lane_ring_wait_ns", "lock_lane_ring_hold_ns", "lock_lane_ring_hold_samples",
+    "lock_flight_registry_acquisitions", "lock_flight_registry_contended", "lock_flight_registry_wait_ns", "lock_flight_registry_hold_ns", "lock_flight_registry_hold_samples",
+    "lock_lane_client_acquisitions", "lock_lane_client_contended", "lock_lane_client_wait_ns", "lock_lane_client_hold_ns", "lock_lane_client_hold_samples",
+    "lock_lanes_acquisitions", "lock_lanes_contended", "lock_lanes_wait_ns", "lock_lanes_hold_ns", "lock_lanes_hold_samples",
+    "lock_inline_waker_acquisitions", "lock_inline_waker_contended", "lock_inline_waker_wait_ns", "lock_inline_waker_hold_ns", "lock_inline_waker_hold_samples",
+    "lock_batch_signal_acquisitions", "lock_batch_signal_contended", "lock_batch_signal_wait_ns", "lock_batch_signal_hold_ns", "lock_batch_signal_hold_samples",
+    "lock_flight_signal_acquisitions", "lock_flight_signal_contended", "lock_flight_signal_wait_ns", "lock_flight_signal_hold_ns", "lock_flight_signal_hold_samples",
+    "lock_inline_signal_acquisitions", "lock_inline_signal_contended", "lock_inline_signal_wait_ns", "lock_inline_signal_hold_ns", "lock_inline_signal_hold_samples",
+    "lock_index_row_acquisitions", "lock_index_row_contended", "lock_index_row_wait_ns", "lock_index_row_hold_ns", "lock_index_row_hold_samples",
+    "lock_sui_write_gate_acquisitions", "lock_sui_write_gate_contended", "lock_sui_write_gate_wait_ns", "lock_sui_write_gate_hold_ns", "lock_sui_write_gate_hold_samples",
+    "lock_admission_acquisitions", "lock_admission_contended", "lock_admission_wait_ns", "lock_admission_hold_ns", "lock_admission_hold_samples",
+    "lock_sequencer_slot_acquisitions", "lock_sequencer_slot_contended", "lock_sequencer_slot_wait_ns", "lock_sequencer_slot_hold_ns", "lock_sequencer_slot_hold_samples",
+    "lock_owner_queue_acquisitions", "lock_owner_queue_contended", "lock_owner_queue_wait_ns", "lock_owner_queue_hold_ns", "lock_owner_queue_hold_samples",
+    # Read and write EIO retries (e75ed0a0) and resume step failures (c36810af):
+    # kv-research LIVE_NVMEOF_DELTA_FIELDS emits them on every live NVMe-oF run.
+    "read_eio_retries", "read_eio_exhausted",
+    # Write EIO retries mirror the read side; the write path reuses one frame
+    # page by page, so exhaustion is a terminal write failure, not a retry.
+    "write_eio_retries", "write_eio_exhausted",
+    "resume_failed_step_session", "resume_failed_step_probe", "resume_failed_step_declare",
+    "resume_failed_step_reopen", "resume_failed_step_data", "resume_failed_step_bound",
+    # Parallel publication tracker and flat-combining evidence: the
+    # harvester's per-frame publication cost, the tracker pass lag, bounded
+    # claim CAS losses, and the combine hits and give-ups.
+    "publication_combine_hits", "publication_combine_gives_up",
+    "parallel_claim_contentions",
+    "parallel_publish_one_ns", "parallel_publish_one_samples",
+    "parallel_tracker_lag", "parallel_tracker_lag_samples")
+# The five stages of one sampled leased put; the only name source for them. One
+# put budget is spent at write entry and its token rides the batch through the
+# owner-queue handoff. Admission (caller entry to the window READY) counts once
+# per sampled put, and ack (caller wait for the published prefix) once per
+# resolved write; encode, submit and completion (submission return to CQE
+# harvest) count per frame that submits the batch. A frame may carry several
+# sampled puts, and an admitted put that re-applies once re-enqueues with the
+# same token while admission is recorded only on the first enqueue, so a put can
+# contribute more than one frame attempt. The populations therefore differ; each
+# stage mean divides by its own `_samples`, and completion and ack are separate
+# intervals, not nested.
+LEASED_PUT_STAGES = ("leased_put_admission", "leased_put_encode", "leased_put_submit",
+                     "leased_put_completion", "leased_put_ack")
+# The acknowledgement wait splits into two sub-intervals of the same sampled put:
+# `own` waits for this put's own batch to publish, `prefix` waits afterwards for
+# an earlier unresolved batch (head-of-line). Own plus prefix is the readable
+# wait inside `leased_put_ack`; neither replaces it.
+LEASED_PUT_READABLE_STAGES = ("leased_put_readable_own", "leased_put_readable_prefix")
+# M2 inline stage: exported when a measured artifact carries it. It is not in the
+# required set, because artifacts recorded before the stage existed lack it, the
+# same compatibility rule as `nvme_completed` in the read diagnostic coverage.
+LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline", "grant_resolve",
+                            "delivery", "controller_connect", "controller_disconnect", "leased_write",
+                            *LEASED_PUT_STAGES, *LEASED_PUT_READABLE_STAGES,
                             "extent_switch", "adoption_async", "adoption_settle")
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
-LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight")
+LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
+                    "max_publication_queue_depth", "max_leased_seal_members",
+                    "max_leased_slots_in_flight", "max_leased_flush_covered_frames",
+                    # Deepest per-slot dependent mailbox observed at a gate
+                    # registration (parallel publication).
+                    "max_parallel_dependents")
 
 
 def live_nvmeof_expected_counters():
@@ -136,17 +243,93 @@ def read_json(path):
     return value
 
 
+def _sui_restore_field(job, field):
+    value = job.get(field)
+    if count(value) == 0:
+        raise ValueError(f"sui restore {field} must be a positive count")
+    return value
+
+
+def _sui_restore_text(job, field):
+    value = job.get(field)
+    return token(value)
+
+
+def _sui_restore_relative_path(job, field):
+    value = job.get(field)
+    if (not isinstance(value, str) or not value or len(value) > 160
+            or value.startswith("/") or ".." in value.split("/")):
+        raise ValueError(f"sui restore {field} must be a bounded relative path")
+    return value
+
+
+def _sui_restore_context(job):
+    if job.get("case_kind") != "sui_restore":
+        raise ValueError("sui restore context requires case_kind sui_restore")
+    epoch = count(job.get("epoch"))
+    if epoch == 0:
+        raise ValueError("sui restore epoch must be positive")
+    databases = job.get("databases")
+    if (not isinstance(databases, list) or not databases or len(databases) > 16
+            or len(set(databases)) != len(databases)
+            or any(not isinstance(item, str) or not item or len(item) > 160
+                   or item.startswith("/") or ".." in item.split("/")
+                   for item in databases)):
+        raise ValueError("sui restore databases must be distinct relative namespace names")
+    native_restore = (job.get("backend") == "native"
+                      or job.get("selection") == "fair_sui_restore_native")
+    owner_fields = ("owner_count", "owners_per_database", "owner_hosts")
+    for field in ("protocol_version", "fork_max_protocol_version", "expected_objects",
+                  "sample_interval_seconds", "memory_reserve_gib",
+                  "num_parallel_downloads", "num_parallel_chunks"):
+        _sui_restore_field(job, field)
+    if not native_restore:
+        for field in owner_fields:
+            _sui_restore_field(job, field)
+    for field in ("network", "verify", "owner_topology", "node_reopen"):
+        if field == "owner_topology" and native_restore:
+            continue
+        _sui_restore_text(job, field)
+    for field in ("num_verify_threads", "num_parallel_ingest"):
+        if job.get(field) is not None:
+            _sui_restore_field(job, field)
+    for field in ("snapshot_relpath", "ingestion_relpath", "genesis_relpath"):
+        _sui_restore_relative_path(job, field)
+    for field in ("input_manifest_sha256", "sui_tool_sha256"):
+        if (not isinstance(job.get(field), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", job[field])):
+            raise ValueError(f"sui restore {field} must be a lowercase SHA-256")
+    labels = {
+        "case_id": token(job["case_id"]),
+        "requested_backend": token(job["backend"]),
+        "profile": token(job["profile"]),
+        "case_kind": "sui_restore",
+        "network": token(job["network"]),
+        "epoch": str(epoch),
+        "repeat": str(count(job["repeat"])),
+    }
+    if job.get("diagnostic") is not None:
+        labels["diagnostic"] = token(str(job["diagnostic"]))
+    return labels
+
+
 def context(run_id, job):
     labels = {"run_id": token(run_id), "case_id": "idle"}
     if job is None:
         return labels
     if not isinstance(job, dict):
         raise ValueError("job must be an object or null")
+    if job.get("case_kind") == "sui_restore":
+        return {**labels, **_sui_restore_context(job)}
     if count(job["value_size"]) == 0:
         raise ValueError("value size must be positive")
     labels.update(case_id=token(job["case_id"]), requested_backend=token(job["backend"]),
                   profile=token(job["profile"]), cohort=token(job["cohort"]),
                   value_bytes=str(count(job["value_size"])), repeat=str(count(job["repeat"])))
+    if job.get("diagnostic") is not None:
+        # A trace-on diagnostic cell carries its own label, so headline tables and
+        # joins exclude it without parsing the case id.
+        labels["diagnostic"] = token(str(job["diagnostic"]))
     route = job.get("nvmeof_route")
     if route is not None:
         if (route not in ("live", "sealed_read")
@@ -221,6 +404,25 @@ def scoped(payload, labels):
     return ("\n".join(output) + "\n").encode()
 
 
+def project_read_evidence(evidence):
+    """Drop raw boundary snapshots that the metrics and selection payloads never use.
+
+    `selection.json` is capped at MAX_SELECTION and the read-diagnostic artifact at
+    256KiB, while the raw `start`/`end` route and fence lists grow with live-read
+    geometry. The complete snapshots remain in `result/measurement-read-evidence.json`
+    and `read-evidence/read-evidence.json`; the metrics exporter reads only deltas,
+    peaks and counters.
+    """
+    if not isinstance(evidence, dict):
+        return evidence
+    projected = {key: value for key, value in evidence.items() if key not in ("start", "end")}
+    counters = projected.get("live_nvmeof")
+    if isinstance(counters, dict):
+        projected["live_nvmeof"] = {key: value for key, value in counters.items()
+                                    if key not in ("routes", "fences")}
+    return projected
+
+
 def read_path_metrics(evidence, labels):
     if evidence is None:
         return ""
@@ -276,6 +478,29 @@ def read_path_metrics(evidence, labels):
     return result
 
 
+# Non-coordinator component groups a producer may declare retired. Coordinator
+# reads are the measurement itself and can never be retired.
+RETIRED_MEASUREMENT_GROUPS = frozenset({
+    "owner_executor", "client_resident", "owner_grants",
+    "owner_output_abandoned", "owner_response", "client_resident_lanes"})
+
+
+def retired_measurement_groups(evidence):
+    """Groups the producing binary declares it no longer samples.
+
+    The declaration is additive to schema 1 so archived evidence stays strict:
+    an absent group is admitted as explicitly unavailable only when the producer
+    lists it, and an undeclared absent or malformed group still rejects admission.
+    """
+    declared = evidence.get("retired_groups")
+    if declared is None:
+        return frozenset()
+    if (not isinstance(declared, list) or any(not isinstance(name, str) for name in declared)
+            or len(set(declared)) != len(declared) or not set(declared) <= RETIRED_MEASUREMENT_GROUPS):
+        raise ValueError("invalid retired measurement groups")
+    return frozenset(declared)
+
+
 def measurement_read_metrics(evidence, labels):
     if evidence is None:
         return ""
@@ -284,6 +509,7 @@ def measurement_read_metrics(evidence, labels):
     deltas = evidence.get("deltas")
     if not isinstance(deltas, dict):
         raise ValueError("measurement read deltas missing")
+    retired = retired_measurement_groups(evidence)
     labels = labels | {"scope": "measurement_boundary"}
     overhead = evidence.get("q0_overhead")
     supplemental = client_pool_metrics(evidence.get("client_pool"), labels)
@@ -334,9 +560,18 @@ def measurement_read_metrics(evidence, labels):
     if "owner_output_abandoned" in deltas:
         components += ("owner_output_abandoned",)
     for component in components:
+        if component not in deltas and component in retired:
+            # The producer declared the group retired, so the partition record is
+            # explicitly unavailable rather than silently absent. A present key
+            # still needs a valid record even when it is declared retired.
+            result += sample("kv_case_read_evidence_available", 0,
+                             labels | {"component": component})
+            continue
         group = deltas.get(component)
         if not isinstance(group, dict) or type(group.get("available")) is not bool:
             raise ValueError("invalid measurement partition group")
+        if component in retired and group["available"]:
+            raise ValueError("retired measurement group reports availability")
         local = labels | {"component": component}
         result += sample("kv_case_read_evidence_available", int(group["available"]), local)
         if group["available"]:
@@ -937,14 +1172,21 @@ LIVE_NVME_WRITE_COUNTERS = {
     "fua_writes", "leased_failed_writes", "leased_short_writes", "leased_timed_out_writes",
     "leased_full_writes", "failed_write_ops", "short_write_ops", "short_write_bytes",
     "adoption_history_full_settles", "leased_eventfd_unavailable",
-    "leased_worker_waits", "leased_worker_wait_timeouts",
+    "leased_worker_waits", "leased_worker_wait_timeouts", "leased_worker_wait_polls",
+    "leased_worker_spin_hits", "leased_worker_spin_skips",
     "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
-    "read_lane_pin_failures",
+    "leased_flush_bytes",
+    "leased_page_bytes", "leased_pages",
+    "leased_copy_lane_jobs", "leased_copy_inline",
+    "read_lane_pin_failures", "lane_poll_unsupported_grants",
+    "read_enters",
     "adopt_close_scan_bytes", "extent_preleases", "extent_switch_waits",
     *LIVE_NVME_WRITE_SHARED_CLOCKS, *LIVE_NVME_WRITE_SHARED_SAMPLES,
     *(stage + suffix for stage in ("queue", "submit", "cq", "control", "validation",
-                                   "publication", "namespace_setup", "read_io", "delivery",
+                                   "publication", "namespace_setup", "read_io", "read_io_inline",
+                                   "delivery",
                                    "controller_connect", "controller_disconnect", "leased_write",
+                                   *LEASED_PUT_STAGES, *LEASED_PUT_READABLE_STAGES,
                                    "extent_switch", "adoption_async", "adoption_settle")
       for suffix in ("_ns", "_samples")),
 }
@@ -1209,8 +1451,15 @@ def read_diagnostic_metrics(evidence, labels):
                 "unsupported_stages", "profile", "error"}
     if not isinstance(evidence, dict) or set(evidence) != required:
         raise ValueError("invalid read diagnostic artifact fields")
-    if len(json.dumps(evidence, allow_nan=False, separators=(",", ":")).encode()) > 256 * 1024:
-        raise ValueError("read diagnostic artifact exceeds 256KiB")
+    profile = evidence.get("profile")
+    if isinstance(profile, dict) and isinstance(profile.get("read_evidence"), dict):
+        snapshots = profile["read_evidence"]
+        if "start" in snapshots or "end" in snapshots:
+            evidence = dict(evidence)
+            evidence["profile"] = dict(profile)
+            evidence["profile"]["read_evidence"] = project_read_evidence(snapshots)
+    if len(json.dumps(evidence, allow_nan=False, separators=(",", ":")).encode()) > MAX_READ_DIAGNOSTIC_BYTES:
+        raise ValueError("read diagnostic artifact exceeds its bounded size")
 
     def bounded(value, depth=0):
         if depth > 10:
@@ -1370,9 +1619,17 @@ def read_diagnostic_metrics(evidence, labels):
                     result += sample("kv_case_read_transport_observations", group_counters[field],
                                      local | {"partition": partition, "counter": suffix})
         if selected:
+            # Wave-2 read bookkeeping counters. They stay cumulative after the
+            # finite profile sample, so they are exported with the same gate as
+            # the admission counters they extend.
             for suffix in ("admission_retry_credit", "admission_retry_flight", "admission_retry_lane",
                            "admission_retry_paused",
-                           "live_lane_full", "live_lane_depth_max", "live_lane_pending_max"):
+                           "live_lane_full", "live_lane_depth_max", "live_lane_pending_max",
+                           "admission_parks", "batch_pages", "batch_waves",
+                           "admission_retry_owner_bytes", "decode_pool_batches",
+                           "decode_inline_batches", "decode_pool_queue_wait_ns",
+                           "live_inline_max_per_lane", "live_inline_reap_handoffs",
+                           "live_inline_reap_contentions"):
                 field = "read_profile_" + suffix
                 if field in group_counters:
                     result += sample("kv_case_read_diagnostic_stage_count", group_counters[field],
@@ -1811,6 +2068,71 @@ def owner_trace_metrics(owners, labels):
     return result
 
 
+BLOCK_SIZE_BYTES = ("logical_block_size", "physical_block_size", "minimum_io_size",
+                    "optimal_io_size")
+
+
+def block_size_metrics(artifact, labels):
+    """Real NVMe block sizes per host and device, exported as gauges."""
+    if artifact is None:
+        return ""
+    if (not isinstance(artifact, dict)
+            or set(artifact) - {"limitations"} != {"schema_version", "scope", "hosts"}
+            or artifact["schema_version"] != 1 or artifact["scope"] != "fleet_readiness"
+            or not isinstance(artifact["hosts"], list) or len(artifact["hosts"]) > 16):
+        raise ValueError("invalid block-size artifact")
+    limitations = artifact.get("limitations", [])
+    if (not isinstance(limitations, list) or len(limitations) > 8
+            or any(not isinstance(item, str) or not item or len(item) > 300 for item in limitations)):
+        raise ValueError("invalid block-size artifact limitations")
+    result = ""
+    visible = set()
+    for host in artifact["hosts"]:
+        if (not isinstance(host, dict) or not isinstance(host.get("name"), str)
+                or not isinstance(host.get("role"), str) or type(host.get("available")) is not bool
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", host["name"])
+                or not re.fullmatch(r"(coordinator|owner-[0-9])", host["role"])):
+            raise ValueError("invalid block-size host row")
+        dimensions = labels | {"host": host["name"], "role": host["role"]}
+        identity = (host["name"], host["role"])
+        if identity in visible:
+            raise ValueError("duplicate block-size host row")
+        visible.add(identity)
+        result += sample("kv_case_nvme_device_available", int(host["available"]), dimensions)
+        if not host["available"]:
+            if not isinstance(host.get("reason"), str) or not host["reason"]:
+                raise ValueError("unavailable block-size host requires a reason")
+            continue
+        if (host.get("source") != "sysfs_read_only" or not isinstance(host.get("devices"), list)
+                or len(host["devices"]) > 64):
+            raise ValueError("invalid block-size device list")
+        names = set()
+        for device in host["devices"]:
+            if (not isinstance(device, dict) or not isinstance(device.get("name"), str)
+                    or not re.fullmatch(r"nvme[0-9]+n[0-9]+", device["name"])
+                    or device.get("kind") not in ("local", "fabric")
+                    or device.get("transport") not in ("pcie", "rdma", "tcp", "unknown")
+                    or device["name"] in names):
+                raise ValueError("invalid block-size device row")
+            names.add(device["name"])
+            device_labels = dimensions | {"device": device["name"], "kind": device["kind"],
+                                          "transport": device["transport"]}
+            for field in BLOCK_SIZE_BYTES:
+                result += sample("kv_case_nvme_block_bytes", count(device.get(field)),
+                                 device_labels | {"property": field})
+            result += sample("kv_case_nvme_max_hw_sectors_kib",
+                             count(device.get("max_hw_sectors_kb")), device_labels)
+            for field in ("model", "firmware_rev"):
+                value = device.get(field)
+                if value is not None and (not isinstance(value, str) or len(value) > 160):
+                    raise ValueError("invalid block-size device identity")
+            formats = device.get("lba_formats")
+            if formats is not None and (not isinstance(formats, list) or len(formats) > 16
+                                        or any(not isinstance(row, str) or len(row) > 200 for row in formats)):
+                raise ValueError("invalid LBA format evidence")
+    return result
+
+
 def terminal_metrics(terminal, labels):
     if terminal is None:
         return sample("kv_observer_case_terminal", 0, labels)
@@ -1833,9 +2155,11 @@ def terminal_metrics(terminal, labels):
     result += spdk_target_metrics(terminal.get("spdk_target_io"), labels)
     result += cold_device_metrics(terminal.get("cold_device_evidence"), labels)
     result += resource_interval_metrics(terminal.get("resource_evidence"), labels)
+    result += block_size_metrics(terminal.get("block_sizes"), labels)
     result += write_diagnostic_metrics(terminal.get("write_diagnostics"), labels)
     result += read_diagnostic_metrics(terminal.get("read_diagnostics"), labels)
     result += correlated_timing_metrics(terminal.get("correlation_summaries"), labels)
+    result += capacity_step_metrics(terminal.get("capacity_step"), labels)
     result += nvmeof_target_metrics(terminal.get("nvmeof_target_evidence"), labels)
     result += nvmeof_trace_metrics(terminal.get("nvmeof_trace_evidence"), labels)
     result += owner_trace_metrics(terminal.get("owner_trace_evidence"), labels)
@@ -1887,6 +2211,251 @@ def terminal_metrics(terminal, labels):
     for metric, value in (("kv_case_offered_calls", offered), ("kv_case_success_calls", successes),
                           ("kv_case_rejected_calls", rejected)):
         result += sample(metric, value, labels)
+    bound = metrics.get("generator_bound")
+    if bound is not None:
+        if type(bound) is not bool:
+            raise ValueError("generator-bound flag must be a boolean")
+        result += sample("kv_case_generator_bound", int(bound), labels)
+    inflight = metrics.get("mean_inflight_calls")
+    if inflight is not None:
+        result += sample("kv_case_mean_inflight_calls", number(inflight), labels)
+    gap = metrics.get("mean_dispatch_gap_us")
+    if gap is not None:
+        result += sample("kv_case_mean_dispatch_gap_us", number(gap), labels)
+    result += floor_metrics(terminal.get("focused_evidence"), labels)
+    result += counter_delta_metrics(terminal.get("measurement_counter_deltas"), labels, offered)
+    result += timeline_metrics(metrics, labels)
+    return result
+
+
+CAPACITY_STEP_REASONS = frozenset((
+    "completed_fraction_below_99_percent", "rejected_arrivals",
+    "timeouts_or_unknown_outcomes", "error_or_wrong_value_outcomes"))
+
+
+COUNTER_DELTA_UNITS = {"4-octet units": "octet4", "packets": "packets"}
+
+
+def counter_unit_token(unit):
+    """Admitted PMA units only; any other unit is labelled unknown, never guessed."""
+    return COUNTER_DELTA_UNITS.get(unit, "unknown")
+
+
+FLOOR_BUCKET_LIMIT = 32
+
+
+def floor_metrics(focused, labels):
+    """Lower-bound network and device floors of a standalone floor cell.
+
+    Network latencies are perftest round-trip values; the one-way figure is only
+    the labelled rtt_over_2 derivation, never a measured one-way latency.
+    """
+    if not isinstance(focused, dict):
+        return ""
+    result = ""
+    net = focused.get("net_floor_result")
+    if isinstance(net, dict):
+        for run in net.get("runs", []):
+            if run.get("status") != "completed":
+                continue
+            base = labels | {"size_bytes": str(count(run["size_bytes"])),
+                             "tool": token(net["tool"])}
+            latency = run["latency_us"]
+            for statistic, field in (("p50", "p50"), ("p99", "p99"), ("mean", "avg")):
+                value = latency.get(field)
+                if value is None:
+                    continue
+                seconds = number(value) / 1e6
+                result += sample("kv_case_net_floor_seconds", seconds,
+                                 base | {"statistic": statistic})
+                result += sample("kv_case_net_floor_one_way_seconds", seconds / 2,
+                                 base | {"statistic": statistic, "derivation": "rtt_over_2"})
+            # The bandwidth tools report rates, not latencies.
+            bandwidth = run.get("bandwidth")
+            if isinstance(bandwidth, dict) and run.get("qps") is not None:
+                rate_labels = base | {"qps": str(count(run["qps"]))}
+                for statistic, field, metric in (
+                        ("peak", "peak_mbps", "kv_case_net_floor_bandwidth_mbps"),
+                        ("average", "average_mbps", "kv_case_net_floor_bandwidth_mbps"),
+                        ("msgrate", "msgrate_mps", "kv_case_net_floor_msgrate_mps")):
+                    value = bandwidth.get(field)
+                    if value is None:
+                        continue
+                    result += sample(metric, number(value), rate_labels | {"statistic": statistic})
+    for key in ("fio_result", "ssd_floor_result"):
+        evidence = focused.get(key)
+        if not isinstance(evidence, dict):
+            continue
+        # The multi-controller floor (schema 2) exports one labelled sample
+        # set per admitted point.
+        if evidence.get("schema_version") == 2:
+            documents = [{**point, "block_bytes": evidence["block_bytes"],
+                          "location": evidence["location"], "controller_index": index}
+                         for index, point in enumerate(evidence.get("points", []))]
+        else:
+            documents = [evidence]
+        for fio in documents:
+            if "latency_ns" not in fio:
+                continue
+            base = labels | {"block_bytes": str(count(fio["block_bytes"])),
+                             "location": token(fio["location"])}
+            if "controller_index" in fio:
+                base = base | {"controller_index": str(count(fio["controller_index"]))}
+            for statistic, field in (("p50", "p50"), ("p90", "p90"), ("p99", "p99"),
+                                     ("p999", "p999"), ("mean", "mean")):
+                value = fio["latency_ns"].get(field)
+                if value is None:
+                    raise ValueError("floor latency statistic missing")
+                result += sample("kv_case_fio_floor_seconds", number(value) / 1e9,
+                                 base | {"statistic": statistic})
+            buckets = fio.get("latency_buckets") or []
+            if not isinstance(buckets, list) or len(buckets) > FLOOR_BUCKET_LIMIT:
+                raise ValueError("invalid floor latency buckets")
+            for index, row in enumerate(buckets):
+                bucket = base | {"bucket": str(index), "low_ns": str(row[0]), "high_ns": str(row[1])}
+                result += sample("kv_case_fio_floor_bucket_width_seconds",
+                                 (row[1] - row[0]) / 1e9, bucket)
+                if len(row) == 3:
+                    result += sample("kv_case_fio_floor_bucket_calls", count(row[2]), bucket)
+    return result
+
+
+def counter_delta_metrics(evidence, labels, calls):
+    """Per-call derivations of the device and scheduler counter deltas.
+
+    Every source counter is device- or cgroup-wide over the measurement gates;
+    dividing by the offered calls is a diagnostic ratio, never per-call device
+    time or a claim about a single request.
+    """
+    if evidence is None:
+        return ""
+    if (not isinstance(evidence, dict) or evidence.get("schema_version") != 1
+            or not isinstance(evidence.get("hosts"), list)):
+        raise ValueError("invalid measurement counter deltas")
+    result = ""
+    for host in evidence["hosts"]:
+        if not isinstance(host, dict) or type(host.get("host_index")) is not int:
+            raise ValueError("invalid counter delta host")
+        host_labels = labels | {"host_index": str(host["host_index"])}
+        nic = host.get("nic")
+        if isinstance(nic, dict) and nic.get("available") is True:
+            for row in nic.get("interfaces", []):
+                if row.get("available") is not True:
+                    continue
+                row_labels = host_labels | {"interface": token(row["interface"])}
+                for field, direction in (("tx_bytes", "transmit"), ("rx_bytes", "receive")):
+                    bytes_ = count(row[field])
+                    result += sample("kv_case_nic_counter_delta_bytes", bytes_,
+                                     row_labels | {"direction": direction})
+                    if calls:
+                        result += sample("kv_case_nic_bytes_per_call", bytes_ / calls,
+                                         row_labels | {"direction": direction})
+                for field, direction in (("tx_packets", "transmit"), ("rx_packets", "receive")):
+                    result += sample("kv_case_nic_counter_delta_packets", count(row[field]),
+                                     row_labels | {"direction": direction})
+        rdma = host.get("rdma")
+        if isinstance(rdma, dict):
+            for port in rdma.get("ports", []):
+                if port.get("available") is not True:
+                    continue
+                port_labels = host_labels | {"device": token(port["device"]), "port": token(port["port"])}
+                for name, entry in sorted((port.get("fields") or {}).items()):
+                    if type(entry.get("delta")) is not int:
+                        continue
+                    delta = count(entry["delta"])
+                    entry_labels = port_labels | {"counter": token(name),
+                                                 "unit": counter_unit_token(entry.get("unit"))}
+                    result += sample("kv_case_rdma_counter_delta", delta, entry_labels)
+                    if name in ("port_xmit_data", "port_rcv_data"):
+                        direction = "transmit" if name == "port_xmit_data" else "receive"
+                        bytes_ = delta * 4  # PMA data counters are 4-octet units
+                        result += sample("kv_case_rdma_bytes", bytes_,
+                                         port_labels | {"direction": direction})
+                        if calls:
+                            result += sample("kv_case_rdma_bytes_per_call", bytes_ / calls,
+                                             port_labels | {"direction": direction})
+                for name in ("port_xmit_packets", "port_rcv_packets"):
+                    entry = (port.get("fields") or {}).get(name)
+                    if entry is not None and type(entry.get("delta")) is int:
+                        result += sample("kv_case_rdma_packets", count(entry["delta"]),
+                                         port_labels | {"direction": "transmit" if "xmit" in name else "receive"})
+        switches = host.get("context_switches")
+        if isinstance(switches, dict):
+            for row in switches.get("processes", []):
+                if row.get("available") is not True:
+                    continue
+                role_labels = host_labels | {"process_role": token(row["process_role"])}
+                for kind, field in (("voluntary", "voluntary"), ("involuntary", "nonvoluntary")):
+                    switches_ = count(row[field])
+                    result += sample("kv_case_context_switch_delta", switches_,
+                                     role_labels | {"kind": kind})
+                    if calls:
+                        result += sample("kv_case_context_switches_per_call", switches_ / calls,
+                                         role_labels | {"kind": kind})
+    return result
+
+
+def timeline_metrics(metrics, labels):
+    """Completion-window spread and longest completion gap of the measured run."""
+    timeline = metrics.get("measurement_timeline")
+    if timeline is None:
+        return ""
+    if (not isinstance(timeline, dict)
+            or not isinstance(timeline.get("completion_windows"), list)
+            or not timeline["completion_windows"]):
+        raise ValueError("invalid measurement timeline")
+    values = [count(window["completed_calls"]) for window in timeline["completion_windows"]]
+    mean = sum(values) / len(values)
+    variance = sum((value - mean) ** 2 for value in values) / len(values)
+    result = sample("kv_case_timeline_completion_windows", len(values), labels)
+    result += sample("kv_case_timeline_completion_mean", mean, labels)
+    if mean > 0:
+        result += sample("kv_case_timeline_completion_cv", math.sqrt(variance) / mean, labels)
+    result += sample("kv_case_timeline_largest_completion_gap_seconds",
+                     number(timeline["largest_completion_gap_ns"]) / 1e9, labels)
+    return result
+
+
+def capacity_step_metrics(step, labels):
+    """Export an explicit capacity-ladder step verdict.
+
+    An unsustained step is the ladder's result, so it exports its reason codes
+    instead of being dropped or treated as a failure.
+    """
+    if step is None:
+        return ""
+    if (not isinstance(step, dict) or step.get("operation") not in ("read", "write")
+            or type(step.get("sustained")) is not bool):
+        raise ValueError("invalid capacity step verdict")
+    step_labels = labels | {"step_operation": step["operation"]}
+    result = sample("kv_case_capacity_step_available", 1, step_labels)
+    result += sample("kv_case_capacity_step_sustained", int(step["sustained"]), step_labels)
+    result += sample("kv_case_capacity_step_completed_fraction",
+                     number(step["completed_fraction"]), step_labels)
+    for metric, field in (("kv_case_capacity_step_offered_calls", "offered_operations"),
+                          ("kv_case_capacity_step_completed_calls",
+                           "completed_terminal_operations"),
+                          ("kv_case_capacity_step_rejected_calls", "rejected_arrivals"),
+                          ("kv_case_capacity_step_timeout_calls",
+                           "timeouts_or_unknown_mutations")):
+        result += sample(metric, count(step[field]), step_labels)
+    reasons = step["reasons"]
+    if (not isinstance(reasons, list) or len(set(reasons)) != len(reasons)
+            or set(reasons) - CAPACITY_STEP_REASONS):
+        raise ValueError("invalid capacity step reasons")
+    if step["sustained"] == bool(reasons):
+        raise ValueError("capacity step verdict and reasons disagree")
+    for field, reason in (("timeouts_or_unknown_mutations", "timeouts_or_unknown_outcomes"),
+                          ("errors_or_wrong_values", "error_or_wrong_value_outcomes")):
+        if count(step[field]) > 0 and reason not in reasons:
+            raise ValueError("capacity step counts lack their reason")
+    observed = (count(step["completed_terminal_operations"]) / count(step["offered_operations"])
+                if count(step["offered_operations"]) else 0.0)
+    if abs(number(step["completed_fraction"]) - observed) > 1e-9:
+        raise ValueError("capacity step fraction differs from its counts")
+    for reason in reasons:
+        result += sample("kv_case_capacity_step_reason", 1,
+                         step_labels | {"reason": token(reason)})
     return result
 
 

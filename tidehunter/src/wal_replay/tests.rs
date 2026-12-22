@@ -79,12 +79,14 @@ impl<P: IndexPosition> Fixture<P> {
     }
 
     fn replay(&self, frames: Vec<ReplayFrame<P>>) -> Option<P> {
+        let mut stats = ReplaySpillStats::default();
         replay_wal(
             &self.table,
             &self.shape,
             Scripted::new(frames),
             &self.metrics,
             &self.loader,
+            &mut stats,
         )
         .expect("a scripted source cannot fail")
     }

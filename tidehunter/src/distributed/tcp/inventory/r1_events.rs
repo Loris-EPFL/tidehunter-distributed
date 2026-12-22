@@ -251,14 +251,14 @@ impl OwnerR1Events {
     }
 }
 
-/// The files of record leases.
+/// The files of one live read pin.
 pub(in crate::distributed::tcp) fn lease_files(
-    leases: &[crate::distributed::nvmeof::live_storage::LiveRecordLease],
+    files: &[crate::distributed::nvmeof::live_storage::LiveReadPin],
 ) -> Vec<PinnedFile> {
-    leases
+    files
         .iter()
-        .map(|lease| {
-            let segment = &lease.segment;
+        .map(|file| {
+            let segment = &file.segment;
             (
                 segment.epoch,
                 segment.file_index,

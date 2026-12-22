@@ -7,7 +7,7 @@ use crate::control::RelocateFiles;
 use crate::db::{DbError, DbResult};
 use crate::flusher::{FlushKind, IndexFlushCommand, IndexFlusher, RelocationFlush, handle_command};
 use crate::index::index_format::{Direction, IndexFormat, IndexIterCaches};
-use crate::index::index_table::{IndexTable, WriteOrder};
+use crate::index::index_table::{IndexTable, IndexWalPosition, WriteOrder};
 use crate::index::levels::{INLINE_LEVELS, IndexLevels};
 use crate::index::pending_table::{CommittedChange, PendingTable, Transaction};
 use crate::index::utils::{NextEntryResult, merge_levels_next_entry};
@@ -17,7 +17,7 @@ use crate::lookup::RandomRead;
 use crate::metrics::Metrics;
 use crate::primitives::arc_cow::ArcCow;
 use crate::primitives::range_from_excluding::next_key_in_tree;
-use crate::primitives::sharded_mutex::ShardedMutex;
+use crate::primitives::sharded_mutex::{ShardLockGuard, ShardedMutex};
 use crate::replay_buffer::{CellReplayBuffer, ReplayBuffer};
 use crate::runtime;
 use crate::wal::WalRandomRead;
@@ -27,7 +27,7 @@ use crate::wal::tracker::{SharedLastProcessed, WalGuard};
 use fastbloom::BloomFilter;
 use lru::LruCache;
 use minibytes::Bytes;
-use parking_lot::{MutexGuard, RwLock};
+use parking_lot::RwLock;
 use rand::rngs::ThreadRng;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
@@ -97,11 +97,49 @@ pub struct LargeTable<P: IndexPosition = WalPosition> {
     pub(crate) flusher: IndexFlusher<P>,
     metrics: Arc<Metrics>,
     background_health: Arc<BackgroundHealth>,
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    config: Arc<Config>,
     pub(crate) fp: LargeTableFailPoints,
     /// Tracks the (ks, state) label pairs reported in the previous call to
     /// [`report_entries_state`]. Used to zero out stale combinations that no
     /// longer have any entries, without resetting the entire gauge vec.
     reported_entry_state_keys: parking_lot::Mutex<HashSet<(String, &'static str)>>,
+    /// Last walk time, cached total and walk count of the cold memory-gauge
+    /// reporter. Only the gated reporter takes this lock; no data path does.
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    memory_stats_state: parking_lot::Mutex<MemoryStatsState>,
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+#[derive(Default)]
+struct MemoryStatsState {
+    last_walk: Option<Instant>,
+    snapshot: Option<MemorySnapshot>,
+    walks: u64,
+}
+
+/// One cold memory-gauge snapshot: the logical index-memory totals and the
+/// process allocator state sampled in the same walk. The allocator state is
+/// `None` when `mallinfo2` is unavailable.
+#[cfg(any(test, feature = "experimental-distributed"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MemorySnapshot {
+    pub(crate) stats: MemoryStats,
+    pub(crate) allocator: Option<crate::metrics::AllocatorStats>,
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+#[derive(Clone, Copy)]
+struct MemoryCellSample {
+    flat_bytes: usize,
+    flat_entries: usize,
+    data_entries: usize,
+    data_key_bytes: usize,
+    blob_frame_start: usize,
+    blob_frame_count: usize,
+    bloom_bits: Option<usize>,
+    value_cache_bytes: usize,
+    state: LargeTableEntryState,
 }
 
 pub struct LargeTableEntry<P: IndexPosition = WalPosition> {
@@ -155,6 +193,11 @@ pub struct LargeTableEntry<P: IndexPosition = WalPosition> {
     /// put an older value (or a removed one) back in front of the index.
     #[cfg(feature = "experimental-distributed")]
     value_epoch: u64,
+    /// Bytes currently held by `value_lru`: reduced key, full key and value
+    /// payload of every resident entry. Kept independent of the
+    /// `value_cache_size` gauge so memory snapshots stay accurate when metrics
+    /// are disabled.
+    value_cache_bytes: usize,
     /// Last value added to the shared `loaded_key_bytes` gauge.
     /// Used to compute the delta on the next report so multiple cells
     /// can safely share one gauge via `.add()` instead of `.set()`.
@@ -347,6 +390,262 @@ impl<P: IndexPosition> CellAsOfView<P> {
     }
 }
 
+/// Logical index-memory accounting for one database or keyspace.
+///
+/// These are cold snapshot numbers: the periodic reporter walks the cell
+/// rows under their locks and sets the gauges. No data-path operation
+/// updates them.
+#[cfg(any(test, feature = "experimental-distributed"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MemoryStats {
+    pub(crate) flat_bytes: u64,
+    pub(crate) flat_entries: u64,
+    pub(crate) blob_bytes: u64,
+    pub(crate) data_entries: u64,
+    pub(crate) data_key_bytes: u64,
+    /// Logical bytes of the dirty/in-flight overlay: its unique key bytes plus
+    /// one inline key header and one inline position vector per key. Excludes
+    /// the BTreeMap node storage, the key backing allocations, and any spilled
+    /// position vectors; those are counted by the process allocator gauge and
+    /// are not maintained on the insert path.
+    pub(crate) data_map_bytes: u64,
+    pub(crate) resident_bytes: u64,
+    pub(crate) bloom_bytes: u64,
+    pub(crate) value_cache_bytes: u64,
+    pub(crate) loaded_cells: u64,
+    pub(crate) dirty_cells: u64,
+    pub(crate) loaded_clean_cells: u64,
+    pub(crate) dirty_loaded_cells: u64,
+    pub(crate) dirty_unloaded_cells: u64,
+    pub(crate) empty_cells: u64,
+    pub(crate) unloaded_cells: u64,
+    pub(crate) loaded_bytes: u64,
+    pub(crate) dirty_bytes: u64,
+    /// Disjoint per-state cell counts in the order empty, unloaded, loaded,
+    /// dirty_unloaded, dirty_loaded.
+    pub(crate) state_counts: [u64; 5],
+    /// Disjoint per-state resident bytes in the same state order.
+    pub(crate) state_bytes: [u64; 5],
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+impl MemoryStats {
+    fn add(&mut self, other: &Self) {
+        self.flat_bytes = self.flat_bytes.saturating_add(other.flat_bytes);
+        self.flat_entries = self.flat_entries.saturating_add(other.flat_entries);
+        self.blob_bytes = self.blob_bytes.saturating_add(other.blob_bytes);
+        self.data_entries = self.data_entries.saturating_add(other.data_entries);
+        self.data_key_bytes = self.data_key_bytes.saturating_add(other.data_key_bytes);
+        self.data_map_bytes = self.data_map_bytes.saturating_add(other.data_map_bytes);
+        self.resident_bytes = self.resident_bytes.saturating_add(other.resident_bytes);
+        self.bloom_bytes = self.bloom_bytes.saturating_add(other.bloom_bytes);
+        self.value_cache_bytes = self
+            .value_cache_bytes
+            .saturating_add(other.value_cache_bytes);
+        self.loaded_cells = self.loaded_cells.saturating_add(other.loaded_cells);
+        self.dirty_cells = self.dirty_cells.saturating_add(other.dirty_cells);
+        self.loaded_clean_cells = self
+            .loaded_clean_cells
+            .saturating_add(other.loaded_clean_cells);
+        self.dirty_loaded_cells = self
+            .dirty_loaded_cells
+            .saturating_add(other.dirty_loaded_cells);
+        self.dirty_unloaded_cells = self
+            .dirty_unloaded_cells
+            .saturating_add(other.dirty_unloaded_cells);
+        self.empty_cells = self.empty_cells.saturating_add(other.empty_cells);
+        self.unloaded_cells = self.unloaded_cells.saturating_add(other.unloaded_cells);
+        self.loaded_bytes = self.loaded_bytes.saturating_add(other.loaded_bytes);
+        self.dirty_bytes = self.dirty_bytes.saturating_add(other.dirty_bytes);
+        for index in 0..self.state_counts.len() {
+            self.state_counts[index] =
+                self.state_counts[index].saturating_add(other.state_counts[index]);
+            self.state_bytes[index] =
+                self.state_bytes[index].saturating_add(other.state_bytes[index]);
+        }
+    }
+
+    /// Publish the aggregate under the names the Sui adapter visitor uses.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn visit(&self, set: &mut impl FnMut(&'static str, u64)) {
+        set("index_flat_bytes", self.flat_bytes);
+        set("index_blob_bytes", self.blob_bytes);
+        set("index_flat_entries", self.flat_entries);
+        set("data_map_entries", self.data_entries);
+        set("data_map_key_bytes", self.data_key_bytes);
+        set("data_map_bytes", self.data_map_bytes);
+        set("index_resident_bytes", self.resident_bytes);
+        set("bloom_bytes", self.bloom_bytes);
+        set("value_cache_bytes", self.value_cache_bytes);
+        set("index_loaded_cells", self.loaded_cells);
+        set("index_dirty_cells", self.dirty_cells);
+        set("index_loaded_clean_cells", self.loaded_clean_cells);
+        set("index_dirty_loaded_cells", self.dirty_loaded_cells);
+        set("index_dirty_unloaded_cells", self.dirty_unloaded_cells);
+        set("index_empty_cells", self.empty_cells);
+        set("index_unloaded_cells", self.unloaded_cells);
+        set("index_loaded_bytes", self.loaded_bytes);
+        set("index_dirty_bytes", self.dirty_bytes);
+        const STATE_COUNT_STATS: [&str; 5] = [
+            "entry_state_empty",
+            "entry_state_unloaded",
+            "entry_state_loaded",
+            "entry_state_dirty_unloaded",
+            "entry_state_dirty_loaded",
+        ];
+        const STATE_BYTE_STATS: [&str; 5] = [
+            "entry_state_bytes_empty",
+            "entry_state_bytes_unloaded",
+            "entry_state_bytes_loaded",
+            "entry_state_bytes_dirty_unloaded",
+            "entry_state_bytes_dirty_loaded",
+        ];
+        for index in 0..STATE_COUNT_STATS.len() {
+            set(STATE_COUNT_STATS[index], self.state_counts[index]);
+            set(STATE_BYTE_STATS[index], self.state_bytes[index]);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+fn saturating_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+fn memory_cell_sample<P: IndexPosition>(
+    entry: &LargeTableEntry<P>,
+    frames: &mut Vec<u32>,
+    frames_capacity: usize,
+) -> Option<MemoryCellSample> {
+    let blob_frame_start = frames.len();
+    for position in entry.levels.iter() {
+        if frames.len() == frames_capacity {
+            return None;
+        }
+        frames.push(position.frame_len_u32());
+    }
+    let blob_frame_count = frames.len() - blob_frame_start;
+    Some(MemoryCellSample {
+        flat_bytes: entry.data.flat_key_bytes(),
+        flat_entries: entry.data.flat_entry_count(),
+        data_entries: entry.data.data_map_entries(),
+        data_key_bytes: entry.data.data_map_key_bytes(),
+        blob_frame_start,
+        blob_frame_count,
+        bloom_bits: entry.bloom_filter.as_ref().map(|filter| filter.num_bits()),
+        value_cache_bytes: entry.value_cache_bytes,
+        state: entry.state,
+    })
+}
+
+/// Copy the raw per-cell counters and raw level frame lengths out of one row
+/// under its lock. Returns `false` when a reusable buffer is full, without
+/// allocating under the lock.
+#[cfg(any(test, feature = "experimental-distributed"))]
+fn copy_memory_samples<P: IndexPosition>(
+    entries: &Entries<P>,
+    out: &mut Vec<MemoryCellSample>,
+    frames: &mut Vec<u32>,
+    samples_capacity: usize,
+    frames_capacity: usize,
+) -> bool {
+    let mut copy = |entry: &LargeTableEntry<P>| {
+        if out.len() == samples_capacity {
+            return false;
+        }
+        let Some(sample) = memory_cell_sample(entry, frames, frames_capacity) else {
+            return false;
+        };
+        out.push(sample);
+        true
+    };
+    match entries {
+        Entries::Array(_, arr) => arr.iter().all(&mut copy),
+        Entries::Tree(tree) => tree.values().all(&mut copy),
+    }
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+fn sample_blob_bytes(frames: &[u32], sample: &MemoryCellSample) -> u64 {
+    let start = sample.blob_frame_start;
+    let end = start + sample.blob_frame_count;
+    frames[start..end]
+        .iter()
+        .map(|&frame_len| {
+            u64::from(frame_len.saturating_sub(crate::crc::CrcFrame::CRC_HEADER_LENGTH as u32))
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+fn accumulate_memory_sample(
+    stats: &mut MemoryStats,
+    state_bytes: &mut [u64; 5],
+    state_counts: &mut [u64; 5],
+    sample: MemoryCellSample,
+    blob_bytes: u64,
+    data_map_entry_bytes: u64,
+) {
+    let flat_bytes = u64::try_from(sample.flat_bytes).unwrap_or(u64::MAX);
+    let flat_entries = u64::try_from(sample.flat_entries).unwrap_or(u64::MAX);
+    let data_entries = u64::try_from(sample.data_entries).unwrap_or(u64::MAX);
+    let data_key_bytes = u64::try_from(sample.data_key_bytes).unwrap_or(u64::MAX);
+    // Unique overlay key bytes plus one inline key header and one inline
+    // position vector per key; BTreeMap nodes and spilled vectors are excluded
+    // (the process allocator gauge covers them).
+    let data_map_bytes =
+        data_key_bytes.saturating_add(data_entries.saturating_mul(data_map_entry_bytes));
+    let resident_bytes = flat_bytes.saturating_add(data_map_bytes);
+    let bloom_bytes = sample.bloom_bits.map_or(0, |bits| {
+        u64::try_from(bits.div_ceil(64).saturating_mul(8)).unwrap_or(u64::MAX)
+    });
+    let value_cache_bytes = u64::try_from(sample.value_cache_bytes).unwrap_or(u64::MAX);
+    stats.flat_bytes = stats.flat_bytes.saturating_add(flat_bytes);
+    stats.flat_entries = stats.flat_entries.saturating_add(flat_entries);
+    stats.blob_bytes = stats.blob_bytes.saturating_add(blob_bytes);
+    stats.data_entries = stats.data_entries.saturating_add(data_entries);
+    stats.data_key_bytes = stats.data_key_bytes.saturating_add(data_key_bytes);
+    stats.data_map_bytes = stats.data_map_bytes.saturating_add(data_map_bytes);
+    stats.resident_bytes = stats.resident_bytes.saturating_add(resident_bytes);
+    stats.bloom_bytes = stats.bloom_bytes.saturating_add(bloom_bytes);
+    stats.value_cache_bytes = stats.value_cache_bytes.saturating_add(value_cache_bytes);
+    let state_index = match sample.state {
+        LargeTableEntryState::Empty => 0,
+        LargeTableEntryState::Unloaded => 1,
+        LargeTableEntryState::Loaded => 2,
+        LargeTableEntryState::DirtyUnloaded => 3,
+        LargeTableEntryState::DirtyLoaded => 4,
+    };
+    state_bytes[state_index] = state_bytes[state_index].saturating_add(resident_bytes);
+    state_counts[state_index] = state_counts[state_index].saturating_add(1);
+    match sample.state {
+        LargeTableEntryState::Empty => {
+            stats.empty_cells = stats.empty_cells.saturating_add(1);
+        }
+        LargeTableEntryState::Unloaded => {
+            stats.unloaded_cells = stats.unloaded_cells.saturating_add(1);
+        }
+        LargeTableEntryState::Loaded => {
+            stats.loaded_cells = stats.loaded_cells.saturating_add(1);
+            stats.loaded_clean_cells = stats.loaded_clean_cells.saturating_add(1);
+            stats.loaded_bytes = stats.loaded_bytes.saturating_add(resident_bytes);
+        }
+        LargeTableEntryState::DirtyUnloaded => {
+            stats.dirty_cells = stats.dirty_cells.saturating_add(1);
+            stats.dirty_unloaded_cells = stats.dirty_unloaded_cells.saturating_add(1);
+            stats.dirty_bytes = stats.dirty_bytes.saturating_add(resident_bytes);
+        }
+        LargeTableEntryState::DirtyLoaded => {
+            stats.loaded_cells = stats.loaded_cells.saturating_add(1);
+            stats.dirty_cells = stats.dirty_cells.saturating_add(1);
+            stats.dirty_loaded_cells = stats.dirty_loaded_cells.saturating_add(1);
+            stats.loaded_bytes = stats.loaded_bytes.saturating_add(resident_bytes);
+            stats.dirty_bytes = stats.dirty_bytes.saturating_add(resident_bytes);
+        }
+    }
+}
+
 impl<P: IndexPosition> LargeTable<P> {
     /// One constructor for every handle the table owns; a builder would add
     /// nothing (the open path sets each exactly once).
@@ -495,8 +794,12 @@ impl<P: IndexPosition> LargeTable<P> {
             flusher,
             metrics,
             background_health,
+            #[cfg(any(test, feature = "experimental-distributed"))]
+            config,
             fp: Default::default(),
             reported_entry_state_keys: parking_lot::Mutex::new(HashSet::new()),
+            #[cfg(any(test, feature = "experimental-distributed"))]
+            memory_stats_state: parking_lot::Mutex::new(MemoryStatsState::default()),
         }
     }
 
@@ -645,6 +948,61 @@ impl<P: IndexPosition> LargeTable<P> {
         }
     }
 
+    /// The number of entries WAL replay may hold before it spills them into
+    /// the cells: the dirty bound the live write path already allows itself,
+    /// one `max_dirty_keys` per cell. A prefix-addressed keyspace has a
+    /// data-dependent cell set, so it contributes the cells it holds (at
+    /// least one) and grows with the cells replay creates.
+    ///
+    /// Read at every spill point, not stored: the cell count of a
+    /// prefix-addressed keyspace changes as replay creates cells.
+    pub(crate) fn replay_buffer_budget(&self) -> usize {
+        self.table.iter().fold(0usize, |total, ks_table| {
+            let context = &ks_table.context;
+            let cells = match context.ks_config.key_type() {
+                KeyType::Uniform(config) => config.num_cells(&context.ks_config),
+                KeyType::PrefixedUniform(_) => ks_table.cell_index.read().len(),
+            };
+            total.saturating_add(cells.max(1).saturating_mul(context.max_dirty_keys()))
+        })
+    }
+
+    /// Apply the entries replay buffered so far and flush every cell that
+    /// crossed its dirty bound, so the next batch of records starts from an
+    /// empty buffer.
+    ///
+    /// Runs on the replay thread: replay has no readers and no flusher
+    /// threads yet, so each cell's merge and its flush happen under that
+    /// cell's row lock, one cell at a time. Cells below their bound keep
+    /// their entries in memory, exactly as they would on the live path.
+    ///
+    /// See [`Self::apply_replay_buffer`] for why the entries are merged
+    /// rather than replaced, and `wal_replay` for the budget and the
+    /// batch-boundary rule that makes a spill safe.
+    pub(crate) fn spill_replay_buffer<L: Loader<Position = P>>(
+        &self,
+        buffer: &mut ReplayBuffer<P>,
+        loader: &L,
+    ) -> Result<(), L::Error> {
+        for ks_idx in 0..buffer.num_keyspaces() {
+            let by_cell = buffer.take_ks(ks_idx);
+            if by_cell.is_empty() {
+                continue;
+            }
+            let ks_table = &self.table[ks_idx];
+            for (cell, entries) in by_cell {
+                let mutex_idx = ks_table.context.ks_config.mutex_for_cell(&cell);
+                let mut row = self.row_by_mutex(&ks_table.context, mutex_idx);
+                let entry = self.entry_mut(&mut row, &cell);
+                entry.merge_replay_buffer(entries, loader);
+                if self.too_many_dirty(entry) {
+                    entry.sync_flush(loader, RelocationFlush::None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Apply a batch of pending operations that all share the same mutex shard,
     /// acquiring the mutex only once.
     pub(crate) fn apply_pending_batch(
@@ -702,15 +1060,17 @@ impl<P: IndexPosition> LargeTable<P> {
         if !entry.accepts_cache_refill(&cache_refill) {
             return;
         }
-        let Some(value_lru) = &mut entry.value_lru else {
-            unreachable!()
-        };
         let reduced_key = reduced_key.into_owned();
         let full_key = full_key.into_owned();
         let value = value.into_owned();
         let delta: i64 = (reduced_key.len() + full_key.len() + value.len()) as i64;
-        let previous = value_lru.push(reduced_key, (full_key, value));
-        LargeTableEntry::<P>::update_lru_metric(context, previous, delta);
+        let previous = {
+            let Some(value_lru) = &mut entry.value_lru else {
+                unreachable!()
+            };
+            value_lru.push(reduced_key, (full_key, value))
+        };
+        entry.apply_lru_change(previous, delta);
     }
 
     /// Install a fetched value into the native per-cell LRU only while no write
@@ -749,15 +1109,17 @@ impl<P: IndexPosition> LargeTable<P> {
         if entry.state == LargeTableEntryState::Empty || entry.value_epoch != epoch {
             return;
         }
-        let Some(value_lru) = &mut entry.value_lru else {
-            unreachable!()
-        };
         let reduced_key = reduced_key.into_owned();
         let full_key = full_key.into_owned();
         let value = value.into_owned();
         let delta: i64 = (reduced_key.len() + full_key.len() + value.len()) as i64;
-        let previous = value_lru.push(reduced_key, (full_key, value));
-        LargeTableEntry::<P>::update_lru_metric(context, previous, delta);
+        let previous = {
+            let Some(value_lru) = &mut entry.value_lru else {
+                return;
+            };
+            value_lru.push(reduced_key, (full_key, value))
+        };
+        entry.apply_lru_change(previous, delta);
     }
 
     /// The cell's value-change stamp for `k`, read under the row lock. Read it
@@ -1171,14 +1533,14 @@ impl<P: IndexPosition> LargeTable<P> {
         mutex
     }
 
-    fn row(&self, context: &KsContext, k: &[u8]) -> (MutexGuard<'_, Row<P>>, CellId) {
+    fn row(&self, context: &KsContext, k: &[u8]) -> (ShardLockGuard<'_, Row<P>>, CellId) {
         let cell = context.ks_config.cell_id(k);
         let mutex = context.ks_config.mutex_for_cell(&cell);
         let row = self.row_by_mutex(context, mutex);
         (row, cell)
     }
 
-    fn row_by_mutex(&self, context: &KsContext, mutex: usize) -> MutexGuard<'_, Row<P>> {
+    fn row_by_mutex(&self, context: &KsContext, mutex: usize) -> ShardLockGuard<'_, Row<P>> {
         let ks_table = self.ks_rows(&context.ks_config);
         ks_table.lock(mutex, &context.large_table_contention)
     }
@@ -1193,7 +1555,7 @@ impl<P: IndexPosition> LargeTable<P> {
         &self,
         context: &KsContext,
         cell: &CellId,
-    ) -> DbResult<MutexGuard<'_, Row<P>>> {
+    ) -> DbResult<ShardLockGuard<'_, Row<P>>> {
         let mutex = context.ks_config.mutex_for_cell(cell);
         let ks_table = self.ks_rows(&context.ks_config);
 
@@ -1436,7 +1798,7 @@ impl<P: IndexPosition> LargeTable<P> {
             for entry in row.entries.iter_mut() {
                 // Important - read last_processed_wal_position before promote_pending.
                 // See also comments in unload_if_ks_enabled.
-                let loader_last_processed = loader.last_processed();
+                let (loader_last_processed, loader_flushed_at) = loader.last_processed_with_bytes();
                 entry.promote_pending();
                 // For clean entries, advance last_processed to the current WAL position so
                 // that replay_from in the snapshot reflects the actual WAL frontier rather
@@ -1449,10 +1811,7 @@ impl<P: IndexPosition> LargeTable<P> {
                     && !entry.state.is_empty()
                     && loader_last_processed >= entry.last_processed
                 {
-                    entry.set_last_processed(
-                        loader_last_processed,
-                        loader.flushed_at_bytes(loader_last_processed),
-                    );
+                    entry.set_last_processed(loader_last_processed, loader_flushed_at);
                 }
                 // `entry.levels()` is the full on-disk level list for this
                 // cell. Today it's always len 0 or 1; persisting it verbatim
@@ -1872,6 +2231,194 @@ impl<P: IndexPosition> LargeTable<P> {
         Ok(())
     }
 
+    /// True when the database's metrics handles exist and the memory-gauge
+    /// reporter is enabled (`memory_gauge_interval_secs > 0`).
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    pub(crate) fn memory_stats_enabled(&self) -> bool {
+        self.metrics.memory_stats_enabled() && self.config.memory_gauge_interval_secs > 0
+    }
+
+    /// Refresh the cold memory snapshot when the configured interval elapsed.
+    ///
+    /// This is the single reporter contract: the Sui adapter calls it from
+    /// its periodic scrape. Between walks it returns the last snapshot so the
+    /// published gauge names and values stay stable. Disabled metrics or a
+    /// zero interval return `None` without walking or calling `mallinfo2`.
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    pub(crate) fn report_memory_stats_if_due(&self) -> Option<MemorySnapshot> {
+        if !self.memory_stats_enabled() {
+            return None;
+        }
+        let interval = Duration::from_secs(self.config.memory_gauge_interval_secs);
+        let mut state = self.memory_stats_state.lock();
+        if let Some(last_walk) = state.last_walk
+            && last_walk.elapsed() < interval
+        {
+            return state.snapshot;
+        }
+        Some(self.run_memory_stats_walk(&mut state))
+    }
+
+    /// Walk every cell once and publish the logical index-memory gauges.
+    ///
+    /// The per-cell fields read here are O(1): the flat buffer length and
+    /// entry count, the overlay key count and key bytes, the level positions
+    /// and the Bloom filter bit length. Each row lock copies those raw
+    /// counters into a reusable sample buffer and is released before any
+    /// aggregation, so the hold is minimal. The caller is a cold periodic
+    /// reporter (the Sui adapter sampler) or a test.
+    #[cfg(test)]
+    pub(crate) fn report_memory_stats(&self) -> MemoryStats {
+        self.report_memory_stats_with_allocator().0
+    }
+
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    fn report_memory_stats_with_allocator(
+        &self,
+    ) -> (MemoryStats, Option<crate::metrics::AllocatorStats>) {
+        let started = Instant::now();
+        let (stats, allocator) = self.collect_memory_stats();
+        self.metrics
+            .memory_stats_walk_mcs
+            .observe(started.elapsed().as_micros() as f64);
+        (stats, allocator)
+    }
+
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    fn run_memory_stats_walk(&self, state: &mut MemoryStatsState) -> MemorySnapshot {
+        let started = Instant::now();
+        let (stats, allocator) = self.report_memory_stats_with_allocator();
+        let snapshot = MemorySnapshot { stats, allocator };
+        state.last_walk = Some(started);
+        state.snapshot = Some(snapshot);
+        state.walks = state.walks.saturating_add(1);
+        snapshot
+    }
+
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    fn collect_memory_stats(&self) -> (MemoryStats, Option<crate::metrics::AllocatorStats>) {
+        let data_map_entry_bytes =
+            u64::try_from(
+                std::mem::size_of::<Bytes>()
+                    + std::mem::size_of::<
+                        crate::index::versioned_overlay::Versions<IndexWalPosition<P>>,
+                    >(),
+            )
+            .unwrap_or(u64::MAX);
+        let mut total = MemoryStats::default();
+        let mut samples: Vec<MemoryCellSample> = Vec::new();
+        let mut frames: Vec<u32> = Vec::new();
+        for ks_table in &self.table {
+            let mut stats = MemoryStats::default();
+            let mut state_bytes = [0u64; 5];
+            let mut state_counts = [0u64; 5];
+            for mutex in ks_table.rows.mutexes() {
+                loop {
+                    let lock = mutex.lock();
+                    samples.clear();
+                    frames.clear();
+                    let samples_capacity = samples.capacity();
+                    let frames_capacity = frames.capacity();
+                    let copied = copy_memory_samples(
+                        &lock.entries,
+                        &mut samples,
+                        &mut frames,
+                        samples_capacity,
+                        frames_capacity,
+                    );
+                    drop(lock);
+                    if copied {
+                        break;
+                    }
+                    let next_samples = samples_capacity.saturating_mul(2).max(16);
+                    let next_frames = frames_capacity.saturating_mul(2).max(16);
+                    samples.clear();
+                    frames.clear();
+                    samples.reserve(next_samples);
+                    frames.reserve(next_frames);
+                }
+                for sample in &samples {
+                    let blob_bytes = sample_blob_bytes(&frames, sample);
+                    accumulate_memory_sample(
+                        &mut stats,
+                        &mut state_bytes,
+                        &mut state_counts,
+                        *sample,
+                        blob_bytes,
+                        data_map_entry_bytes,
+                    );
+                }
+            }
+            stats.state_bytes = state_bytes;
+            stats.state_counts = state_counts;
+            let ks_name = ks_table.context.name();
+            let set = |gauge: &crate::metrics::MetricIntGaugeVec, value: u64| {
+                gauge
+                    .with_label_values(&[ks_name])
+                    .set(saturating_i64(value));
+            };
+            set(&self.metrics.index_flat_bytes, stats.flat_bytes);
+            set(&self.metrics.index_blob_bytes, stats.blob_bytes);
+            set(&self.metrics.index_flat_entries, stats.flat_entries);
+            set(&self.metrics.data_map_entries, stats.data_entries);
+            set(&self.metrics.data_map_key_bytes, stats.data_key_bytes);
+            set(&self.metrics.data_map_bytes, stats.data_map_bytes);
+            set(&self.metrics.index_resident_bytes, stats.resident_bytes);
+            set(&self.metrics.bloom_bytes, stats.bloom_bytes);
+            set(&self.metrics.index_loaded_cells, stats.loaded_cells);
+            set(&self.metrics.index_dirty_cells, stats.dirty_cells);
+            set(
+                &self.metrics.index_loaded_clean_cells,
+                stats.loaded_clean_cells,
+            );
+            set(
+                &self.metrics.index_dirty_loaded_cells,
+                stats.dirty_loaded_cells,
+            );
+            set(
+                &self.metrics.index_dirty_unloaded_cells,
+                stats.dirty_unloaded_cells,
+            );
+            set(&self.metrics.index_empty_cells, stats.empty_cells);
+            set(&self.metrics.index_unloaded_cells, stats.unloaded_cells);
+            set(&self.metrics.index_loaded_bytes, stats.loaded_bytes);
+            set(&self.metrics.index_dirty_bytes, stats.dirty_bytes);
+            let state_names = [
+                "empty",
+                "unloaded",
+                "loaded",
+                "dirty_unloaded",
+                "dirty_loaded",
+            ];
+            for ((name, bytes), count) in state_names.iter().zip(state_bytes).zip(state_counts) {
+                self.metrics
+                    .entry_state_bytes
+                    .with_label_values(&[ks_name, name])
+                    .set(saturating_i64(bytes));
+                self.metrics
+                    .entry_state
+                    .with_label_values(&[ks_name, name])
+                    .set(saturating_i64(count));
+            }
+            total.add(&stats);
+        }
+        let allocator = crate::metrics::AllocatorStats::get();
+        if let Some(stats) = allocator {
+            self.metrics.report_process_allocator(&stats);
+        }
+        (total, allocator)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory_stats_walk_count(&self) -> u64 {
+        self.memory_stats_state.lock().walks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_memory_stats_due_for_test(&self) {
+        self.memory_stats_state.lock().last_walk = None;
+    }
+
     pub fn report_entries_state(&self) {
         let mut states: HashMap<(String, &'static str), i64> = HashMap::new();
         for ks_table in &self.table {
@@ -2001,6 +2548,19 @@ impl<P: IndexPosition> LargeTable<P> {
         row.try_entry_mut(cell).map(|entry| entry.last_processed)
     }
 
+    /// Test-only view of a cell's pending async flush cut and its byte stamp;
+    /// `None` when no flush is pending.
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    pub(crate) fn pending_flush_for_test(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+    ) -> Option<(P::Cut, u64)> {
+        self.with_entry_for_test(context, cell, |entry| {
+            Some((entry.pending_last_processed?, entry.pending_flushed_at?))
+        })
+    }
+
     /// Test-only access to a cell's entry under its row lock, mirroring the
     /// flusher-completion callbacks: like them it runs `promote_pending`
     /// before handing the entry to `f`.
@@ -2052,7 +2612,8 @@ impl<P: IndexPosition> LargeTable<P> {
                 for entry in row.entries.iter_mut() {
                     // Important - read last_processed before promote_pending.
                     // See also comments in unload_if_ks_enabled.
-                    let loader_last_processed = loader.last_processed();
+                    let (loader_last_processed, loader_flushed_at) =
+                        loader.last_processed_with_bytes();
                     entry.promote_pending();
                     for pos in entry.levels.iter() {
                         let file_id = layout.locate_file(pos.offset());
@@ -2061,7 +2622,7 @@ impl<P: IndexPosition> LargeTable<P> {
                     entry.request_flush_if_behind(
                         &self.flusher,
                         loader_last_processed,
-                        loader.flushed_at_bytes(loader_last_processed),
+                        loader_flushed_at,
                         threshold_position,
                     );
                 }
@@ -2084,12 +2645,13 @@ impl<P: IndexPosition> LargeTable<P> {
                 for mutex in ks_table.rows.mutexes() {
                     let mut row = mutex.lock();
                     for entry in row.entries.iter_mut() {
-                        let loader_last_processed = loader.last_processed();
+                        let (loader_last_processed, loader_flushed_at) =
+                            loader.last_processed_with_bytes();
                         entry.promote_pending();
                         entry.request_force_relocate(
                             &self.flusher,
                             loader_last_processed,
-                            loader.flushed_at_bytes(loader_last_processed),
+                            loader_flushed_at,
                             relocate_files,
                         );
                     }
@@ -2237,6 +2799,16 @@ pub trait Loader {
     /// supplies its own value-byte counter (its cut has no byte meaning).
     fn flushed_at_bytes(&self, cut: <Self::Position as IndexPosition>::Cut) -> u64;
 
+    /// Combined cold read of the flush frontier and the byte position to stamp
+    /// with it. A version-carrying loader overrides this to read the composed
+    /// cut and its latch pin bytes from one consistent latch snapshot at
+    /// request time; the default composes the two existing reads for native
+    /// positions, where the cut is its own byte position.
+    fn last_processed_with_bytes(&self) -> (<Self::Position as IndexPosition>::Cut, u64) {
+        let cut = self.last_processed();
+        (cut, self.flushed_at_bytes(cut))
+    }
+
     /// The bound a cell's anchor must not exceed when its first write is
     /// inserted (see [`IndexPosition::anchor_cut`] and `mark_dirty`): a cut
     /// below which every write is already in the index, so every write still to
@@ -2330,6 +2902,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             value_cache_generation,
             #[cfg(feature = "experimental-distributed")]
             value_epoch: 0,
+            value_cache_bytes: 0,
             last_reported_key_bytes: 0,
             last_reported_flat_bytes: 0,
             last_reported_dirty_count: 0,
@@ -2497,11 +3070,16 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         }
         self.report_loaded_keys_count();
 
-        if let Some(value_lru) = &mut self.value_lru {
+        if self.value_lru.is_some() {
             let lru_value = lru_value.expect("lru_value must be provided if LRU is configured");
             let delta: i64 = (k.len() + full_key.len() + lru_value.len()) as i64;
-            let previous = value_lru.push(k, (full_key, lru_value.clone()));
-            Self::update_lru_metric(&self.context, previous, delta);
+            let previous = {
+                let Some(value_lru) = &mut self.value_lru else {
+                    unreachable!()
+                };
+                value_lru.push(k, (full_key, lru_value.clone()))
+            };
+            self.apply_lru_change(previous, delta);
         }
     }
 
@@ -2523,14 +3101,12 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         self.report_loaded_keys_count();
 
         // Remove from LRU cache if enabled
-        if let Some(value_lru) = &mut self.value_lru {
-            let previous = value_lru.pop(&k);
-            Self::update_lru_metric(
-                &self.context,
-                previous.map(|(full_key, v)| (k, (full_key, v))),
-                0,
-            );
-        }
+        let previous = self
+            .value_lru
+            .as_mut()
+            .and_then(|value_lru| value_lru.pop(&k))
+            .map(|(full_key, v)| (k, (full_key, v)));
+        self.apply_lru_change(previous, 0);
     }
 
     /// Drain a [`CellReplayBuffer`] into this entry. See
@@ -2541,9 +3117,12 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     /// pushed in WAL order, so the cutoff resolves to a single
     /// `partition_point` + `truncate`.
     ///
-    /// During replay the cell is in `Empty` or `Unloaded` state (no
-    /// `maybe_load` call) and `entry.data` is the default IndexTable, so we
-    /// can replace it wholesale with a flat buffer built from the sorted
+    /// A cell with no in-memory index is in `Empty` state (no `maybe_load`
+    /// call) or holds only its blob (`Unloaded`), so its entries replace the
+    /// default IndexTable wholesale as one flat buffer built from the sorted
+    /// entries. A cell an earlier spill left an overlay in keeps it: those
+    /// entries are merged into, never replaced (`retain_unprocessed` clears
+    /// `flat`, so a spilled cell's unprocessed entries must live in `data`).
     fn apply_replay_buffer<L: Loader<Position = P>>(
         &mut self,
         mut entries: CellReplayBuffer<P>,
@@ -2558,14 +3137,15 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         if let Some(cutoff) = cutoff {
             let cut = entries.partition_point(|(_, iwp)| P::tagged_position(*iwp).precedes(cutoff));
             entries.truncate(cut);
-            if entries.is_empty() {
-                return;
-            }
         }
-        debug_assert!(
-            self.data.is_empty(),
-            "apply_replay_buffer expects a fresh entry — replay never auto-loads L0",
-        );
+        self.drop_covered_replay_entries(&mut entries);
+        if entries.is_empty() {
+            return;
+        }
+        if !self.data.is_empty() {
+            self.merge_replay_buffer(entries, loader);
+            return;
+        }
         // `entries` was pushed in write order, so `entries[0]` has the earliest
         // position for this cell — anchor `mark_dirty` on it. A fresh cell
         // anchors exactly: replay has no write in flight, so `mark_dirty`'s
@@ -2585,28 +3165,97 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         } else {
             self.state.mark_dirty();
         }
-        // highest-position (latest) write comes first; `dedup_by` then keeps
-        // exactly that entry per key.
+        Self::sort_and_dedup_replay_entries(&mut entries);
+        Self::record_replay_entries_in_bloom(&mut self.bloom_filter, &entries);
+        self.data = ArcCow::new_owned(IndexTable::from_sorted_entries(entries));
+        self.report_loaded_keys_count();
+    }
+
+    /// Merge a [`CellReplayBuffer`] into a cell that already holds replayed
+    /// data: an earlier spill applied entries to it, and a flush may have
+    /// written some of them to a blob and retained the rest in `data`. A
+    /// replacement would drop those retained entries (`retain_unprocessed`
+    /// clears `flat`, so they must live in `data`) and the cell's levels.
+    ///
+    /// The later write of a key wins and a tombstone stays a tombstone.
+    fn merge_replay_buffer<L: Loader<Position = P>>(
+        &mut self,
+        mut entries: CellReplayBuffer<P>,
+        loader: &L,
+    ) {
+        self.drop_covered_replay_entries(&mut entries);
+        if entries.is_empty() {
+            return;
+        }
+        // The fresh-cell branch of `apply_replay_buffer` never reaches here,
+        // but a spill may be the first thing replay applies to an `Empty`
+        // cell with a non-empty buffer; anchor it exactly as that branch does.
+        if self.state.is_empty() {
+            let first_position = P::tagged_update_position(entries[0].1);
+            self.mark_dirty(
+                first_position,
+                || loader.flushed_at_bytes(first_position.frontier()),
+                || first_position.frontier(),
+            );
+        } else {
+            self.state.mark_dirty();
+        }
+        Self::sort_and_dedup_replay_entries(&mut entries);
+        Self::record_replay_entries_in_bloom(&mut self.bloom_filter, &entries);
+        // One entry per key survives the dedup, so this table never holds two
+        // positions of a key and `checked_insert`'s ordering assertions hold.
+        let mut incoming = IndexTable::<P>::default();
+        for (key, iwp) in entries {
+            let position = P::tagged_position(iwp);
+            if P::tagged_is_removed(iwp) {
+                incoming.remove(key, position);
+            } else {
+                incoming.insert(key, position);
+            }
+        }
+        self.data.make_mut().merge_dirty_no_clean(&incoming);
+        self.report_loaded_keys_count();
+    }
+
+    /// Drop the replayed entries the cell's own blob already covers: every
+    /// position below `last_processed`. The blob holds the newer position of
+    /// every such key (it covers everything below the frontier). Replay
+    /// reaches them when it starts below a frontier its control region
+    /// recorded: letting them into the overlay would shadow the blob on reads
+    /// and, worse, a flush would write the older position over the newer one.
+    fn drop_covered_replay_entries(&self, entries: &mut CellReplayBuffer<P>) {
+        let frontier = self.last_processed;
+        entries.retain(|(_, iwp)| !P::tagged_position(*iwp).below(frontier));
+    }
+
+    /// Resolve the replay buffer's per-key overwrites: entries were pushed in
+    /// write order, so sorting by key with the newest position first lets
+    /// `dedup_by` keep exactly the latest write of each key.
+    fn sort_and_dedup_replay_entries(entries: &mut CellReplayBuffer<P>) {
         entries.sort_unstable_by(|a, b| {
             a.0.as_ref()
                 .cmp(b.0.as_ref())
                 .then_with(|| P::tagged_position(b.1).cmp(&P::tagged_position(a.1)))
         });
         entries.dedup_by(|a, b| a.0.as_ref() == b.0.as_ref());
-        if let Some(bloom_filter) = &mut self.bloom_filter {
-            // Match the live path: only inserts populate the bloom; tombstones
-            // do not. A key whose last replay write is a `Removed` tombstone
-            // and that has no value in any deeper level would otherwise show
-            // up as a false-positive "maybe present" until the next bloom
-            // rebuild.
-            for (key, iwp) in entries.iter() {
+    }
+
+    /// Record the entries' keys in the cell's bloom filter. Match the live
+    /// path: only inserts populate the bloom; tombstones do not. A key whose
+    /// last replay write is a `Removed` tombstone and that has no value in any
+    /// deeper level would otherwise show up as a false-positive "maybe
+    /// present" until the next bloom rebuild.
+    fn record_replay_entries_in_bloom(
+        bloom_filter: &mut Option<BloomFilter>,
+        entries: &[(Bytes, IndexWalPosition<P>)],
+    ) {
+        if let Some(bloom_filter) = bloom_filter {
+            for (key, iwp) in entries {
                 if !P::tagged_is_removed(*iwp) {
                     bloom_filter.insert(&key.as_ref());
                 }
             }
         }
-        self.data = ArcCow::new_owned(IndexTable::from_sorted_entries(entries));
-        self.report_loaded_keys_count();
     }
 
     fn promote_pending(&mut self) {
@@ -2726,15 +3375,18 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         }
     }
 
-    fn update_lru_metric(
-        context: &KsContext,
-        previous: Option<(Bytes, (Bytes, Bytes))>,
-        mut delta: i64,
-    ) {
+    fn apply_lru_change(&mut self, previous: Option<(Bytes, (Bytes, Bytes))>, mut delta: i64) {
         if let Some((p_key, (p_full_key, p_value))) = previous {
             delta -= (p_key.len() + p_full_key.len() + p_value.len()) as i64;
         }
-        context.value_cache_size.add(delta);
+        self.value_cache_bytes = if delta >= 0 {
+            self.value_cache_bytes
+                .saturating_add(usize::try_from(delta).unwrap_or(usize::MAX))
+        } else {
+            self.value_cache_bytes
+                .saturating_sub(usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX))
+        };
+        self.context.value_cache_size.add(delta);
     }
 
     pub fn get(&self, k: &[u8]) -> Option<P> {
@@ -3103,7 +3755,10 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             self.pending_last_processed.is_none(),
             "sync_flush is called while async flush is in progress"
         );
-        let last_processed = loader.last_processed();
+        // Capture the frontier and its byte stamp together before any I/O:
+        // a latch that clamps the cut can release during handle_command, and a
+        // later flushed_at_bytes read would fall back to the live counter.
+        let (last_processed, flushed_at) = loader.last_processed_with_bytes();
         // Important: promote pending should be called after last_processed read from loader
         // See also comments in unload_if_ks_enabled.
         self.promote_pending();
@@ -3125,7 +3780,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         };
 
         // Perform a synchronous flush
-        let Some((_original_index, new_levels)) = handle_command(
+        let Some((original_index, new_levels)) = handle_command(
             loader,
             &IndexFlushCommand::new(self.context.id(), self.cell.clone(), flush_kind),
             &self.context,
@@ -3133,7 +3788,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         ) else {
             return Ok(());
         };
-        self.commit_flushed_cut(last_processed, loader.flushed_at_bytes(last_processed));
+        // Drop the command-completion reference before clear_after_flush: with
+        // only `self.data` left, ArcCow::make_mut mutates in place instead of
+        // cloning the whole cell table.
+        drop(original_index);
+        self.commit_flushed_cut(last_processed, flushed_at);
         if self.context.ks_config.unloading_disabled() && self.state.is_loaded() {
             // An unloading-disabled cell is never evicted, so its reads stay on
             // the in-memory overlay and never fall through to the freshly
@@ -3166,10 +3825,12 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             if self.context.config.sync_flush {
                 self.sync_flush(loader, RelocationFlush::None)?;
             } else {
-                // Perform async flush - store the captured value for later
-                let loader_last_processed = loader.last_processed();
+                // Perform async flush - store the captured value and its byte
+                // stamp from one consistent latch snapshot, never re-read after
+                // the flush I/O.
+                let (loader_last_processed, loader_flushed_at) = loader.last_processed_with_bytes();
                 self.pending_last_processed = Some(loader_last_processed);
-                self.pending_flushed_at = Some(loader.flushed_at_bytes(loader_last_processed));
+                self.pending_flushed_at = Some(loader_flushed_at);
                 // Important - it is required to call promote_pending once
                 // more after acquiring Loader::last_processed.
                 // This ensures that all batch writes committed
@@ -3282,6 +3943,13 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         // Now that flush is complete, commit pending_last_processed.
         let pending_last_processed = self.commit_pending_last_processed();
         if self.data.same_shared(&original_index) {
+            // Release the flush command's reference before `clear_after_flush`:
+            // `ArcCow::make_mut` clones the whole cell table while a second
+            // owner exists, and this branch is about to discard the processed
+            // entries anyway. Keeping the reference would copy every entry of
+            // a large cell on the flusher thread for no result, a transient
+            // allocation whose size is the cell's entire index.
+            drop(original_index);
             self.clear_after_flush(new_levels, pending_last_processed, true);
         } else {
             self.data
@@ -3314,14 +3982,19 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         // Drop cached values too. A cleared cell has no live entries, but the
         // read path consults the value LRU *before* the `Empty` state check, so
         // a retained entry would serve a stale value for a dropped key.
-        if let Some(value_lru) = &mut self.value_lru {
-            let freed: i64 = value_lru
-                .iter()
-                .map(|(k, (full_key, value))| (k.len() + full_key.len() + value.len()) as i64)
-                .sum();
-            value_lru.clear();
-            self.context.value_cache_size.add(-freed);
-        }
+        let freed = self
+            .value_lru
+            .as_mut()
+            .map(|value_lru| {
+                let freed: i64 = value_lru
+                    .iter()
+                    .map(|(k, (full_key, value))| (k.len() + full_key.len() + value.len()) as i64)
+                    .sum();
+                value_lru.clear();
+                freed
+            })
+            .unwrap_or(0);
+        self.apply_lru_change(None, -freed);
         // A cleared cell is a fresh empty one: no cadence yet, as in `new_empty`.
         self.set_last_processed(P::Cut::NONE, 0);
         self.report_loaded_keys_count();
@@ -4814,7 +5487,13 @@ mod tests {
 mod cadence_tests;
 
 #[cfg(test)]
+mod memory_stats_tests;
+
+#[cfg(test)]
 mod flush_cut_tests;
 
 #[cfg(all(test, feature = "experimental-distributed"))]
 mod cell_update_tests;
+
+#[cfg(all(test, feature = "experimental-distributed"))]
+mod flush_in_place_tests;

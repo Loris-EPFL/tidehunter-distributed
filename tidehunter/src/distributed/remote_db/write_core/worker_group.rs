@@ -1,5 +1,6 @@
 use super::super::{
-    AppendByteBudget, Client, LocalDbError, PartitionConfig, ReferenceDirectory, WorkerItem,
+    AppendByteBudget, Client, LeasedSealPolicy, LocalDbError, PartitionConfig, ReferenceDirectory,
+    WorkerItem,
 };
 use super::completion::{AppendCompletion, DrainStop, GroupCompletion, WorkerAccounting};
 use super::owner_queue::{HeadStop, OwnerQueue};
@@ -15,6 +16,11 @@ pub(in crate::distributed::remote_db) struct WorkerPolicy {
     /// `RemoteDatabaseConfig::leased_submit_redrain`; only leased live writes
     /// have the pre-submit re-drain.
     pub leased_submit_redrain: bool,
+    /// Adaptive seal policy of the leased write path (S6).
+    pub seal: LeasedSealPolicy,
+    /// Bounded spin before the worker blocks on its empty inbox; zero blocks
+    /// at once.
+    pub inbox_spin: std::time::Duration,
 }
 
 impl WorkerPolicy {
@@ -23,6 +29,8 @@ impl WorkerPolicy {
         max_pending_batches: usize,
         append_occupancy: usize,
         leased_submit_redrain: bool,
+        seal: LeasedSealPolicy,
+        inbox_spin: std::time::Duration,
     ) -> Result<Self, LocalDbError> {
         let largest_charge = storage
             .group_limits
@@ -41,6 +49,8 @@ impl WorkerPolicy {
             append_occupancy,
             append_bytes,
             leased_submit_redrain,
+            seal,
+            inbox_spin,
         })
     }
 }
@@ -78,6 +88,7 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
     let mut charge = 64usize;
     let mut batches = Vec::new();
     let mut sequences = Vec::new();
+    let mut sampled = false;
     let mut rejected = false;
     let mut credit_blocked = false;
     let mut stop = DrainStop::Limit;
@@ -135,7 +146,7 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
             charge = next_charge;
             true
         });
-        let Some((sequence, batch)) = next else {
+        let Some((sequence, batch, batch_sampled)) = next else {
             stop = if credit_blocked {
                 DrainStop::Credit
             } else if rejected {
@@ -152,6 +163,7 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
         };
         sequences.push(sequence);
         batches.push(batch);
+        sampled |= batch_sampled;
     }
     // A geometry rejection with nothing taken can never fit any group. An empty
     // queue with nothing taken is a poll, not a drain.
@@ -180,6 +192,7 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
         Arc::clone(completion),
         charge,
         Arc::clone(accounting),
+        sampled,
     );
     Ok(GroupDrain::Ready(WorkerItem::Append(batches, result)))
 }

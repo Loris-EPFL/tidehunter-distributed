@@ -587,6 +587,7 @@ def run_case(controller, job, api):
     receipt = dict(job=job, status='failed', binary_blake2b512=controller.config['binary_blake2b512'],
                    artifacts_sha256={}, measurement_evidence={}, counter_evidence={}, raw_artifacts_validated=False)
     started, failure = time.monotonic(), None
+    case_started_utc = api.utc().isoformat()
     spent = getattr(controller, '_fleet_tool_seconds', {})
     allowance = TOOL_BUDGET_SECONDS[job['case_kind']] - spent.get(job['case_kind'], 0)
     deadline = started + min(600, allowance)
@@ -612,6 +613,13 @@ def run_case(controller, job, api):
         receipt['error'] = type(exc).__name__ + ': ' + str(exc)
         api.dump(directory / 'failure.json', failure_evidence(exc))
     finally:
+        if failure is not None:
+            attach = getattr(controller, 'attach_coordinator_failure_evidence', None)
+            if attach is not None:
+                attach(directory, job, case_started_utc, receipt)
+            else:
+                receipt['failure_coordinator_evidence'] = {
+                    'available': False, 'reason': 'controller has no coordinator evidence capture'}
         path = directory / 'phase_timing.json'
         spent[job['case_kind']] = spent.get(job['case_kind'], 0) + time.monotonic() - started
         controller._fleet_tool_seconds = spent

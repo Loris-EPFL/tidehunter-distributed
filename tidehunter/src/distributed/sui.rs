@@ -16,9 +16,11 @@ use super::codec::Mutation;
 use super::remote_db::{ConcurrentRemoteDatabase, RemoteDatabase, RemoteDatabaseConfig};
 use super::write_timeline::{WriteTimelineExport, WriteTimelineSample, WriteTimelineStage};
 use crate::config::Config;
+use crate::context::DbOpKind;
 use crate::db::{Db as NativeDb, DbError};
 use crate::key_shape::{KeyShape, KeySpace};
-use crate::metrics::Metrics;
+use crate::lock_metrics::{self, LockClass};
+use crate::metrics::{MetricHistogram, MetricIntCounter, Metrics, TimerExt};
 use crate::minibytes::Bytes;
 use parking_lot::RwLock;
 use std::path::Path;
@@ -29,6 +31,8 @@ use std::time::Instant;
 mod coordinator_evidence;
 mod drop_cells;
 mod iter;
+#[cfg(test)]
+pub(crate) use iter::ScalarTestFault;
 pub(crate) mod kv_capture;
 mod relocation;
 #[cfg(feature = "test_methods")]
@@ -51,36 +55,9 @@ fn remote_error(e: super::storage::LocalDbError) -> DbError {
 }
 
 #[cfg(test)]
-mod marker_tests {
-    use super::remote_error;
-    use crate::distributed::storage::LocalDbError;
-
-    /// The Exact-era marker reaches the adapter as caller input, not as an
-    /// undifferentiated I/O failure, and the mapping is specific: an error
-    /// without the marker keeps its own kind. This covers the adapter half
-    /// only; format_gate_tests covers the engine open that produces it.
-    #[test]
-    fn exact_era_manifest_maps_to_invalid_input_and_others_keep_their_kind() {
-        let marked = remote_error(
-            LocalDbError::new("unsupported legacy distributed mode exact_index")
-                .mark_exact_era_manifest(),
-        );
-        match marked {
-            super::DbError::Io(error) => {
-                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput)
-            }
-            other => panic!("expected an IO error, got {other:?}"),
-        }
-        let unmarked = remote_error(LocalDbError::with_kind(
-            std::io::ErrorKind::TimedOut,
-            "busy",
-        ));
-        match unmarked {
-            super::DbError::Io(error) => assert_eq!(error.kind(), std::io::ErrorKind::TimedOut),
-            other => panic!("expected an IO error, got {other:?}"),
-        }
-    }
-}
+mod marker_tests;
+#[cfg(test)]
+mod read_tests;
 
 /// Cumulative completed spans, including failed calls and unwinding. Nanoseconds
 /// are sums across callers, not wall time or means. Recording allocates nothing.
@@ -93,7 +70,7 @@ struct Stage {
 }
 struct StageTimer<'a> {
     stage: &'a Stage,
-    began: Option<Instant>,
+    began: Instant,
     failed: bool,
 }
 impl Stage {
@@ -102,22 +79,17 @@ impl Stage {
         self.calls.store(0, Ordering::Relaxed);
         self.errors.store(0, Ordering::Relaxed);
     }
-    fn record(&self, ns: Option<u64>, failed: bool) {
-        if let Some(ns) = ns {
-            self.ns.fetch_add(ns, Ordering::Relaxed);
-        }
+    fn record(&self, ns: u64, failed: bool) {
+        self.ns.fetch_add(ns, Ordering::Relaxed);
         if failed {
             self.errors.fetch_add(1, Ordering::Relaxed);
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
     }
     fn start(&self) -> StageTimer<'_> {
-        self.start_if(true)
-    }
-    fn start_if(&self, timed: bool) -> StageTimer<'_> {
         StageTimer {
             stage: self,
-            began: timed.then(Instant::now),
+            began: Instant::now(),
             failed: true,
         }
     }
@@ -125,14 +97,22 @@ impl Stage {
         &self,
         f: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        self.run_if(true, f)
+        self.run_sampled(true, f)
     }
-    fn run_if<T, E>(
+    /// Run `f` under a stage timer only while `sampled` holds.
+    ///
+    /// A disarmed sample costs one caller-side load: no clock, no counter and
+    /// no `Drop`. `run_if` kept the call and error counts, which is what made
+    /// the read profile keep recording after its sample was spent.
+    fn run_sampled<T, E>(
         &self,
-        timed: bool,
+        sampled: bool,
         f: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        let mut timer = self.start_if(timed);
+        if !sampled {
+            return f();
+        }
+        let mut timer = self.start();
         let result = f();
         timer.failed = result.is_err();
         result
@@ -146,9 +126,7 @@ impl Stage {
 }
 impl Drop for StageTimer<'_> {
     fn drop(&mut self) {
-        let ns = self
-            .began
-            .map(|began| began.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        let ns = self.began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.stage.record(ns, self.failed);
     }
 }
@@ -520,6 +498,9 @@ pub struct Db {
     backend: Backend,
     shape: KeyShape,
     capture_id: u64,
+    /// Engine `db_op` and `write_batch_times` handles of the remote backend;
+    /// `None` on native, whose `Db` records them itself.
+    engine_ops: Option<EngineOpMetrics>,
     writes: RwLock<()>,
     write_gate_wait: Stage,
     durable_native: AtomicBool,
@@ -551,6 +532,8 @@ struct Remote {
     /// (see `iter`), reported as `iterator_latched_skips`: a rise means a latch
     /// may have failed to keep a row. Tombstones are not counted.
     latched_skips: Arc<AtomicU64>,
+    /// Cumulative iterator read-ahead timing and batch counters.
+    iterator_metrics: Arc<iter::IteratorScanMetrics>,
 }
 impl Remote {
     /// Join the relocation worker, then take the database out of its `Arc`.
@@ -559,6 +542,128 @@ impl Remote {
         Arc::try_unwrap(self.db)
             .map_err(|_| error("remote database still shared after the relocation worker joined"))
     }
+}
+
+/// Engine `Db` operation metrics of the remote backend, resolved once per
+/// keyspace at open: a Sui call never looks up a label pair or allocates.
+///
+/// The adapter records at the Sui API boundary, where native `Db` records for
+/// its backend, so each call is observed exactly once and internal work
+/// (relocation, snapshots, retries, audits) is not counted. The label values
+/// are native's: `get` per key of a `multi_get`, `exists` per key of a
+/// `multi_exists`, and `write_batch` with the native untagged `ks=""`.
+struct EngineOpMetrics {
+    get: Vec<MetricHistogram>,
+    exists: Vec<MetricHistogram>,
+    write_batch: MetricHistogram,
+    write_batch_times: MetricIntCounter,
+}
+
+impl EngineOpMetrics {
+    fn new(metrics: &Metrics, shape: &KeyShape) -> Self {
+        Self {
+            get: shape
+                .iter_ks()
+                .map(|ks| {
+                    metrics
+                        .db_op_mcs
+                        .with_label_values(&[DbOpKind::Get.as_ref(), ks.name()])
+                })
+                .collect(),
+            exists: shape
+                .iter_ks()
+                .map(|ks| {
+                    metrics
+                        .db_op_mcs
+                        .with_label_values(&[DbOpKind::Exists.as_ref(), ks.name()])
+                })
+                .collect(),
+            // Native's batch op carries the batch tag in the `ks` label; the
+            // Sui adapter has no tags, so it uses native's default empty tag.
+            write_batch: metrics.db_op_mcs.with_label_values(&["write_batch", ""]),
+            write_batch_times: metrics.write_batch_times.with_label_values(&["", "write"]),
+        }
+    }
+
+    /// The scalar read timer borrows the pre-resolved per-keyspace handle:
+    /// the label lookup happened at open, and a per-call clone of it is a
+    /// needless pair of `Arc` bumps on a path that records every call.
+    fn get_timer(&self, ks: KeySpace) -> impl Drop + '_ {
+        self.get[ks.as_usize()].mcs_timer_ref()
+    }
+
+    fn exists_timer(&self, ks: KeySpace) -> impl Drop + '_ {
+        self.exists[ks.as_usize()].mcs_timer_ref()
+    }
+
+    fn write_batch_timer(&self) -> impl Drop {
+        self.write_batch.clone().mcs_timer()
+    }
+
+    fn write_batch_times_timer(&self) -> impl Drop {
+        self.write_batch_times.clone().mcs_timer()
+    }
+
+    /// One `get` observation per key, as native's per-key `Db::get` loop does.
+    /// The batch is one owner round trip, so each key gets an equal share of
+    /// the measured call instead of an individually measured span.
+    fn observe_gets(&self, ks: KeySpace, keys: usize, elapsed_mcs: u128) {
+        self.observe_per_key(&self.get[ks.as_usize()], keys, elapsed_mcs);
+    }
+
+    /// One `exists` observation per key, as native's per-key `Db::exists` loop.
+    fn observe_exists(&self, ks: KeySpace, keys: usize, elapsed_mcs: u128) {
+        self.observe_per_key(&self.exists[ks.as_usize()], keys, elapsed_mcs);
+    }
+
+    fn observe_per_key(&self, histogram: &MetricHistogram, keys: usize, elapsed_mcs: u128) {
+        if keys == 0 {
+            return;
+        }
+        let per_key_mcs = elapsed_mcs as f64 / keys as f64;
+        for _ in 0..keys {
+            histogram.observe(per_key_mcs);
+        }
+    }
+}
+
+/// The remote batch read of the Sui adapter: one trace, one batched owner
+/// fetch. Shared by `multi_get` and `multi_exists`, so only the Sui entry
+/// point records the engine op metric and the internal use is not counted
+/// twice.
+fn remote_multi_get<K: AsRef<[u8]>>(
+    remote: &Remote,
+    ks: KeySpace,
+    keys: &[K],
+    caller_id: Option<u64>,
+) -> Vec<Result<Option<Bytes>>> {
+    // An empty page has nothing to resolve and no owner to contact: answer it
+    // before the trace, the stage timer and the output vector exist.
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let trace = caller_id.and_then(|id| remote.db.begin_read_trace(id, keys.len()));
+    // One call for any key count: the table pages internally at the value
+    // reader's bounded window, so no separate large-read path exists.
+    let values = remote.bulk_read.run(|| {
+        if let Some(trace) = trace.as_ref() {
+            remote.db.traced_get_many(ks, keys, Some(trace))
+        } else {
+            remote.db.get_many(ks, keys)
+        }
+    });
+    let output: Vec<_> = match values {
+        Ok(values) => values
+            .into_iter()
+            .map(|value| value.map_err(error))
+            .collect(),
+        Err(e) => keys.iter().map(|_| Err(error(&e))).collect(),
+    };
+    if let Some(trace) = trace {
+        trace.event("api_finished");
+        trace.finish(output.iter().all(Result::is_ok));
+    }
+    output
 }
 impl Db {
     /// Live payload counters and verified namespace evidence, not configuration
@@ -710,6 +815,21 @@ impl Db {
             RemoteDatabase::open_with_local_live_fixture(path, shape, config, buffered)
         })
     }
+    /// [`Self::open_remote_with_local_live_fixture`] with caller-owned metrics.
+    #[cfg(feature = "test-utils")]
+    pub fn open_remote_with_local_live_fixture_metrics(
+        path: &Path,
+        shape: KeyShape,
+        config: RemoteDatabaseConfig,
+        buffered: bool,
+        metrics: Arc<Metrics>,
+    ) -> Result<Arc<Self>> {
+        Self::open_remote_inner(path, shape, config, |path, shape, config| {
+            RemoteDatabase::open_with_local_live_fixture_metrics(
+                path, shape, config, buffered, metrics,
+            )
+        })
+    }
     /// `open_remote` over the unbuffered ordinary-file live I/O fixture;
     /// never a hardware qualification route.
     #[cfg(any(test, feature = "test-utils"))]
@@ -768,16 +888,25 @@ impl Db {
                 write_commit: Stage::default(),
                 profile,
                 latched_skips: Arc::new(AtomicU64::new(0)),
+                iterator_metrics: Arc::new(iter::IteratorScanMetrics::default()),
             }),
             shape,
             capture_id,
         ))
     }
     fn new(backend: Backend, shape: KeyShape, capture_id: u64) -> Arc<Self> {
+        let engine_ops = match &backend {
+            Backend::Native(_) => None,
+            Backend::Remote(remote) => Some(EngineOpMetrics::new(
+                remote.db.hybrid_table().metrics(),
+                &shape,
+            )),
+        };
         Arc::new(Self {
             backend,
             shape,
             capture_id,
+            engine_ops,
             writes: RwLock::new(()),
             write_gate_wait: Stage::default(),
             durable_native: AtomicBool::new(false),
@@ -788,13 +917,18 @@ impl Db {
             scan_records: Arc::new(AtomicU64::new(0)),
         })
     }
-    fn write_gate(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
-        self.write_gate_wait.measure(|| self.writes.write())
+    /// The exclusive gate of a flush or eviction. Charged to one lock class,
+    /// so its wait is comparable with the shared commit acquisitions that it
+    /// excludes.
+    fn write_gate(&self) -> crate::lock_metrics::RwWriteProbe<'_, ()> {
+        self.write_gate_wait
+            .measure(|| lock_metrics::rwlock_write(LockClass::SuiWriteGate, &self.writes))
     }
-    fn shared_write_gate(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+    fn shared_write_gate(&self) -> crate::lock_metrics::RwReadProbe<'_, ()> {
         // Hold through acknowledgement so maintenance cannot scan a cut while
         // an earlier writer is still unpublished. Independent writers overlap.
-        self.write_gate_wait.measure(|| self.writes.read())
+        self.write_gate_wait
+            .measure(|| lock_metrics::rwlock_read(LockClass::SuiWriteGate, &self.writes))
     }
     /// Select the first N native foreground durability barriers; zero adds no clocks.
     /// Configure before serving. Maintenance/audit persistence is not sampled.
@@ -913,9 +1047,39 @@ impl Db {
         }
         Ok(())
     }
+    /// Refresh the cold memory-gauge snapshot when its configured interval
+    /// elapsed. A cold reporter thread calls this; there is no data-path work.
+    pub fn refresh_memory_stats_if_due(&self) -> bool {
+        match &self.backend {
+            Backend::Native(db) => db.refresh_memory_stats_if_due(),
+            Backend::Remote(remote) => remote.db.report_memory_stats_if_due().is_some(),
+        }
+    }
+
+    /// Publish the cold index-memory snapshot and the process allocator state
+    /// into the caller's timing-metric visitor. The Sui metrics sampler is the
+    /// single periodic reporter: the O(cells) walk and the `mallinfo2` sample
+    /// run at most once per `memory_gauge_interval_secs` (0 disables both),
+    /// and scrapes between walks emit the cached snapshot so gauge names and
+    /// values stay stable.
+    fn visit_memory_metrics(&self, set: &mut impl FnMut(&'static str, u64)) {
+        let snapshot = match &self.backend {
+            Backend::Native(db) => db.report_memory_stats_if_due(),
+            Backend::Remote(remote) => remote.db.report_memory_stats_if_due(),
+        };
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        snapshot.stats.visit(set);
+        if let Some(allocator) = snapshot.allocator {
+            allocator.visit(set);
+        }
+    }
+
     /// Local counter snapshots only. Scalar/commit totals include their nested
     /// engine stages; they are not additive CPU or wall-clock fractions.
     pub fn visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) {
+        self.visit_memory_metrics(&mut set);
         visit_stages!(set, self, write_gate_wait);
         let profile = &self.native_write_profile;
         set(
@@ -986,6 +1150,7 @@ impl Db {
                 "iterator_latched_skips",
                 remote.latched_skips.load(Ordering::Relaxed),
             );
+            remote.iterator_metrics.visit(&mut set);
             set(
                 "snapshot_latch_deferrals",
                 remote.db.snapshot_latch_deferrals(),
@@ -1126,6 +1291,7 @@ impl Db {
         }
     }
     pub fn try_visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) -> Option<()> {
+        self.visit_memory_metrics(&mut set);
         visit_stages!(set, self, write_gate_wait);
         let profile = &self.native_write_profile;
         set(
@@ -1196,6 +1362,7 @@ impl Db {
                 "iterator_latched_skips",
                 remote.latched_skips.load(Ordering::Relaxed),
             );
+            remote.iterator_metrics.visit(&mut set);
             set(
                 "snapshot_latch_deferrals",
                 remote.db.snapshot_latch_deferrals(),
@@ -1395,11 +1562,13 @@ impl Db {
         self.read_keys.fetch_add(1, Ordering::Relaxed);
         match &self.backend {
             Backend::Native(db) => db.get(ks, key),
-            Backend::Remote(remote) => remote
-                .scalar_read
-                .run_if(remote.db.read_profile_enabled(), || {
-                    remote.db.get(ks, key).map_err(error)
-                }),
+            Backend::Remote(remote) => {
+                let _timer = self
+                    .engine_ops
+                    .as_ref()
+                    .map(|metrics| metrics.get_timer(ks));
+                self.remote_get(remote, ks, key)
+            }
         }
     }
     pub fn traced_get(&self, ks: KeySpace, key: &[u8], caller_id: u64) -> Result<Option<Bytes>> {
@@ -1413,12 +1582,28 @@ impl Db {
         self.read_keys.fetch_add(1, Ordering::Relaxed);
         match &self.backend {
             Backend::Native(db) => db.get(ks, key),
-            Backend::Remote(remote) => remote
-                .scalar_read
-                .run_if(remote.db.read_profile_enabled(), || {
-                    remote.db.traced_get(ks, key, caller_id).map_err(error)
-                }),
+            Backend::Remote(remote) => {
+                let _timer = self
+                    .engine_ops
+                    .as_ref()
+                    .map(|metrics| metrics.get_timer(ks));
+                remote
+                    .scalar_read
+                    .run_sampled(remote.db.read_profile_timing(), || {
+                        remote.db.traced_get(ks, key, caller_id).map_err(error)
+                    })
+            }
         }
+    }
+    /// The remote scalar read, without the engine op metric: `exists` of a
+    /// keyspace whose index key is a reduction calls it and records `exists`
+    /// once instead of also recording the internal `get`.
+    fn remote_get(&self, remote: &Remote, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
+        remote
+            .scalar_read
+            .run_sampled(remote.db.read_profile_timing(), || {
+                remote.db.get(ks, key).map_err(error)
+            })
     }
     pub fn exists(&self, ks: KeySpace, key: &[u8]) -> Result<bool> {
         if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::EXISTS, 1) {
@@ -1434,11 +1619,24 @@ impl Db {
                 db.exists(ks, key)
             }
             Backend::Remote(remote) if !self.shape.ks(ks).need_check_index_key() => {
+                let _timer = self
+                    .engine_ops
+                    .as_ref()
+                    .map(|metrics| metrics.exists_timer(ks));
                 self.read_calls.fetch_add(1, Ordering::Relaxed);
                 self.read_keys.fetch_add(1, Ordering::Relaxed);
                 remote.db.contains(ks, key).map_err(error)
             }
-            Backend::Remote(_) => self.get(ks, key).map(|v| v.is_some()),
+            Backend::Remote(remote) => {
+                let _timer = self
+                    .engine_ops
+                    .as_ref()
+                    .map(|metrics| metrics.exists_timer(ks));
+                self.read_calls.fetch_add(1, Ordering::Relaxed);
+                self.read_keys.fetch_add(1, Ordering::Relaxed);
+                self.remote_get(remote, ks, key)
+                    .map(|value| value.is_some())
+            }
         }
     }
     pub fn multi_get<K: AsRef<[u8]>>(
@@ -1464,6 +1662,11 @@ impl Db {
         keys: &[K],
         caller_id: Option<u64>,
     ) -> Vec<Result<Option<Bytes>>> {
+        // Sui issues empty `multi_get` pages during catch-up. They are not a
+        // read: skip the capture, the counters and the vector of results.
+        if keys.is_empty() {
+            return Vec::new();
+        }
         if let Some(call) =
             kv_capture::Call::begin(self.capture_id, ks, kv_capture::MULTI_GET, keys.len())
         {
@@ -1483,37 +1686,19 @@ impl Db {
             }
             Backend::Remote(remote) => remote,
         };
-        let trace = caller_id.and_then(|id| remote.db.begin_read_trace(id, keys.len()));
-        if keys.is_empty() {
-            if let Some(trace) = trace {
-                trace.event("api_finished");
-                trace.finish(true);
-            }
-            return Vec::new();
-        }
-        // One call for any key count: the table pages internally at the value
-        // reader's bounded window, so no separate large-read path exists.
-        let values = remote.bulk_read.run(|| {
-            if let Some(trace) = trace.as_ref() {
-                remote.db.traced_get_many(ks, keys, Some(trace))
-            } else {
-                remote.db.get_many(ks, keys)
-            }
-        });
-        let output: Vec<_> = match values {
-            Ok(values) => values
-                .into_iter()
-                .map(|value| value.map_err(error))
-                .collect(),
-            Err(e) => keys.iter().map(|_| Err(error(&e))).collect(),
-        };
-        if let Some(trace) = trace {
-            trace.event("api_finished");
-            trace.finish(output.iter().all(Result::is_ok));
+        let began = Instant::now();
+        let output = remote_multi_get(remote, ks, keys, caller_id);
+        if let Some(metrics) = &self.engine_ops {
+            metrics.observe_gets(ks, keys.len(), began.elapsed().as_micros());
         }
         output
     }
     pub fn multi_exists(&self, ks: KeySpace, keys: &[Vec<u8>]) -> Vec<Result<bool>> {
+        // As `multi_get`: an empty page is not a call and has no keys to
+        // count, so it never enters the capture or the per-key counters.
+        if keys.is_empty() {
+            return Vec::new();
+        }
         if let Some(call) =
             kv_capture::Call::begin(self.capture_id, ks, kv_capture::MULTI_EXISTS, keys.len())
         {
@@ -1524,9 +1709,18 @@ impl Db {
             call.finish(result.iter().all(Result::is_ok));
             return result;
         }
-        if self.native().is_none() && self.shape.ks(ks).need_check_index_key() {
-            return self
-                .multi_get(ks, keys)
+        if self.shape.ks(ks).need_check_index_key()
+            && let Backend::Remote(remote) = &self.backend
+        {
+            self.read_calls.fetch_add(1, Ordering::Relaxed);
+            self.read_keys
+                .fetch_add(keys.len() as u64, Ordering::Relaxed);
+            let began = Instant::now();
+            let values = remote_multi_get(remote, ks, keys, None);
+            if let Some(metrics) = &self.engine_ops {
+                metrics.observe_exists(ks, keys.len(), began.elapsed().as_micros());
+            }
+            return values
                 .into_iter()
                 .map(|value| value.map(|v| v.is_some()))
                 .collect();
@@ -1534,14 +1728,17 @@ impl Db {
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys
             .fetch_add(keys.len() as u64, Ordering::Relaxed);
-        if keys.is_empty() {
-            return Vec::new();
-        }
         match &self.backend {
             Backend::Native(db) => keys.iter().map(|key| db.exists(ks, key)).collect(),
             Backend::Remote(remote) => keys
                 .iter()
-                .map(|key| remote.db.contains(ks, key).map_err(error))
+                .map(|key| {
+                    let _timer = self
+                        .engine_ops
+                        .as_ref()
+                        .map(|metrics| metrics.exists_timer(ks));
+                    remote.db.contains(ks, key).map_err(error)
+                })
                 .collect(),
         }
     }
@@ -1620,6 +1817,14 @@ impl Db {
         if mutations.is_empty() {
             return self.validate_cached_read();
         }
+        let _batch_timer = self
+            .engine_ops
+            .as_ref()
+            .map(EngineOpMetrics::write_batch_timer);
+        let _batch_times_timer = self
+            .engine_ops
+            .as_ref()
+            .map(EngineOpMetrics::write_batch_times_timer);
         let sequence = self.operations.fetch_add(1, Ordering::Relaxed);
         let mut operation = [0u8; 16];
         operation[..8].copy_from_slice(&remote.epoch.to_le_bytes());
@@ -1692,12 +1897,39 @@ impl Db {
     pub fn iterator(self: &Arc<Self>, ks: KeySpace) -> DbIterator {
         let iterator = match &self.backend {
             Backend::Native(db) => db.iterator(ks),
-            Backend::Remote(remote) => {
-                iter::live_iterator(&remote.db, Arc::clone(&self.scan_records), ks)
-            }
+            Backend::Remote(remote) => iter::live_iterator(
+                &remote.db,
+                Arc::clone(&self.scan_records),
+                Arc::clone(&remote.iterator_metrics),
+                ks,
+            ),
         };
         kv_capture::CapturedIterator::wrap(DbIterator::Index(iterator), self.capture_id, ks)
     }
+    /// Test observation: the live iterator with an explicit read-ahead window.
+    #[cfg(test)]
+    pub(crate) fn iterator_with_prefetch(
+        self: &Arc<Self>,
+        ks: KeySpace,
+        prefetch: usize,
+    ) -> DbIterator {
+        let iterator = match &self.backend {
+            Backend::Native(db) => db.iterator(ks),
+            Backend::Remote(remote) => iter::live_iterator_with_prefetch(
+                &remote.db,
+                Arc::clone(&self.scan_records),
+                Arc::clone(&remote.iterator_metrics),
+                ks,
+                prefetch,
+            ),
+        };
+        kv_capture::CapturedIterator::wrap(DbIterator::Index(iterator), self.capture_id, ks)
+    }
+    /// A held read view of everything acknowledged so far, as native
+    /// `DbCheckpoint`. The remote backend drains the coordinator before it pins
+    /// the published cut, as `RemoteDatabase::checkpoint` does: under `native`
+    /// visibility an acknowledgement does not wait for the global floor, so
+    /// only the drain puts every acknowledged write below the pinned cut.
     pub fn checkpoint(self: &Arc<Self>) -> Checkpoint {
         let checkpoint = match &self.backend {
             Backend::Native(db) => Checkpoint::Native(db.checkpoint()),
@@ -1705,6 +1937,7 @@ impl Db {
                 Arc::clone(&remote.db),
                 Arc::clone(&self.scan_records),
                 Arc::clone(&remote.latched_skips),
+                Arc::clone(&remote.iterator_metrics),
             )),
         };
         if kv_capture::enabled() {
@@ -2003,6 +2236,15 @@ impl Checkpoint {
                 kv_capture::CapturedIterator::wrap(checkpoint.iterator(ks), db, ks)
             }
         }
+    }
+    /// Test observation: give a remote checkpoint iterator a scalar fallback
+    /// fault.
+    #[cfg(test)]
+    pub(crate) fn with_scalar_fault(mut self, fault: ScalarTestFault) -> Self {
+        if let Self::Remote(checkpoint) = &mut self {
+            checkpoint.set_scalar_fault(fault);
+        }
+        self
     }
 }
 // One iterator lives per scan on the caller's stack; boxing the native variant

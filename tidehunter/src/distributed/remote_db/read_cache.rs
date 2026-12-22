@@ -224,9 +224,21 @@ pub(super) enum InsertPreparation {
 
 /// A preparation bound to the shard that admitted it. Insertion must reach the
 /// same shard, because the entry's placement fingerprint is shard-local.
-pub(crate) struct ShardedPreparation {
+#[doc(hidden)]
+pub struct ShardedPreparation {
     shard: usize,
     preparation: InsertPreparation,
+}
+
+impl ShardedPreparation {
+    /// A preparation that carries no entry, for a disabled cache. No shard is
+    /// read: `insert_prepared` refuses it before it looks at the index.
+    fn disabled() -> Self {
+        Self {
+            shard: 0,
+            preparation: InsertPreparation::Disabled,
+        }
+    }
 }
 
 /// Bounded counters indexed by the stable one-byte native keyspace id.
@@ -898,7 +910,8 @@ struct CacheShard {
 }
 
 /// The sharded cache. See the module documentation for the concurrency model.
-pub(crate) struct ReadCache {
+#[doc(hidden)]
+pub struct ReadCache {
     shards: Box<[CacheShard]>,
     mask: usize,
     shard_budget_bytes: usize,
@@ -922,7 +935,7 @@ impl ReadCache {
         shards * CacheTable::metadata_bytes(budget_bytes / shards)
     }
 
-    pub(crate) fn new(budget_bytes: usize) -> Self {
+    pub fn new(budget_bytes: usize) -> Self {
         Self::new_with_policy(budget_bytes, ReadCachePolicy::default())
     }
 
@@ -969,8 +982,8 @@ impl ReadCache {
         self.enabled
     }
 
-    /// Stable routing: logical version and member index. Independent of the
-    /// per-table placement hash, which keeps its own random seed.
+    /// Stable routing: logical identity. Independent of the per-table
+    /// placement hash, which keeps its own random seed.
     fn route(&self, identity: MutationVersion) -> usize {
         let hash = StableHasher::new()
             .bytes(&identity.batch.epoch.to_le_bytes())
@@ -981,26 +994,30 @@ impl ReadCache {
     }
 
     /// Value bytes for `identity`, or `None` when it is not resident.
-    pub(crate) fn get(&self, identity: MutationVersion, keyspace: u8) -> Option<Bytes> {
-        let key = CacheKey { identity, keyspace };
-        let shard = &self.shards[self.route(identity)];
+    ///
+    /// A disabled cache returns before it hashes the identity, picks a shard
+    /// or touches a counter: it serves nothing, so it records nothing.
+    pub fn get(&self, identity: MutationVersion, keyspace: u8) -> Option<Bytes> {
         if !self.enabled {
-            shard.counters.record_miss(keyspace);
             return None;
         }
-        shard.table.lock().get(&key)
+        let key = CacheKey { identity, keyspace };
+        self.shards[self.route(identity)].table.lock().get(&key)
     }
 
     /// Prepare a fill with the value bytes the read path just verified.
     ///
     /// The cache retains only the value; a tombstone or a missing member is
     /// never inserted, so `None` never needs an entry of its own.
-    pub(crate) fn prepare(
+    pub fn prepare(
         &self,
         identity: MutationVersion,
         keyspace: u8,
         value: &Bytes,
     ) -> ShardedPreparation {
+        if !self.enabled {
+            return ShardedPreparation::disabled();
+        }
         let key = CacheKey { identity, keyspace };
         let shard = self.route(identity);
         let table = &self.shards[shard].table;
@@ -1020,6 +1037,9 @@ impl ReadCache {
         keyspace: u8,
         value: &Bytes,
     ) -> ShardedPreparation {
+        if !self.enabled {
+            return ShardedPreparation::disabled();
+        }
         let key = CacheKey { identity, keyspace };
         let shard = self.route(identity);
         let table = &self.shards[shard].table;
@@ -1036,8 +1056,12 @@ impl ReadCache {
     }
 
     /// Only a prepared entry reaches a table. Every rejection is counted with
-    /// atomics alone, so a disabled cache never locks here.
-    pub(crate) fn insert_prepared(&self, prepared: ShardedPreparation) -> bool {
+    /// atomics alone, so an enabled cache never locks to reject. A disabled
+    /// cache returns first and records nothing.
+    pub fn insert_prepared(&self, prepared: ShardedPreparation) -> bool {
+        if !self.enabled {
+            return false;
+        }
         let shard = &self.shards[prepared.shard & self.mask];
         match prepared.preparation {
             InsertPreparation::Prepared(entry) => shard.table.lock().insert_entry(entry),

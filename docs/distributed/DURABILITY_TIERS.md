@@ -21,6 +21,65 @@ The tiers have this crash-loss difference. After an owner kernel crash or power 
 
 Native source of the `native` contract: Tidehunter paper §3.1 and §5 (`papers/parsed/Tidehunter-2026-v2.md`). The writer allocates a WAL position. It copies the data into the mmap WAL (page cache). It updates the index. It completes without a wait for fsync. A tracker advances the highest WAL offset below which every entry is processed. A syncer batches fsyncs. Durability against an application crash is immediate. Durability against a kernel crash needs the fsync. Applications that need more call an explicit flush.
 
+## Visibility is orthogonal to durability
+
+`RemoteDatabaseConfig::visibility` (serde `snake_case`, absent means `native`)
+is a read-visibility setting, not a durability setting. It selects what a live
+point or batch read sees and what the acknowledgement waits for. Both tiers
+support both modes.
+
+| | `native` (default) | `global_prefix` |
+|---|---|---|
+| Acknowledgement | The batch's own slot outcome, installed after its index insert; no wait for another owner or batch | The published prefix covering the batch |
+| Live read cut | All inserted entries, behind the batch fence | Published watermark |
+| Batch atomic for live readers | Yes (fence) | Yes (cut) |
+| Cross-key order between concurrent batches | Insert order | Version order |
+| Snapshots, held checkpoints, durable cut, recovery | Published/durable prefix | Published/durable prefix |
+| Crash-loss set per tier | Unchanged | Unchanged |
+
+The crash-loss table above is unaffected: an acknowledged `native`-tier batch
+can be lost above the owner's synced frontier in both visibility modes, and a
+`synchronous`-tier batch is never lost after its acknowledgement. Native
+visibility makes a batch visible earlier in wall time, so the window in which a
+reader can observe a batch that a later crash removes is longer; the set of
+batches that can be lost is the same.
+
+## Packed frames (`frame_packing`)
+
+`RemoteDatabaseConfig::frame_packing` (serde `snake_case`) selects the leased
+owner-WAL frame layout. An explicit value wins. An absent key resolves by tier
+through `RemoteDatabaseConfig::effective_frame_packing`: `pack` at `native`
+and `off` at `synchronous`. `off` rounds every frame up to one 4 KiB block and
+starts it on a block boundary, byte-identical to the earlier writer. `pack`
+writes exact 8-byte-aligned frame lengths back to back and uses the 4 KiB
+block page as the write unit: the coordinator appends frames to an open page
+buffer and rewrites that page as frames arrive. At 64 B a packed frame costs
+about 240 B instead of one 4096 B block.
+
+The `native` default is `pack` because it matches single-host parity: the
+single-host value WAL writes each entry at its exact length with 8-byte
+alignment, while the block layout pays one 4 KiB write per small frame. The
+synchronous tier keeps the block layout by default because it cannot rewrite a
+page. An explicit `off` stays `off` at `native`, and an explicit `pack` is
+refused with `synchronous`: a page rewrite would have to be atomic at the
+4096-byte write, while the measured power-fail unit of the laptop NVMe devices
+is one 512-byte logical block. The synchronous tier therefore keeps the block
+layout, which writes each block once (design
+`local://ParLeased.md` §16.4 fallback (a)). A packed stream is accepted only at
+`native`, where an acknowledged byte is a page-cache acknowledgement and no
+cross-block atomicity is claimed.
+
+Crash rule. A page write starts at the page boundary and reproduces every byte
+below its fill point identically. A later rewrite can therefore change only
+bytes no acknowledged frame owns. Recovery parses exact frame lengths from the
+durable root and stops at the first shape-invalid or CRC-invalid frame; zero
+bytes are not a frame, so the unwritten tail of the last page terminates the
+scan. The `committed_witness` recovery contract bounds that scan at an exact
+frame end, not at a block boundary. Counters `leased_page_bytes` and
+`leased_pages` report bytes submitted in page writes (not the owner
+block-device delta) and the page-write count next to `leased_bytes` (exact
+file bytes).
+
 ## Frontiers
 
 Positions are byte offsets in the owner WAL. A completed range is `[start, end)`. A frontier is an exclusive end.
@@ -45,7 +104,7 @@ How code enforces it. `Frontier::synced()` is a lock-free `Acquire` read of an o
 
 ## Native recovery: durable prefix
 
-Config: `RemoteDatabaseConfig::durable_cut` (`DurableCutConfig`: `lag_ms` default 1000, `lag_bytes` default 64 MiB; absent means the defaults). Recovery is always the durable prefix with the extend rule. The `per_owner` and `strict` options are removed designs (tag `archive/multi-design-*`).
+Config: `RemoteDatabaseConfig::durable_cut` (`DurableCutConfig`: `lag_ms` default 1000; `lag_bytes` default `owners * storage.fragment_bytes`, summed over all owners, that is one owner WAL fragment per owner, the unsynced span after which native Tidehunter syncs a WAL; an explicit `lag_bytes` overrides it; absent means the defaults). The owner syncer already syncs at each fragment crossing, so the byte trigger adds syncs only for an owner that holds the cut back. Recovery is always the durable prefix with the extend rule. The `per_owner` and `strict` options are removed designs (tag `archive/multi-design-*`).
 
 Problem. One native WAL loses at most a suffix after a power loss (paper §3.1). With one WAL for each owner, each owner can lose a different suffix. Per-owner recovery can keep `{x=2}` (version 1, owner B, synced) and lose `{x=1, y=1}` (version 0, owner A, unsynced). The recovered state is then not a state that the database ever had.
 
@@ -65,6 +124,36 @@ Mechanism.
 * **Stats.** `RemoteDatabase::durable_cut_stats()`: `enabled`, `persisted_next`, `reports`, `nudges`, `persists`, `persist_failures`, `poll_failures`, `certifications`. `RecoveryStats`: `cut_discarded_batches`, `cut_extended_batches`, `cut_skipped_versions`, `cut_continuity_bound`, `recovered_cut`. A failed record write is counted and retried at the next evaluation. The record then lags, which only makes recovery keep less.
 * **Shutdown.** The service stops after the shutdown checkpoint. Stop signals each poller's stop eventfd. A parked poll then ends immediately without a failed-poll reconnect. The poller closes its session and is joined. Owner shutdown signals the listener's shutdown eventfd before it joins the sessions.
 
+## Owner-stream recovery contract
+
+Config: `RemoteDatabaseConfig::recovery` (`RecoveryContract`, serde `snake_case`). The key is absent from a document that does not name it, and absent means `native`. An unknown value fails at parse. The contract is fixed for the lifetime of a database: it is read at open, before the first replay, and every client of that open keeps it.
+
+`native` (default). This is native Tidehunter's rule (paper §3.1). Recovery replays the owner stream from the replay-from position and keeps the contiguous CRC-valid prefix: every whole, checked frame up to the first missing or invalid one. A frame that reached the owner WAL is recovered even if its writer crashed or got an error before the acknowledgement. An uncertain leased write whose reply was lost is therefore recovered instead of dropped. A hole ends the scan; nothing above a hole is replayed. This is the contract of the native WAL scan (`tidehunter/src/wal`) and its replay driver (`tidehunter/src/wal_replay.rs`), and it is what the append, leased and model-check suites assert.
+
+Why an acknowledged frame is never above a hole. The write path releases (acknowledges) receipts only in frame order, and the owner appends frames in the order it submitted them. So when a frame is released, every earlier frame of the stream is already released, and a released frame's own bytes were written before its receipt. No released frame can sit above a missing or invalid predecessor: the scan keeps it, and it can only drop frames that were never released because an earlier one never completed. The default therefore needs no ledger: the release gate is exactly the tier's acknowledgement condition (appended for `native`, synced for `synchronous`), the same gate as before the witness existed.
+
+`committed_witness` (opt-in). The stricter contract of design I8/I9. A frame is released only after a commit record covering it is on the device, so an acknowledgement also proves the record. Recovery stops at the epoch's highest record instead of at the owner's scan end. A frame whose bytes are CRC-valid on the owner but that no record covers is never replayed: a write whose reply was lost is dropped on reopen. Costs: one ledger append for each release group (`commit-<partition>.log`), one group-committed `fdatasync` before the acknowledgement at the `synchronous` tier, and a committer thread for each owner stream. A contiguous epoch (window 1 at the `synchronous` tier) and a lost ledger both fall back to the native contiguous prefix, because a bound that was not synced must never exclude an acknowledged frame.
+
+The wire protocol is unchanged (38): the witness is declared in the existing `AdoptLiveExtent` request and its absence means the plain adoption. No on-disk format changes. The durable cut above is orthogonal and applies under both contracts.
+
+### Crash-point table, default (`native`)
+
+`Recovered` means the frame is in the contiguous prefix of its owner stream at open. A write is *acknowledged* only after its release, so an unacknowledged frame may or may not be recovered, as in native Tidehunter.
+
+| Crash point | Owner stream | Default recovery |
+|---|---|---|
+| Frame written to the owner page cache, completion not reported | whole frame may be present, torn, or absent | A whole frame is recovered; a torn or absent tail ends the scan there |
+| Frame completion reported, receipt not yet released (no ack) | whole frame | Recovered |
+| Frame released (acknowledged), before any checkpoint | whole frame | Recovered |
+| Owner reported `EIO` on a submission whose bytes did land | whole frame | Recovered; the write is uncertain, not lost |
+| Coordinator crash before it released anything of the epoch | possibly valid frames | Recovered (no witness record can exclude them) |
+| Hole: a frame is missing or corrupt, later frames are valid | hole plus a valid suffix | Prefix up to the hole recovered; the suffix above it dropped |
+| Owner power loss above its synced frontier | suffix may be absent or torn | Scan ends at the first missing frame; acknowledged batches above it can be lost (the `native` acknowledgement contract) |
+| Owner process restart (new incarnation) | page-cache tail survived | Same contiguous-prefix scan; no cut applies |
+| `fsync` error at the `synchronous` tier | sticky failure, stream poisoned | Reopen recovers the contiguous prefix that the device kept |
+| Crash exactly while the scan rewrites an accepted frame | rewrite is idempotent (same bytes, same offset) | Next open accepts the same prefix |
+| Recovery reads a frame whose successor is missing | prefix ends there | Prefix kept; no frame above the hole is published |
+
 ## Failure matrix
 
 `Appended` = in the owner page cache with every earlier batch. `Synced` = covered by a completed fsync. Rows for the owner assume that the owner WAL is a local file. The NVMe-oF row covers the live path, where the owner writes the WAL through an NVMe-oF initiator.
@@ -76,13 +165,16 @@ Mechanism.
 | Coordinator crash | Owner WALs hold every acknowledged batch. Recovery loads the last stored control region (synced batches only). It replays the owner streams in batch-version order from the offsets that the region names. Replay has no length limit. `durable_prefix` + `extend` has two cases. Case 1: every owner process kept running, saw no persistence failure and recovered without a hole. The code then keeps every surviving batch and skips a missing version (aborted or unwritten). Case 2: one of these conditions is false, for example an owner process also restarted. A missing version at or above the continuity bound then stops the run. An acknowledged batch above it is discarded unless the persisted cut or a flush covered it. A kernel crash of an owner at the same time loses its unsynced tail as above. | No acknowledgement can lie above the synced frontier, so nothing is ever truncated at the cut. |
 | NVMe-oF target crash or target host kernel crash (live WAL path) | The initiator write completion and the target page cache (`buffered_io=1`) are not durability. Batches not yet covered by the owner's persist barrier can be lost. Reads of the sealed and live route fail until the target restarts and the owner fences and recovers. [INFERENCE: loss window equals the owner's unsynced window; it depends on the barrier reaching the target backing file, see `experiments/nvmeof/LIVE_WAL.md`.] | A receipt exists only after the barrier that LIVE_WAL.md requires, so acknowledged batches survive. |
 | Coordinator-to-owner connection break (owner process alive, same incarnation, lease valid) | The coordinator reconnects. It probes the owner's adopted prefix. It rewrites the unadopted suffix with identical bytes at identical offsets. It re-declares adoption. A frame is acknowledged at the same point as before (owner page cache). A rewrite that cannot complete fails the database as today. The unacknowledged suffix is then replayed or truncated at the first invalid frame. | Same, and every resent frame carries FUA exactly as its original submission did, so a receipt still implies the barrier. |
+| The coordinator's NVMe-oF controller is deleted while the owner process and the lease stay valid | The kernel cancels the in-flight command and answers `EIO`. The engine treats `EIO`/`EBADF` as a data break when the pinned controller is verified not live. It evicts the controller and its namespace cache, reconnects through the registry, and rewrites the unadopted suffix. | Same. |
 | Same break with a new owner incarnation, a lapsed coordinator lease, or an owner that is not recovery-clean | Fail-stop and reopen, as without the resume. | Same. |
 | fsync error | The error is sticky. The frontier fails. Waiters get `FrontierError::Failed`. Completions are refused. The owner must reopen and recover. A retry is never issued, because a failed fsync can drop dirty pages and a later success would not prove durability. The reopened owner is a new incarnation, so it is not continuous. Its recovery makes the adopted suffix durable (restart durability guard): `durable_prefix` keeps an exact prefix. | Same; no receipt for data that may be lost. |
 | Owner crash with RF1 | Not tolerated for data on a lost disk. RF1 is one durable owner, not failover. | Same. |
 
 Neither tier provides cross-batch transactions or failover.
 
-Write resume (W1). A transient transport break on the leased write path is not a database failure. The coordinator keeps the frame bytes that it submitted and the owner did not adopt. The bound is two write windows, with a hard cap of 64 MiB for each owner worker. The coordinator reconnects the control session on the same authenticated route. It asks the owner how far each open extent is adopted. It rewrites only the missing frames in ascending offset order. Then it declares adoption again. It refuses in three cases: the owner reports a different incarnation, the lease has lapsed, or the owner is not recovery-clean. In each case the in-memory adoption prefix no longer describes the file. One budget bounds the whole episode: two of the write path's own I/O deadlines, capped by the coordinator lease's deadline. Every probe, declaration, queue open and rewritten frame runs inside it. The code rechecks the lease and the budget before the resume reports success. A deadline is a probe, not a verdict. The resume first keeps the live queue and grants the outstanding work one more window. It escalates to detaching the queue and rewriting only when that window passes with no completion at all. A failed namespace flush is classified by its errno. `EIO`/`ENOSPC`/`EFBIG`/`EINVAL` fail the database on the first report. A lost controller resumes like a lost write. A detached queue that the database's reaper cannot accept (capacity or stopped) is a fail-stop, not a break. The queue is parked for the shutdown drain instead of being dropped on the worker thread. The retained budget is admission backpressure. A submission above it is deferred, never queued. Counters: `resume_attempts`, `resume_rewrites`, `resume_frames`, `resume_refused`. A database that fail-stops with `owner <p> restarted` or `coordinator lease lapsed on owner partition <p>` needs a reopen. A database that fail-stops with `live_resume` twice in a row needs the link checked.
+Controller close keep-alive. Steady-state NVMe-oF keep-alive stays 5 s. Before any live controller delete with exported namespaces, the coordinator raises the target controller's keep-alive to `clamp(ceil(3 * namespaces * 60 ms), 60, 255)` s so nvmet does not expire the controller while the host removes its namespaces. Empty and lost controllers skip the raise and keep the caller's deadline. If the coordinator process crashes after the raise, the host kernel controller stays alive and keeps sending keep-alives; the next open's registry reconcile adopts or retires it. If the host kernel also dies, the stale target controller can remain for up to `2 * kato` (120 s at 221 namespaces, 370 s at 1024) and holds its QPs/MRs and namespaces until expiry or cleanup.
+
+Write resume (W1). A transient transport break on the leased write path is not a database failure. The coordinator keeps the frame bytes that it submitted and the owner did not adopt. The bound is two write windows, with a hard cap of 64 MiB for each owner worker. The coordinator reconnects the control session on the same authenticated route. It asks the owner how far each open extent is adopted. It rewrites only the missing frames in ascending offset order. Then it declares adoption again. It refuses in three cases: the owner reports a different incarnation, the lease has lapsed, or the owner is not recovery-clean. In each case the in-memory adoption prefix no longer describes the file. One budget bounds the whole episode: two of the write path's own I/O deadlines, capped by the coordinator lease's deadline. Every probe, declaration, queue open and rewritten frame runs inside it. The code rechecks the lease and the budget before the resume reports success. A deadline is a probe, not a verdict. The resume first keeps the live queue and grants the outstanding work one more window. It escalates to detaching the queue and rewriting only when that window passes with no completion at all. A failed namespace flush is classified by its errno. `ENOSPC`, `EFBIG` and `EINVAL` fail the database on the first report. `EIO` and `EBADF` are ambiguous. They resume only when the engine proves that the pinned controller is not live: its `state` is not `live`, its sysfs entry vanished or was reused, or its namespace node is gone. Otherwise they are the media verdict and fail the database. A target rejection such as `EREMOTEIO` always fails the database. On a data break the pool evicts the lost controller and clears its namespace cache before the resume opens a queue, so the reconnect goes through the connection registry and creates a new controller. The engine requests `keep_alive_tmo=5` and records it in the route evidence. Reads use the same controller pool, so a read grant shares its subsystem's controller with the write path. A read that fails with `EIO`/`EBADF` resumes when the pinned controller is verifiably not live: the lane evicts the dead lease, reconnects, and retries the members inside the read's own deadline. One reconnect is allowed for each request, and a second lost controller returns a transient error to the caller. A caller-inline read never sets up a controller, so it declines the member to the lane instead of poisoning the read authority. `EIO` with a live controller and `EREMOTEIO` still fail the database. A namespace open or verify that reports a controller which is not live is the same resumable class: the engine types the cause, not the message. A refused `delete_controller` store on a controller that is already deleting counts as a teardown in progress, and the engine then waits for the removal. The eviction retires only an entry whose lease is verifiably not live, it evicts only the subsystem of the queue that broke, and it uses the connect window as its own bound. A lost inline read declines the member to the lane instead of failing the read authority. A lost controller resumes like a lost write. A detached queue that the database's reaper cannot accept (capacity or stopped) is a fail-stop, not a break. The queue is parked for the shutdown drain instead of being dropped on the worker thread. The retained budget is admission backpressure. A submission above it is deferred, never queued. Counters: `resume_attempts`, `resume_rewrites`, `resume_frames`, `resume_refused`. A database that fail-stops with `owner <p> restarted` or `coordinator lease lapsed on owner partition <p>` needs a reopen. A database that fail-stops with `live_resume` twice in a row needs the link checked.
 
 ## Runbook: permanent loss of one owner disk (RF1)
 

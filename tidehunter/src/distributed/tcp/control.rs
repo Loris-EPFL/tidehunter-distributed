@@ -10,7 +10,10 @@ use super::super::durability::DurabilityConfig;
 use super::super::durability::DurabilityTier;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
 use super::super::storage::LogDurableProgress;
+use super::archive_retirement_wait;
 use super::durable_progress::{self, HubSender, PollIdentity, Wake};
+use super::inventory::InventoryAccess;
+use super::reactor::reply::request_kind_name;
 use super::*;
 use durable_poll::{DurablePoll, durable_progress_poll};
 use parking_lot::Condvar;
@@ -64,6 +67,17 @@ const CONTROL_WORKERS: usize = 4;
 // nothing is poisoned, and the flusher may still complete the barrier.
 const FLUSH_BARRIER_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// A control request whose queue wait plus handling passed this many
+/// milliseconds logs one timestamped line: the diagnostic evidence a stalled
+/// owner FIFO is measured with. Slow events are rare, so the line volume
+/// stays bounded by the completions themselves.
+const SLOW_REQUEST_LOG_MS: u64 = 250;
+/// Pacing of the resume-probe lines. Ordinary adoptions share the probe's
+/// wire kind (`AdoptLiveExtent { close: false }`), so at most one probe line
+/// per second keeps a healthy run's log bounded. A probe that is slow never
+/// relies on this slot: the slow clause logs it unconditionally.
+const PROBE_LOG_INTERVAL_MS: u64 = 1_000;
+
 type PublishedLiveLeases = (
     [u8; 16],
     Vec<(
@@ -73,6 +87,20 @@ type PublishedLiveLeases = (
         u64,
     )>,
 );
+
+/// Test-only pause on an admitted live-extent control, with its request kind.
+#[cfg(test)]
+pub(super) type AdoptPause = std::sync::Arc<dyn Fn(u8) + Send + Sync>;
+
+/// Test-only sink of the control request log lines, called once per logged
+/// line so a test observes the lines without reading stderr.
+#[cfg(test)]
+pub(super) type ControlLogSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Result of one deferred archive teardown worker: on failure it returns the
+/// NQNs that still need teardown so the next retirement retry can repeat it.
+pub(super) type ArchiveRevokeResult = Result<(), (Vec<String>, TcpError)>;
+pub(super) type ArchiveRevokerHandle = JoinHandle<ArchiveRevokeResult>;
 
 pub(super) struct ControlContext {
     pub(super) partition: PartitionConfig,
@@ -106,15 +134,79 @@ pub(super) struct ControlContext {
     /// against exclusive controls; it does not take this gate. Terminal
     /// publication only `try_lock`s it and defers while it is held.
     pub(super) live_control_gate: Mutex<()>,
+    /// Deferred teardown of superseded archive shards. Each worker takes the
+    /// lifecycle gate then the inventory, matching the control lock order.
+    pub(super) archive_revoker: Mutex<Vec<ArchiveRevokerHandle>>,
+    /// Archive shard NQNs whose deferred teardown failed and must be retried
+    /// before a retirement step can acknowledge a victim.
+    pub(super) failed_archive_revoke: Mutex<Vec<String>>,
+    /// Background staging of the next epoch's archive shard after Seal.
+    pub(super) archive_stager: Mutex<Vec<JoinHandle<Result<(), TcpError>>>>,
+    /// Last background staging error, surfaced at the next archive open.
+    pub(super) failed_archive_stage: Mutex<Option<String>>,
+    /// Epoch of the single in-flight background stager, if any.
+    pub(super) archive_stager_epoch: Arc<Mutex<Option<u64>>>,
     /// The coordinator lease of the current authority epoch. A leaf lock: the
     /// reactor renews it and the lapse watchdog takes it, never with I/O.
     pub(super) coordinator_lease: Arc<coordinator_lease::CoordinatorLeaseCell>,
+    /// Owner control liveness counters, reported by `PartitionStats` and read
+    /// by the reactor and the control workers. Relaxed: evidence only, never
+    /// publication of owner state.
+    pub(super) flush_barrier_expired: std::sync::atomic::AtomicU64,
+    /// Control requests whose queue wait plus handling passed the slow-log
+    /// threshold; each one logs a line. Relaxed: evidence only, never
+    /// publication of owner state.
+    pub(super) control_slow_requests: std::sync::atomic::AtomicU64,
+    /// Largest control queue wait (enqueue to dequeue), in nanoseconds, over
+    /// every request this owner admitted. Relaxed: evidence only.
+    pub(super) control_queue_wait_max_ns: std::sync::atomic::AtomicU64,
+    /// Sessions closed on a request deadline, indexed by the stable request
+    /// kind code. Index 0 is an undecoded frame or a session that sent no
+    /// `Status`.
+    pub(super) deadline_closes: [std::sync::atomic::AtomicU64; DEADLINE_CLOSE_KINDS],
+    /// The configured write tier, as a lock-free code for the status and probe
+    /// replies. `set_durability` is the only mutator and runs before the first
+    /// stream frontier; a reply never takes the durability mutex, which
+    /// `frontier_for` may hold across storage I/O.
+    pub(super) durability_tier: std::sync::atomic::AtomicU8,
+    /// Test hook: parks every admitted live-extent control (lease, prelease,
+    /// adoption) before its handler reads the extent. The control worker is the
+    /// owner path the design names as the stalled storage reader.
+    #[cfg(test)]
+    pub(super) adopt_pause: Mutex<Option<AdoptPause>>,
     #[cfg(test)]
     pub(super) before_fence: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: parks an admitted `OpenLiveExports` inside its handler.
+    #[cfg(test)]
+    pub(super) before_open_live_exports: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: parks an admitted `OpenLiveArchive` inside its handler.
+    #[cfg(test)]
+    pub(super) before_open_live_archive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: runs after an `OpenLiveArchive` handler completes.
+    #[cfg(test)]
+    pub(super) after_open_live_archive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: runs at the top of a `ReplayLiveWal` handler.
+    #[cfg(test)]
+    pub(super) before_replay_live_wal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: runs in the background stager before its first shard.
+    #[cfg(test)]
+    pub(super) before_stage_shard: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: parks a `ResolveLiveRecords` after its file leases exist
+    /// (counters incremented) and before the token is published.
+    #[cfg(test)]
+    pub(super) before_publish_live_leases: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only: `OpenLiveExports` requests this owner began serving, so a
+    /// test can prove a read sent its own export exchange instead of reusing
+    /// a covering reply (see `StorageNode::live_exports_served`).
+    #[cfg(test)]
+    pub(super) live_exports_served: AtomicUsize,
 }
 
 pub(super) struct ControlWork {
     pub(super) id: u64,
+    /// The accepted control connection that sent this request. Pins it creates
+    /// are released when that session ends.
+    pub(super) session: u64,
     pub(super) request: Request,
     pub(super) limits: TcpLimits,
     pub(super) measured: bool,
@@ -128,6 +220,21 @@ pub(super) struct ControlWork {
     pub(super) progress: Option<super::progress_wait::CompletionNotify>,
 }
 
+/// Admission answer for one control request.
+// `Full` hands the caller's request back by value for a retry, as the earlier
+// `Result<(), ControlWork>` did. Boxing it would allocate on the backpressure
+// path, and the enum only lives on the stack between admission and the reply.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Submit {
+    /// Queued for the control workers.
+    Accepted,
+    /// The queue is full; the session retries this same request later.
+    Full(ControlWork),
+    /// The owner stopped (a failed persistence or shutdown) and its workers
+    /// have exited. The request can never run on this owner; it was dropped.
+    Stopped,
+}
+
 struct Queue {
     work: VecDeque<ControlWork>,
     // Includes the command executing off-lock, not just waiting commands.
@@ -137,8 +244,21 @@ struct Queue {
     flush_failed: bool,
     // Stream operations between dequeue and completion/flush hand-off.
     active_appends: usize,
+    // Live exports and serving-stream retirements in flight. They exclude each
+    // other; both count in `active_appends`, so a fence or seal waits for them.
+    active_exports: usize,
+    active_retirements: usize,
     // An exclusive control is executing; nothing else may start.
     control_active: bool,
+    /// Diagnostic: the request kind name of the exclusive control executing
+    /// now. Set when a `WorkClass::Control` is dequeued and cleared when its
+    /// slot leaves, paired with `control_active`.
+    active_control: Option<&'static str>,
+    /// Diagnostic: what gated the FIFO at the last park — the executing
+    /// exclusive control, or the front request every later request waits
+    /// behind. Taken by the next dequeue, so a slow request can name its
+    /// head-of-line blocker.
+    last_blocker: Option<&'static str>,
 }
 struct Shared {
     queue: Mutex<Queue>,
@@ -164,6 +284,9 @@ struct Shared {
     preparers: Mutex<Vec<PreparerSlot>>,
     // Parked durable-progress polls. Log syncers notify it after each sync.
     progress: HubSender,
+    // Parked archive-retirement status waits. Retirement handlers notify it
+    // after each status revision change.
+    archive_retirement_wait: archive_retirement_wait::HubSender,
     // Test-only cap of a poll's wait (ms), default `DURABLE_PROGRESS_MAX_WAIT`.
     // A long cap lets a test tell a wake from a deadline reply without a clock.
     #[cfg(test)]
@@ -178,10 +301,49 @@ struct Shared {
     before_stream_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     session_barrier_waits: std::sync::atomic::AtomicU64,
+    /// Test-only: owner-wide flush barriers this owner enqueued, so a test can
+    /// see that a request took no flush instead of inferring it from a timing.
+    #[cfg(test)]
+    flush_barriers_sent: std::sync::atomic::AtomicU64,
+    /// Test-only: requests answered by the `Submit::Stopped` arm, so a test
+    /// can prove a read-lane pin release reached a stopped owner.
+    #[cfg(test)]
+    owner_failed_answers: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     grant_profiles: Mutex<(Vec<TestGrantProfile>, u64)>,
     #[cfg(test)]
     before_target_shutdown: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+    /// A control request logs one line when its queue wait plus handling
+    /// passed this many milliseconds. Default `SLOW_REQUEST_LOG_MS`; a test
+    /// may lower it.
+    slow_log_threshold_ms: std::sync::atomic::AtomicU64,
+    /// Epoch-ms of the last rate-limited resume-probe line. Relaxed: pacing
+    /// of one diagnostic line per second, never a coordination value.
+    probe_log_last_ms: std::sync::atomic::AtomicU64,
+    /// Test-only sink of the control request log lines, so a test observes
+    /// the slow-request and probe lines without reading stderr.
+    #[cfg(test)]
+    control_log_sink: Mutex<Option<ControlLogSink>>,
+}
+
+/// Highest request kind code plus one, so every recorded close has a slot.
+pub(super) const DEADLINE_CLOSE_KINDS: usize = 64;
+
+/// Stable code of a write tier for [`ControlContext::durability_tier`].
+pub(super) const fn tier_code(tier: super::super::durability::DurabilityTier) -> u8 {
+    match tier {
+        super::super::durability::DurabilityTier::Native => 0,
+        super::super::durability::DurabilityTier::Synchronous => 1,
+    }
+}
+
+fn tier_from_code(code: u8) -> super::super::durability::DurabilityTier {
+    use super::super::durability::DurabilityTier;
+    if code == tier_code(DurabilityTier::Synchronous) {
+        DurabilityTier::Synchronous
+    } else {
+        DurabilityTier::Native
+    }
 }
 
 struct DurabilityState {
@@ -232,6 +394,42 @@ impl Shared {
         let mut queue = self.queue.lock();
         queue.stopped = true;
         self.ready.notify_all();
+    }
+
+    /// Claim the once-per-second slot for a resume-probe line. Relaxed: a
+    /// lost race only drops or duplicates one diagnostic line.
+    fn claim_probe_log_slot(&self) -> bool {
+        let now = super::wall_clock_ms();
+        let last = self.probe_log_last_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < PROBE_LOG_INTERVAL_MS {
+            return false;
+        }
+        self.probe_log_last_ms.store(now, Ordering::Relaxed);
+        true
+    }
+
+    /// Prepare the first live file of a fenced epoch in the background, as the
+    /// native mapper pre-allocates at open: allocation, file and directory
+    /// durability, then the permanent export. The epoch's first lease then takes
+    /// the ready (memory-only) grant path instead of syncing under its deadline.
+    ///
+    /// Skipped on a sealing, poisoned or closed owner: the preparer would only
+    /// fail, and `lease_live_extent_impl` keeps the inline path as the fallback.
+    /// No live root is published here; that stays with the frontier and the cut.
+    fn prepare_fenced_epoch(&self, epoch: u64) {
+        if self.context.terminal.load(Ordering::Acquire)
+            || self.context.poison_pending.load(Ordering::Acquire)
+        {
+            return;
+        }
+        // `active` also rejects a stale or sealed authority and an unhealthy
+        // inventory, so a poisoned or closing owner is skipped cleanly. The
+        // log handle is taken first: `trigger_file_preparation` takes the
+        // preparer registry (a leaf lock) and must not run under the inventory.
+        let log = self.context.inventory.lock().active(epoch);
+        if let Ok(log) = log {
+            self.trigger_file_preparation(&log);
+        }
     }
 
     /// One worker owns each log's preparation triggers. Capacity one: a full
@@ -347,6 +545,15 @@ impl Shared {
             syncer,
         });
         durability.started = true;
+        let synchronous = durability.config.tier == DurabilityTier::Synchronous;
+        // Release the control locks before the preparer can run: the lookahead
+        // starts exactly when the tier is frozen, and the trigger must not park
+        // control work behind a fragment fill.
+        drop(slots);
+        drop(durability);
+        if synchronous {
+            self.trigger_file_preparation(log);
+        }
         Ok(frontier)
     }
 
@@ -434,10 +641,12 @@ pub(super) struct ControlOwner {
     // Declared last: drops after `Drop::drop` joined the workers, then answers every
     // parked poll and joins the hub thread.
     _progress: durable_progress::Hub,
+    _archive_retirement_wait: archive_retirement_wait::Hub,
 }
 impl ControlOwner {
     pub(super) fn start(context: Arc<ControlContext>) -> Result<Self, TcpError> {
         let progress = durable_progress::Hub::start()?;
+        let archive_retirement_wait = archive_retirement_wait::Hub::start()?;
         let (flush, receiver) = mpsc::sync_channel(FLUSH_QUEUE);
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
@@ -447,12 +656,17 @@ impl ControlOwner {
                 stopped: false,
                 flush_failed: false,
                 active_appends: 0,
+                active_exports: 0,
+                active_retirements: 0,
                 control_active: false,
+                active_control: None,
+                last_blocker: None,
             }),
             ready: Condvar::new(),
             context,
             flush,
             progress: progress.sender(),
+            archive_retirement_wait: archive_retirement_wait.sender(),
             #[cfg(test)]
             progress_cap_ms: std::sync::atomic::AtomicU64::new(
                 super::DURABLE_PROGRESS_MAX_WAIT.as_millis() as u64,
@@ -473,8 +687,16 @@ impl ControlOwner {
             grant_profiles: Mutex::new((Vec::new(), 0)),
             #[cfg(test)]
             before_target_shutdown: Mutex::new(None),
+            slow_log_threshold_ms: std::sync::atomic::AtomicU64::new(SLOW_REQUEST_LOG_MS),
+            probe_log_last_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            control_log_sink: Mutex::new(None),
             #[cfg(test)]
             session_barrier_waits: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            flush_barriers_sent: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            owner_failed_answers: std::sync::atomic::AtomicU64::new(0),
         });
         let flush_shared = shared.clone();
         let flush_thread = thread::Builder::new()
@@ -540,6 +762,7 @@ impl ControlOwner {
             flush_thread: Some(flush_thread),
             lease_thread: Some(lease_thread),
             _progress: progress,
+            _archive_retirement_wait: archive_retirement_wait,
         })
     }
 
@@ -558,6 +781,12 @@ impl ControlOwner {
             };
         }
         current.config = config;
+        // Release pairs with the Acquire load of a status or probe reply. The
+        // tier is frozen once a frontier starts, so this is the last write.
+        self.shared
+            .context
+            .durability_tier
+            .store(tier_code(config.tier), Ordering::Release);
         Ok(())
     }
 
@@ -607,6 +836,19 @@ impl ControlOwner {
         self.shared.queue.lock().stopped
     }
 
+    /// Test-only: count a request the session answered through `Submit::Stopped`.
+    #[cfg(test)]
+    pub(super) fn note_owner_failed(&self) {
+        self.shared
+            .owner_failed_answers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn owner_failed_answers(&self) -> u64 {
+        self.shared.owner_failed_answers.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub(super) fn pending_requests_for_test(&self) -> usize {
         self.shared.queue.lock().requests
@@ -622,23 +864,49 @@ impl ControlOwner {
                 .is_some_and(|work| !is_stream_request(&work.request))
     }
 
+    /// Test-only: lower the slow-request log threshold, so a test can observe
+    /// the slow line without waiting the production threshold.
+    #[cfg(test)]
+    pub(super) fn set_slow_request_threshold_ms_for_test(&self, ms: u64) {
+        // Relaxed: a test observes the value through the lines it produces.
+        self.shared
+            .slow_log_threshold_ms
+            .store(ms, Ordering::Relaxed);
+    }
+
+    /// Test-only: install a sink of the control request log lines, or clear
+    /// it with `None`.
+    #[cfg(test)]
+    pub(super) fn set_control_log_sink_for_test(&self, sink: Option<ControlLogSink>) {
+        *self.shared.control_log_sink.lock() = sink;
+    }
+
     /// Full admission returns ownership unchanged; the session retains its
     /// original deadline and credits and retries without blocking progress.
-    // Returning the owned request avoids a heap allocation on every retry.
-    #[allow(clippy::result_large_err)]
-    pub(super) fn try_submit(&self, work: ControlWork) -> Result<(), ControlWork> {
+    /// A stopped owner returns `Stopped` instead: its workers already exited
+    /// (a failed persistence or shutdown), so a retry could only wait out the
+    /// request deadline on a lane that will never answer.
+    pub(super) fn try_submit(&self, mut work: ControlWork) -> Submit {
         let mut queue = self.shared.queue.lock();
-        if queue.stopped
-            || queue.requests == MAX_COMMANDS
+        if queue.stopped {
+            return Submit::Stopped;
+        }
+        if queue.requests == MAX_COMMANDS
             || work.charge > MAX_COMMAND_BYTES.saturating_sub(queue.bytes)
         {
-            return Err(work);
+            return Submit::Full(work);
+        }
+        // Stamp the enqueue of every admitted request, not only a measured
+        // one: the queue wait is diagnostic evidence for every request, and
+        // the measured admission stamp above stays the earlier of the two.
+        if work.queued.is_none() {
+            work.queued = Some(Instant::now());
         }
         queue.requests += 1;
         queue.bytes += work.charge;
         queue.work.push_back(work);
         self.shared.ready.notify_one();
-        Ok(())
+        Submit::Accepted
     }
     /// Final process teardown: prevent new controls only after the session
     /// owner and all admitted work have quiesced.
@@ -651,11 +919,9 @@ impl ControlOwner {
         // expose a capability after teardown starts. The inventory is taken
         // only to check and, at the end, to install the shutdown state.
         let mut lifecycle = context.lifecycle.lock();
-        if !context.inventory.lock().live_pins.is_empty() {
-            return Err(TcpError::new(
-                "live NVMe-oF pins must drain before shutdown",
-            ));
-        }
+        // Final process teardown releases every pin: no retirement follows it,
+        // so a zombie coordinator's pins must not block shutdown.
+        context.inventory.lock().release_all_pins("shutdown");
         let (done, completed) = mpsc::sync_channel(0);
         {
             let mut queue = self.shared.queue.lock();
@@ -704,6 +970,11 @@ impl ControlOwner {
     pub(super) fn preparer_count(&self) -> usize {
         self.shared.preparers.lock().len()
     }
+
+    /// Owner-wide flush barriers this owner enqueued so far.
+    pub(super) fn flush_barriers_sent(&self) -> u64 {
+        self.shared.flush_barriers_sent.load(Ordering::Relaxed)
+    }
 }
 
 #[cfg(test)]
@@ -726,6 +997,8 @@ impl Drop for ControlOwner {
                 self.shared.context.poison_readers();
             }
         }
+        let _ = self.shared.context.join_archive_revoker();
+        self.shared.context.join_archive_stager();
         {
             let slots = std::mem::take(&mut *self.shared.preparers.lock());
             for slot in slots {
@@ -770,16 +1043,12 @@ impl ControlOwner {
 /// appends queued behind a control can start.
 struct Slot<'a> {
     shared: &'a Shared,
-    append: bool,
+    class: WorkClass,
 }
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
         let mut queue = self.shared.queue.lock();
-        if self.append {
-            queue.active_appends -= 1;
-        } else {
-            queue.control_active = false;
-        }
+        self.class.leave(&mut queue);
         self.shared.ready.notify_all();
     }
 }
@@ -790,16 +1059,33 @@ impl Drop for Slot<'_> {
 // including an unlocked close scan. Direct storage callers use `sealing`.
 // A durable-progress poll overlaps writes like a position proof: it takes no
 // append ticket and no flush barrier, and leaves its slot before it parks.
+// A live pin release removes one inventory entry under the live-control gate
+// and moves no bytes. As an exclusive control it waited for every active
+// stream operation, so a read lane's release at the queue front blocked every
+// later progress, adoption and resolve request while a parked proof held the
+// append ticket (observed: a `DurableProgress` poll queued 65 s). It has no
+// ordering dependency on those operations, so it overlaps them; the
+// live-control gate still orders it against fence, seal and retirement.
 pub(super) fn is_stream_request(request: &Request) -> bool {
     matches!(
         request,
         Request::CheckpointPosition { .. }
             | Request::DurableProgress { .. }
+            | Request::WaitLiveArchiveRetirementStatus { .. }
             | Request::LeaseLiveExtent { .. }
             | Request::PreleaseLiveExtent { .. }
             | Request::AdoptLiveExtent { .. }
             | Request::ResolveLiveRecords { .. }
+            | Request::ReleaseLiveEpochPin { .. }
     )
+}
+
+/// Live export creation. It overlaps stream work, so a read never waits for a
+/// close scan, but it is mutually exclusive with file maintenance: a serving
+/// retirement revokes a victim's binding before its retirement root is
+/// durable, and an export in that window would republish a tombstoned file.
+pub(super) fn is_export_request(request: &Request) -> bool {
+    matches!(request, Request::OpenLiveExports { .. })
 }
 
 /// File maintenance of the serving stream and read-only file inventory. They
@@ -809,14 +1095,80 @@ pub(super) fn is_stream_request(request: &Request) -> bool {
 /// seal and shutdown still wait for them as active stream work. An older
 /// sealed stream's retirement stays an exclusive lifecycle control.
 pub(super) fn is_maintenance_request(request: &Request) -> bool {
-    match request {
+    is_retirement_request(request)
+        || matches!(
+            request,
+            Request::FileInventoryPage { .. } | Request::RelocationPage { .. }
+        )
+}
+
+/// Maintenance that revokes and unlinks files of the serving stream. Only this
+/// maintenance excludes live export creation; the read-only inventory and
+/// relocation pages overlap exports like any stream work.
+fn is_retirement_request(request: &Request) -> bool {
+    matches!(
+        request,
         Request::RetireWalFiles {
             authority_epoch,
             epoch,
             ..
-        } => epoch == authority_epoch,
-        Request::FileInventoryPage { .. } | Request::RelocationPage { .. } => true,
-        _ => false,
+        } if epoch == authority_epoch
+    )
+}
+
+/// How a dequeued command holds the owner.
+#[derive(Clone, Copy)]
+enum WorkClass {
+    /// Appends, grants, adoptions, position proofs and record resolution.
+    Stream,
+    /// Read-only file inventory and relocation pages.
+    Maintenance,
+    /// Serving-stream retirement: maintenance that revokes and unlinks files.
+    Retirement,
+    /// Live export creation.
+    Export,
+    /// Everything else: an exclusive barrier for the whole owner.
+    Control,
+}
+
+impl WorkClass {
+    /// Count a dequeued command. Lock: the queue lock, held by the caller.
+    /// Exports and retirements also count in `active_appends`, so a fence or
+    /// seal waits for them; `enter` and `leave` must stay paired.
+    fn enter(self, queue: &mut Queue) {
+        match self {
+            Self::Stream | Self::Maintenance => queue.active_appends += 1,
+            Self::Retirement => {
+                queue.active_appends += 1;
+                queue.active_retirements += 1;
+            }
+            Self::Export => {
+                queue.active_appends += 1;
+                queue.active_exports += 1;
+            }
+            Self::Control => queue.control_active = true,
+        }
+        debug_assert!(queue.active_exports + queue.active_retirements <= queue.active_appends);
+    }
+
+    /// Undo `enter` when the command completes or unwinds.
+    fn leave(self, queue: &mut Queue) {
+        match self {
+            Self::Stream | Self::Maintenance => queue.active_appends -= 1,
+            Self::Retirement => {
+                queue.active_appends -= 1;
+                queue.active_retirements -= 1;
+            }
+            Self::Export => {
+                queue.active_appends -= 1;
+                queue.active_exports -= 1;
+            }
+            Self::Control => {
+                queue.control_active = false;
+                queue.active_control = None;
+            }
+        }
+        debug_assert!(queue.active_exports + queue.active_retirements <= queue.active_appends);
     }
 }
 
@@ -830,44 +1182,183 @@ pub(super) fn is_sealed_replay_page(request: &Request) -> bool {
     matches!(request, Request::ReplayLiveWal { .. })
 }
 
-/// Stream requests overlap; the log orders their state changes. Exclusive
-/// controls wait for all earlier stream operations, including position proofs,
-/// and block later work until completion. Returns `None` once stopped and empty.
-fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>)> {
+/// Bounded milliseconds of a duration for a diagnostic line.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// One request's control diagnostic, captured at dequeue under the queue lock
+/// and reported once at completion. The blocker names the control that gated
+/// the FIFO at the last park before this request was dequeued: a request
+/// waits only behind the FIFO front or an executing exclusive control, so
+/// that gate is its head-of-line blocker.
+struct ControlDiag {
+    id: u64,
+    kind: &'static str,
+    detail: &'static str,
+    queue_wait: Duration,
+    depth: usize,
+    blocker: Option<&'static str>,
+    probe: bool,
+}
+
+impl ControlDiag {
+    /// Capture the diagnostic of one request the queue is about to dequeue.
+    /// Lock: the queue lock, held by [`next_work`].
+    fn capture(work: &ControlWork, depth: usize, blocker: Option<&'static str>) -> Self {
+        let queue_wait = work
+            .queued
+            .map_or(Duration::ZERO, |queued| queued.elapsed());
+        let (kind, detail) = match &work.request {
+            Request::AdoptLiveExtent { close, .. } => (
+                request_kind_name(&work.request),
+                if *close {
+                    " close=true"
+                } else {
+                    " close=false"
+                },
+            ),
+            request => (request_kind_name(request), ""),
+        };
+        Self {
+            id: work.id,
+            kind,
+            detail,
+            queue_wait,
+            depth,
+            blocker,
+            probe: matches!(&work.request, Request::AdoptLiveExtent { close: false, .. }),
+        }
+    }
+
+    /// Report this request once, when it completes: one timestamped line if
+    /// its queue wait plus handling passed the slow threshold, or if it is a
+    /// write-resume probe and the per-second pacing slot is free. The slow
+    /// count rises with every request that passed the threshold, logged or
+    /// not. A parked durable-progress poll is excluded: it leaves the FIFO at
+    /// park time and its wait is the sync it asks for.
+    fn report(self, shared: &Shared, handling: Duration) {
+        // Relaxed: evidence only, never publication of owner state.
+        let total = self.queue_wait.saturating_add(handling);
+        let threshold = Duration::from_millis(shared.slow_log_threshold_ms.load(Ordering::Relaxed));
+        let slow = total > threshold;
+        if slow {
+            shared
+                .context
+                .control_slow_requests
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let probe = self.probe;
+        // A slow request always logs; a probe logs when its pacing slot is
+        // free. The short-circuit order matters: a slow probe never spends a
+        // pacing slot.
+        let line_wanted = slow || (probe && shared.claim_probe_log_slot());
+        if !line_wanted {
+            return;
+        }
+        let line = format!(
+            "control {}: t={} partition={} request={}{} id={} queue_wait_ms={} handle_ms={} total_ms={} fifo_depth={} blocker={}",
+            if slow { "slow" } else { "probe" },
+            super::wall_clock_ms(),
+            shared.context.partition.partition,
+            self.kind,
+            self.detail,
+            self.id,
+            millis(self.queue_wait),
+            millis(handling),
+            millis(total),
+            self.depth,
+            self.blocker.unwrap_or("none"),
+        );
+        #[cfg(test)]
+        {
+            // Clone the sink off its lock: a test closure runs off-lock, and
+            // a cold path must not hold a mutex across user code.
+            let sink = shared.control_log_sink.lock().clone();
+            if let Some(sink) = sink {
+                sink(&line);
+            }
+        }
+        eprintln!("{line}");
+    }
+}
+
+/// Stream requests overlap; the log orders their state changes. Exports
+/// overlap stream work and read-only file pages, but not a serving retirement,
+/// and that retirement waits for an export that has not started. Exclusive
+/// controls wait for all earlier stream, maintenance and export operations,
+/// including position proofs, and block later work until completion. Returns
+/// `None` once stopped and empty.
+fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>, ControlDiag)> {
     let mut queue = shared.queue.lock();
     loop {
         let runnable = match queue.work.front() {
             None if queue.stopped => return None,
             None => None,
             Some(_) if queue.control_active => None,
-            Some(front)
-                if is_stream_request(&front.request) || is_maintenance_request(&front.request) =>
-            {
-                Some(true)
+            Some(front) if is_stream_request(&front.request) => Some(WorkClass::Stream),
+            Some(front) if is_maintenance_request(&front.request) => {
+                if is_retirement_request(&front.request) {
+                    (queue.active_exports == 0).then_some(WorkClass::Retirement)
+                } else {
+                    Some(WorkClass::Maintenance)
+                }
             }
-            Some(front) if is_sealed_replay_page(&front.request) => Some(false),
-            Some(_) => (queue.active_appends == 0).then_some(false),
+            Some(front) if is_export_request(&front.request) => {
+                (queue.active_retirements == 0).then_some(WorkClass::Export)
+            }
+            Some(front) if is_sealed_replay_page(&front.request) => Some(WorkClass::Control),
+            Some(_) => (queue.active_appends == 0).then_some(WorkClass::Control),
         };
-        let Some(append) = runnable else {
+        let Some(class) = runnable else {
+            // Diagnostic: name what gates the FIFO — the executing exclusive
+            // control, or the front request every later request waits behind —
+            // so a slow request can report its head-of-line blocker.
+            let blocker = queue.active_control.or_else(|| {
+                queue
+                    .work
+                    .front()
+                    .map(|front| request_kind_name(&front.request))
+            });
+            if let Some(blocker) = blocker {
+                queue.last_blocker = Some(blocker);
+            }
             shared.ready.wait(&mut queue);
             continue;
         };
+        // Diagnostic capture under the same lock: the FIFO depth, inclusive,
+        // at dequeue, and the gate last recorded before this dequeue. A
+        // drained FIFO clears the record, so the next gate starts fresh.
+        let depth = queue.work.len();
+        let blocker = queue.last_blocker;
         let work = queue.work.pop_front()?;
-        if append {
-            queue.active_appends += 1;
-        } else {
-            queue.control_active = true;
+        if queue.work.is_empty() {
+            queue.last_blocker = None;
         }
-        return Some((work, Slot { shared, append }));
+        if matches!(class, WorkClass::Control) {
+            queue.active_control = Some(request_kind_name(&work.request));
+        }
+        // Relaxed: evidence only, never publication of owner state.
+        if let Some(queued) = work.queued {
+            let wait_ns = queued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            shared
+                .context
+                .control_queue_wait_max_ns
+                .fetch_max(wait_ns, Ordering::Relaxed);
+        }
+        let diag = ControlDiag::capture(&work, depth, blocker);
+        class.enter(&mut queue);
+        return Some((work, Slot { shared, class }, diag));
     }
 }
 
 fn run(shared: &Shared) {
     // CONTROL_WORKERS identical workers drain one FIFO. Stream requests run in
     // parallel; controls are exclusive barriers (see `next_work`).
-    while let Some((work, _slot)) = next_work(shared) {
+    while let Some((work, _slot, diag)) = next_work(shared) {
         let ControlWork {
             id,
+            session,
             request,
             limits,
             measured,
@@ -878,8 +1369,10 @@ fn run(shared: &Shared) {
             progress,
         } = work;
         let mut profile = ConnectionProfile::default();
-        let began = measured.then(Instant::now);
-        if let (Some(queued), Some(began)) = (queued, began) {
+        // Every request is stamped at dequeue, not only a measured one: the
+        // completion diagnostic reports the handling time of all requests.
+        let began = Some(Instant::now());
+        if measured && let (Some(queued), Some(began)) = (queued, began) {
             profile.control_queue_ns = queued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             if let Some(submitted) = submitted {
                 profile.session_admission_wait_ns = submitted
@@ -928,6 +1421,7 @@ fn run(shared: &Shared) {
                 profile,
                 measured,
                 began,
+                diag,
             );
             continue;
         }
@@ -935,6 +1429,18 @@ fn run(shared: &Shared) {
             request @ (Request::LeaseLiveExtent { .. }
             | Request::PreleaseLiveExtent { .. }
             | Request::AdoptLiveExtent { .. }) => {
+                #[cfg(test)]
+                {
+                    // The stable request-kind codes of owner_events.rs: 33
+                    // lease, 34 adoption, 36 prelease.
+                    let kind = match &request {
+                        Request::LeaseLiveExtent { .. } => 33,
+                        Request::AdoptLiveExtent { .. } => 34,
+                        Request::PreleaseLiveExtent { .. } => 36,
+                        _ => 0,
+                    };
+                    shared.context.pause_adopt_for_test(kind);
+                }
                 let epoch = match &request {
                     Request::LeaseLiveExtent { epoch }
                     | Request::PreleaseLiveExtent { epoch, .. }
@@ -955,9 +1461,11 @@ fn run(shared: &Shared) {
                     let frontier = shared.frontier_for(&log)?;
                     #[cfg(test)]
                     let prelog_frontier_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let adoption = matches!(&request, Request::AdoptLiveExtent { .. });
+                    let adoption = matches!(&request, Request::AdoptLiveExtent { ..
+});
                     let closes_extent =
-                        matches!(&request, Request::AdoptLiveExtent { close: true, .. });
+                        matches!(&request, Request::AdoptLiveExtent { close: true, ..
+});
                     // frontier_for freezes this authoritative policy before
                     // any extent can be returned to the coordinator.
                     #[cfg(test)]
@@ -1023,7 +1531,7 @@ fn run(shared: &Shared) {
                     ))
                 });
                 complete(
-                    shared, id, charge, completed, response, profile, measured, began,
+                    shared, id, charge, completed, response, profile, measured, began, diag,
                 );
                 continue;
             }
@@ -1076,6 +1584,7 @@ fn run(shared: &Shared) {
                         profile,
                         measured,
                         began,
+                        diag,
                     ),
                     Err(error) => complete(
                         shared,
@@ -1086,6 +1595,83 @@ fn run(shared: &Shared) {
                         profile,
                         measured,
                         began,
+                        diag,
+                    ),
+                }
+                continue;
+            }
+            Request::WaitLiveArchiveRetirementStatus {
+                epoch,
+                include_carryover,
+                after_status_revision,
+                after_retired,
+                limit,
+                wait_after_revision,
+                max_wait_ms,
+            } => {
+                let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let inventory = shared.context.inventory.lock();
+                    inventory.live_archive_retirement_status(
+                        epoch,
+                        include_carryover,
+                        after_status_revision,
+                        after_retired,
+                        limit,
+                        limits.max_frame_bytes,
+                    )
+                }))
+                .unwrap_or_else(|_| {
+                    shared.context.poison_readers();
+                    Err(TcpError::new(
+                        "archive retirement status wait panicked; outcome unknown; reopen authority",
+                    ))
+                });
+                match reply {
+                    Ok(reply) if reply.status_revision > wait_after_revision => complete(
+                        shared,
+                        id,
+                        charge,
+                        completed,
+                        Ok(Response::LiveArchiveRetirementStatus(reply)),
+                        profile,
+                        measured,
+                        began,
+                        diag,
+                    ),
+                    Ok(_) => {
+                        let deadline =
+                            Instant::now() + archive_retirement_wait::capped_wait(max_wait_ms);
+                        release(shared, charge);
+                        shared.archive_retirement_wait.park(Box::new(
+                            archive_retirement_wait::Waiter {
+                                id,
+                                completed,
+                                profile,
+                                measured,
+                                began,
+                                context: shared.context.clone(),
+                                epoch,
+                                include_carryover,
+                                after_status_revision,
+                                after_retired,
+                                limit,
+                                wait_after_revision,
+                                frame_limit: limits.max_frame_bytes,
+                                deadline,
+                                progress,
+                            },
+                        ));
+                    }
+                    Err(error) => complete(
+                        shared,
+                        id,
+                        charge,
+                        completed,
+                        Err(error),
+                        profile,
+                        measured,
+                        began,
+                        diag,
                     ),
                 }
                 continue;
@@ -1096,11 +1682,29 @@ fn run(shared: &Shared) {
         // Position proofs and cold record grants establish their own covering
         // data barriers. A grant must not join the flusher: that barrier may
         // self-adopt an unrelated predecessor or wait for durable metadata.
-        // Lifecycle controls still drain the ordered flush queue.
+        // Lifecycle controls other than pin release still drain the ordered flush queue.
         // File maintenance needs no flush: a sealed file's bytes are already
         // covered by the durable position root.
+        // Live export creation reads file names and inodes and grants no
+        // bytes: an owner-wide flush would only delay a read. So despite its
+        // name, `read_owned_barrier` means "takes no owner-wide flush".
+        // A pin release removes one inventory entry and touches no WAL byte:
+        // an owner-wide flush would only couple read-side bookkeeping to the
+        // flusher, and a parked persist would hold the release (and, with it,
+        // the lane's control turn) for as long as the flush barrier stalls.
+        // Status reports the in-memory inventory and session snapshot; health
+        // is a snapshot either way. An owner-wide flush would only couple the
+        // status reply to the flusher's health: a wedged syncer turned every
+        // status into a 20 s exclusive-control FIFO blockage.
         let read_owned_barrier = match &request {
-            Request::CheckpointPosition { .. } | Request::ResolveLiveRecords { .. } => true,
+            Request::CheckpointPosition { .. }
+            | Request::ResolveLiveRecords { .. }
+            | Request::OpenLiveExports { .. }
+            | Request::OpenLiveArchive { .. }
+            | Request::LiveArchiveMapPage { .. }
+            | Request::LiveArchiveRetirementStatus { .. }
+            | Request::ReleaseLiveEpochPin { .. }
+            | Request::Status { .. } => true,
             request => is_maintenance_request(request),
         };
         let (barrier_ok, barrier_wait_ns, barrier_expired) = if read_owned_barrier {
@@ -1123,6 +1727,11 @@ fn run(shared: &Shared) {
                     }
                 }
             };
+            #[cfg(test)]
+            if matches!(enqueued, BarrierEnqueue::Sent) {
+                // Relaxed: test observation only, not a synchronization hand-off.
+                shared.flush_barriers_sent.fetch_add(1, Ordering::Relaxed);
+            }
             if matches!(enqueued, BarrierEnqueue::Full) {
                 // The flusher is slower than the whole queue. Nothing was
                 // touched, so only this control fails; the worker continues and
@@ -1139,6 +1748,7 @@ fn run(shared: &Shared) {
                     profile,
                     measured,
                     began,
+                    diag,
                 );
                 continue;
             }
@@ -1162,6 +1772,10 @@ fn run(shared: &Shared) {
             // The flusher did not answer this barrier in time; it may still be
             // running. Nothing was touched, so only this control fails with its
             // named stage and the authority stays live.
+            shared
+                .context
+                .flush_barrier_expired
+                .fetch_add(1, Ordering::Relaxed);
             complete(
                 shared,
                 id,
@@ -1174,6 +1788,7 @@ fn run(shared: &Shared) {
                 profile,
                 measured,
                 began,
+                diag,
             );
             continue;
         }
@@ -1193,6 +1808,7 @@ fn run(shared: &Shared) {
                 profile,
                 measured,
                 began,
+                diag,
             );
             continue;
         }
@@ -1202,8 +1818,21 @@ fn run(shared: &Shared) {
         if matches!(&request, Request::Fence { .. } | Request::Seal { .. }) {
             shared.progress.retire_parked();
         }
+        let fenced_epoch = match &request {
+            Request::Fence { epoch } => Some(*epoch),
+            _ => None,
+        };
+        let retirement_status_changed = matches!(
+            &request,
+            Request::RetireArchiveFiles { .. }
+                | Request::AckArchiveRetirement { .. }
+                | Request::DeleteArchiveShard { .. }
+                | Request::OpenLiveArchive { .. }
+                | Request::Fence { .. }
+        );
         let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shared.context.handle_profiled_draining(
+                session,
                 request,
                 limits,
                 measured.then_some(&mut profile),
@@ -1216,6 +1845,14 @@ fn run(shared: &Shared) {
                 "log control owner panicked; outcome may be unknown; reopen authority",
             ))
         });
+        if let (Some(epoch), Ok(_)) = (fenced_epoch, &response) {
+            // The epoch is live and its first lease will come soon: prepare its
+            // first file while the coordinator replays and loads its index.
+            shared.prepare_fenced_epoch(epoch);
+        }
+        if retirement_status_changed {
+            shared.archive_retirement_wait.changed();
+        }
         if measured {
             profile.control_execution_ns =
                 began.map_or(0, elapsed_ns).saturating_sub(barrier_wait_ns);
@@ -1229,7 +1866,7 @@ fn run(shared: &Shared) {
             response => response,
         });
         complete(
-            shared, id, charge, completed, response, profile, measured, began,
+            shared, id, charge, completed, response, profile, measured, began, diag,
         );
     }
 }
@@ -1255,6 +1892,246 @@ pub(super) fn deliver(
 }
 
 impl ControlContext {
+    /// Queue the deferred teardown of superseded archive shards. Does not
+    /// join earlier workers, so ArchiveReady is never delayed by a previous
+    /// teardown. A spawn failure keeps the NQNs for the next retirement retry.
+    fn reap_finished_revokers(&self) {
+        let mut handles = self.archive_revoker.lock();
+        let mut index = 0;
+        while index < handles.len() {
+            if handles[index].is_finished() {
+                let handle = handles.remove(index);
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err((pending, _))) => {
+                        self.failed_archive_revoke.lock().extend(pending);
+                    }
+                    Err(_) => self.poison_readers(),
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn reap_finished_stagers(&self) {
+        let mut handles = self.archive_stager.lock();
+        let mut index = 0;
+        while index < handles.len() {
+            if handles[index].is_finished() {
+                let handle = handles.remove(index);
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => *self.failed_archive_stage.lock() = Some(error.to_string()),
+                    Err(_) => {
+                        self.poison_readers();
+                        *self.failed_archive_stage.lock() =
+                            Some("archive stager panicked".to_string());
+                    }
+                }
+            } else {
+                index += 1;
+            }
+        }
+        *self.archive_stager_epoch.lock() = None;
+    }
+
+    fn spawn_archive_revoke(&self, pending: Vec<String>) {
+        self.reap_finished_revokers();
+        // At most one revoker in flight; a later batch waits for the next
+        // retirement retry instead of spawning another worker.
+        if !self.archive_revoker.lock().is_empty() {
+            self.failed_archive_revoke.lock().extend(pending);
+            return;
+        }
+        let inventory = self.inventory.clone();
+        let lifecycle = self.lifecycle.clone();
+        let worker_pending = pending.clone();
+        match thread::Builder::new()
+            .name("archive-revoker".into())
+            .spawn(move || {
+                let mut lifecycle = lifecycle.lock();
+                let mut inventory = inventory.lock();
+                let Some(target) = lifecycle.as_mut() else {
+                    return Ok(());
+                };
+                match inventory.released(|| target.revoke_archive_subsystems(&worker_pending)) {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err((worker_pending, TcpError::component(error))),
+                }
+            }) {
+            Ok(handle) => self.archive_revoker.lock().push(handle),
+            Err(_) => self.failed_archive_revoke.lock().extend(pending),
+        }
+    }
+
+    /// Stage the next epoch's archive shard in the background after Seal so
+    /// the Seal reply keeps its latency. The next OpenLiveArchive takes the
+    /// lifecycle gate and waits for the stager if it is still running.
+    fn spawn_archive_stage(&self, epoch: u64) {
+        self.reap_finished_stagers();
+        {
+            let mut in_flight = self.archive_stager_epoch.lock();
+            if in_flight.is_some() {
+                // At most one stager in flight; the next open falls back to
+                // the full build if this epoch was not staged.
+                return;
+            }
+            *in_flight = Some(epoch);
+        }
+        let inventory = self.inventory.clone();
+        let lifecycle = self.lifecycle.clone();
+        let stager_epoch = self.archive_stager_epoch.clone();
+        #[cfg(test)]
+        let before_stage = self.before_stage_shard.lock().take();
+        if let Ok(handle) = thread::Builder::new()
+            .name("archive-stager".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(before_stage) = before_stage {
+                    before_stage();
+                }
+                let result = (|| -> Result<(), TcpError> {
+                    let segments = {
+                        let mut lifecycle = lifecycle.lock();
+                        let mut inventory = inventory.lock();
+                        NodeInventory::staging_segments(&mut inventory, &mut lifecycle, epoch)?
+                    };
+                    let files_per_shard = usize::try_from(
+                        crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
+                    )
+                    .unwrap_or(usize::MAX);
+                    for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
+                        let shard = u32::try_from(shard)
+                            .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
+                        let mut lifecycle = lifecycle.lock();
+                        let mut inventory = inventory.lock();
+                        NodeInventory::stage_next_archive_chunk(
+                            &mut inventory,
+                            &mut lifecycle,
+                            epoch,
+                            shard,
+                            chunk,
+                        )?;
+                    }
+                    Ok(())
+                })();
+                let mut in_flight = stager_epoch.lock();
+                if *in_flight == Some(epoch) {
+                    *in_flight = None;
+                }
+                result
+            })
+        {
+            self.archive_stager.lock().push(handle);
+        } else {
+            let mut in_flight = self.archive_stager_epoch.lock();
+            if *in_flight == Some(epoch) {
+                *in_flight = None;
+            }
+        }
+    }
+
+    /// Wait for every background archive stager at shutdown.
+    pub(super) fn join_archive_stager(&self) {
+        let handles = std::mem::take(&mut *self.archive_stager.lock());
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => *self.failed_archive_stage.lock() = Some(error.to_string()),
+                Err(_) => {
+                    self.poison_readers();
+                    *self.failed_archive_stage.lock() = Some("archive stager panicked".to_string());
+                }
+            }
+        }
+        *self.archive_stager_epoch.lock() = None;
+    }
+
+    /// Wait for every deferred archive teardown and retry any failed one.
+    /// Returns a typed error until the teardown succeeds, so a retirement
+    /// step that can free a sealed file refuses while an old archive shard
+    /// still exports it.
+    pub(super) fn join_archive_revoker(&self) -> Result<(), TcpError> {
+        let handles = std::mem::take(&mut *self.archive_revoker.lock());
+        let mut first_error = None;
+        let mut panicked = false;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err((pending, error))) => {
+                    self.failed_archive_revoke.lock().extend(pending);
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(_) => panicked = true,
+            }
+        }
+        if panicked {
+            self.poison_readers();
+            return Err(TcpError::new("archive revoker panicked; restart required"));
+        }
+        let failed = std::mem::take(&mut *self.failed_archive_revoke.lock());
+        if !failed.is_empty() {
+            let mut lifecycle = self.lifecycle.lock();
+            let mut inventory = self.inventory.lock();
+            let Some(target) = lifecycle.as_mut() else {
+                return Ok(());
+            };
+            if let Err(error) = inventory.released(|| target.revoke_archive_subsystems(&failed)) {
+                self.failed_archive_revoke.lock().extend(failed);
+                return Err(TcpError::component(error));
+            }
+            // The retry succeeded: the teardown invariant holds now.
+            return Ok(());
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Test-only: install or clear the live-extent control pause.
+    #[cfg(test)]
+    pub(super) fn set_adopt_pause_for_test(&self, pause: Option<AdoptPause>) {
+        *self.adopt_pause.lock() = pause;
+    }
+
+    /// Run the installed live-extent pause, if any, without holding its lock.
+    #[cfg(test)]
+    fn pause_adopt_for_test(&self, kind: u8) {
+        let pause = self.adopt_pause.lock().clone();
+        if let Some(pause) = pause {
+            pause(kind);
+        }
+    }
+
+    /// Record one session the owner closed on `kind`'s request deadline.
+    pub(super) fn record_deadline_close(&self, kind: u64) {
+        if let Some(counter) = usize::try_from(kind)
+            .ok()
+            .and_then(|kind| self.deadline_closes.get(kind))
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The owner control counters a `PartitionStats` reply reports.
+    fn control_stats(&self) -> super::ControlStats {
+        super::ControlStats {
+            flush_barrier_expired: self.flush_barrier_expired.load(Ordering::Relaxed),
+            deadline_closes: self
+                .deadline_closes
+                .iter()
+                .map(|counter| counter.load(Ordering::Relaxed))
+                .collect(),
+            // Relaxed: evidence only, never publication of owner state.
+            control_slow_requests: self.control_slow_requests.load(Ordering::Relaxed),
+            control_queue_wait_max_ns: self.control_queue_wait_max_ns.load(Ordering::Relaxed),
+        }
+    }
+
     fn status(&self) -> Result<NodeStatus, TcpError> {
         if self.poison_pending.load(Ordering::Acquire)
             && self.recoverable_live_failure.load(Ordering::Acquire)
@@ -1262,6 +2139,34 @@ impl ControlContext {
             return self.inventory.lock().recoverable_status();
         }
         self.inventory.lock().status()
+    }
+
+    /// The authenticated session status: the inventory snapshot plus the
+    /// session's negotiated limits. `Status` and the inline `SessionProbe` share
+    /// these checks and fields, so a probe's decision state is the same.
+    pub(super) fn session_status(
+        &self,
+        protocol: u32,
+        database: Option<[u8; 16]>,
+        limits: TcpLimits,
+    ) -> Result<NodeStatus, TcpError> {
+        if protocol != PROTOCOL {
+            return Err(TcpError::new("unsupported wire protocol"));
+        }
+        // A database session is bound to exactly this database.
+        if database != Some(self.partition.inventory.database) {
+            return Err(TcpError::with_kind(
+                std::io::ErrorKind::InvalidInput,
+                "status scope differs from the bound database",
+            ));
+        }
+        let mut status = self.status()?;
+        status.durability_tier = tier_from_code(self.durability_tier.load(Ordering::Acquire));
+        status.max_frame_bytes = limits.max_frame_bytes;
+        status.max_reads = self.effective_max_reads(limits);
+        status.recovery_page_batches = limits.recovery_page_batches;
+        status.polling = limits.polling;
+        Ok(status)
     }
     pub(super) fn effective_max_reads(&self, limits: TcpLimits) -> usize {
         if self.wal_member_read_policy == super::super::storage::WalMemberReadPolicy::Async {
@@ -1451,11 +2356,14 @@ impl ControlContext {
             );
             drop(inventory);
             drop(lifecycle);
-            if result.is_err() {
-                log.poison_writer();
-                self.poison_readers();
-            } else if matches!(result, Ok((_, true))) {
-                log.live_file_published();
+            match result {
+                Ok((_, true)) => log.live_file_published(),
+                Ok((_, false)) => {}
+                Err(error) if error.is_current_file_cap_exhausted() => {}
+                Err(_) => {
+                    log.poison_writer();
+                    self.poison_readers();
+                }
             }
             return;
         }
@@ -1494,7 +2402,12 @@ impl ControlContext {
                     if matches!(error, StorageError::Unknown(_) | StorageError::Poisoned) {
                         self.poison_readers();
                     }
-                    TcpError::component(error)
+                    match error {
+                        StorageError::CurrentFileCapExhausted(cap) => {
+                            TcpError::current_file_cap(cap)
+                        }
+                        error => TcpError::component(error),
+                    }
                 })?
             }
         };
@@ -1646,13 +2559,38 @@ impl ControlContext {
                 through,
                 close,
                 lease_next,
+                witness,
             } => {
                 if lease_next && !close {
                     return Err(TcpError::new("next live extent requires close"));
                 }
                 let log = self.inventory.lock().active(epoch)?;
+                // A rollover that would start past the cap is refused before
+                // the adoption is applied, so the request is all or nothing.
+                if lease_next {
+                    let next_file = log
+                        .next_live_grant_file_index()
+                        .map_err(TcpError::component)?;
+                    if next_file >= super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
+                        let config = log.config();
+                        return Err(TcpError::current_file_cap(
+                            super::super::nvmeof::CurrentFileCapExhausted {
+                                database: config.inventory.database,
+                                partition: config.partition,
+                                current_files: next_file,
+                                cap: super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
+                            },
+                        ));
+                    }
+                }
                 let (adoption, profile) = log
-                    .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
+                    .adopt_live_extent_witnessed(
+                        RequestAuthority { epoch },
+                        token,
+                        through,
+                        close,
+                        witness.as_ref(),
+                    )
                     .map_err(|error| {
                         // A close is executing for this extent and its reply is
                         // not readable yet. It changed nothing, so the caller
@@ -1699,11 +2637,12 @@ impl ControlContext {
         limits: TcpLimits,
         profile: Option<&mut ConnectionProfile>,
     ) -> Result<Response, TcpError> {
-        self.handle_profiled_draining(request, limits, profile, |_| Ok(()))
+        self.handle_profiled_draining(0, request, limits, profile, |_| Ok(()))
     }
 
     fn handle_profiled_draining(
         &self,
+        session: u64,
         request: Request,
         limits: TcpLimits,
         profile: Option<&mut ConnectionProfile>,
@@ -1745,7 +2684,164 @@ impl ControlContext {
             ));
         }
         match request {
+            Request::OpenLiveArchive {
+                epoch,
+                geometry,
+                archive_shards,
+                write_geometry,
+            } => {
+                #[cfg(test)]
+                {
+                    let before_archive = self.before_open_live_archive.lock().take();
+                    if let Some(before_archive) = before_archive {
+                        before_archive();
+                    }
+                }
+                let _gate = self.live_control_gate.lock();
+                self.join_archive_stager();
+                let mut lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                let ready = match NodeInventory::open_live_archive(
+                    &mut inventory,
+                    &mut lifecycle,
+                    epoch,
+                    geometry,
+                    archive_shards,
+                    write_geometry,
+                ) {
+                    Ok(ready) => {
+                        *self.failed_archive_stage.lock() = None;
+                        ready
+                    }
+                    Err(error) => {
+                        let staging = self.failed_archive_stage.lock().take();
+                        return Err(match staging {
+                            Some(staging) => TcpError::new(format!(
+                                "{error}; prior archive staging failed: {staging}"
+                            )),
+                            None => error,
+                        });
+                    }
+                };
+                let pending = std::mem::take(&mut inventory.pending_archive_revoke);
+                if !pending.is_empty() {
+                    self.spawn_archive_revoke(pending);
+                }
+                #[cfg(test)]
+                {
+                    let after_archive = self.after_open_live_archive.lock().take();
+                    if let Some(after_archive) = after_archive {
+                        after_archive();
+                    }
+                }
+                Ok(Response::LiveArchiveReady(ready))
+            }
+            Request::LiveArchiveMapPage {
+                epoch,
+                map_revision,
+                after,
+                limit,
+            } => {
+                let inventory = self.inventory.lock();
+                let page = inventory.live_archive_page(
+                    epoch,
+                    map_revision,
+                    after,
+                    limit,
+                    limits.max_frame_bytes,
+                )?;
+                Ok(Response::LiveArchiveMap(page))
+            }
+            Request::RetireArchiveFiles {
+                epoch,
+                request_id,
+                victims,
+                proofs,
+            } => {
+                let _gate = self.live_control_gate.lock();
+                self.join_archive_stager();
+                self.join_archive_revoker()?;
+                let mut lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                NodeInventory::invalidate_staged_archive(&mut inventory, &mut lifecycle)?;
+                let accepted = NodeInventory::retire_archive_files(
+                    &mut inventory,
+                    epoch,
+                    request_id,
+                    &victims,
+                    &proofs,
+                )?;
+                Ok(Response::RetireArchiveFilesAccepted(accepted))
+            }
+            Request::LiveArchiveRetirementStatus {
+                epoch,
+                include_carryover,
+                after_status_revision,
+                after_retired,
+                limit,
+            } => {
+                let inventory = self.inventory.lock();
+                let reply = inventory.live_archive_retirement_status(
+                    epoch,
+                    include_carryover,
+                    after_status_revision,
+                    after_retired,
+                    limit,
+                    limits.max_frame_bytes,
+                )?;
+                Ok(Response::LiveArchiveRetirementStatus(reply))
+            }
+            Request::AckArchiveRetirement {
+                epoch,
+                request_id,
+                identities,
+                map_revision,
+            } => {
+                let _gate = self.live_control_gate.lock();
+                self.join_archive_stager();
+                self.join_archive_revoker()?;
+                let mut lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                NodeInventory::invalidate_staged_archive(&mut inventory, &mut lifecycle)?;
+                let acked = NodeInventory::ack_archive_retirement(
+                    &mut inventory,
+                    &mut lifecycle,
+                    epoch,
+                    request_id,
+                    &identities,
+                    map_revision,
+                )?;
+                Ok(Response::ArchiveRetirementAcked(acked))
+            }
+            Request::DeleteArchiveShard {
+                epoch,
+                shard,
+                request_id,
+            } => {
+                let _gate = self.live_control_gate.lock();
+                let mut lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                let deleted = NodeInventory::delete_archive_shard(
+                    &mut inventory,
+                    &mut lifecycle,
+                    epoch,
+                    shard,
+                    request_id,
+                )?;
+                Ok(Response::ArchiveShardDeleted(deleted))
+            }
             Request::OpenLiveExports { authority_epoch } => {
+                // Relaxed: a test-only counter of served exchanges. It is
+                // evidence, not a synchronization point.
+                #[cfg(test)]
+                self.live_exports_served.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                {
+                    let before_export = self.before_open_live_exports.lock().take();
+                    if let Some(before_export) = before_export {
+                        before_export();
+                    }
+                }
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 let log = inventory.active(authority_epoch)?;
@@ -1754,7 +2850,16 @@ impl ControlContext {
                     .ok_or_else(|| TcpError::new("live target not configured"))?;
                 let (address, service, transport) = target.endpoint();
                 let count = log.live_file_count().map_err(TcpError::component)?;
+                // A retirement root is durable but its unlinks may not be:
+                // never export a file whose inode this owner is retiring or
+                // still has to unlink. The scheduler keeps a live retirement
+                // and an export apart; this covers the restart case. Read in
+                // place, once per file: no list is materialized.
+                let file_bytes = log.config().wal_file_bytes;
                 for file in 0..count {
+                    if log.is_pending_file_retirement(file * file_bytes) {
+                        continue;
+                    }
                     let segment = match log.live_segment(file) {
                         Ok(segment) => segment,
                         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -1770,6 +2875,9 @@ impl ControlContext {
                     ) {
                         drop(inventory);
                         drop(lifecycle);
+                        if error.is_current_file_cap_exhausted() {
+                            return Err(error);
+                        }
                         log.poison_writer();
                         self.poison_readers();
                         return Err(TcpError::new(format!(
@@ -1795,15 +2903,10 @@ impl ControlContext {
                 authority_epoch,
                 members,
             } => {
-                if members
-                    .iter()
-                    .any(|member| member.segment_generation == authority_epoch)
-                    && self.inventory.lock().live_target_configured
-                {
-                    return Err(TcpError::new(
-                        "live record resolution is disabled for the active epoch in permanent export mode",
-                    ));
-                }
+                // A serving-generation member resolves like any other: the
+                // grant pins it, so a sealed file of that generation cannot be
+                // retired under the read. The permanent export is the transport,
+                // never a pin-free bypass.
                 if members.is_empty() || members.len() > self.effective_max_reads(limits).min(256) {
                     return Err(TcpError::new("live record count exceeds negotiated bound"));
                 }
@@ -1819,8 +2922,15 @@ impl ControlContext {
                         TcpError::with_kind(error.wire_kind(), error.to_string())
                     })?);
                 }
+                #[cfg(test)]
+                let before = self.before_publish_live_leases.lock().take();
+                #[cfg(test)]
+                if let Some(before) = before {
+                    before();
+                }
                 let (token, locations) = self.publish_live_leases(
                     authority_epoch,
+                    session,
                     plans,
                     super::inventory::InlineExport::Resolve,
                 )?;
@@ -1853,7 +2963,15 @@ impl ControlContext {
                 from,
                 limit,
                 require_end,
+                through,
             } => {
+                #[cfg(test)]
+                {
+                    let before_replay = self.before_replay_live_wal.lock().take();
+                    if let Some(before_replay) = before_replay {
+                        before_replay();
+                    }
+                }
                 let log = self
                     .inventory
                     .lock()
@@ -1862,12 +2980,17 @@ impl ControlContext {
                     return Err(TcpError::new("live recovery page count exceeds bound"));
                 }
                 let (receipts, plans, next) = if let Some(log) = log {
+                    // The coordinator replays from a stored stream front (a
+                    // member offset or a batch end) that can lie inside a
+                    // group frame: start at the group boundary at or below it
+                    // instead of flooring the whole fragment.
                     let page = log
-                        .replay_page(
+                        .replay_page_from_front(
                             from,
                             limit,
                             limits.max_frame_bytes.saturating_sub(32),
                             require_end,
+                            through,
                         )
                         .map_err(TcpError::component)?;
                     let mut receipts = Vec::new();
@@ -1900,6 +3023,7 @@ impl ControlContext {
                 };
                 let (token, locations) = self.publish_live_leases(
                     authority_epoch,
+                    session,
                     plans,
                     super::inventory::InlineExport::Replay,
                 )?;
@@ -2070,9 +3194,13 @@ impl ControlContext {
                     ));
                 }
                 let _gate = self.live_control_gate.lock();
+                self.join_archive_stager();
+                self.join_archive_revoker()?;
                 let mut lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                NodeInventory::invalidate_staged_archive(&mut inventory, &mut lifecycle)?;
                 NodeInventory::retire_wal_files(
-                    &mut self.inventory.lock(),
+                    &mut inventory,
                     &mut lifecycle,
                     authority_epoch,
                     epoch,
@@ -2080,24 +3208,9 @@ impl ControlContext {
                 )
                 .map(Response::Retired)
             }
-            Request::Status { protocol, database } => {
-                if protocol != PROTOCOL {
-                    return Err(TcpError::new("unsupported wire protocol"));
-                }
-                // A database session is bound to exactly this database.
-                if database != Some(self.partition.inventory.database) {
-                    return Err(TcpError::with_kind(
-                        std::io::ErrorKind::InvalidInput,
-                        "status scope differs from the bound database",
-                    ));
-                }
-                let mut status = self.status()?;
-                status.max_frame_bytes = limits.max_frame_bytes;
-                status.max_reads = self.effective_max_reads(limits);
-                status.recovery_page_batches = limits.recovery_page_batches;
-                status.polling = limits.polling;
-                Ok(Response::Status(StatusReply::Database(status)))
-            }
+            Request::Status { protocol, database } => Ok(Response::Status(StatusReply::Database(
+                self.session_status(protocol, database, limits)?,
+            ))),
             Request::Fence { epoch } => {
                 #[cfg(test)]
                 {
@@ -2114,12 +3227,17 @@ impl ControlContext {
                     return Err(TcpError::new("database closed for drop"));
                 }
                 let mut status = if self.recoverable_live_failure.load(Ordering::Acquire) {
-                    let status = NodeInventory::fence_recoverable_live(
+                    let mut status = NodeInventory::fence_recoverable_live(
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
                         _drain_log,
                     )?;
+                    status.fence_prepare = Some(Box::new(
+                        self.inventory
+                            .lock()
+                            .fence_prepare_report(&mut lifecycle, epoch)?,
+                    ));
                     drop(lifecycle);
                     let _gate = self.poison_gate.lock();
                     if !self.recoverable_live_failure.swap(false, Ordering::AcqRel) {
@@ -2130,13 +3248,19 @@ impl ControlContext {
                     self.poison_pending.store(false, Ordering::Release);
                     status
                 } else {
-                    NodeInventory::fence(
+                    let mut status = NodeInventory::fence(
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
                         false,
                         _drain_log,
-                    )?
+                    )?;
+                    status.fence_prepare = Some(Box::new(
+                        self.inventory
+                            .lock()
+                            .fence_prepare_report(&mut lifecycle, epoch)?,
+                    ));
+                    status
                 };
                 // The epoch is active and installed: from here its coordinator
                 // may renew. A new epoch starts with no holder and not lapsed.
@@ -2151,17 +3275,26 @@ impl ControlContext {
             Request::DurableProgress { .. } => Err(TcpError::new(
                 "durable progress poll bypassed the log control owner",
             )),
+            // The revision wait needs the control owner's archive retirement hub.
+            Request::WaitLiveArchiveRetirementStatus { .. } => Err(TcpError::new(
+                "archive retirement status wait bypassed the control owner",
+            )),
             Request::Seal { epoch } => {
                 let _gate = self.live_control_gate.lock();
                 let mut lifecycle = self.lifecycle.lock();
-                NodeInventory::seal_epoch(
-                    &mut self.inventory.lock(),
-                    &mut lifecycle,
-                    epoch,
-                    _drain_log,
-                )?;
+                let mut inventory = self.inventory.lock();
+                let already_sealed = inventory.epoch_is_sealed(epoch);
+                NodeInventory::seal_epoch(&mut inventory, &mut lifecycle, epoch, _drain_log)?;
+                drop(inventory);
+                drop(lifecycle);
                 // A sealed epoch grants no lease; the watchdog parks.
                 self.coordinator_lease.deactivate(epoch);
+                // Stage the next epoch's archive shard after the reply so the
+                // Seal latency is unchanged. An idempotent Seal retry must not
+                // spawn a duplicate stager.
+                if !already_sealed {
+                    self.spawn_archive_stage(epoch + 1);
+                }
                 Ok(Response::Sealed)
             }
             Request::StatsDetailed => {
@@ -2181,6 +3314,7 @@ impl ControlContext {
                 Ok(Response::PartitionStats(Box::new(PartitionStatsReply {
                     partition: self.inventory.lock().stats()?,
                     transport: self.transport.snapshot(),
+                    control: self.control_stats(),
                 })))
             }
             Request::Stats => {
@@ -2256,10 +3390,14 @@ impl ControlContext {
                     "provision and drop require a host-scope session",
                 ))
             }
-            // The reactor answers a renewal inline, ahead of this queue, so an
-            // exclusive control can never delay it.
+            // The reactor answers a renewal and a session probe inline, ahead
+            // of this queue, so an exclusive control or a flush barrier can
+            // never delay the resume's handshake.
             Request::RenewCoordinatorLease { .. } => {
                 Err(TcpError::new("lease renewal requires the session reactor"))
+            }
+            Request::SessionProbe { .. } => {
+                Err(TcpError::new("session probe requires the session reactor"))
             }
         }
     }

@@ -43,6 +43,7 @@ fn the_coordinator_index_metrics_go_to_the_callers_registry() {
         None,
         None,
         None,
+        None,
         Some(false),
     )
     .expect("open with the caller's metrics");

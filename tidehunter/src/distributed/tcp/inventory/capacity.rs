@@ -56,13 +56,14 @@ impl NodeInventory {
     ) {
         let bytes = self.config.partition.wal_file_bytes;
         let mut leases: BTreeMap<u64, u64> = BTreeMap::new();
-        for lease in self.live_pins.values().flat_map(|(_, leases)| leases) {
-            if lease.segment.epoch == source_generation {
-                *leases.entry(lease.segment.file_index).or_default() += 1;
+        for file in self.live_pins.values().flat_map(|pin| &pin.files) {
+            if file.segment.epoch == source_generation {
+                *leases.entry(file.segment.file_index).or_default() += 1;
             }
         }
-        // Record leases are the only holders of the log's read pin count. If
-        // the totals differ, some pin is not attributable to a file.
+        // Live read pins are the only holders of the log's read pin count. If
+        // the totals differ, some pin is not attributable to a file: a pin that
+        // survived a fence counts here but its counter belongs to the old log.
         let attributed: u64 = leases.values().sum();
         let exact = log_read_pins == Some(attributed);
         for row in &mut reply.rows {

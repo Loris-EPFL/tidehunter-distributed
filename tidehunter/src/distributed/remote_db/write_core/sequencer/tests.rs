@@ -1,7 +1,8 @@
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
+use parking_lot::Mutex;
 use std::sync::Barrier;
 use std::thread;
-use std::time::Duration;
 
 struct Credits {
     available: Mutex<usize>,
@@ -18,7 +19,7 @@ impl Credits {
 
     fn reserve(&self) -> Reservation<'_> {
         let mut available = self.available.lock();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while *available == 0 {
             assert!(
                 !self
@@ -160,7 +161,7 @@ fn concurrent_prefix_completion_from(start: u64) {
                 credits.release(sequencer.complete_release(sequence));
             }
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         // Relaxed is deliberately not a metadata handoff. AcqRel allocation
         // must relay retirement to a caller holding an old admission grant.
         for attempt in 0..10_000_000 {
@@ -206,7 +207,7 @@ fn concurrent_slot_reuse_from(start: u64) {
                     credits.release(sequencer.complete_resolve(sequence));
                     assert_eq!(
                         sequencer
-                            .wait(version(sequence), Instant::now() + Duration::from_secs(5))
+                            .wait(version(sequence), Instant::now() + PROGRESS_CAP)
                             .unwrap(),
                         version(sequence)
                     );
@@ -312,4 +313,136 @@ fn empty_slot_is_not_an_allocated_zero_generation() {
     credits.release(sequencer.complete_release(0));
     assert_eq!(sequencer.reuse_next(), 1);
     assert_eq!(*credits.available.lock(), 1);
+}
+
+#[test]
+fn claim_has_one_winner_and_a_loser_does_nothing() {
+    let sequencer = Sequencer::new(2);
+    let id = BatchId {
+        database: [1; 16],
+        operation: [2; 16],
+    };
+    let seq = sequencer.allocate(id);
+    assert_eq!(seq, 0, "the first allocation is sequence 0");
+    sequencer
+        .transition(seq, Resolution::Allocated, Resolution::Ready)
+        .unwrap();
+    sequencer
+        .transition(seq, Resolution::Ready, Resolution::Durable)
+        .unwrap();
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Durable),
+        "the generation is durable before the claim"
+    );
+    // (4) The first claim wins: Durable -> Inserting.
+    assert!(
+        sequencer.claim(seq).unwrap(),
+        "the first claim of a durable generation must win"
+    );
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Inserting),
+        "a won claim leaves the generation Inserting"
+    );
+    // A second claim loses quietly: the generation is Inserting, not Durable.
+    assert!(
+        !sequencer.claim(seq).unwrap(),
+        "a second claim must lose, not error, so a double-pushed dependent does nothing"
+    );
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Inserting),
+        "a lost claim must not change the resolution"
+    );
+    // The winner publishes: Inserting -> Published.
+    sequencer
+        .transition(seq, Resolution::Inserting, Resolution::Published)
+        .unwrap();
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Published),
+        "the winner releases Inserting to Published"
+    );
+}
+
+#[test]
+fn claim_loses_quietly_on_a_non_durable_generation() {
+    let sequencer = Sequencer::new(2);
+    let id = BatchId {
+        database: [3; 16],
+        operation: [4; 16],
+    };
+    let seq = sequencer.allocate(id);
+    // Allocated, not Durable: the claim loses and changes nothing.
+    assert!(
+        !sequencer.claim(seq).unwrap(),
+        "claim on a non-durable generation must lose, not error"
+    );
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Allocated),
+        "a lost claim must not change an allocated generation"
+    );
+}
+
+/// The opt-in acknowledgement spin takes an outcome already installed, and the
+/// hit is counted. A hit still reads the outcome under the slot guard.
+#[test]
+fn wait_spinning_takes_an_outcome_installed_before_the_spin() {
+    let sequencer = Sequencer::new(4);
+    let version = BatchVersion {
+        epoch: 1,
+        sequence: sequencer.allocate(BatchId {
+            database: [3; 16],
+            operation: [4; 16],
+        }),
+    };
+    let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
+    {
+        let slot = sequencer.slot(version.sequence);
+        let mut data = slot.data.lock();
+        data.outcome = Some(Ok(version));
+        slot.mark_outcome_installed();
+    }
+    let got = sequencer
+        .wait_spinning(
+            version,
+            Instant::now() + PROGRESS_CAP,
+            std::time::Duration::from_micros(200),
+            Some(&counters),
+        )
+        .expect("the installed outcome answers");
+    assert_eq!(got, version);
+    assert_eq!(
+        counters.counts().leased_ack_spin_hits,
+        1,
+        "the spin took the installed outcome"
+    );
+    assert_eq!(counters.counts().leased_ack_spin_skips, 0);
+}
+
+/// A caller that spins and finds nothing counts a skip and falls through to the
+/// ordinary park; an expired deadline makes that fall-through immediate.
+#[test]
+fn wait_spinning_without_an_outcome_counts_a_skip() {
+    let sequencer = Sequencer::new(4);
+    let version = BatchVersion {
+        epoch: 1,
+        sequence: sequencer.allocate(BatchId {
+            database: [3; 16],
+            operation: [5; 16],
+        }),
+    };
+    let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
+    sequencer
+        .wait_spinning(
+            version,
+            Instant::now(),
+            std::time::Duration::from_micros(200),
+            Some(&counters),
+        )
+        .expect_err("no outcome is installed");
+    assert_eq!(counters.counts().leased_ack_spin_skips, 1);
+    assert_eq!(counters.counts().leased_ack_spin_hits, 0);
 }

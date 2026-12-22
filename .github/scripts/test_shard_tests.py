@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
@@ -73,14 +74,25 @@ class ResultCounting(unittest.TestCase):
 
 class OutcomeChecking(unittest.TestCase):
     def outcomes(self, text):
-        lines = text.splitlines()
         return shard_tests.collections.Counter(
-            match.group(1) for match in map(shard_tests.OUTCOME.match, lines) if match)
+            name for line in text.splitlines() for name in shard_tests.outcome_names(line))
 
     def test_outcome_lines_name_the_test(self):
         counts = self.outcomes("test a::one ... ok\ntest a::two ... ignored, slow\n"
                                "test a::three ... FAILED\ntest a::four has been running\n")
         self.assertEqual(counts, {"a::one": 1, "a::two": 1, "a::three": 1})
+
+    def test_interleaved_headers_and_panic_output_count_every_test(self):
+        counts = self.outcomes(
+            "test a::one ... test a::two ... ok\n"
+            "ok\n"
+            "thread 'a::three' panicked at src/x.rs:1:1:\n"
+            "assertion failed...test a::four ... ok\n"
+            "partial outputtest a::six ... ok\n"
+            "test a::five - should panic ... \n"
+            "panicked at src/y.rs:2:2:\n"
+            "ok\n")
+        self.assertEqual(counts, {"a::one": 1, "a::two": 1, "a::four": 1, "a::six": 1, "a::five": 1})
 
     def test_should_panic_header_counts_once_without_a_status(self):
         # libtest prints the header, then the panic message, then a bare status.
@@ -113,6 +125,33 @@ class OutcomeChecking(unittest.TestCase):
         selected = shard_tests.collections.Counter({"a::one": 1})
         self.assertEqual(
             shard_tests.check_names("shard", selected, 101, 1, self.outcomes("test a::one ... FAILED\n")), 101)
+
+
+class Runner(unittest.TestCase):
+    def run_shard(self, code, outcomes):
+        listing = shard_tests.collections.Counter({"a::one": 1})
+        with mock.patch.object(shard_tests, "list_tests", return_value=listing), \
+                mock.patch.object(shard_tests, "run", return_value=(code, 1, outcomes)):
+            return shard_tests.run_shard(["cargo", "test"], ["-p", "crate"], 0, 1, {})
+
+    def test_passing_shard_passes(self):
+        outcomes = shard_tests.collections.Counter({"a::one": 1})
+        self.assertEqual(self.run_shard(0, outcomes), 0)
+
+    def test_failing_shard_returns_its_nonzero_exit_code(self):
+        outcomes = shard_tests.collections.Counter({"a::one": 1})
+        self.assertEqual(self.run_shard(101, outcomes), 101)
+
+    def test_missing_outcome_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "no outcome for 1 selected tests: a::one"):
+            self.run_shard(0, shard_tests.collections.Counter())
+
+    def test_run_keeps_running_after_a_failing_test_binary(self):
+        with mock.patch.object(shard_tests, "stream", return_value=(0, 0, {})) as stream:
+            shard_tests.run(["cargo", "test", "--locked"], ["-p", "crate"], ["a::one"], {})
+        command = stream.call_args.args[0]
+        self.assertIn("--no-fail-fast", command)
+        self.assertLess(command.index("--no-fail-fast"), command.index("--"))
 
 
 if __name__ == "__main__":

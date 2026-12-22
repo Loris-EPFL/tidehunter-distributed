@@ -39,15 +39,16 @@ fn concurrent_callers_share_one_logical_order() {
 
 #[test]
 fn exhausted_epoch_never_reuses_a_position() {
+    let max_sequence = (1u64 << 40) - 1;
     let clock = LogicalClock {
         epoch: 9,
-        next: AtomicU64::new(u64::MAX - 1),
+        next: AtomicU64::new(max_sequence),
     };
     assert_eq!(
         clock.allocate(),
         Some(BatchVersion {
             epoch: 9,
-            sequence: u64::MAX - 1
+            sequence: max_sequence
         })
     );
     assert_eq!(clock.allocate(), None);

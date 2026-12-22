@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use tidehunter::distributed::durability::DurabilityTier;
-use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
+use tidehunter::distributed::remote_db::{RecoveryContract, RemoteDatabaseConfig, VisibilityMode};
 use tidehunter::distributed::tcp::Transport;
 
 #[derive(Debug, Deserialize)]
@@ -37,6 +37,14 @@ pub(super) struct Options {
     /// Owner acknowledgement tier. Applied inside each owner process and confirmed back by it.
     #[serde(default)]
     pub(super) durability_tier: DurabilityTier,
+    /// Coordinator live-visibility mode. Explicit here it overrides the prepared
+    /// document; absent keeps that document's mode (itself `native` when omitted).
+    #[serde(default)]
+    pub(super) visibility: Option<VisibilityMode>,
+    /// Coordinator recovery contract. Explicit here it overrides the prepared
+    /// document; absent keeps that document's contract (itself `native`).
+    #[serde(default)]
+    pub(super) recovery: Option<RecoveryContract>,
     /// Local ordinary-file fixture only: coordinator durable-cut tuning.
     /// External configurations must carry their own `durable_cut`.
     #[serde(default)]
@@ -48,6 +56,16 @@ pub(super) struct Options {
     /// partition order, copied to the coordinator host. Required there; a missing file fails open.
     #[serde(default)]
     pub(super) external_owner_durability_receipts: Vec<PathBuf>,
+    /// Per-keyspace value-cache entries; zero disables the cache (the default).
+    #[serde(default)]
+    pub(super) value_cache_size: usize,
+    /// Declare the second, filtered relocation-marker keyspace. Every run of a
+    /// relocation cell sets it: the coordinator rejects a reopen whose shape
+    /// changed (`authority configuration differs from the recorded authority`),
+    /// so the verify run must declare the same shape. Only a run with a
+    /// relocation phase writes a marker into it.
+    #[serde(default)]
+    pub(super) relocation_marker: bool,
 }
 
 /// Local ordinary-file fixture owner WAL geometry. The fixture's default is the
@@ -124,6 +142,12 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
             )
             .into());
         }
+    }
+    if options.value_cache_size > 1_000_000 {
+        return Err(format!(
+            "{name} value_cache_size must not exceed 1000000 entries per keyspace"
+        )
+        .into());
     }
     if let Some(limits) = options.batch_limits {
         limits.validate()?;

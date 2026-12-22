@@ -3,12 +3,19 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+import shutil
+import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
+import analyze
 import cloud_campaign as cloud
 import cloud_controller as controller
+import salvage_window
 
 
 class WriteTimelineAdmissionTests(unittest.TestCase):
@@ -285,7 +292,8 @@ class CloudMatrixTests(unittest.TestCase):
             cloud.make_run_config(job, '/tmp/contract-core', {}, 'test')
             if backend in cloud.TRANSPORTS:
                 self.assertEqual(job['history_persistence'], 'wal_replay')
-                self.assertEqual(job['read_lanes'], 2)
+                # No cell names read lanes; the engine resolves the automatic count.
+                self.assertNotIn('read_lanes', job)
             if backend == 'tidehunter_nvme_rdma':
                 self.assertEqual(job['nvmeof_route'], 'live')
                 self.assertEqual(job['live_write_mode'], 'leased')
@@ -339,6 +347,114 @@ class CloudMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "advertised measurement read evidence"):
                 cloud.admit_measurement_read_evidence(directory)
 
+    @staticmethod
+    def _read_evidence_route(owner, lane, grant, boundary):
+        path = (f"/var/lib/th-reh/rehearsal/reh-b0fec5fe/kernel/s5-rdma/fixture/cells/"
+                f"case/node-{owner}/storage/db-df07d70832610b011cba42b2636166f1/"
+                f"epoch_0000000000000001/wal_{grant:016d}")
+        return {
+            "transport": "rdma",
+            "address": f"198.18.0.{11 + owner}",
+            "service": 4420 + 2 * owner,
+            "host_nqn": ("nqn.2026-01.local.tidehunter:db-df07d70832610b011cba42b2636166f1-"
+                         f"p{owner:08d}-host"),
+            "host_id": list(range(16)),
+            "namespace_identity": {
+                "block_size": 4096, "bytes": 67108864,
+                "controller": {"keep_alive_tmo": 5, "queue_count": 5, "sqsize": 127,
+                               "sysfs_device": 24, "sysfs_inode": 5653196},
+                "controller_instance": lane,
+                "namespace_path": f"/dev/nvme{lane}n{grant + 1}",
+                "nqn": ("nqn.2026-01.local.tidehunter:db-df07d70832610b011cba42b2636166f1-"
+                        f"p{owner:08d}-sub-b1f20e2a-39ed-3393-2fc8-136f314a97fd"),
+                "nsid": 1, "uuid": [252, 11, 32, 227, 237, 248, 77, 114,
+                                    25, 44, 48, 211, 215, 97, 48, 62]},
+            "writer": None if boundary == "start" else {
+                "epoch": 1, "file_index": grant,
+                "file_identity": {"block_size": 4096, "bytes": 67108864, "device": 66314,
+                                  "inode": 54696975 + grant, "path": path}},
+        }
+
+    def _write_read_evidence(self, directory, evidence):
+        result = Path(directory) / "result"
+        result.mkdir()
+        (result / "manifest.json").write_text(json.dumps(
+            {"run": {"measurement_read_evidence_schema_version": 1}}))
+        path = result / "measurement-read-evidence.json"
+        path.write_text(json.dumps(evidence, indent=2, sort_keys=True))
+        return path
+
+    def test_five_owner_worst_case_read_evidence_is_admitted(self):
+        # 5 owners x MAX_AUTO_READ_LANES 16 x LIVE_READ_CACHE_CAPACITY 8 grants.
+        routes = [self._read_evidence_route(owner, lane, grant, boundary)
+                  for boundary in ("start", "end")
+                  for owner in range(5) for lane in range(16) for grant in range(8)]
+        evidence = {
+            "schema_version": 1, "scope": "measurement_boundary",
+            "measurement_attempted": True, "measurement_drained": True,
+            "retired_groups": ["owner_executor"],
+            "start": {"live_nvmeof": {"routes": routes[:640]}},
+            "end": {"live_nvmeof": {"routes": routes[640:]}},
+            "deltas": {"coordinator": {"available": True, "counters": {"hits": 0}}}}
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_read_evidence(directory, evidence)
+            self.assertEqual(cloud.admit_measurement_read_evidence(directory)["observed"],
+                             evidence)
+
+    def test_oversized_read_evidence_is_refused_before_load(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result"
+            path.mkdir()
+            (path / "manifest.json").write_text(json.dumps(
+                {"run": {"measurement_read_evidence_schema_version": 1}}))
+            (path / "measurement-read-evidence.json").write_bytes(
+                b" " * (cloud.MEASUREMENT_READ_EVIDENCE_LIMIT_BYTES + 1))
+            with self.assertRaisesRegex(ValueError, "exceeds bounded artifact size"):
+                cloud.admit_measurement_read_evidence(directory)
+
+    def test_failed_five_owner_cell_read_evidence_is_admitted(self):
+        fixture = Path(__file__).parent / "fixtures" / "measurement-read-evidence-5o-0300.json"
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "result"
+            result.mkdir()
+            (result / "manifest.json").write_text(json.dumps(
+                {"run": {"measurement_read_evidence_schema_version": 1}}))
+            path = result / "measurement-read-evidence.json"
+            path.write_bytes(fixture.read_bytes())
+            self.assertGreater(path.stat().st_size, 256 * 1024)
+            self.assertEqual(cloud.admit_measurement_read_evidence(directory)["observed"],
+                             json.loads(fixture.read_text()))
+
+    def test_retired_owner_executor_group_is_admitted_from_its_declaration(self):
+        evidence = {"schema_version": 1, "scope": "measurement_boundary",
+                    "measurement_attempted": True, "measurement_drained": True,
+                    "retired_groups": ["owner_executor"], "start": {}, "end": {},
+                    "deltas": {"coordinator": {"available": True, "counters": {"hits": 0}}}}
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "result"
+            result.mkdir()
+            (result / "manifest.json").write_text(json.dumps(
+                {"run": {"measurement_read_evidence_schema_version": 1}}))
+            path = result / "measurement-read-evidence.json"
+            path.write_text(json.dumps(evidence))
+            self.assertEqual(cloud.admit_measurement_read_evidence(directory)["observed"], evidence)
+            owner = {"available": True,
+                     "partitions": {"0": {"available": True, "counters": {"wal_reads": 0}}}}
+            archived = evidence | {"retired_groups": [], "deltas": {
+                "coordinator": {"available": True, "counters": {"hits": 0}},
+                "owner_executor": owner}}
+            path.write_text(json.dumps(archived))
+            self.assertEqual(cloud.admit_measurement_read_evidence(directory)["observed"], archived)
+            del evidence["retired_groups"]
+            path.write_text(json.dumps(evidence))
+            with self.assertRaisesRegex(ValueError, "invalid measurement partition group"):
+                cloud.admit_measurement_read_evidence(directory)
+            evidence["retired_groups"] = ["owner_executor"]
+            evidence["deltas"]["owner_executor"] = None
+            path.write_text(json.dumps(evidence))
+            with self.assertRaisesRegex(ValueError, "invalid measurement partition group"):
+                cloud.admit_measurement_read_evidence(directory)
+
     def spec(self, repeats):
         return {
             "schema_version": 1, "seed": 1775, "repeats": repeats,
@@ -389,9 +505,12 @@ class CloudMatrixTests(unittest.TestCase):
 
     def test_live_cache_hit_cohort_can_avoid_measurement_io_with_accounting(self):
         zero = dict.fromkeys(cloud.LIVE_NVME_COUNTERS, 0)
+        # The start boundary follows preload, so the live write route is already
+        # proven there; the measurement window itself carries no live I/O.
+        preloaded = dict(zero, completed_write_ops=64, completed_write_bytes=65536)
         evidence = {"measurement_attempted": True, "measurement_drained": True,
-                    "start": {"live_nvmeof": zero, "coordinator": {"hits": 10}},
-                    "end": {"live_nvmeof": zero, "coordinator": {"hits": 110}},
+                    "start": {"live_nvmeof": preloaded, "coordinator": {"hits": 10}},
+                    "end": {"live_nvmeof": preloaded, "coordinator": {"hits": 110}},
                     "live_nvmeof": {"available": True, "counters": zero},
                     "deltas": {"coordinator": {"available": True, "counters": {"hits": 100}}}}
         job = {"mix": cloud.mix(read=100), "coordinator_cache_bytes": 1024,
@@ -399,6 +518,19 @@ class CloudMatrixTests(unittest.TestCase):
         self.assertTrue(cloud.qualify_live_nvme_measurement(evidence, job)["qualified"])
         evidence["deltas"]["coordinator"]["counters"]["hits"] = 99
         self.assertFalse(cloud.qualify_live_nvme_measurement(evidence, job)["qualified"])
+        # A duration-bound cell's measurement_operations is only its ceiling: its
+        # hits must cover a measured read and cannot exceed the ceiling.
+        timed = job | {"measurement_seconds": 10, "measurement_operations": 45_000_000}
+        for hits in (1, 45_000_000):
+            evidence["deltas"]["coordinator"]["counters"]["hits"] = hits
+            evidence["end"]["coordinator"]["hits"] = 10 + hits
+            self.assertTrue(cloud.qualify_live_nvme_measurement(evidence, timed)["qualified"],
+                            f"timed hits {hits} must be admitted")
+        for hits in (0, 45_000_001):
+            evidence["deltas"]["coordinator"]["counters"]["hits"] = hits
+            evidence["end"]["coordinator"]["hits"] = 10 + hits
+            self.assertFalse(cloud.qualify_live_nvme_measurement(evidence, timed)["qualified"],
+                             f"timed hits {hits} must be refused")
 
     def test_live_route_requires_actual_matching_kernel_namespace(self):
         zero = dict.fromkeys(cloud.LIVE_NVME_COUNTERS, 0)
@@ -805,6 +937,29 @@ class CloudMatrixTests(unittest.TestCase):
             self.assertEqual([row["job"] for row in report["cases"]], jobs)
 
 
+class TerminalStore:
+    """The launcher's read view of the bucket: identity and bytes per key."""
+
+    def __init__(self):
+        self.objects = {}
+
+    def put(self, key, data):
+        self.objects[key] = {"generation": str(len(self.objects) + 1), "data": data,
+                             "sha256": hashlib.sha256(data).hexdigest()}
+        return self.objects[key]
+
+    def head(self, key):
+        item = self.objects[key]
+        return {"name": key, "generation": item["generation"], "size": len(item["data"]),
+                "metadata": {"sha256": item["sha256"]}}
+
+    def get(self, key, generation=None, max_bytes=None):
+        item = self.objects[key]
+        if generation is not None and str(generation) != item["generation"]:
+            raise AssertionError("terminal read used another generation")
+        return item["data"]
+
+
 class CloudReports(unittest.TestCase):
     def failure_fixture(self, root):
         spec = json.loads(Path(cloud.__file__).with_name("cloud-campaign.json").read_text())
@@ -844,6 +999,689 @@ class CloudReports(unittest.TestCase):
         (directory / "receipt.json").write_text(json.dumps(receipt))
         (root / "matrix.json").write_text(json.dumps({"jobs": [job]}))
         return directory, receipt
+
+    def timed_fixture(self, root):
+        """One completed duration-bound receipt: 3 raw rows under a 1e6 ceiling."""
+        spec = json.loads(Path(cloud.__file__).with_name("cloud-campaign.json").read_text())
+        job = dict(cloud.make_matrix(spec)[0], backend="native", keys=4, warmup_operations=0,
+                   measurement_operations=1_000_000, measurement_seconds=10,
+                   profile="read-concurrent", value_size=8192)
+        job.pop("oracle_presence", None)
+        job["mix"] = {"read": 100, "put": 0, "delete": 0, "missing_read": 0,
+                      "get_many": 0, "put_batch": 0}
+        directory = root / "cases" / job["case_id"]
+        result = directory / "result"
+        result.mkdir(parents=True)
+        config = cloud.make_run_config(job, directory, {"path": str(directory / "database")}, None)
+        config["phases"]["preload"] = False
+        backend = {"name": "native", "acknowledgement": "fixture", "replication_factor": 1}
+        binary = "b" * 128
+        phases = {"preload": False, "measurement_operations": 1_000_000,
+                  "measurement_seconds": 10, "measurement_end": "duration",
+                  "measurement_ended_by_duration": True}
+        (directory / "config.json").write_text(json.dumps(config))
+        (directory / "normalized-config.json").write_text(json.dumps(config))
+        (result / "manifest.json").write_text(json.dumps({
+            "status": "completed", "backend_info": backend, "raw_samples_complete": True,
+            "run": {"config": config, "binary": {"blake2b512": binary}, "phase_semantics": phases}}))
+        (result / "summary.json").write_text(json.dumps({"status": "completed", "backend": backend}))
+        (result / "metrics.prom").write_text("# unit-test fixture\n")
+        fields = ["phase", "operation", "outcome", "scheduled_ns", "dispatched_ns", "dispatch_observed",
+                  "completed_ns", "api_ns", "response_ns", "scheduling_ns", "logical_keys", "bytes", "error_kind"]
+        with (result / "samples.csv").open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            for scheduled, completed in ((0, 10_000_000_000), (1_000_000, 10_000_050_000),
+                                         (5_000_000_000, 10_000_100_000)):
+                writer.writerow({"phase": "measurement", "operation": "read", "outcome": "success",
+                    "scheduled_ns": scheduled, "dispatched_ns": scheduled + 10,
+                    "dispatch_observed": "true", "completed_ns": completed,
+                    "api_ns": completed - scheduled - 10, "response_ns": completed - scheduled,
+                    "scheduling_ns": 10, "logical_keys": 1, "bytes": 8192, "error_kind": ""})
+        receipt = {"job": job, "status": "completed", "raw_artifacts_validated": True,
+            "binary_blake2b512": binary,
+            "artifacts_sha256": {name: hashlib.sha256((result / name).read_bytes()).hexdigest()
+                for name in ("manifest.json", "summary.json", "samples.csv", "metrics.prom")}}
+        (directory / "receipt.json").write_text(json.dumps(receipt))
+        (root / "matrix.json").write_text(json.dumps({"jobs": [job]}))
+        return directory, receipt
+
+    def test_a_bound_case_summary_replaces_the_samples_parse(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            row = cloud.persist_case_summary(directory)
+            receipt = json.loads((directory / "receipt.json").read_text())
+            self.assertEqual(receipt["case_summary"]["path"], cloud.CASE_SUMMARY_FILE)
+            # The raw payload is replaced after the case was admitted: only the
+            # bound row can still answer, so a re-parse would fail the report.
+            (directory / "result" / "samples.csv").write_text("not,a,valid\nrow\n")
+            reported = cloud.report(root)
+            self.assertTrue(reported["complete"])
+            self.assertEqual(reported["cases"][0]["metrics"], row["metrics"])
+
+    def test_a_case_summary_is_computed_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory, _ = self.timed_fixture(Path(temporary))
+            with patch.object(cloud, "summarize_case", wraps=cloud.summarize_case) as counted:
+                first = cloud.persist_case_summary(directory)
+                second = cloud.persist_case_summary(directory)
+            self.assertEqual(counted.call_count, 1)
+            self.assertEqual(first, second)
+
+    def test_a_bound_row_equals_a_fresh_analysis(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            bound = cloud.persist_case_summary(directory)
+            fresh = cloud.summarize_case(directory)
+            # The report only ever sees the reloaded row: it must be the row a
+            # fresh analysis gives, with no tuple, key or float drift.
+            self.assertEqual(bound, fresh)
+            self.assertEqual(bound, json.loads(json.dumps(bound)))
+            self.assertEqual(cloud.report(root)["cases"][0]["metrics"], fresh["metrics"])
+
+    def test_a_summary_that_differs_from_its_binding_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            cloud.persist_case_summary(directory)
+            artifact = directory / cloud.CASE_SUMMARY_FILE
+            artifact.write_text(artifact.read_text().replace('"completed"', '"failed"'))
+            with self.assertRaisesRegex(ValueError, "case summary differs"):
+                cloud.report(root)
+
+    def test_a_summary_artifact_outside_its_binding_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory, _ = self.timed_fixture(Path(temporary))
+            cloud.persist_case_summary(directory)
+            receipt = json.loads((directory / "receipt.json").read_text())
+            receipt["case_summary"]["path"] = "result/samples.csv"
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(ValueError, "case summary binding"):
+                cloud.case_summary(directory)
+            receipt["case_summary"] = {"path": cloud.CASE_SUMMARY_FILE,
+                                       "sha256": receipt["artifacts_sha256"]["summary.json"]}
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            (directory / cloud.CASE_SUMMARY_FILE).unlink()
+            with self.assertRaises(OSError):
+                cloud.case_summary(directory)
+
+    def test_the_controller_binds_the_summary_of_an_admitted_case(self):
+        instance = controller.Controller.__new__(controller.Controller)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "results"
+            directory, receipt = self.timed_fixture(root)
+            instance.root = root
+            instance.local_mode = None
+            instance.clock = time.monotonic
+            instance.sequence_lock = threading.Lock()
+            instance.monitoring_events = []
+            instance.monitoring_complete = True
+            instance.admit_case_summary(receipt["job"], receipt)
+            bound = json.loads((directory / "receipt.json").read_text())
+            self.assertEqual(bound["case_summary"]["path"], cloud.CASE_SUMMARY_FILE)
+            self.assertTrue((directory / cloud.CASE_SUMMARY_FILE).is_file())
+            self.assertIsNone(instance.admit_case_summary(
+                receipt["job"], {**receipt, "raw_artifacts_validated": False}))
+
+    def export_receipt(self, root):
+        """The receipt a success export of this results root writes."""
+        instance = controller.Controller.__new__(controller.Controller)
+        instance.root = root
+        instance.root_owned = True
+        instance.config = {"spec": {}, "prefix": "p", "source_sha256": "a" * 64,
+                           "binary_blake2b512": "b" * 128}
+        instance.clients = {}
+        instance.monitoring_attempted = False
+        instance.monitoring_complete = False
+        instance.monitoring_events = []
+        instance.remaining = mock.Mock(return_value=100)
+        instance.resource_io_complete = False
+        instance.local_mode = None
+        instance.case_checkpoints = {}
+
+        def archive(root, archive, **kwargs):
+            Path(archive).write_bytes(b"controller-archive")
+            return {}
+
+        with patch.object(controller, "archive_results", side_effect=archive), \
+             patch.object(controller, "upload_object"), \
+             patch.object(controller, "digest", return_value="d" * 64), \
+             patch.object(instance, "monitoring_receipt", return_value={"complete": True}), \
+             patch.object(controller, "persist_json", return_value={"generation": "1"}), \
+             patch.object(instance, "persist") as persisted:
+            instance.export(None)
+        return persisted.call_args.args[1]
+
+    def test_an_exploratory_row_does_not_make_the_export_incomplete(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            classified = {**cloud.case_summary(directory), "status": "exploratory",
+                          "classification": {"source": "replay_memory", "status": "exploratory",
+                                             "reasons": ["unqualified replay peak"]}}
+            with patch.object(cloud, "case_summary", return_value=classified):
+                report = cloud.report(root)
+                exported = self.export_receipt(root)
+        classification = [{"case_id": receipt["job"]["case_id"], "status": "exploratory",
+                           "source": "replay_memory", "reasons": ["unqualified replay peak"]}]
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["completed_cases"], 1)
+        self.assertEqual(report["analysis_classifications"], classification)
+        self.assertEqual(report["cases"][0]["status"], "exploratory")
+        self.assertEqual(exported["status"], "completed")
+        self.assertEqual(exported["analysis_classifications"], classification)
+
+    def test_a_bound_row_written_before_the_classification_field_stays_classified(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            legacy = {**cloud.case_summary(directory), "status": "exploratory",
+                      "replay_memory": {"status": "exploratory", "reasons": [],
+                                        "workload_sha256": "c" * 64,
+                                        "qualified_peak_bytes": None, "cap_bytes": 1024}}
+            (root / "matrix.json").write_text(json.dumps({
+                "jobs": [receipt["job"]],
+                "spec": {"replay_memory": {"workloads": {"c" * 64: {"qualified_peak_bytes": None}}}}}))
+            with patch.object(cloud, "case_summary", return_value=legacy):
+                report = cloud.report(root)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["analysis_classifications"], [
+            {"case_id": receipt["job"]["case_id"], "status": "exploratory",
+             "source": "replay_memory",
+             "reasons": ["no reviewed qualified peak in the planned replay memory admission"]}])
+
+    def test_a_reviewed_peak_classifies_the_row_as_measured(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            memory = {"status": "qualified", "reasons": [], "workload_sha256": "f" * 64,
+                      "memory_workload_sha256": "e" * 64,
+                      "qualified_peak_bytes": 1024, "cap_bytes": 4096}
+            qualified = {**cloud.case_summary(directory), "replay_memory": memory}
+            spec = {"replay_memory": {"workloads": {"e" * 64: {
+                "qualified_peak_bytes": 1024}}}}
+            (root / "matrix.json").write_text(json.dumps(
+                {"jobs": [receipt["job"]], "spec": spec}))
+            with patch.object(cloud, "case_summary", return_value=qualified):
+                report = cloud.report(root)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["analysis_classifications"], [])
+        self.assertEqual(report["cases"][0]["replay_memory"]["status"], "qualified")
+
+    def test_a_failed_cell_makes_the_export_incomplete(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            (directory / "receipt.json").write_text(json.dumps({**receipt, "status": "failed"}))
+            report = cloud.report(root)
+            exported = self.export_receipt(root)
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["completed_cases"], 0)
+        self.assertEqual(report["analysis_classifications"], [])
+        self.assertEqual(report["cases"][0]["status"], "failed")
+        self.assertEqual(exported["status"], "incomplete")
+
+    def terminal_export(self, root, store, *, classified=None):
+        """Export into `store`, then let the launcher pin the terminal receipt."""
+        sys.path.insert(0, str(Path(cloud.__file__).resolve().parents[1] / "gcp-rdma"))
+        import manual_campaign
+        instance = controller.Controller.__new__(controller.Controller)
+        instance.root = root
+        instance.root_owned = True
+        instance.config = {"spec": {}, "prefix": "bench-test", "source_sha256": "a" * 64,
+                           "binary_blake2b512": "b" * 128}
+        instance.clients = {}
+        instance.monitoring_attempted = False
+        instance.monitoring_complete = False
+        instance.monitoring_events = []
+        instance.remaining = mock.Mock(return_value=100)
+        instance.resource_io_complete = False
+        instance.local_mode = None
+        instance.case_checkpoints = {}
+        summarize = cloud.case_summary
+
+        def persist_json(clients, config, key, value, *, replace=False):
+            raw = (json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+                   + "\n").encode()
+            item = store.put(key, raw)
+            return {"key": key, "bytes": len(raw), "sha256": item["sha256"],
+                    "generation": item["generation"]}
+
+        def upload_object(clients, config, key, path, *, deadline_check=None):
+            store.put(key, Path(path).read_bytes())
+            return store.head(key)
+
+        def archive(root, archive, **kwargs):
+            Path(archive).write_bytes(b"controller-archive" * 8)
+            return {}
+
+        with patch.object(cloud, "case_summary",
+                          side_effect=(lambda directory: classified) if classified is not None
+                          else summarize), \
+             patch.object(controller, "archive_results", side_effect=archive), \
+             patch.object(controller, "upload_object", side_effect=upload_object), \
+             patch.object(controller, "persist_json", side_effect=persist_json), \
+             patch.object(controller, "digest",
+                          side_effect=lambda path, *rest: hashlib.sha256(
+                              Path(path).read_bytes()).hexdigest()), \
+             patch.object(instance, "monitoring_receipt", return_value={"complete": True}):
+            instance.export(None)
+        return manual_campaign._terminal_export(
+            store, {"run_id": "bench-test", "source_sha256": "a" * 64},
+            {"binary_blake2b512": "b" * 128}, require_complete=True)
+
+    def test_a_complete_window_with_a_classified_row_passes_the_terminal_export(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            classified = {**cloud.case_summary(directory), "status": "exploratory",
+                          "classification": {"source": "replay_memory", "status": "exploratory",
+                                             "reasons": ["unqualified replay peak"]}}
+            references = self.terminal_export(root, TerminalStore(), classified=classified)
+        self.assertEqual(set(references), {"bench-test/results/receipt.json",
+                                           "bench-test/results/controller.tar.gz",
+                                           "bench-test/results/controller-inventory.json"})
+
+    def test_a_failed_cell_is_refused_by_the_terminal_export(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            (directory / "receipt.json").write_text(json.dumps({**receipt, "status": "failed"}))
+            with self.assertRaisesRegex(ValueError, "provenance mismatch"):
+                self.terminal_export(root, TerminalStore())
+
+    def checkpoint_fixture(self, root):
+        """Two completed cases staged as the controller's per-cell checkpoints."""
+        directory, _ = self.timed_fixture(root)
+        case = root / "cases" / directory.name
+        second = root / "cases" / "second-case"
+        shutil.copytree(case, second)
+        receipt = json.loads((second / "receipt.json").read_text())
+        receipt["job"]["case_id"] = "second-case"
+        (second / "receipt.json").write_text(json.dumps(receipt))
+        staged = root / "staged"
+        staged.mkdir()
+        jobs = []
+        for item in (case, second):
+            archive = staged / (item.name + ".tar.gz")
+            records = controller.archive_results(item, archive)
+            (staged / (item.name + ".json")).write_text(json.dumps({
+                "schema_version": 1, "case_id": item.name, "status": "completed",
+                "archive": {"key": "p/results/case-checkpoints/" + item.name + ".tar.gz",
+                            "bytes": archive.stat().st_size,
+                            "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()},
+                "files": records, "observed_utc": "2026-12-12T05:11:55.191850+00:00"}))
+            jobs.append(json.loads((item / "receipt.json").read_text())["job"])
+        return staged, json.dumps({"jobs": jobs}), [case.name, second.name]
+
+    def staged_fetch(self, staged):
+        def fetch(case, directory):
+            return staged / (case + ".json"), staged / (case + ".tar.gz")
+        return fetch
+
+    def test_salvage_rebuilds_a_window_from_its_checkpoints(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            staged, matrix, cases = self.checkpoint_fixture(root)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            output = root / "attempt"
+            document = salvage_window.salvage(
+                cases, output=output, fetch=self.staged_fetch(staged), matrix=matrix,
+                payload_limit=0, scratch=scratch)
+            self.assertEqual(list(scratch.iterdir()), [])
+            self.assertTrue(document["complete"])
+            self.assertEqual((document["planned_cases"], document["salvaged_cases"],
+                              document["completed_cases"]), (2, 2, 2))
+            for case in cases:
+                self.assertFalse((output / "cases" / case / "result" / "samples.csv").exists())
+                receipt = json.loads((output / "cases" / case / "receipt.json").read_text())
+                self.assertEqual(receipt["case_summary"]["path"], cloud.CASE_SUMMARY_FILE)
+                self.assertTrue((output / "cases" / case / cloud.CASE_SUMMARY_FILE).is_file())
+            payload = {item["path"]: item for item in document["cases"][0]["payload"]}
+            self.assertIn("result/samples.csv", payload)
+            self.assertEqual(payload["result/samples.csv"]["archive"],
+                             "p/results/case-checkpoints/" + cases[0] + ".tar.gz")
+            self.assertTrue((output / "comparison.csv").is_file())
+            # The salvaged tree is what the report and the merge consume: the
+            # bound rows answer without the raw payloads.
+            reported = cloud.report(output)
+            self.assertTrue(reported["complete"])
+            self.assertEqual(reported["completed_cases"], 2)
+            merged = root / "merged"
+            cloud.merge_attempts([output], merged, cases)
+            self.assertEqual(len(list(csv.DictReader((merged / "comparison.csv").open()))), 2)
+
+    def test_salvage_refuses_an_archive_that_differs_from_its_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            staged, matrix, cases = self.checkpoint_fixture(root)
+            with (staged / (cases[0] + ".tar.gz")).open("ab") as stream:
+                stream.write(b"x")
+            with self.assertRaisesRegex(salvage_window.SalvageError, "archive differs"):
+                salvage_window.salvage(cases, output=root / "attempt", matrix=matrix,
+                                       fetch=self.staged_fetch(staged))
+
+    def test_salvage_refuses_a_member_that_differs_from_its_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            staged, matrix, cases = self.checkpoint_fixture(root)
+            manifest_path = staged / (cases[0] + ".json")
+            manifest = json.loads(manifest_path.read_text())
+            manifest["files"]["result/samples.csv"]["sha256"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(salvage_window.SalvageError, "member differs"):
+                salvage_window.salvage(cases, output=root / "attempt", matrix=matrix,
+                                       fetch=self.staged_fetch(staged))
+
+    def test_salvage_bucket_urls_join_the_window_prefix_once(self):
+        self.assertEqual(salvage_window.gs("bucket", "prefix", "results/x.json"),
+                         "gs://bucket/prefix/results/x.json")
+        self.assertEqual(salvage_window.gs("bucket", "prefix/", "results/x.json"),
+                         "gs://bucket/prefix/results/x.json")
+
+    def test_salvage_refuses_a_window_with_a_missing_cell(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            staged, _, cases = self.checkpoint_fixture(root)
+            expected = root / "expected.json"
+            expected.write_text(json.dumps([*cases, "not-checkpointed"]))
+            with self.assertRaisesRegex(salvage_window.SalvageError, "lacks expected cases"):
+                salvage_window.main(["--output", str(root / "attempt"), "--staged", str(staged),
+                                     "--expected", str(expected)])
+
+    def test_block_sizes_binding_and_gauges(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            result = directory / "result"
+            artifact = {"schema_version": 1, "scope": "fleet_readiness", "hosts": [
+                {"name": "h0", "index": 0, "role": "coordinator", "available": True,
+                 "source": "sysfs_read_only", "devices": [
+                     {"name": "nvme0n1", "kind": "local", "transport": "pcie",
+                      "logical_block_size": 4096, "physical_block_size": 4096,
+                      "minimum_io_size": 4096, "optimal_io_size": 0, "max_hw_sectors_kb": 1024,
+                      "model": "Local SSD", "firmware_rev": "fw", "lba_formats": None}]}]}
+            (result / "block-sizes.json").write_text(json.dumps(artifact))
+            receipt = json.loads((directory / "receipt.json").read_text())
+            receipt["artifacts_sha256"]["block-sizes.json"] = hashlib.sha256(
+                (result / "block-sizes.json").read_bytes()).hexdigest()
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            row = cloud.summarize_case(directory)
+            self.assertEqual(row["block_sizes"], artifact)
+            imported = __import__("campaign_exporter")
+            text = imported.terminal_metrics({"status": "completed",
+                                              "block_sizes": row["block_sizes"]}, {})
+            self.assertIn('kv_case_nvme_block_bytes{host="h0",role="coordinator",device="nvme0n1",'
+                          'kind="local",transport="pcie",property="logical_block_size"} 4096', text)
+
+            (result / "block-sizes.json").write_text(json.dumps({**artifact, "scope": "x"}))
+            with self.assertRaisesRegex(ValueError, "raw result checksum differs"):
+                cloud.summarize_case(directory)
+
+    def test_thread_cpu_binding_rejects_tampering_and_removal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            result = directory / "result"
+            thread_cpu = result / "thread-cpu.json"
+            thread_cpu.write_text(json.dumps({"schema_version": 1, "scope": "measurement_window",
+                                              "source": "in_process", "threads": []}))
+            receipt = json.loads((directory / "receipt.json").read_text())
+            receipt["artifacts_sha256"]["thread-cpu.json"] = hashlib.sha256(
+                thread_cpu.read_bytes()).hexdigest()
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            cloud.summarize_case(directory)
+
+            thread_cpu.write_text(json.dumps({"schema_version": 1, "scope": "measurement_window",
+                                              "source": "in_process", "threads": [{"tid": 1}]}))
+            with self.assertRaisesRegex(ValueError, "raw result checksum differs"):
+                cloud.summarize_case(directory)
+
+            thread_cpu.write_text(json.dumps({"schema_version": 1, "scope": "measurement_window",
+                                              "source": "in_process", "threads": []}))
+            del receipt["artifacts_sha256"]["thread-cpu.json"]
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(ValueError, "thread-cpu.json binding differs"):
+                cloud.summarize_case(directory)
+
+            receipt["artifacts_sha256"]["thread-cpu.json"] = hashlib.sha256(
+                thread_cpu.read_bytes()).hexdigest()
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            thread_cpu.unlink()
+            with self.assertRaisesRegex(ValueError, "thread-cpu.json binding differs"):
+                cloud.summarize_case(directory)
+
+    def test_both_paths_use_the_recorded_exposure_window(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            result = directory / "result"
+            manifest = json.loads((result / "manifest.json").read_text())
+            exposure = 10_000_000_000
+            manifest["run"]["phase_semantics"]["measurement_exposure_ns"] = exposure
+            (result / "manifest.json").write_text(json.dumps(manifest))
+            fields = ["phase", "operation", "outcome", "scheduled_ns", "dispatched_ns",
+                      "dispatch_observed", "completed_ns", "api_ns", "response_ns",
+                      "scheduling_ns", "logical_keys", "bytes", "error_kind"]
+            with (result / "samples.csv").open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=fields)
+                writer.writeheader()
+                for index in range(10):
+                    scheduled = index * 500_000_000
+                    api = 9_999_999_990
+                    completed = scheduled + api + 10
+                    writer.writerow({"phase": "measurement", "operation": "read",
+                        "outcome": "success", "scheduled_ns": scheduled,
+                        "dispatched_ns": scheduled + 10, "dispatch_observed": "true",
+                        "completed_ns": completed, "api_ns": api,
+                        "response_ns": completed - scheduled, "scheduling_ns": 10,
+                        "logical_keys": 1, "bytes": 8192, "error_kind": ""})
+            for name in ("manifest.json", "samples.csv"):
+                receipt["artifacts_sha256"][name] = hashlib.sha256(
+                    (result / name).read_bytes()).hexdigest()
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+
+            metrics = cloud.summarize_case(directory)["metrics"]
+            with patch.object(analyze, "boundary", return_value="fixture"), \
+                 patch.object(analyze, "independent_run_identity",
+                              return_value=("fixture",)):
+                legacy = analyze.analyze([directory])["per_run_accounting"][0]
+            self.assertAlmostEqual(metrics["mean_inflight_calls"],
+                                   legacy["mean_inflight_calls"], places=9,
+                                   msg="cloud and analyze must share the window")
+            self.assertIs(metrics["generator_bound"], legacy["generator_bound"],
+                          msg="one cell cannot get two generator-bound verdicts")
+            # The rows drain past the bound: the span denominator would flip the
+            # verdict, so the assertion above proves the recorded window is used.
+            span_mean = metrics["mean_inflight_calls"] * exposure / 14_500_000_000
+            self.assertLess(span_mean, 8,
+                            msg="the fixture must expose the denominator difference")
+            self.assertIs(metrics["generator_bound"], False,
+                          msg="the offered window must not look generator-bound")
+
+            manifest["run"]["phase_semantics"].pop("measurement_exposure_ns")
+            (result / "manifest.json").write_text(json.dumps(manifest))
+            receipt["artifacts_sha256"]["manifest.json"] = hashlib.sha256(
+                (result / "manifest.json").read_bytes()).hexdigest()
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            fallback = cloud.summarize_case(directory)["metrics"]
+            self.assertAlmostEqual(fallback["mean_inflight_calls"], span_mean,
+                                   places=9,
+                                   msg="an old manifest falls back to the row span")
+            self.assertIs(fallback["generator_bound"], True,
+                          msg="the span fallback keeps archived cells comparable")
+
+    def test_generator_bound_and_dispatch_gap_are_derived_per_cell(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            metrics = cloud.summarize_case(directory)["metrics"]
+            self.assertIs(metrics["generator_bound"], True)
+            self.assertGreater(metrics["mean_inflight_calls"], 0)
+            # Every fixture row is scheduled 10 ns before its dispatch.
+            self.assertAlmostEqual(metrics["mean_dispatch_gap_us"], 0.01, places=6)
+            # The derived fields reach the report CSV for filtering.
+            cloud.write_csv_report(root, [cloud.summarize_case(directory)])
+            header = (root / "comparison.csv").read_text().splitlines()[0].split(",")
+            for field in ("generator_bound", "mean_inflight_calls", "mean_dispatch_gap_us"):
+                self.assertIn(field, header)
+            row = list(csv.DictReader((root / "comparison.csv").open()))[0]
+            self.assertEqual(row["generator_bound"], "True")
+
+    def test_placement_evidence_reaches_the_report_csv(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            (root / "placement.json").write_text(json.dumps({
+                "max_distance": 1,
+                "policy": {"name": "bench-0123456789abcdef-placement", "id": "100"},
+                "instances": {"bench-0123456789abcdef-0": {
+                    "instance_id": "200", "physical_host": "physical-0",
+                    "physical_host_topology": {"block": "block-0", "subBlock": "sub-1"}}},
+            }))
+            cloud.write_csv_report(root, [cloud.summarize_case(directory)])
+            row = list(csv.DictReader((root / "comparison.csv").open()))[0]
+            self.assertEqual(row["placement_max_distance"], "1")
+            self.assertEqual(row["placement_policy_name"], "bench-0123456789abcdef-placement")
+            self.assertEqual(row["placement_policy_id"], "100")
+            self.assertIn("physical_host", row["placement_instances"])
+
+    def test_csv_records_the_matched_cache_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            result = cloud.summarize_case(directory)
+            result["job"] = dict(result["job"], coordinator_cache_bytes=0,
+                                 value_cache_size=0)
+            cloud.write_csv_report(root, [result])
+            row = list(csv.DictReader((root / "comparison.csv").open()))[0]
+            self.assertEqual(row["coordinator_cache_bytes"], "0")
+            self.assertEqual(row["value_cache_size"], "0")
+
+    def test_merge_attempts_unions_and_refuses_conflicts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            first, second, third = base / "a", base / "b", base / "c"
+
+            def put(root, case_id, marker):
+                directory = root / "cases" / case_id
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / "receipt.json").write_text(json.dumps({
+                    "status": "completed", "job": {"case_id": case_id, "marker": marker},
+                    "binary_blake2b512": "a" * 128}))
+
+            put(first, "c1", 1)
+            put(first, "c2", 1)
+            put(second, "c3", 1)
+            with mock.patch.object(cloud, "summarize_case",
+                                   side_effect=lambda directory: {"job": json.loads(
+                                       (directory / "receipt.json").read_text())["job"]}), \
+                 mock.patch.object(cloud, "write_csv_report"):
+                result = cloud.merge_attempts([first, second], base / "merged", ["c1", "c2", "c3"])
+                self.assertEqual(result["cases"], ["c1", "c2", "c3"])
+                self.assertTrue((base / "merged" / "cases" / "c3" / "receipt.json").is_file())
+            put(third, "c1", 2)
+            with mock.patch.object(cloud, "summarize_case", return_value={"job": {}}), \
+                 mock.patch.object(cloud, "write_csv_report"):
+                with self.assertRaisesRegex(ValueError, "differing evidence"):
+                    cloud.merge_attempts([first, third], base / "conflict", ["c1"])
+                with self.assertRaisesRegex(ValueError, "lacks expected cases"):
+                    cloud.merge_attempts([first], base / "missing", ["c1", "c9"])
+
+    def test_timed_receipt_reports_duration_bound_rows_and_exports(self):
+        import sys
+        observer = str(Path(cloud.__file__).parent / "observability")
+        if observer not in sys.path:
+            sys.path.insert(0, observer)
+        import campaign_exporter
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            row = cloud.summarize_case(directory)
+            metrics = row["metrics"]
+            self.assertIsNone(metrics["planned_measurement_calls"])
+            self.assertTrue(metrics["measurement_rows_complete"])
+            self.assertEqual(metrics["measurement_seconds"], 10)
+            self.assertEqual(metrics["measurement_end"], "duration")
+            self.assertEqual(metrics["measurement_operation_ceiling"], 1_000_000)
+            cloud.write_csv_report(root, [row])
+            with (root / "comparison.csv").open() as stream:
+                exported = list(csv.DictReader(stream))
+            self.assertTrue(exported)
+            for item in exported:
+                self.assertEqual(item["planned_calls"], "")
+                self.assertEqual(item["measurement_rows_complete"], "True")
+                self.assertEqual(item["measurement_seconds"], "10")
+                self.assertEqual(item["measurement_end"], "duration")
+            text = campaign_exporter.terminal_metrics({"status": "completed", "metrics": metrics}, {})
+            self.assertIn("kv_case_outcome_calls", text)
+            self.assertIn('kv_case_measurement_seconds{} 10.0001', text)
+
+    def test_timed_receipt_ended_on_its_ceiling_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            for key, value in (("measurement_end", "count"), ("measurement_ended_by_duration", False)):
+                with self.subTest(key=key):
+                    manifest_path = directory / "result" / "manifest.json"
+                    manifest = json.loads(manifest_path.read_text())
+                    manifest["run"]["phase_semantics"][key] = value
+                    manifest_path.write_text(json.dumps(manifest))
+                    receipt["artifacts_sha256"]["manifest.json"] = hashlib.sha256(
+                        manifest_path.read_bytes()).hexdigest()
+                    (directory / "receipt.json").write_text(json.dumps(receipt))
+                    with self.assertRaisesRegex(ValueError, "wall-clock bound"):
+                        cloud.summarize_case(directory)
+                    manifest["run"]["phase_semantics"] = {
+                        "measurement_end": "duration", "measurement_ended_by_duration": True}
+                    manifest_path.write_text(json.dumps(manifest))
+                    receipt["artifacts_sha256"]["manifest.json"] = hashlib.sha256(
+                        manifest_path.read_bytes()).hexdigest()
+                    (directory / "receipt.json").write_text(json.dumps(receipt))
+
+    def test_summary_carries_the_measurement_counter_deltas_binding(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            evidence = {"schema_version": 1, "hosts": [
+                {"host_index": -1, "boot_id": "b", "available": True,
+                 "nic": {"schema_version": 1, "available": True, "interfaces": []},
+                 "rdma": {"schema_version": 1, "ports": []},
+                 "context_switches": {"schema_version": 1, "processes": []}}]}
+            path = directory / "measurement-counter-deltas.json"
+            path.write_text(json.dumps(evidence))
+            receipt["measurement_counter_deltas"] = {
+                "path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "observed": evidence}
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            row = cloud.summarize_case(directory)
+            self.assertEqual(row["measurement_counter_deltas"], evidence)
+            path.write_text(json.dumps({**evidence, "hosts": []}))
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(ValueError, "differ from their integrity binding"):
+                cloud.summarize_case(directory)
+
+    def test_timed_receipt_accounting_rejects_incomplete_rows_and_short_exposure(self):
+        config = {"phases": {"measurement_operations": 1_000_000, "measurement_seconds": 10}}
+        manifest = {"raw_samples_complete": True,
+                    "run": {"phase_semantics": {"measurement_end": "duration",
+                                                "measurement_ended_by_duration": True}}}
+        self.assertEqual(cloud.measurement_row_accounting(config, manifest, 200_000, 10.0),
+                         (None, True, {"measurement_seconds": 10,
+                                       "measurement_operation_ceiling": 1_000_000,
+                                       "measurement_end": "duration"}))
+        with self.assertRaisesRegex(ValueError, "raw rows are incomplete"):
+            cloud.measurement_row_accounting(config, {"raw_samples_complete": False,
+                                                      "run": manifest["run"]}, 200_000, 10.0)
+        with self.assertRaisesRegex(ValueError, "wall-clock bound"):
+            cloud.measurement_row_accounting(config, manifest, 200_000, 9.0)
+        # The runner can reach its operation ceiling and still cross the bound
+        # while it drains, then label the run duration-bound: refuse it.
+        with self.assertRaisesRegex(ValueError, "exhausted its operation ceiling"):
+            cloud.measurement_row_accounting(config, manifest, 1_000_000, 10.0)
 
     def test_owner_evidence_is_integrity_bound_even_for_failed_cases(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1164,6 +2002,62 @@ class CloudReports(unittest.TestCase):
                 self.assertFalse(result["available"])
                 self.assertIsNone(result["mean_ns"])
 
+    def test_requested_read_profile_limit_serves_config_and_admission(self):
+        # One resolver: a probe states its limit as `read_profile`, the specs use
+        # `diagnostics`, and both the run config and the artifact admission read it.
+        self.assertEqual(cloud.requested_read_profile_limit({"read_profile": 4096}), 4096)
+        self.assertEqual(cloud.requested_read_profile_limit({"read_profile": "off",
+                                                             "diagnostics": {"read_profile_limit": 8}}), 0)
+        self.assertEqual(cloud.requested_read_profile_limit({"diagnostics": {"read_profile_limit": 8}}), 8)
+        self.assertEqual(cloud.requested_read_profile_limit({}), 0)
+        for bad in ("on", 0, True, 65537):
+            with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "read_profile"):
+                cloud.requested_read_profile_limit({"read_profile": bad})
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "result").mkdir()
+            diagnostic = self.diagnostic_job()
+            config = cloud.make_run_config(diagnostic, directory, {"path": str(directory)}, None)
+            self.assertEqual(config["diagnostics"]["read_profile_limit"], 4096)
+            profile = self.read_profile_artifact(4096)
+            (directory / "result/read-diagnostics.json").write_text(json.dumps(profile))
+            binding = cloud.admit_read_diagnostics(directory, diagnostic, completed=True)
+            self.assertEqual(binding["observed"]["selection"]["requested_limit"], 4096)
+            # The artifact must state the same executed limit the job plans.
+            (directory / "result/read-diagnostics.json").write_text(
+                json.dumps(self.read_profile_artifact(0)))
+            with self.assertRaisesRegex(ValueError, "requested limit differs"):
+                cloud.admit_read_diagnostics(directory, diagnostic, completed=True)
+
+    def diagnostic_job(self):
+        import sys as _sys
+        root = Path(__file__).resolve().parents[2]
+        for path in (root / 'experiments/gcp-rdma', root / 'experiments/kv-comparison'):
+            if str(path) not in _sys.path:
+                _sys.path.insert(0, str(path))
+        import manual_campaign
+        return next(job for job in manual_campaign._reviewed_jobs(manual_campaign.two_tier_spec())
+                    if job.get('diagnostic') == 'read_profile' and job['concurrency'] == 1)
+
+    def read_profile_artifact(self, requested):
+        return {"schema_version": 1, "backend": cloud.diagnostic_backend(
+                    self.diagnostic_job()), "phase": "measurement",
+                "phase_attempted": True, "runtime_enabled": True,
+                "runtime_observation_mode": "bounded_remote_read_requests",
+                "selection": {"requested_limit": requested, "selected_operations": 1,
+                              "completed_operations": 1, "selection_policy": "first",
+                              "phase_exclusions": ["warmup"]},
+                "clock_scope": "process monotonic", "overlap_semantics": "nested",
+                "unsupported_stages": [], "profile": {"stages": {
+                    "server_async": {"available": True, "sum_ns": 10, "count": 2, "max_ns": 8,
+                                     "unavailable_reason": None},
+                    "server_nowait": {"available": False, "sum_ns": None, "count": 0,
+                                      "max_ns": None, "unavailable_reason": "no samples"}},
+                    "counters": {}, "owners": {"3": {"stages": {
+                        "server_async": {"available": True, "sum_ns": 8, "count": 1,
+                                         "max_ns": 8, "unavailable_reason": None}},
+                        "counters": {}}}}, "error": None}
+
     def test_read_diagnostics_admission_checks_runtime_and_integrity(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -1244,6 +2138,26 @@ class CloudReports(unittest.TestCase):
             self.assertEqual(output["ok"]["planned_independent_repetitions"], "1")
             self.assertEqual(output["ok"]["repetition_mode"], "single")
             self.assertEqual(output["ok"]["timing_stddev_scope"], "within_case_population")
+
+    def test_pure_read_rows_are_labelled_tier_independent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.failure_fixture(root)
+            row = cloud.summarize_case(directory)
+            row["job"]["backend"] = "tidehunter_nvme_rdma"
+            row["job"]["durability_tier"] = "native"
+            row["job"]["read_tier_independent"] = True
+            row["backend"] = {"acknowledgement": "observed"}
+            self.assertEqual(cloud.reported_durability_tier(row["job"]),
+                             cloud.READ_TIER_INDEPENDENT)
+            cloud.write_csv_report(root, [row])
+            with (root / "comparison.csv").open() as stream:
+                exported = list(csv.DictReader(stream))
+            self.assertTrue(exported)
+            for item in exported:
+                self.assertEqual(item["durability_tier"], "read-path-tier-independent")
+            row["job"]["read_tier_independent"] = False
+            self.assertEqual(cloud.reported_durability_tier(row["job"]), "native")
 
     def test_csv_retains_actual_acknowledgement_roles_and_configuration(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1406,5 +2320,301 @@ class CloudReports(unittest.TestCase):
                     self.assertLessEqual(len(config["namespace"].encode()), 64)
 
 
+class KernelProbeReportTests(unittest.TestCase):
+    """A completed fabric probe is standalone evidence, not a KV sample case."""
+
+    fixture = Path(__file__).resolve().parents[1] / "gcp-rdma" / "fixtures" / "diag1-kernel-cells.json"
+
+    def jobs(self):
+        # The fair matrix is the source of truth for the probe job shape.
+        return json.loads(self.fixture.read_text())["jobs"]
+
+    def case(self, root, job):
+        directory = root / "cases" / job["case_id"]
+        directory.mkdir(parents=True)
+        phase = directory / "phase_timing.json"
+        # The controller times the floor target prewrite as its own phase span.
+        spans = ([{"operation": "prewrite", "host_index": 0, "monotonic_start_ns": 1, "monotonic_end_ns": 2,
+                   "status": "completed"}] if job["case_kind"] == "nvmeof_floor" else [])
+        phase.write_text(json.dumps({"schema_version": 1, "case_id": job["case_id"], "spans": spans}))
+        receipt = {"job": job, "status": "completed", "raw_artifacts_validated": False,
+                   "artifacts_sha256": {}, "measurement_evidence": {}, "counter_evidence": {},
+                   "phase_timing": {"path": phase.name,
+                                    "sha256": hashlib.sha256(phase.read_bytes()).hexdigest()}}
+        if job["case_kind"] == "nvmeof_floor":
+            workload = job["workload"]
+            path = directory / "nvmeof_floor_result.json"
+            path.write_text(json.dumps({
+                "schema": 1, "case_id": job["case_id"], "kind": "nvmeof_floor",
+                "owner_index": job["owner_index"], "io_mode": job["io_mode"],
+                "queue_geometry": job["queue_geometry"], "workload": workload,
+                "points": [{"queue_depth": depth, "pattern": workload["rw"], "iops": 1000.0,
+                            "total_ios": 1000, "mean_ns": 80000.0, "p50_ns": 78000.0,
+                            "p90_ns": 90000.0, "p99_ns": 120000.0, "p999_ns": 200000.0,
+                            "min_ns": 60000, "max_ns": 300000,
+                            "runtime_s": workload["runtime_s"]}
+                           for depth in workload["iodepth"]],
+                "target_page_cache": "buffered_file_page_cache"}))
+            key = "nvmeof_floor_result"
+        else:
+            path = directory / "trace_result.json"
+            path.write_text(json.dumps({
+                "schema": 1, "case_id": job["case_id"], "kind": "nvmeof_stage_trace",
+                "owner_index": job["owner_index"], "io_mode": job["io_mode"],
+                "queue_geometry": job["queue_geometry"], "workload": job["workload"],
+                "parsed": {"coordinator": {"host": {"count": 1}, "target": {"count": 0}},
+                           "owner": {"host": {"count": 0}, "target": {"count": 1}}},
+                "raw_files": {}}))
+            key = "trace_result"
+        receipt[key] = {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        (directory / "receipt.json").write_text(json.dumps(receipt))
+        return directory
+
+    def test_completed_kernel_probes_report_without_kv_samples(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            jobs = self.jobs()
+            self.assertEqual({job["case_kind"] for job in jobs},
+                             {"nvmeof_floor", "nvmeof_stage_trace"})
+            for job in jobs:
+                self.case(root, job)
+            (root / "matrix.json").write_text(json.dumps(
+                {"spec": {"mode": "fair", "selection": "fair_diag1_mem_1"}, "jobs": jobs}))
+            report = cloud.report(root)
+            self.assertTrue(report["complete"])
+            self.assertEqual(len(report["cases"]), len(jobs))
+            self.assertEqual({row["status"] for row in report["cases"]}, {"completed"})
+            self.assertEqual({row["metrics_unavailable"] for row in report["cases"]},
+                             {"standalone evidence; no KV samples"})
+            with (root / "comparison.csv").open(newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual({row["case_kind"] for row in rows},
+                             {"nvmeof_floor", "nvmeof_stage_trace"})
+            for job in jobs:
+                self.assertFalse((root / "cases" / job["case_id"] / "result").exists())
+
+    def test_a_kv_case_still_requires_its_device_counters(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            phase = root / "phase_timing.json"
+            phase.write_text(json.dumps({"schema_version": 1, "case_id": "kv-1", "spans": []}))
+            receipt = {"phase_timing": {"path": phase.name,
+                                        "sha256": hashlib.sha256(phase.read_bytes()).hexdigest()}}
+            with self.assertRaisesRegex(ValueError, "completed case lacks requested device_counters"):
+                analyze.admit_focused_artifacts(
+                    root, {"case_kind": "live_read", "case_id": "kv-1", "device_counters": True},
+                    receipt, completed=True)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class CapacityStepTests(unittest.TestCase):
+    """An unsustained ladder step is a result; only errors and bad evidence fail."""
+
+    verdict = {"operation": "read", "offered_operations": 16_000_000,
+               "completed_terminal_operations": 10_410_915, "succeeded_operations": 383_892,
+               "rejected_arrivals": 5_593_693, "timeouts_or_unknown_mutations": 10_027_023,
+               "errors_or_wrong_values": 0,
+               "completed_fraction": 10_410_915 / 16_000_000, "sustained": False,
+               "reasons": ["completed_fraction_below_99_percent", "rejected_arrivals",
+                           "timeouts_or_unknown_outcomes"],
+               "rule": "reviewed rule text",
+               "series_criterion": "api_p99_at_most_4x_c1"}
+
+    def admitted(self, **changes):
+        verdict = {**self.verdict, **changes}
+        job = {"capacity_step": {"operation": verdict["operation"]}}
+        return cloud.admit_capacity_step(
+            job, {"status": "completed", "run": {"capacity_step": verdict}}, completed=True)
+
+    def test_unsustained_timeout_step_is_admitted_with_its_reasons(self):
+        admitted = self.admitted()
+        self.assertFalse(admitted["sustained"])
+        self.assertEqual(admitted["reasons"], self.verdict["reasons"])
+        self.assertEqual(admitted["timeouts_or_unknown_mutations"], 10_027_023)
+        self.assertEqual(admitted["scope"],
+                         "measured window only; an unsustained step is the ladder's result")
+
+    def test_error_outcome_in_a_ladder_step_still_fails(self):
+        with self.assertRaisesRegex(ValueError, "error/wrong-value"):
+            self.admitted(errors_or_wrong_values=1,
+                          reasons=self.verdict["reasons"] + ["error_or_wrong_value_outcomes"])
+
+    def test_non_ladder_cells_have_no_step_verdict(self):
+        self.assertIsNone(cloud.admit_capacity_step({}, {"status": "completed", "run": {}},
+                                                    completed=True))
+        with self.assertRaisesRegex(ValueError, "without a planned step"):
+            cloud.admit_capacity_step({}, {"status": "completed",
+                                           "run": {"capacity_step": self.verdict}},
+                                      completed=True)
+
+    def test_completed_ladder_step_without_its_verdict_is_refused(self):
+        job = {"capacity_step": {"operation": "read"}}
+        with self.assertRaisesRegex(ValueError, "lacks its recorded verdict"):
+            cloud.admit_capacity_step(job, {"status": "completed", "run": {}}, completed=True)
+        self.assertIsNone(cloud.admit_capacity_step(
+            job, {"status": "failed", "run": {}}, completed=False))
+
+    def test_verdict_schema_and_reason_consistency_are_enforced(self):
+        with self.assertRaisesRegex(ValueError, "verdict and reasons disagree"):
+            self.admitted(sustained=True)
+        with self.assertRaisesRegex(ValueError, "fraction differs"):
+            self.admitted(completed_fraction=0.5)
+        with self.assertRaisesRegex(ValueError, "timeouts lack their reason"):
+            self.admitted(reasons=["completed_fraction_below_99_percent", "rejected_arrivals"])
+
+
+class SampleStreamEqualityTests(unittest.TestCase):
+    """The single-pass accumulator reports the exact full-list values."""
+
+    def rows(self, count=50_000):
+        rows = []
+        for index in range(count):
+            scheduled = index * 1_000
+            api = None
+            outcome = "success"
+            if index % 997 == 0:
+                outcome = "timeout"
+                api = 6_000_000
+            elif index % 149 == 0:
+                outcome = "rejected"
+            elif index % 37 == 0:
+                api = 3_000_000
+            elif index % 11 == 0:
+                api = 2_000_000
+            else:
+                api = 1_000 + (index % 7)  # ties on purpose
+            dispatched = api is not None
+            rows.append({"phase": "measurement", "operation": "read" if index % 5 else "get_many",
+                         "outcome": outcome, "scheduled_ns": scheduled,
+                         "dispatched_ns": scheduled + 10 if dispatched else 0,
+                         "dispatch_observed": dispatched,
+                         "completed_ns": scheduled + (api + 10 if dispatched else 90_000),
+                         "api_ns": api, "response_ns": api + 10 if dispatched else 90_000,
+                         "scheduling_ns": 10 if dispatched else 0, "logical_keys": 1 + index % 3,
+                         "bytes": 8192 if not index % 5 else 0})
+        return rows
+
+    def test_aggregate_and_timeline_match_the_full_list_exactly(self):
+        rows = self.rows()
+        stream = analyze.SampleStream()
+        for row in rows:
+            stream.add(row)
+        self.assertEqual(stream.aggregate(), analyze.aggregate(rows))
+        self.assertEqual(stream.timeline(), analyze.measurement_timeline(rows))
+        self.assertEqual(stream.offered, len(rows))
+        # The population columns feed the same mean/min/pstdev derivation.
+        for population in stream.aggregate()["populations"]:
+            columns = stream.population_columns(population["operation"], population["outcome"])
+            selected = [row for row in rows if row["operation"] == population["operation"]
+                        and row["outcome"] == population["outcome"]]
+            for kind in ("api", "response", "scheduling"):
+                expected = [row[kind + "_ns"] for row in selected
+                            if row[kind + "_ns"] is not None]
+                self.assertEqual(columns[kind], expected)
+
+    def test_empty_stream_is_refused_like_the_full_list(self):
+        with self.assertRaisesRegex(ValueError, "zero measurement samples"):
+            analyze.SampleStream().aggregate()
+        with self.assertRaises(ValueError):
+            analyze.measurement_timeline([])
+
+class TimedExposureEvidenceTests(unittest.TestCase):
+    """A slow duration-bound cell exposes its offered window, not a row span."""
+
+    def config(self):
+        return {"phases": {"measurement_seconds": 10, "measurement_operations": 3_000_000}}
+
+    def manifest(self, exposure):
+        semantics = {"measurement_seconds": 10, "measurement_operations": 3_000_000,
+                     "measurement_end": "duration", "measurement_ended_by_duration": True}
+        if exposure is not None:
+            semantics["measurement_exposure_ns"] = exposure
+        return {"raw_samples_complete": True, "run": {"phase_semantics": semantics}}
+
+    def test_slow_cell_with_153_rows_is_admitted_on_its_recorded_exposure(self):
+        # The real failure shape: 153 put_batch calls, last one 2.7 s, so the
+        # rows span 9.55 s while the runner offered calls for the whole bound.
+        planned, complete, bound = cloud.measurement_row_accounting(
+            self.config(), self.manifest(10_000_000_000), 153, 9.552069809)
+        self.assertIsNone(planned)
+        self.assertTrue(complete)
+        self.assertEqual(bound["measurement_seconds"], 10)
+
+    def test_recorded_short_window_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "shorter than its wall-clock bound"):
+            cloud.measurement_row_accounting(
+                self.config(), self.manifest(9_000_000_000), 153, 9.552069809)
+
+    def test_archived_shape_without_the_field_keeps_the_row_span_rule(self):
+        with self.assertRaisesRegex(ValueError, "shorter than its wall-clock bound"):
+            cloud.measurement_row_accounting(
+                self.config(), self.manifest(None), 153, 9.552069809)
+
+    def test_malformed_recorded_exposure_is_refused(self):
+        for value in (0, -1, "10", 10.5):
+            with self.subTest(value=value), \
+                    self.assertRaisesRegex(ValueError, "invalid timed measurement exposure"):
+                cloud.measurement_row_accounting(
+                    self.config(), self.manifest(value), 153, 9.552069809)
+
+
+class ScopedLiveSubsystemTests(unittest.TestCase):
+    scope = "nqn.2026-01.local.tidehunter:db-" + "aa" * 16 + "-p00000000-"
+    current = scope + "sub-00000000-0000-0000-0000-000000000001"
+    archive = scope + "sub-arch-0000000000000004-s0000"
+
+    def test_current_and_archive_forms_are_scoped_subsystems(self):
+        self.assertTrue(cloud.scoped_live_subsystem(self.current, self.scope))
+        self.assertTrue(cloud.scoped_live_subsystem(self.archive, self.scope))
+        self.assertTrue(cloud.scoped_live_subsystem_current(self.current, self.scope))
+        self.assertFalse(cloud.scoped_live_subsystem_current(self.archive, self.scope))
+
+    def test_near_miss_subsystem_names_are_rejected(self):
+        wrong_scope = self.scope.replace("aa" * 16, "bb" * 16)
+        rejected = [
+            self.scope + "sub-arch-0000000000000004-s000",
+            self.scope + "sub-arch-0000000000000004-s00000",
+            self.scope + "sub-arch-000000000000000-s0000",
+            self.scope + "sub-arch-00000000000000004-s0000",
+            self.scope + "sub-arch-0000000000000004-s0000x",
+            self.scope + "sub-arch-0000000000000004-x0000",
+            self.scope + "sub-arch-0000000000000004-s000g",
+            self.scope + "sub-arch-0000000000000004-s0000-extra",
+            self.scope + "sub-arch-00000000-0000-0000-0000-000000000004-s0000",
+            self.scope + "sub-00000000-0000-0000-0000-000000000001-extra",
+            self.scope + "sub-00000000-0000-0000-0000-00000000000",
+            self.scope + "sub-arb-0000000000000004-s0000",
+            self.scope + "arch-0000000000000004-s0000",
+            self.scope + "sub-arch-AAAAAAAAAAAAAAAA-s0000",
+            self.scope + "sub-arch-0000000000000004-S0000",
+            self.current[len(self.scope):],
+            self.archive[len(self.scope):],
+            wrong_scope + self.current[len(self.scope):],
+            wrong_scope + self.archive[len(self.scope):],
+            self.current + "/1",
+            None,
+            7,
+        ]
+        for value in rejected:
+            with self.subTest(value=value):
+                self.assertFalse(cloud.scoped_live_subsystem(value, self.scope))
+                self.assertFalse(cloud.scoped_live_subsystem_current(value, self.scope))
+
+    def test_live_route_matches_owner_requires_current_only_for_writer_routes(self):
+        owner = cloud.effective_live_owner(
+            {"host_id": [1] * 16, "address": "10.0.0.1", "service": 4420}, "aa" * 16, 0)
+        current = owner["subsystem_scope"] + "sub-00000000-0000-0000-0000-000000000001"
+        archive = owner["subsystem_scope"] + "sub-arch-0000000000000004-s0000"
+        base = {"transport": "tcp", "address": "10.0.0.1", "service": 4420,
+                "host_nqn": owner["host_nqn"], "host_id": owner["host_id"]}
+        reader_archive = dict(base, namespace_identity={"nqn": archive})
+        writer_current = dict(base, writer={"epoch": 1, "file_index": 0},
+                              namespace_identity={"nqn": current})
+        writer_archive = dict(base, writer={"epoch": 1, "file_index": 0},
+                              namespace_identity={"nqn": archive})
+        self.assertTrue(cloud.live_route_matches_owner(reader_archive, owner))
+        self.assertTrue(cloud.live_route_matches_owner(writer_current, owner))
+        self.assertFalse(cloud.live_route_matches_owner(writer_archive, owner))

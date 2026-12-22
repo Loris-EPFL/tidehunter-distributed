@@ -190,7 +190,8 @@ impl DurabilityConfig {
 /// does after a power loss: recovery extends the persisted cut over the
 /// unbroken run of surviving versions and stops at the first missing one.
 /// Synchronous acknowledgements are per-batch durable and never truncated.
-/// The defaults nudge at 1000 ms or 64 MiB of cut lag.
+/// The defaults nudge at 1000 ms, or once one owner fragment per owner was
+/// appended above the cut (see [`DurableCutConfig::lag_bytes`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DurableCutConfig {
@@ -198,15 +199,21 @@ pub struct DurableCutConfig {
     /// cut is this old (milliseconds). A quarter of it (at most 5 s) is the
     /// long-poll wait of each owner.
     pub lag_ms: u64,
-    /// Nudge lagging owners once this many bytes were appended above the cut.
-    pub lag_bytes: u64,
+    /// Nudge lagging owners once this many bytes, summed over all owners, were
+    /// appended above the cut. `None` (the default) is `owners * fragment_bytes`:
+    /// one owner WAL fragment per owner, the unsynced span after which native
+    /// Tidehunter syncs a WAL (paper §3.1). The owner syncer already syncs at
+    /// each fragment crossing, so the byte trigger only adds syncs for an owner
+    /// that holds the cut back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lag_bytes: Option<u64>,
 }
 
 impl Default for DurableCutConfig {
     fn default() -> Self {
         Self {
             lag_ms: 1000,
-            lag_bytes: 64 * 1024 * 1024,
+            lag_bytes: None,
         }
     }
 }
@@ -217,9 +224,19 @@ impl DurableCutConfig {
         *self == Self::default()
     }
 
+    /// The byte trigger for `owners` owners whose WALs use `fragment_bytes`.
+    #[must_use]
+    pub fn lag_bytes_for(&self, owners: usize, fragment_bytes: u64) -> u64 {
+        self.lag_bytes.unwrap_or_else(|| {
+            u64::try_from(owners)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(fragment_bytes)
+        })
+    }
+
     /// Both lag thresholds must be positive; the age bound must fit a poll.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.lag_ms == 0 || self.lag_ms > 3_600_000 || self.lag_bytes == 0 {
+        if self.lag_ms == 0 || self.lag_ms > 3_600_000 || self.lag_bytes == Some(0) {
             return Err("durable_cut lag_ms must be in 1..=3600000 and lag_bytes positive");
         }
         Ok(())

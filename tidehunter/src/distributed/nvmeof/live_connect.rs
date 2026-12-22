@@ -4,7 +4,10 @@
 pub use super::LiveQueueGeometry;
 use super::NvmeofTransport;
 use super::live_metrics::LiveControllerEvidence;
-use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
+use super::live_namespace::{
+    LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, controller_lost_error,
+    identity_error, lost_if_vanished,
+};
 use crate::distributed::sys;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -20,16 +23,78 @@ mod registry;
 mod sysfs;
 
 #[cfg(test)]
-mod tests;
+pub(crate) fn resolve_namespace_fixture_for_test(
+    controller_root: PathBuf,
+    block_root: PathBuf,
+    target: LiveConnectTarget,
+    namespace_watch: NamespaceWatchFactory,
+    test_binding_file: PathBuf,
+    deadline: Instant,
+) -> io::Result<LiveNamespaceBinding> {
+    let controller = controller_root.join("nvme7");
+    let directory = File::open(&controller)?;
+    let metadata = directory.metadata()?;
+    let (expected_nsid, expected_uuid) = (target.nsid, target.uuid);
+    let resolver = LiveNamespaceResolver {
+        target,
+        host_nqn: "nqn.2026-01.test:host".into(),
+        host_id: [2; 16],
+        name: "nvme7".into(),
+        directory,
+        inode: metadata.ino(),
+        device: metadata.dev(),
+        queue: OnceLock::new(),
+        controller_root,
+        block_root,
+        udev_queue: PathBuf::from("/nonexistent-udev-queue"),
+        namespace_watch: Some(namespace_watch),
+        test_binding_file: Some(test_binding_file),
+        keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+    };
+    resolver.resolve_namespace(
+        expected_nsid,
+        expected_uuid,
+        LiveNamespaceAccess::ReadWrite,
+        deadline,
+    )
+}
+
+#[cfg(test)]
+pub(super) mod tests;
 
 pub use registry::LiveConnectionRegistry;
 pub(crate) use registry::RegistryMode;
-pub(crate) use sysfs::{pin_current_thread, queue_cpus};
+pub(crate) use sysfs::{
+    NamespaceWatch, NamespaceWatchFactory, namespace_watch_degraded_total, pin_current_thread,
+    queue_cpus,
+};
 
 use registry::*;
 use sysfs::*;
 
+#[cfg(test)]
+pub(super) fn open_registry_at_for_test(
+    directory: &Path,
+    controller_root: &Path,
+    udev_queue: &Path,
+    mode: RegistryMode,
+) -> io::Result<LiveConnectionRegistry> {
+    LiveConnectionRegistry::open_at(
+        directory,
+        controller_root,
+        udev_queue,
+        mode,
+        KEEP_ALIVE_TMO_SECS,
+    )
+}
+
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Short best-effort cap for teardown's namespace settle, never a namespace
+/// open gate. The scan runs on the driver's own workqueue after the fabrics
+/// connect returns, so the disk can appear after the caller already asked to
+/// remove the controller. A namespace that never appears is not an error: the
+/// removal then leaves nothing to scan.
+const NAMESPACE_SETTLE_CAP: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LiveConnectTarget {
@@ -45,16 +110,142 @@ pub struct LiveConnectTarget {
     pub geometry: LiveQueueGeometry,
 }
 
-fn connect_options(target: &LiveConnectTarget, host_nqn: &str, host_id: [u8; 16]) -> String {
+/// How a connect treats a controller a durable intent records.
+///
+/// The write path adopts: after an abrupt coordinator exit a healthy controller
+/// must not be torn down and recreated. A recovery read adopts only when the
+/// intent records the same owner incarnation it now sees. A different or
+/// unknown incarnation may name a target a new owner process replaced, so the
+/// recovery retires the leftover and connects fresh.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ControllerAdoption {
+    /// Reuse a matching live controller (write and read path).
+    Adopt { owner_incarnation: Option<[u8; 16]> },
+    /// Reuse a matching live controller only when its intent records the same
+    /// `owner_incarnation`; otherwise retire the identity and connect fresh.
+    Recovery { owner_incarnation: Option<[u8; 16]> },
+    /// Retire any matching intent and controller, then connect a new one.
+    Fresh { owner_incarnation: Option<[u8; 16]> },
+}
+
+impl ControllerAdoption {
+    /// The owner incarnation this connect is made against, recorded in the
+    /// durable intent. `None` means unknown (fixtures and admin-only users).
+    pub(crate) fn owner_incarnation(self) -> Option<[u8; 16]> {
+        match self {
+            Self::Adopt { owner_incarnation }
+            | Self::Recovery { owner_incarnation }
+            | Self::Fresh { owner_incarnation } => owner_incarnation,
+        }
+    }
+}
+
+/// The controller keep-alive timeout this engine requests, in seconds.
+///
+/// The kernel default is also 5 s, but a resume reconnects with the same host
+/// NQN, so the target can refuse it with `-EALREADY` until its own keep-alive
+/// expires. A longer value would delay that expiry and can spend the resume
+/// budget, so the value is pinned explicitly and recorded in the route evidence.
+pub(crate) const KEEP_ALIVE_TMO_SECS: u32 = 5;
+
+/// The keep-alive the engine requests for one configured resume budget.
+///
+/// A resume reconnects with the same host NQN, and the target refuses that with
+/// `-EALREADY` until its keep-alive expires. The expiry must fit inside the
+/// resume budget of `2 x io_timeout_ms`, so the request is the largest whole
+/// second below that budget, capped at the kernel default of 5 s. The kernel's
+/// own minimum is 1 s, which a budget below 2 s cannot outlast; such a
+/// configuration simply fail-stops on a break, as before W1.
+pub(crate) fn keep_alive_tmo(io_timeout_ms: u64) -> u32 {
+    u32::try_from((io_timeout_ms / 500).clamp(1, u64::from(KEEP_ALIVE_TMO_SECS))).unwrap_or(5)
+}
+
+/// Minimum keep-alive timeout requested before a controller delete.
+const DELETE_KEEP_ALIVE_MIN_SECS: u32 = 60;
+/// Maximum keep-alive timeout requested before a controller delete.
+const DELETE_KEEP_ALIVE_MAX_SECS: u32 = 255;
+/// Maximum delete deadline when the namespace count is unknown.
+pub(super) const DELETE_MAX_DEADLINE_SECS: u64 = 255;
+/// Per-namespace removal cost measured in W2: 13 s for 221 namespaces is
+/// about 59 ms each; 60 ms is the rounded-up cost.
+const DELETE_NAMESPACE_COST_MS: u64 = 60;
+/// Extra time beyond the expected namespace removal for the delete deadline.
+const DELETE_DEADLINE_MARGIN_MS: u64 = 10_000;
+
+/// The keep-alive timeout to request before deleting a controller with
+/// `namespaces` exported namespaces. nvmet can expire the controller as early
+/// as 0.5 x kato after the host stops keep-alives, so kato must be at least
+/// 2 x the expected removal time; 1.5x headroom gives `3 x teardown`. The
+/// value is clamped to 60..=255 s.
+///
+/// Crash case: if the coordinator dies after this Set Features and the host
+/// kernel also dies, the stale target controller can linger for up to
+/// `2 x kato` (120 s at 221 namespaces, 370 s at 1024) and holds its QPs/MRs
+/// and namespaces until expiry or cleanup. Empty and lost controllers skip
+/// the raise.
+pub(super) fn delete_keep_alive_tmo(namespaces: u32) -> u32 {
+    let teardown_ms = u64::from(namespaces).saturating_mul(DELETE_NAMESPACE_COST_MS);
+    let needed_ms = teardown_ms.saturating_mul(3);
+    let secs = needed_ms.div_ceil(1_000);
+    u32::try_from(secs)
+        .unwrap_or(u32::MAX)
+        .clamp(DELETE_KEEP_ALIVE_MIN_SECS, DELETE_KEEP_ALIVE_MAX_SECS)
+}
+
+/// The keep-alive to request for a delete, or `None` when the raise is
+/// skipped. Lost and empty controllers skip the raise; a failed namespace
+/// count uses the maximum KATO.
+fn delete_keep_alive_for(namespaces: Option<u32>, lost: bool) -> Option<u32> {
+    if lost {
+        return None;
+    }
+    match namespaces {
+        Some(0) => None,
+        Some(count) => Some(delete_keep_alive_tmo(count)),
+        None => Some(DELETE_KEEP_ALIVE_MAX_SECS),
+    }
+}
+
+/// The delete deadline for a live controller with exported namespaces. Lost
+/// and empty controllers keep the caller's deadline; a failed namespace count
+/// uses the maximum deadline.
+fn delete_deadline_for(
+    deadline: Instant,
+    now: Instant,
+    namespaces: Option<u32>,
+    lost: bool,
+) -> Instant {
+    if lost {
+        return deadline;
+    }
+    let Some(namespaces) = namespaces else {
+        return deadline.max(now + Duration::from_secs(DELETE_MAX_DEADLINE_SECS));
+    };
+    if namespaces == 0 {
+        return deadline;
+    }
+    let teardown_ms = u64::from(namespaces).saturating_mul(DELETE_NAMESPACE_COST_MS);
+    let expected_ms = teardown_ms.saturating_mul(3).div_ceil(2);
+    let needed = Duration::from_millis(expected_ms.saturating_add(DELETE_DEADLINE_MARGIN_MS));
+    deadline.max(now + needed)
+}
+
+fn connect_options(
+    target: &LiveConnectTarget,
+    host_nqn: &str,
+    host_id: [u8; 16],
+    keep_alive_tmo: u32,
+) -> String {
     let geometry = target.geometry;
     let mut options = format!(
-        "nqn={},transport={},traddr={},trsvcid={},hostnqn={},hostid={},ctrl_loss_tmo=0,nr_io_queues={},queue_size={}",
+        "nqn={},transport={},traddr={},trsvcid={},hostnqn={},hostid={},ctrl_loss_tmo=0,keep_alive_tmo={},nr_io_queues={},queue_size={}",
         target.nqn,
         transport(target.transport),
         target.address,
         target.service,
         host_nqn,
         uuid_string(host_id),
+        keep_alive_tmo,
         geometry.io_queues,
         geometry.queue_size
     );
@@ -70,26 +261,96 @@ fn invalid(s: &'static str) -> io::Error {
 fn timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "NVMe controller deadline")
 }
-fn remaining(deadline: Instant) -> io::Result<Duration> {
+fn remaining_at(deadline: Instant, now: Instant) -> io::Result<Duration> {
     deadline
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(now)
         .filter(|d| !d.is_zero())
         .ok_or_else(timeout)
+}
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    remaining_at(deadline, Instant::now())
+}
+
+/// One failed operation with its path. The typed cause stays in the source
+/// chain, so `controller_lost` still classifies a wrapped verify error.
+#[derive(Debug)]
+struct ContextError {
+    message: String,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for ContextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ContextError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
 }
 
 fn with_context(operation: &str, path: &Path, error: io::Error) -> io::Error {
     io::Error::new(
         error.kind(),
-        format!("{operation} {}: {error}", path.display()),
+        ContextError {
+            message: format!("{operation} {}: {error}", path.display()),
+            cause: error,
+        },
     )
 }
 
+/// A connect whose worker may still create a controller after the caller
+/// stopped waiting. Its durable intent must not be cleared or reused until a
+/// process restart reconciles it: a late worker could otherwise create a
+/// controller no reopen can retire.
+#[derive(Debug)]
+pub(crate) struct ConnectWorkerUncertain;
+
+impl std::fmt::Display for ConnectWorkerUncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NVMe connect worker outcome is uncertain")
+    }
+}
+
+impl std::error::Error for ConnectWorkerUncertain {}
+
+fn worker_uncertain_error(kind: io::ErrorKind) -> io::Error {
+    io::Error::new(kind, ConnectWorkerUncertain)
+}
+
+/// Whether `error` reports a connect whose worker may still create a
+/// controller. Walks the source chain, so a context wrapper still classifies;
+/// never matches a message.
+pub(crate) fn connect_worker_uncertain(error: &io::Error) -> bool {
+    let Some(cause) = error.get_ref() else {
+        return false;
+    };
+    let mut current: &(dyn std::error::Error + 'static) = cause;
+    loop {
+        if current.downcast_ref::<ConnectWorkerUncertain>().is_some() {
+            return true;
+        }
+        match current.source() {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+}
+
+/// A connect failure with its cleanup verdict. The primary error stays the
+/// source, so a typed lost cause survives the cleanup note and the acquire
+/// callers can still classify it.
 fn connect_error_after_cleanup(primary: io::Error, cleanup: io::Result<()>) -> io::Error {
     match cleanup {
         Ok(()) => primary,
         Err(error) => io::Error::new(
             primary.kind(),
-            format!("{primary}; controller cleanup failed: {error}"),
+            ContextError {
+                message: format!("{primary}; controller cleanup failed: {error}"),
+                cause: primary,
+            },
         ),
     }
 }
@@ -100,19 +361,185 @@ fn already_connected(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::EALREADY)
 }
 
+/// A fabrics control write the kernel answered with an error. The marker lets
+/// the caller resolve a definitive rejection without matching message text.
+#[derive(Debug)]
+struct FabricsWriteError {
+    message: String,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for FabricsWriteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FabricsWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 /// The fabrics control write is the call that returns `-EALREADY`. Keep that
 /// errno so the bounded reconcile and the typed fail-stop can recognise it;
-/// every other failure gets the control-device path context.
+/// every other failure gets a typed control-write marker and path context.
 fn fabrics_connect_error(error: io::Error) -> io::Error {
     if already_connected(&error) {
         error
     } else {
-        with_context(
-            "connect fabrics control",
-            Path::new("/dev/nvme-fabrics"),
-            error,
+        io::Error::new(
+            error.kind(),
+            FabricsWriteError {
+                message: format!(
+                    "connect fabrics control {}: {error}",
+                    Path::new("/dev/nvme-fabrics").display()
+                ),
+                cause: error,
+            },
         )
     }
+}
+
+/// Whether `error` is the fabrics control write the kernel answered with an
+/// error, walking the source chain so a context wrapper still classifies it.
+fn fabrics_write_failed(error: &io::Error) -> bool {
+    error_chain_contains::<FabricsWriteError>(error)
+}
+
+/// Marker for a definitive fabrics rejection with proven controller absence.
+#[derive(Debug)]
+struct DefinitiveFabricsRejection {
+    message: String,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for DefinitiveFabricsRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DefinitiveFabricsRejection {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+pub(crate) fn error_chain_contains<T: 'static + std::error::Error>(error: &io::Error) -> bool {
+    let Some(cause) = error.get_ref() else {
+        return false;
+    };
+    let mut current: &(dyn std::error::Error + 'static) = cause;
+    loop {
+        if current.is::<T>() {
+            return true;
+        }
+        match current.source() {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+}
+
+/// A definitive target rejection with no controller present is a bounded
+/// transient condition: the caller may retry. The kind is always
+/// `ConnectionReset` so `is_transient_break` and the write resume see it.
+fn transient_fabrics_rejection(error: io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        DefinitiveFabricsRejection {
+            message: format!("transient fabrics connect failure; no controller present: {error}"),
+            cause: error,
+        },
+    )
+}
+
+/// Whether `error` is the typed definitive fabrics rejection, walking the
+/// source chain so a context wrapper still classifies it.
+pub(crate) fn is_transient_fabrics_rejection(error: &io::Error) -> bool {
+    error_chain_contains::<DefinitiveFabricsRejection>(error)
+}
+
+/// Wait for one connect-retry turn within `deadline`.
+///
+/// Uses the kernel namespace/controller uevent watch from #405 while it is
+/// available, resetting the backoff on an event; otherwise it falls back to
+/// the same degraded exponential backoff (1 ms doubling to 20 ms) bounded by
+/// the deadline. There is no fixed sleep independent of the deadline.
+pub(crate) struct ConnectRetryWatch {
+    watch: Option<Box<dyn sysfs::NamespaceWatch>>,
+}
+
+impl ConnectRetryWatch {
+    pub(crate) fn new() -> Self {
+        let watch = if !sysfs::uevents_reachable() {
+            None
+        } else {
+            match sysfs::kernel_namespace_watch() {
+                Ok(watch) => Some(watch),
+                Err(error) => {
+                    sysfs::note_namespace_watch_degraded(&error.to_string());
+                    None
+                }
+            }
+        };
+        Self { watch }
+    }
+
+    pub(crate) fn wait(&mut self, deadline: Instant, backoff: &mut Duration) -> io::Result<()> {
+        let left = remaining(deadline)?;
+        if let Some(watch) = self.watch.as_deref_mut() {
+            // A connect rejection such as the target's queue-install ENOMEM
+            // has no namespace/controller event until a retry succeeds. Wake
+            // on the event when it arrives, but cap the parked turn by the
+            // degraded backoff so the retry itself can make progress.
+            let turn = Instant::now() + left.min(*backoff);
+            match watch.wait("", turn) {
+                Ok(()) => {
+                    remaining(deadline)?;
+                    *backoff = Duration::from_millis(1);
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    remaining(deadline)?;
+                    *backoff = (*backoff * 2).min(Duration::from_millis(20));
+                    return Ok(());
+                }
+                Err(error) => {
+                    sysfs::note_namespace_watch_degraded(&error.to_string());
+                    self.watch = None;
+                }
+            }
+        }
+        let wait = remaining(deadline)?.min(*backoff);
+        std::thread::sleep(wait);
+        remaining(deadline)?;
+        *backoff = (*backoff * 2).min(Duration::from_millis(20));
+        Ok(())
+    }
+}
+
+/// Test only: mirror the production marker for injected pool rejections.
+#[cfg(test)]
+pub(crate) fn definitive_rejection_for_test() -> io::Error {
+    transient_fabrics_rejection(fabrics_connect_error(io::Error::from_raw_os_error(
+        libc::ECONNRESET,
+    )))
+}
+
+/// A fabrics rejection whose controller state is ambiguous keeps the durable
+/// intent and stays a fail-stop: a non-transient kind so no retry can loop.
+fn ambiguous_fabrics_failure(error: io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        ContextError {
+            message: format!(
+                "fabrics connect failure with an ambiguous controller state; quarantine kept: {error}"
+            ),
+            cause: error,
+        },
+    )
 }
 
 fn write_connect_options(control: &mut impl Write, options: &str) -> io::Result<()> {
@@ -200,6 +627,19 @@ pub struct LiveController {
     /// Teardown `LOCK_EX` descriptors on this controller's namespace disks,
     /// held from just before the delete until deletion is confirmed.
     teardown_locks: Vec<File>,
+    /// Test-only stand-in for the teardown body, so pool tests can drive the
+    /// production `shutdown_each` path without kernel controllers.
+    #[cfg(test)]
+    disconnect_hook: Option<Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
+    /// Test-only stand-in for the pre-delete keep-alive raise. It receives the
+    /// KATO seconds, so fixture controllers do not touch `/dev` and tests can
+    /// observe the call order.
+    #[cfg(test)]
+    keep_alive_hook: Option<Arc<dyn Fn(Instant, u32) + Send + Sync>>,
+    /// Test-only hook run after the engine raises the keep-alive and before
+    /// the delete store, so a kernel test can read the target value back.
+    #[cfg(test)]
+    after_keep_alive_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub(crate) struct LiveNamespaceResolver {
@@ -214,8 +654,20 @@ pub(crate) struct LiveNamespaceResolver {
     queue: OnceLock<(u32, u32)>,
     /// Controller sysfs root; `/sys/class/nvme` in production.
     controller_root: PathBuf,
+    /// Block-device sysfs root; `/sys/class/block` in production.
+    block_root: PathBuf,
     /// systemd-udevd queue path; `/run/udev/queue` in production.
     udev_queue: PathBuf,
+    /// Test-only factory for a namespace event watch; production opens the
+    /// kernel kobject uevent socket.
+    namespace_watch: Option<NamespaceWatchFactory>,
+    /// Test-only binding returned after the production candidate wait, so a
+    /// resolver test can exercise `resolve_namespace` without creating a
+    /// block device under `/dev`.
+    #[cfg(test)]
+    test_binding_file: Option<PathBuf>,
+    /// The keep-alive the connect requested for this controller.
+    keep_alive_tmo: u32,
 }
 impl LiveController {
     /// Controller instance returned by the Linux fabrics control response.
@@ -225,21 +677,34 @@ impl LiveController {
     /// Creates a distinct controller with explicit host identity. The kernel's
     /// control response, not a sysfs inventory difference, establishes ownership.
     ///
-    /// In `Adopt` mode a durable intent's live controller is reused instead of
-    /// deleted and recreated. A declined adoption is retired with its intent
-    /// before the fresh connect, so a live blocker is never left behind.
+    /// A write connect (`Adopt`) reuses a durable intent's live controller
+    /// instead of deleting and recreating it; a declined adoption is retired
+    /// with its intent before the fresh connect, so a live blocker is never
+    /// left behind. A recovery connect (`Recovery`) adopts only when the
+    /// intent records the owner incarnation this reopen sees; a different or
+    /// unknown incarnation retires the identity and connects fresh. `Fresh`
+    /// never adopts: it retires the identity's intent and controller first.
     fn connect(
         registry: &LiveConnectionRegistry,
         target: &LiveConnectTarget,
         host_nqn: &str,
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
+        adoption: ControllerAdoption,
         deadline: Instant,
     ) -> io::Result<(Self, LiveNamespaceBinding)> {
         // Reject an invalid request before it can be compared against a durable
         // intent: a bad request must not retire a healthy controller.
         validate_connect_target(target, host_nqn, host_id)?;
-        if registry.adopts() {
+        let adopt = match adoption {
+            ControllerAdoption::Adopt { .. } => registry.adopts(),
+            ControllerAdoption::Recovery { owner_incarnation } => {
+                registry.adopts()
+                    && registry.recovery_may_adopt(target, host_nqn, host_id, owner_incarnation)?
+            }
+            ControllerAdoption::Fresh { .. } => false,
+        };
+        if adopt {
             match registry.try_adopt_controller(target, host_nqn, host_id, deadline) {
                 Ok(Some(mut controller)) => match controller.resolve_verified(access, deadline) {
                     Ok(binding) => return Ok((controller, binding)),
@@ -253,9 +718,20 @@ impl LiveController {
                 Ok(None) => {}
                 Err(error) => return Err(error),
             }
+        } else if !matches!(adoption, ControllerAdoption::Adopt { .. }) {
+            // A recovery with a different or unknown owner, or a retry after a
+            // verified loss: retire the identity (counting what Adopt would
+            // have kept) before the fresh connect.
+            registry.retire_identity(target, host_nqn, host_id, deadline)?;
         }
-        let mut controller =
-            Self::connect_controller(registry, target, host_nqn, host_id, deadline)?;
+        let mut controller = Self::connect_controller(
+            registry,
+            target,
+            host_nqn,
+            host_id,
+            adoption.owner_incarnation(),
+            deadline,
+        )?;
         match controller.resolve_verified(access, deadline) {
             Ok(binding) => Ok((controller, binding)),
             Err(error) => Err(connect_error_after_cleanup(
@@ -273,9 +749,17 @@ impl LiveController {
         target: &LiveConnectTarget,
         host_nqn: &str,
         host_id: [u8; 16],
+        owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<Self> {
-        match Self::connect_controller_once(registry, target, host_nqn, host_id, deadline) {
+        match Self::connect_controller_once(
+            registry,
+            target,
+            host_nqn,
+            host_id,
+            owner_incarnation,
+            deadline,
+        ) {
             Ok(controller) => Ok(controller),
             Err(error) if already_connected(&error) => {
                 // One bounded reconcile, then retry once only when the kernel
@@ -285,7 +769,14 @@ impl LiveController {
                 {
                     return Err(failure);
                 }
-                Self::connect_controller_once(registry, target, host_nqn, host_id, deadline)
+                Self::connect_controller_once(
+                    registry,
+                    target,
+                    host_nqn,
+                    host_id,
+                    owner_incarnation,
+                    deadline,
+                )
             }
             Err(error) => Err(error),
         }
@@ -295,29 +786,93 @@ impl LiveController {
         target: &LiveConnectTarget,
         host_nqn: &str,
         host_id: [u8; 16],
+        owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<Self> {
+        #[cfg(test)]
+        if let Some(clock) = registry.connect_clock_for_test() {
+            return Self::connect_controller_once_with_clock(
+                registry,
+                target,
+                host_nqn,
+                host_id,
+                owner_incarnation,
+                deadline,
+                move || clock(),
+            );
+        }
+        Self::connect_controller_once_with_clock(
+            registry,
+            target,
+            host_nqn,
+            host_id,
+            owner_incarnation,
+            deadline,
+            Instant::now,
+        )
+    }
+    fn connect_controller_once_with_clock(
+        registry: &LiveConnectionRegistry,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+        owner_incarnation: Option<[u8; 16]>,
+        deadline: Instant,
+        mut now: impl FnMut() -> Instant,
+    ) -> io::Result<Self> {
         validate_connect_target(target, host_nqn, host_id)?;
-        remaining(deadline)?;
+        remaining_at(deadline, now())?;
         let intent = Intent {
             target: target.clone(),
             host_nqn: host_nqn.to_owned(),
             host_id,
+            owner_incarnation,
         };
         let intent_path = registry.reserve(&intent)?;
+        // `reserve` persists the intent with blocking fsyncs and has no
+        // deadline of its own. If the caller's deadline elapsed while it ran,
+        // roll the reservation back and return the deadline error: no worker
+        // exists yet, so this is not a worker-uncertain outcome.
+        if let Err(error) = remaining_at(deadline, now()) {
+            registry.remove_intent(&intent_path)?;
+            return Err(error);
+        }
+        #[cfg(test)]
+        if registry.take_after_reserve_loss() {
+            // The controller this reserve created is gone. The intent stays
+            // for reconciliation, exactly as a `create` verify loss leaves it.
+            return Err(controller_lost_error());
+        }
         // Kept after the worker takes its own copy: an `-EALREADY` means no
         // controller was created and the durable intent must not block the
         // bounded retry.
         let intent_cleanup = intent_path.clone();
         let worker_registry = registry.clone();
         let target_copy = intent.target;
-        let host_nqn = intent.host_nqn;
+        let worker_host_nqn = intent.host_nqn;
         let (tx, rx) = mpsc::sync_channel(0);
         std::thread::Builder::new()
             .name("live-nvme-connect".into())
             .spawn(move || {
-                let result =
-                    Self::create(target_copy, host_nqn, host_id, worker_registry, intent_path);
+                #[cfg(test)]
+                let result = match worker_registry.pause_worker() {
+                    Ok(()) => Self::create(
+                        target_copy,
+                        worker_host_nqn,
+                        host_id,
+                        worker_registry,
+                        intent_path,
+                    ),
+                    Err(error) => Err(error),
+                };
+                #[cfg(not(test))]
+                let result = Self::create(
+                    target_copy,
+                    worker_host_nqn,
+                    host_id,
+                    worker_registry,
+                    intent_path,
+                );
                 if let Err(mpsc::SendError(Ok(mut controller))) = tx.send(result)
                     && let Err(error) =
                         controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT)
@@ -325,17 +880,36 @@ impl LiveController {
                     eprintln!("late NVMe controller cleanup failed; intent quarantined: {error}");
                 }
             })?;
-        let mut controller = match rx.recv_timeout(remaining(deadline)?) {
+        // The worker exists from here on: a timeout is a worker whose outcome
+        // is unknown, not a connect that completed without effect. Recompute
+        // the wait after spawn, so thread startup time is charged to the
+        // caller's deadline.
+        let wait =
+            remaining_at(deadline, now()).map_err(|error| worker_uncertain_error(error.kind()))?;
+        let mut controller = match rx.recv_timeout(wait) {
             Ok(Ok(controller)) => controller,
             Ok(Err(error)) => {
                 if already_connected(&error) {
                     registry.remove_intent(&intent_cleanup)?;
+                    return Err(error);
+                }
+                if fabrics_write_failed(&error) {
+                    match registry.resolve_definitive_connect_failure(target, host_nqn, host_id) {
+                        Ok(true) => return Err(transient_fabrics_rejection(error)),
+                        // A controller exists or sysfs could not prove absence:
+                        // keep the durable intent so the pool keeps its quarantine.
+                        Ok(false) | Err(_) => return Err(ambiguous_fabrics_failure(error)),
+                    }
                 }
                 return Err(error);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout()),
+            // The worker may still create a controller: its intent must stay
+            // sealed for reconciliation, not be cleared by a recovery retry.
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(worker_uncertain_error(io::ErrorKind::TimedOut));
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(invalid("connection worker failed"));
+                return Err(worker_uncertain_error(io::ErrorKind::InvalidData));
             }
         };
         match controller.verify_queue_geometry() {
@@ -353,6 +927,12 @@ impl LiveController {
         registry: LiveConnectionRegistry,
         intent_path: PathBuf,
     ) -> io::Result<Self> {
+        #[cfg(test)]
+        if registry.take_connect_rejected_for_test() {
+            return Err(fabrics_connect_error(io::Error::from_raw_os_error(
+                libc::ECONNRESET,
+            )));
+        }
         let mut control = OpenOptions::new()
             .read(true)
             .write(true)
@@ -364,7 +944,8 @@ impl LiveController {
                     error,
                 )
             })?;
-        let options = connect_options(&target, &host_nqn, host_id);
+        let keep_alive_tmo = registry.keep_alive_tmo();
+        let options = connect_options(&target, &host_nqn, host_id, keep_alive_tmo);
         write_connect_options(&mut control, &options)?;
         let mut response = String::new();
         control.read_to_string(&mut response).map_err(|error| {
@@ -398,13 +979,24 @@ impl LiveController {
                 device: metadata.dev(),
                 queue: OnceLock::new(),
                 controller_root: PathBuf::from("/sys/class/nvme"),
+                block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: PathBuf::from("/run/udev/queue"),
+                namespace_watch: None,
+                #[cfg(test)]
+                test_binding_file: None,
+                keep_alive_tmo,
             }),
             instance,
             deletion: DeletionState::NotStarted,
             registry,
             intent_path,
             teardown_locks: Vec::new(),
+            #[cfg(test)]
+            disconnect_hook: None,
+            #[cfg(test)]
+            keep_alive_hook: Some(Arc::new(|_, _| {})),
+            #[cfg(test)]
+            after_keep_alive_hook: None,
         };
         if let Err(error) = controller.verify() {
             // An identity mismatch cannot authorize deletion of this object.
@@ -425,33 +1017,71 @@ impl LiveNamespaceResolver {
         Some(LiveControllerEvidence {
             queue_count,
             sqsize,
+            keep_alive_tmo: self.keep_alive_tmo,
             sysfs_device: self.device,
             sysfs_inode: self.inode,
         })
+    }
+    /// Whether the pinned controller is verifiably not live: its state file is
+    /// not `live`, its sysfs entry vanished or was reused, or its pinned
+    /// directory is gone. A controller the kernel is still deleting counts as
+    /// lost, because no new I/O can succeed on it.
+    ///
+    /// This reads sysfs, so callers run it only on an error path, after an
+    /// ambiguous errno. An unreadable state is not proof of loss: it keeps the
+    /// fatal verdict.
+    pub(crate) fn lost(&self) -> bool {
+        let pinned = self.pinned();
+        if std::fs::metadata(&pinned).is_err() {
+            return true;
+        }
+        match std::fs::metadata(self.controller_root.join(&self.name)) {
+            Ok(meta) if meta.ino() == self.inode && meta.dev() == self.device => {}
+            // A vanished or renumbered sysfs entry cannot be this controller.
+            Ok(_) => return true,
+            Err(error) if vanished(&error) => return true,
+            Err(_) => return false,
+        }
+        match attr(&pinned.join("state")) {
+            Ok(state) => state != "live",
+            Err(error) => vanished(&error),
+        }
     }
     fn pinned(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
     }
     fn verify(&self) -> io::Result<()> {
+        // Every failure is typed: a vanished or replaced controller is the
+        // resumable lost cause, a live object with other identity facts is a
+        // real mismatch. The write and read open paths classify by that cause.
+        let read = |path: &Path| attr(path).map_err(lost_if_vanished);
         let p = self.pinned();
         let meta = self.directory.metadata()?;
         if meta.ino() != self.inode || meta.dev() != self.device {
-            return Err(invalid("controller inode changed"));
+            return Err(controller_lost_error());
         }
-        let current = std::fs::metadata(self.controller_root.join(&self.name))?;
-        if current.ino() != self.inode
-            || current.dev() != self.device
-            || attr(&p.join("subsysnqn"))? != self.target.nqn
-            || attr(&p.join("transport"))? != transport(self.target.transport)
+        let current = match std::fs::metadata(self.controller_root.join(&self.name)) {
+            Ok(current) => current,
+            // The name no longer resolves: the pinned controller is gone.
+            Err(error) if vanished(&error) => return Err(controller_lost_error()),
+            Err(error) => return Err(error),
+        };
+        if current.ino() != self.inode || current.dev() != self.device {
+            // The name now resolves to a replacement, so the pinned object is
+            // gone even if the path exists.
+            return Err(controller_lost_error());
+        }
+        if read(&p.join("subsysnqn"))? != self.target.nqn
+            || read(&p.join("transport"))? != transport(self.target.transport)
         {
-            return Err(invalid("controller identity changed"));
+            return Err(identity_error("controller identity changed"));
         }
-        if attr(&p.join("hostnqn"))? != self.host_nqn
-            || attr(&p.join("hostid"))? != uuid_string(self.host_id)
+        if read(&p.join("hostnqn"))? != self.host_nqn
+            || read(&p.join("hostid"))? != uuid_string(self.host_id)
         {
-            return Err(invalid("controller host identity changed"));
+            return Err(identity_error("controller host identity changed"));
         }
-        let address = attr(&p.join("address"))?;
+        let address = read(&p.join("address"))?;
         let mut traddr = None;
         let mut trsvcid = None;
         for field in address.split(',') {
@@ -467,9 +1097,40 @@ impl LiveNamespaceResolver {
             != self.target.address.parse::<IpAddr>().ok()
             || trsvcid.and_then(|s| s.parse::<u16>().ok()) != Some(self.target.service)
         {
-            return Err(invalid("controller endpoint mismatch"));
+            return Err(identity_error("controller endpoint mismatch"));
         }
         Ok(())
+    }
+
+    /// Waits, within `deadline`, until the pinned controller reports `live`.
+    ///
+    /// `nvme_sysfs_show_state` (drivers/nvme/host/sysfs.c, split out of
+    /// core.c) reports `new`, `live`, `resetting`, `connecting`, `deleting`,
+    /// `deleting (no IO)`, `dead`, or `unknown state`. A controller still
+    /// connecting, resetting or starting (`new`) cannot serve a namespace open
+    /// yet, and an unknown state is not proof of loss, so they keep waiting.
+    /// The terminal states (`deleting`, `deleting (no IO)`, `dead`) end the
+    /// wait immediately as the vanished-controller cause instead of polling
+    /// until the operation deadline. Identity is re-verified on every pass, so
+    /// a mismatch stays fatal, and a vanished sysfs entry stays the typed lost
+    /// cause.
+    fn wait_live(&self, deadline: Instant) -> io::Result<()> {
+        loop {
+            remaining(deadline)?;
+            self.verify()?;
+            match attr(&self.pinned().join("state")) {
+                Ok(state) if state == "live" => return Ok(()),
+                Ok(state) if matches!(state.as_str(), "deleting" | "deleting (no IO)" | "dead") => {
+                    return Err(controller_lost_error());
+                }
+                Ok(_) => {}
+                Err(error) if vanished(&error) => return Err(controller_lost_error()),
+                Err(error) => return Err(error),
+            }
+            // The same bounded poll the namespace scan uses: a namespace of a
+            // controller that is still connecting may need the connect window.
+            std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(20)));
+        }
     }
 
     /// Resolve the single namespace owned by this controller, then perform the
@@ -481,12 +1142,136 @@ impl LiveNamespaceResolver {
         access: LiveNamespaceAccess,
         deadline: Instant,
     ) -> io::Result<LiveNamespaceBinding> {
+        let (path, dev) =
+            self.wait_for_namespace_watch_and_disk(expected_nsid, expected_uuid, deadline)?;
+        #[cfg(test)]
+        if let Some(test_file) = &self.test_binding_file {
+            return Ok(LiveNamespaceBinding {
+                namespace_path: test_file.clone(),
+                transport: self.target.transport,
+                nqn: self.target.nqn.clone(),
+                uuid: expected_uuid,
+                nsid: expected_nsid,
+                bytes: self.target.bytes,
+                block_size: self.target.block_size,
+                access,
+            });
+        }
+        let file = wait_for_device(
+            "open namespace device",
+            &path,
+            &self.name,
+            DeviceNode::Namespace,
+            deadline,
+            || self.verify(),
+            || OpenOptions::new().read(true).open(&path),
+        )?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_block_device() || sys::device_number(meta.rdev()) != dev {
+            return Err(invalid("namespace device number mismatch"));
+        }
+        if access == LiveNamespaceAccess::ReadOnly {
+            let readonly: libc::c_int = 1;
+            // SAFETY: BLKROSET reads an initialized integer while fd is live.
+            if unsafe { libc::ioctl(file.as_raw_fd(), 0x125d, &readonly) } < 0 {
+                return Err(with_context(
+                    "set namespace read-only",
+                    &path,
+                    io::Error::last_os_error(),
+                ));
+            }
+        }
+        drop(file);
+        let binding = LiveNamespaceBinding {
+            namespace_path: path,
+            transport: self.target.transport,
+            nqn: self.target.nqn.clone(),
+            uuid: expected_uuid,
+            nsid: expected_nsid,
+            bytes: self.target.bytes,
+            block_size: self.target.block_size,
+            access,
+        };
+        let file = wait_for_device(
+            "open verified namespace",
+            &binding.namespace_path,
+            &self.name,
+            DeviceNode::Namespace,
+            deadline,
+            || self.verify(),
+            || LiveNamespace::open_device(&binding),
+        )?;
+        drop(LiveNamespace::verify_opened_device(&binding, file)?);
+        self.verify()?;
+        Ok(binding)
+    }
+
+    /// Open the namespace event watch, or enter bounded-rescan degraded mode
+    /// when the kernel cannot deliver block/NVMe uevents to this process.
+    fn open_namespace_watch(&self) -> Option<Box<dyn NamespaceWatch>> {
+        let opened = match &self.namespace_watch {
+            Some(factory) => factory(),
+            None => {
+                if !sysfs::uevents_reachable() {
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "kernel uevents are not delivered to this process's user namespace",
+                    ))
+                } else {
+                    sysfs::kernel_namespace_watch()
+                }
+            }
+        };
+        match opened {
+            Ok(watch) => Some(watch),
+            Err(error) => {
+                sysfs::note_namespace_watch_degraded(&error.to_string());
+                None
+            }
+        }
+    }
+
+    fn wait_for_namespace_watch_and_disk(
+        &self,
+        expected_nsid: u32,
+        expected_uuid: [u8; 16],
+        deadline: Instant,
+    ) -> io::Result<(PathBuf, String)> {
+        let mut watch = self.open_namespace_watch();
+        self.wait_for_namespace_disk(expected_nsid, expected_uuid, deadline, watch.as_deref_mut())
+    }
+
+    /// Wait for this controller's expected namespace disk and return its
+    /// `/dev` path and sysfs device number. Every pass proves the pinned
+    /// controller is still `live`; a vanish is the typed lost cause and fails
+    /// immediately. With a kernel watch between passes it blocks until a
+    /// namespace/controller event or the operation deadline; when the watch is
+    /// unavailable it rescans with exponential backoff capped at 20 ms until
+    /// the operation deadline. There is no fixed appear window.
+    fn wait_for_namespace_disk(
+        &self,
+        expected_nsid: u32,
+        expected_uuid: [u8; 16],
+        deadline: Instant,
+        mut watch: Option<&mut (dyn NamespaceWatch + 'static)>,
+    ) -> io::Result<(PathBuf, String)> {
+        let mut backoff = Duration::from_millis(1);
         loop {
-            remaining(deadline)?;
-            self.verify()?;
-            let ctrl = std::fs::canonicalize(self.pinned())?;
+            remaining(deadline).map_err(|_| namespace_appear_timeout())?;
+            // A leftover controller from a killed process can read live while
+            // the kernel still connects its replacement; wait for readiness
+            // instead of letting its disk reach the verify and fail fatally.
+            if let Err(error) = self.wait_live(deadline) {
+                if error.kind() == io::ErrorKind::TimedOut {
+                    return Err(namespace_appear_timeout());
+                }
+                return Err(error);
+            }
+            let ctrl = std::fs::canonicalize(self.pinned()).map_err(lost_if_vanished)?;
             let mut candidates = Vec::new();
-            for (name, p) in owned_visible_disks(Path::new("/sys/class/block"), &ctrl, &self.name)?
+            for OwnedDisk { name, sysfs: p, .. } in
+                owned_visible_disks(&self.block_root, &ctrl, &self.name)
+                    .map_err(lost_if_vanished)?
             {
                 let Some(nsid) = scan_attribute(&p.join("nsid"))? else {
                     continue;
@@ -515,56 +1300,30 @@ impl LiveNamespaceResolver {
             if candidates.len() > 1 {
                 return Err(invalid("ambiguous namespace"));
             }
-            if let Some((path, dev)) = candidates.pop() {
-                let file = wait_for_device(
-                    "open namespace device",
-                    &path,
-                    &self.name,
-                    DeviceNode::Namespace,
-                    deadline,
-                    || self.verify(),
-                    || OpenOptions::new().read(true).open(&path),
-                )?;
-                let meta = file.metadata()?;
-                if !meta.file_type().is_block_device() || sys::device_number(meta.rdev()) != dev {
-                    return Err(invalid("namespace device number mismatch"));
-                }
-                if access == LiveNamespaceAccess::ReadOnly {
-                    let readonly: libc::c_int = 1;
-                    // SAFETY: BLKROSET reads an initialized integer while fd is live.
-                    if unsafe { libc::ioctl(file.as_raw_fd(), 0x125d, &readonly) } < 0 {
-                        return Err(with_context(
-                            "set namespace read-only",
-                            &path,
-                            io::Error::last_os_error(),
-                        ));
-                    }
-                }
-                drop(file);
-                let binding = LiveNamespaceBinding {
-                    namespace_path: path,
-                    transport: self.target.transport,
-                    nqn: self.target.nqn.clone(),
-                    uuid: expected_uuid,
-                    nsid: expected_nsid,
-                    bytes: self.target.bytes,
-                    block_size: self.target.block_size,
-                    access,
-                };
-                let file = wait_for_device(
-                    "open verified namespace",
-                    &binding.namespace_path,
-                    &self.name,
-                    DeviceNode::Namespace,
-                    deadline,
-                    || self.verify(),
-                    || LiveNamespace::open_device(&binding),
-                )?;
-                drop(LiveNamespace::verify_opened_device(&binding, file)?);
-                self.verify()?;
-                return Ok(binding);
+            if let Some(candidate) = candidates.pop() {
+                return Ok(candidate);
             }
-            std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(20)));
+            // Prove the controller is still alive before blocking; a vanish
+            // during the scan fails fast as the lost-controller cause.
+            if let Err(error) = self.wait_live(deadline) {
+                if error.kind() == io::ErrorKind::TimedOut {
+                    return Err(namespace_appear_timeout());
+                }
+                return Err(error);
+            }
+            match watch.as_deref_mut() {
+                Some(watch) => {
+                    watch.wait(&self.name, deadline)?;
+                    backoff = Duration::from_millis(1);
+                }
+                None => {
+                    let wait = remaining(deadline)
+                        .map_err(|_| namespace_appear_timeout())?
+                        .min(backoff);
+                    std::thread::sleep(wait);
+                    backoff = (backoff * 2).min(Duration::from_millis(20));
+                }
+            }
         }
     }
     /// Locks every visible namespace disk of this controller for teardown. A
@@ -582,7 +1341,7 @@ impl LiveNamespaceResolver {
             }
         };
         lock_controller_disks(
-            Path::new("/sys/class/block"),
+            &self.block_root,
             Path::new("/dev"),
             &ctrl,
             &self.name,
@@ -673,11 +1432,31 @@ impl LiveController {
         )?;
         self.verify()
     }
+    /// Opens the controller's admin character device without waiting for a
+    /// device node. A controller delete must not block on a missing node; a
+    /// failed open is logged and the delete proceeds.
+    fn open_admin_device_now(&self) -> io::Result<(File, PathBuf)> {
+        let controller_path = Path::new("/dev").join(&self.resolver.name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&controller_path)
+            .map_err(|error| {
+                with_context("open controller admin device", &controller_path, error)
+            })?;
+        let metadata = file.metadata()?;
+        let device = sys::device_number(metadata.rdev());
+        if !metadata.file_type().is_char_device() || device != attr(&self.pinned().join("dev"))? {
+            return Err(invalid("controller device number mismatch"));
+        }
+        self.verify()?;
+        Ok((file, controller_path))
+    }
     /// Opens the controller's admin character device and verifies that it is
     /// still the pinned controller of this connection.
     fn open_admin_device(&self, deadline: Instant) -> io::Result<(File, PathBuf)> {
         let controller_path = Path::new("/dev").join(&self.resolver.name);
-        let file = wait_for_device(
+        let _ = wait_for_device(
             "open controller admin device",
             &controller_path,
             &self.resolver.name,
@@ -691,30 +1470,112 @@ impl LiveController {
                     .open(&controller_path)
             },
         )?;
-        let metadata = file.metadata()?;
-        let device = sys::device_number(metadata.rdev());
-        if !metadata.file_type().is_char_device() || device != attr(&self.pinned().join("dev"))? {
-            return Err(invalid("controller device number mismatch"));
-        }
-        self.verify()?;
-        Ok((file, controller_path))
+        self.open_admin_device_now()
     }
-    /// The caller must first close and drain all namespace users.
+    /// The caller must first close and drain all namespace users. A live
+    /// controller with exported namespaces raises KATO and extends the delete
+    /// deadline; a lost or empty controller keeps the caller's deadline.
     pub fn disconnect(&mut self, deadline: Instant) -> io::Result<()> {
         remaining(deadline)?;
         self.disconnect_inner(deadline)
     }
-    fn delete_owned(&mut self, deadline: Instant) -> io::Result<()> {
+    /// Whether this teardown will need the batch's udev settle. A controller
+    /// already retired or already holding teardown locks skips the pre-delete
+    /// wait in `retire`.
+    pub(super) fn needs_udev_settle(&self) -> bool {
+        self.deletion == DeletionState::NotStarted && self.teardown_locks.is_empty()
+    }
+    /// Wait once for the shared udev queue before a batch of controller
+    /// deletes. The per-controller delete waits in `retire` are skipped by
+    /// `disconnect_after_udev_settle`.
+    pub(super) fn settle_udev(&self, deadline: Instant) -> io::Result<()> {
+        wait_for_udev_idle_at(&self.resolver.udev_queue, deadline)
+    }
+    /// Disconnect after the caller settled the shared udev queue for the
+    /// batch, so one controller's event backlog cannot consume another
+    /// controller's deadline.
+    pub(super) fn disconnect_after_udev_settle(&mut self, deadline: Instant) -> io::Result<()> {
+        remaining(deadline)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.disconnect_hook {
+            return hook(deadline);
+        }
+        self.retire_with_udev_settle(deadline, true)?;
+        self.registry.remove_intent(&self.intent_path)
+    }
+    /// Counts the visible namespace disks of this controller for sizing the
+    /// delete keep-alive and deadline. A vanished controller has none left.
+    fn namespace_count_for_delete(&self) -> io::Result<u32> {
+        let controller = self.resolver.controller_root.join(&self.resolver.name);
+        if original_removed(&controller, self.resolver.device, self.resolver.inode)? {
+            return Ok(0);
+        }
+        let ctrl = match std::fs::canonicalize(self.pinned()) {
+            Ok(path) => path,
+            Err(error) if vanished(&error) => return Ok(0),
+            Err(error) => {
+                return Err(with_context("resolve owned controller", &controller, error));
+            }
+        };
+        let mut nsids = std::collections::BTreeSet::new();
+        for disk in owned_visible_disks(&self.resolver.block_root, &ctrl, &self.resolver.name)? {
+            if let Some(nsid) = scan_attribute(&disk.sysfs.join("nsid"))?
+                && let Ok(nsid) = nsid.parse::<u32>()
+            {
+                nsids.insert(nsid);
+            }
+        }
+        Ok(u32::try_from(nsids.len()).unwrap_or(u32::MAX))
+    }
+    /// Raises the target keep-alive before a delete so nvmet does not expire
+    /// the controller while the host removes its namespaces. A lost controller
+    /// and an empty controller skip the raise; a failed namespace count uses
+    /// the maximum KATO. A failed command is logged by the caller and the
+    /// delete proceeds as before.
+    fn raise_keep_alive_for_delete(
+        &self,
+        deadline: Instant,
+        namespaces: Option<u32>,
+    ) -> io::Result<()> {
+        let Some(keep_alive) = delete_keep_alive_for(namespaces, self.resolver.lost()) else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        if let Some(hook) = &self.keep_alive_hook {
+            hook(deadline, keep_alive);
+            return Ok(());
+        }
+        let (file, controller_path) = self.open_admin_device_now()?;
+        set_keep_alive_timer(&file, &controller_path, keep_alive, deadline)
+    }
+    fn delete_owned(&mut self, deadline: Instant, namespaces: Option<u32>) -> io::Result<()> {
         let controller_path = self.resolver.controller_root.join(&self.resolver.name);
         let delete_path = self.pinned().join("delete_controller");
         let mut state = self.deletion;
-        let result = retire_controller(
+        let result = retire_controller_with_before_delete(
             &mut state,
             &controller_path,
-            self.resolver.device,
-            self.resolver.inode,
+            PinnedIdentity {
+                device: self.resolver.device,
+                inode: self.resolver.inode,
+            },
             deadline,
             || self.verify(),
+            || {
+                if let Err(error) = self.raise_keep_alive_for_delete(deadline, namespaces) {
+                    let keep_alive = delete_keep_alive_for(namespaces, self.resolver.lost())
+                        .unwrap_or(DELETE_KEEP_ALIVE_MAX_SECS);
+                    eprintln!(
+                        "live controller {}: Set Features KATO {keep_alive}s before delete failed; proceeding: {error}",
+                        self.resolver.name
+                    );
+                }
+                #[cfg(test)]
+                if let Some(hook) = &self.after_keep_alive_hook {
+                    hook();
+                }
+                Ok(())
+            },
             || {
                 std::fs::write(&delete_path, b"1").map_err(|error| {
                     // Preserve ENODEV until retirement classifies the teardown race.
@@ -729,27 +1590,82 @@ impl LiveController {
         self.deletion = state;
         result
     }
+    /// Waits, within a short bound, for the expected namespace disk to appear
+    /// before the controller is removed. The removal must not run before the
+    /// kernel's deferred namespace scan has created the disk, or the scan's
+    /// partition reads can find the last path gone.
+    pub(super) fn settle_namespace(&mut self, deadline: Instant) -> io::Result<()> {
+        let cap = deadline.min(Instant::now() + NAMESPACE_SETTLE_CAP);
+        let nsid = self.resolver.target.nsid.to_string();
+        loop {
+            let pinned = self.pinned();
+            let ctrl = match std::fs::canonicalize(&pinned) {
+                Ok(ctrl) => ctrl,
+                Err(error) if vanished(&error) => return Ok(()),
+                Err(error) => {
+                    return Err(with_context("resolve owned controller", &pinned, error));
+                }
+            };
+            for disk in owned_visible_disks(&self.resolver.block_root, &ctrl, &self.resolver.name)?
+            {
+                if scan_attribute(&disk.sysfs.join("nsid"))?.as_deref() == Some(nsid.as_str()) {
+                    return Ok(());
+                }
+            }
+            if self.resolver.lost() {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= cap {
+                return Ok(());
+            }
+            std::thread::sleep((cap - now).min(Duration::from_millis(20)));
+        }
+    }
     /// Locks the namespace disks (see `lock_controller_disks`) before issuing
     /// the delete, and releases them once the controller is gone.
     fn retire(&mut self, deadline: Instant) -> io::Result<()> {
+        self.retire_with_udev_settle(deadline, false)
+    }
+    fn retire_with_udev_settle(&mut self, deadline: Instant, udev_settled: bool) -> io::Result<()> {
         let resolver = self.resolver.clone();
+        let lost = self.resolver.lost();
+        let namespaces = if self.deletion == DeletionState::Gone || lost {
+            Some(0)
+        } else {
+            match self.namespace_count_for_delete() {
+                Ok(count) => Some(count),
+                Err(error) => {
+                    eprintln!(
+                        "live controller {}: namespace count for delete deadline failed: {error}",
+                        self.resolver.name
+                    );
+                    None
+                }
+            }
+        };
+        let deadline = delete_deadline_for(deadline, Instant::now(), namespaces, lost);
         let mut locks = std::mem::take(&mut self.teardown_locks);
         let result = retire_locked(
             &mut locks,
             self.deletion == DeletionState::NotStarted,
             || {
                 // A namespace change can leave a probe reading block 0 after
-                // the admin command returned. Let udev finish before locking.
-                wait_for_udev_idle_at(&resolver.udev_queue, deadline)?;
+                // the admin command returned. Let udev finish before locking;
+                // a batch shutdown settles the shared queue once before any
+                // worker starts.
+                if !udev_settled {
+                    wait_for_udev_idle_at(&resolver.udev_queue, deadline)?;
+                }
                 resolver.lock_owned_disks(deadline)
             },
-            || self.delete_owned(deadline),
+            || self.delete_owned(deadline, namespaces),
         );
         self.teardown_locks = locks;
         result
     }
     fn disconnect_inner(&mut self, deadline: Instant) -> io::Result<()> {
-        self.retire(deadline)?;
+        self.retire_with_udev_settle(deadline, false)?;
         self.registry.remove_intent(&self.intent_path)
     }
 }
@@ -775,16 +1691,184 @@ impl LiveController {
                 directory,
                 queue: OnceLock::new(),
                 controller_root: PathBuf::from("/sys/class/nvme"),
+                block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: PathBuf::from("/run/udev/queue"),
+                namespace_watch: None,
+                #[cfg(test)]
+                test_binding_file: None,
+                keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
             }),
             instance: 0,
             deletion: DeletionState::Gone,
             registry: registry.clone(),
             intent_path: sysfs_stand_in.join("no-intent"),
             teardown_locks: Vec::new(),
+            #[cfg(test)]
+            disconnect_hook: None,
+            #[cfg(test)]
+            keep_alive_hook: Some(Arc::new(|_, _| {})),
+            #[cfg(test)]
+            after_keep_alive_hook: None,
         })
     }
+
+    #[cfg(test)]
+    pub(super) fn set_disconnect_hook_for_test(
+        &mut self,
+        hook: Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>,
+    ) {
+        self.disconnect_hook = Some(hook);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn set_after_keep_alive_hook_for_test(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.after_keep_alive_hook = Some(hook);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn clear_keep_alive_hook_for_test(&mut self) {
+        self.keep_alive_hook = None;
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn name_for_test(&self) -> &str {
+        &self.resolver.name
+    }
+
+    /// A test controller whose delete would still wait for the batch udev
+    /// settle, but whose sysfs path is absent so the actual delete is a no-op.
+    #[cfg(test)]
+    pub(super) fn deferred_for_test(
+        registry: &LiveConnectionRegistry,
+        sysfs_stand_in: &Path,
+        target: &LiveConnectTarget,
+    ) -> io::Result<Self> {
+        let mut controller = Self::deleted_for_test(registry, sysfs_stand_in, target)?;
+        let directory = controller.resolver.directory.try_clone()?;
+        let inode = controller.resolver.inode;
+        let device = controller.resolver.device;
+        controller.deletion = DeletionState::NotStarted;
+        controller.resolver = Arc::new(LiveNamespaceResolver {
+            target: target.clone(),
+            host_nqn: "nqn.2026-01.test:host".into(),
+            host_id: [2; 16],
+            name: "nvme-test".into(),
+            directory,
+            inode,
+            device,
+            queue: OnceLock::new(),
+            controller_root: PathBuf::from("/sys/class/nvme"),
+            block_root: PathBuf::from("/sys/class/block"),
+            udev_queue: registry.inner.udev_queue.clone(),
+            namespace_watch: None,
+            #[cfg(test)]
+            test_binding_file: None,
+            keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        });
+        Ok(controller)
+    }
 }
+/// NVMe admin passthrough ioctl request number (`NVME_IOCTL_ADMIN_CMD`).
+const NVME_IOCTL_ADMIN_CMD: libc::c_ulong = 0xc048_4e41;
+/// NVMe admin Set Features opcode.
+const NVME_ADMIN_SET_FEATURES: u8 = 0x09;
+/// NVMe admin Get Features opcode.
+#[cfg(all(test, target_os = "linux"))]
+const NVME_ADMIN_GET_FEATURES: u8 = 0x0a;
+/// NVMe Keep Alive Timer feature identifier.
+const NVME_FEAT_KEEP_ALIVE_TIMER: u32 = 0x0f;
+
+/// Set the controller's Keep Alive Timer feature (FID 0x0F) to
+/// `keep_alive_secs` seconds. nvmet restarts its traffic keep-alive timer with
+/// the new value, so a controller delete can outlast namespace removal.
+fn set_keep_alive_timer(
+    file: &File,
+    controller_path: &Path,
+    keep_alive_secs: u32,
+    deadline: Instant,
+) -> io::Result<()> {
+    let ms = remaining(deadline)?
+        .min(Duration::from_secs(5))
+        .as_millis()
+        .clamp(1, u32::MAX as u128) as u32;
+    let mut cmd = NvmeAdminCommand {
+        opcode: NVME_ADMIN_SET_FEATURES,
+        nsid: 0,
+        cdw10: NVME_FEAT_KEEP_ALIVE_TIMER,
+        cdw11: keep_alive_secs.saturating_mul(1_000),
+        timeout_ms: ms,
+        ..Default::default()
+    };
+    // SAFETY: `cmd` is a `#[repr(C)]` `nvme_passthru_cmd` with the exact
+    // layout the kernel expects; `file` is the open controller admin char
+    // device; the ioctl is synchronous and reads/writes only `cmd`.
+    let status = unsafe { libc::ioctl(file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
+    if status < 0 {
+        return Err(with_context(
+            "controller keep-alive Set Features admin command",
+            controller_path,
+            io::Error::last_os_error(),
+        ));
+    }
+    if status != 0 {
+        return Err(invalid("controller keep-alive Set Features failed"));
+    }
+    Ok(())
+}
+
+/// Sets the controller's Keep Alive Timer feature (FID 0x0F) to
+/// `keep_alive_secs` seconds. The negative-control kernel test uses this to
+/// lower the target timer before a delete with the raise disabled.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn set_keep_alive_timer_for_test(
+    controller_name: &str,
+    keep_alive_secs: u32,
+    deadline: Instant,
+) -> io::Result<()> {
+    let controller_path = Path::new("/dev").join(controller_name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&controller_path)
+        .map_err(|error| with_context("open controller admin device", &controller_path, error))?;
+    set_keep_alive_timer(&file, &controller_path, keep_alive_secs, deadline)
+}
+
+/// Reads the controller's Keep Alive Timer feature (FID 0x0F) in milliseconds.
+/// nvmet returns `ctrl->kato * 1000`, so a successful Set Features is visible
+/// here before the delete store.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn get_keep_alive_timer(controller_name: &str) -> io::Result<u32> {
+    let controller_path = Path::new("/dev").join(controller_name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&controller_path)
+        .map_err(|error| with_context("open controller admin device", &controller_path, error))?;
+    let mut cmd = NvmeAdminCommand {
+        opcode: NVME_ADMIN_GET_FEATURES,
+        nsid: 0,
+        cdw10: NVME_FEAT_KEEP_ALIVE_TIMER,
+        timeout_ms: 5_000,
+        ..Default::default()
+    };
+    // SAFETY: `cmd` is a `#[repr(C)]` `nvme_passthru_cmd` with the exact
+    // layout the kernel expects; `file` is the open controller admin char
+    // device; the ioctl is synchronous and reads/writes only `cmd`.
+    let status = unsafe { libc::ioctl(file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
+    if status < 0 {
+        return Err(with_context(
+            "controller keep-alive Get Features admin command",
+            &controller_path,
+            io::Error::last_os_error(),
+        ));
+    }
+    if status != 0 {
+        return Err(invalid("controller keep-alive Get Features failed"));
+    }
+    Ok(cmd.result)
+}
+
 /// Identify Namespace (`cns` 0) or its Identification Descriptor List (`cns`
 /// 0x03) on a controller's admin queue. The nsid is scoped to the subsystem
 /// the verified controller is attached to, so no block device or subsystem
@@ -809,7 +1893,7 @@ fn identify_namespace(
     };
     // SAFETY: the command matches nvme_passthru_cmd, its data_len matches the
     // live 4096-byte identify buffer, and the ioctl is synchronous.
-    let status = unsafe { libc::ioctl(file.as_raw_fd(), 0xc0484e41, &mut cmd) };
+    let status = unsafe { libc::ioctl(file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
     if status < 0 {
         return Err(with_context(
             "namespace identify admin command",
@@ -888,7 +1972,7 @@ impl WriteProtectAdmin for KernelWriteProtectAdmin<'_> {
             ..Default::default()
         };
         // SAFETY: the command matches nvme_passthru_cmd and remains valid for the synchronous ioctl.
-        let status = unsafe { libc::ioctl(self.file.as_raw_fd(), 0xc0484e41, &mut cmd) };
+        let status = unsafe { libc::ioctl(self.file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
         if status < 0 {
             return Err(with_context(
                 "namespace write-protection admin command",

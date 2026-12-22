@@ -3,5 +3,60 @@
   "weekly_limit_cents": 319300,
   "run_upper_bound_cents": 9000,
   "max_duration_seconds": 14400,
-  "quote_description": "USD conservative CI reservation for exactly six z4m-highmem-16 hosts in us-central1 for at most four hours: public on-demand VM/mandatory-Local-SSD rate $3.287109973 per host-hour, rounded compute base $78.90; $11.10 allowance for boot disks, object storage/requests and result transfer. Source: https://cloud.google.com/products/compute/pricing/storage-optimized . Estimate, not an invoice or project-wide hard spending cap; extra fleets, other machine types/regions and artifact retention beyond the campaign are not included in this CI quote. The reviewed manual campaign has its own aggregate $145 quote for one six-host six-hour fleet, including in-place runtime preparation and first-two-host qualification before the suite: rounded compute $118.34 and up to $26.66 for non-compute charges. The editable weekly limit applies to the shared GCP benchmark ledger for both manual and CI campaigns; paid CI activation stays disabled until guest-image and artifact-volume admission are qualified."
+  "quote_description": "USD conservative CI reservation for exactly six z4m-highmem-16 hosts in us-central1 for at most four hours: public on-demand VM/mandatory-Local-SSD rate $3.287109973 per host-hour, rounded compute base $78.90; $11.10 allowance for boot disks, object storage/requests and result transfer. Source: https://cloud.google.com/products/compute/pricing/storage-optimized . Estimate, not an invoice or project-wide hard spending cap; extra fleets, other machine types/regions and artifact retention beyond the campaign are not included in this CI quote. The reviewed manual campaign has its own aggregate $145 quote for one six-host six-hour fleet, including in-place runtime preparation and first-two-host qualification before the suite: rounded compute $118.34 and up to $26.66 for non-compute charges. The editable weekly limit applies to the shared GCP benchmark ledger for both manual and CI campaigns; paid CI activation stays disabled until guest-image and artifact-volume admission are qualified.",
+  "fair": {
+    "cap_usd": 900.0,
+    "spent_usd": 640.29,
+    "watch_stop_usd": 900.0,
+    "hosts": 6,
+    "nanodollars_per_host_hour": 3287109973,
+    "machine_nanodollars_per_host_hour": {
+      "z4m-highmem-16": 3287109973,
+      "z4m-highmem-32": 6574219945,
+      "z4m-highmem-48": 9861329919
+    },
+    "ceiling_numer": 14500,
+    "ceiling_denom": 11834,
+    "selection_caps": {
+      "fair_sui_restore": {
+        "cap_usd": 2200.0,
+        "watch_stop_usd": 2200.0
+      },
+      "fair_sui_restore_native": {
+        "cap_usd": 2200.0,
+        "watch_stop_usd": 2200.0
+      },
+      "fair_nextfleet_w1a": {
+        "cap_usd": 2200.0,
+        "watch_stop_usd": 2200.0
+      },
+      "fair_nextfleet_w1b": {
+        "cap_usd": 2200.0,
+        "watch_stop_usd": 2200.0
+      },
+      "fair_nextfleet_w3a": {
+        "cap_usd": 2200.0,
+        "watch_stop_usd": 2200.0
+      },
+      "fair_nextfleet_w3b": {
+        "cap_usd": 2200.0,
+        "watch_stop_usd": 2200.0
+      }
+    },
+    "note": "Fair benchmark campaign: cap and stop raised to USD 480 on 2026-12-15 for the parallel-pack-wide windows, then to USD 520 for the device-tier windows, to USD 565 for the device-tier 1 KiB fills, to USD 595 for the batched device-tier rows, to USD 640 for the device-tier readahead follow-up window, to USD 660 for the value-fit cells, and to USD 700 for the default-readahead device-tier follow-up on the cluster and native arms (planned against the measured device-tier spend after the current distributed window; the cluster window ceiling is USD 120.84). Tear down with the window deadline. Same price and the same 14500/11834 compute-to-ceiling ratio as campaign B, so a plan row and the admission cannot describe different money. Raised cap and stop to USD 900 for the approved next disk-bound fleet (W1/W3/W2), with admission per window at measured spend. The W2 cluster and W2N native restore selections carried their own USD 1000 caps and stops for the follow-up windows; W1 and W3 stayed gated at USD 900. On 2026-12-17 the owner approved one USD 1450 cap and stop for the five same-revision next-fleet windows (W2, W1-a 4 KiB+16 KiB, W1-b 1 KiB, W3-a 4 KiB+16 KiB, W3-b 1 KiB), against measured spend USD 805.42 plus the USD 410.88 sum of their ceilings rounded up to the next USD 50. On 2026-12-20 the owner raised the cap and stop to USD 2000. On 2026-12-21 the owner raised the cap and stop to USD 2200."
+  },
+  "campaign": {
+    "cap_usd": 1200.0,
+    "spent_usd": 860.0,
+    "hosts": 3,
+    "nanodollars_per_host_hour": 3287109973,
+    "ceiling_numer": 14500,
+    "ceiling_denom": 11834,
+    "note": "Owner raised the campaign cap to USD 1130 on 2026-12-10 for the uncapped 150 GB W4 paper windows, then to USD 1200 the same day to rerun the distributed paper sizes with uncapped owners. Spend USD 860.00 is an upper estimate: USD 637.00 recorded before 2026-12-10, plus W4 rehearsals, the W4-K windows, both native twins and the stopped paper-native window on 2026-12-10 (host-hours from launcher control logs at USD 3.287109973 per host-hour, plus disk and storage allowance). Host-hour estimates from the pricing page; the billing console is authoritative.",
+    "machine_nanodollars_per_host_hour": {
+      "z4m-highmem-16": 3287109973,
+      "z4m-highmem-32": 6574219945,
+      "z4m-highmem-48": 9861329919
+    }
+  }
 }

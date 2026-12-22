@@ -337,6 +337,26 @@ class SafetyTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 manage.verify_queue_geometry(ctrl, (4, 128))
 
+    def test_poll_queues_request_is_bounded(self):
+        self.assertEqual(manage.poll_queues_request(SimpleNamespace()), 0)
+        self.assertEqual(manage.poll_queues_request(SimpleNamespace(nr_poll_queues=None)), 0)
+        self.assertEqual(manage.poll_queues_request(SimpleNamespace(nr_poll_queues=4)), 4)
+        for bad in (5, -1, True, '4'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                manage.poll_queues_request(SimpleNamespace(nr_poll_queues=bad))
+
+    def test_requested_geometry_includes_poll_queues_in_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = Path(tmp)
+            (ctrl / 'queue_count').write_text('6\n')
+            (ctrl / 'sqsize').write_text('31\n')
+            self.assertEqual(manage.verify_queue_geometry(ctrl, (1, 32), 4), {
+                'requested': {'nr_io_queues': 1, 'nr_poll_queues': 4, 'queue_size': 32},
+                'observed': {'queue_count': 6, 'sqsize': 31}})
+            (ctrl / 'queue_count').write_text('5\n')
+            with self.assertRaises(ValueError):
+                manage.verify_queue_geometry(ctrl, (1, 32), 4)
+
     def test_queue_geometry_request_defaults_to_4x128_and_overrides_are_paired_and_bounded(self):
         self.assertEqual(manage.queue_geometry_request(SimpleNamespace()), (4, 128))
         self.assertEqual(manage.queue_geometry_request(SimpleNamespace(nr_io_queues=None, queue_size=None)), (4, 128))
@@ -405,6 +425,16 @@ class SafetyTests(unittest.TestCase):
         self.assertIn('queue geometry', error)
         connect = next(c for c in commands if c[1] == 'connect')
         self.assertEqual((connect[connect.index('-i') + 1], connect[connect.index('-Q') + 1]), ('1', '32'))
+
+    def test_host_connect_poll_override_sends_minus_p_and_records_it(self):
+        error, state, commands, disconnect = self.host_connect_with(
+            6, 31, nr_io_queues=1, queue_size=32, nr_poll_queues=4)
+        self.assertIn('write protection', error)
+        connect = next(c for c in commands if c[1] == 'connect')
+        self.assertEqual(connect[connect.index('-P') + 1], '4')
+        self.assertEqual(state['queue_geometry']['requested'],
+                         {'nr_io_queues': 1, 'queue_size': 32, 'nr_poll_queues': 4})
+        disconnect.assert_called_once()
 
     def test_trace_recovery_refuses_replaced_instance(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -752,6 +782,53 @@ class SafetyTests(unittest.TestCase):
             with self.assertRaises(ValueError): manage.nqn(value)
         with patch('sys.argv', ['manage.py', 'host-disconnect', '--state', '/x', '--global']):
             with self.assertRaises(SystemExit): manage.main()
+
+
+
+class WritableArmTests(unittest.TestCase):
+    def test_manifest_names_a_bounded_scratch_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "manifest.json"
+            value = {"version": 1, "nqn": "nqn.2026-12.org.tidehunter:test",
+                     "nsid": 1, "image_len": 4096, "block_size": 4096,
+                     "export_uuid": [0] * 16, "file": "floor-scratch.bin"}
+            path.write_text(json.dumps(value))
+            self.assertEqual(manage.manifest(path)["file"], "floor-scratch.bin")
+            for name in ("../wal", "a/b", ".hidden", ""):
+                path.write_text(json.dumps({**value, "file": name}))
+                with self.assertRaises(ValueError):
+                    manage.manifest(path)
+
+    def test_writable_connect_requires_the_scratch_export(self):
+        manage.admit_writable_manifest({"file": "floor-scratch.bin"}, True)
+        manage.admit_writable_manifest({"file": "image.wal"}, False)
+        manage.admit_writable_manifest({}, False)
+        for value in ({}, {"file": "image.wal"}, {"file": "other.bin"}):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    manage.admit_writable_manifest(value, True)
+
+    def test_host_guard_switches_between_read_only_and_writable(self):
+        state = {"read_only": 1}
+
+        def ioctl(fd, request, value, mutate=False):
+            if request == 0x125E:
+                struct.pack_into("i", value, 0, state["read_only"])
+            elif request == 0x125D:
+                state["read_only"] = struct.unpack("i", value)[0]
+            else:
+                raise AssertionError("unexpected ioctl")
+            return 0
+
+        with patch.object(manage.os, "open", return_value=7), \
+                patch.object(manage.os, "fstat",
+                             return_value=SimpleNamespace(st_mode=stat.S_IFBLK)), \
+                patch.object(manage.fcntl, "ioctl", side_effect=ioctl), \
+                patch.object(manage.os, "close"):
+            manage.ensure_host_writable("/dev/nvme9n1")
+            self.assertEqual(state["read_only"], 0)
+            manage.ensure_host_readonly("/dev/nvme9n1")
+            self.assertEqual(state["read_only"], 1)
 
 
 if __name__ == '__main__':

@@ -4,13 +4,14 @@
 //! exists (the leased fixture tests); the native value cache is covered by
 //! [`value_cache`].
 
-use super::{HybridTable, PublishedMutation, RelocationApply};
+use super::{HybridTable, PublishedMutation, RelocationApply, ResolvedValue};
 use crate::db::WalEntry;
 use crate::distributed::codec::RecordKind;
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
+use crate::distributed::remote_db::VisibilityMode;
 use crate::distributed::types::{
     BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor,
 };
@@ -30,6 +31,7 @@ mod boundary;
 mod index_blob_cache;
 mod layout;
 mod pending_promotion;
+mod resident;
 mod shard_preload;
 mod value_cache;
 
@@ -58,6 +60,7 @@ fn member_offset(batch_offset: u64) -> u64 {
 fn position(sequence: u64, offset: u64) -> VersionPosition {
     VersionPosition::member(
         version(sequence),
+        0,
         PhysicalValueAddress {
             partition: 0,
             segment_generation: 1,
@@ -78,6 +81,7 @@ fn position(sequence: u64, offset: u64) -> VersionPosition {
         },
         crc32fast::hash(b"value"),
     )
+    .expect("valid test position")
 }
 
 struct Fixture {
@@ -94,8 +98,15 @@ impl Fixture {
     fn with_config(name: &str, config: HybridIndexConfig) -> Self {
         let dir = tempdir::TempDir::new(name).expect("scratch directory");
         let cuts = CutSources::new(1, DurabilityTier::Native);
-        let table = HybridTable::open(dir.path(), shape(), &config, cuts.clone(), Metrics::new())
-            .expect("open table");
+        let table = HybridTable::open(
+            dir.path(),
+            shape(),
+            &config,
+            cuts.clone(),
+            Metrics::new(),
+            &[0, 1],
+        )
+        .expect("open table");
         Self { dir, table, cuts }
     }
 
@@ -141,6 +152,7 @@ fn open(dir: &tempdir::TempDir, cuts: &CutSources) -> HybridTable {
         &HybridIndexConfig::default(),
         cuts.clone(),
         Metrics::new(),
+        &[0, 1],
     )
     .expect("open table")
 }
@@ -151,7 +163,7 @@ fn a_published_put_is_visible_only_above_its_version() {
     fixture.publish(RecordKind::Put, 1, 3, 128);
     fixture.table.advance_applied(version(4));
     assert_eq!(
-        fixture.get(1, version(4)).map(|found| found.address.offset),
+        fixture.get(1, version(4)).map(|found| found.offset()),
         Some(member_offset(128)),
         "a cut above the version sees the put",
     );
@@ -176,7 +188,7 @@ fn a_tombstone_hides_the_older_put_from_later_cuts_only() {
         "deleted at the live cut"
     );
     assert_eq!(
-        fixture.get(1, version(4)).map(|found| found.address.offset),
+        fixture.get(1, version(4)).map(|found| found.offset()),
         Some(member_offset(100)),
         "a cut below the delete still reads the put",
     );
@@ -189,11 +201,11 @@ fn a_later_write_to_the_same_key_wins_by_version() {
     fixture.publish(RecordKind::Put, 1, 4, 300);
     fixture.table.advance_applied(version(5));
     assert_eq!(
-        fixture.get(1, version(5)).map(|found| found.address.offset),
+        fixture.get(1, version(5)).map(|found| found.offset()),
         Some(member_offset(300)),
     );
     assert_eq!(
-        fixture.get(1, version(3)).map(|found| found.address.offset),
+        fixture.get(1, version(3)).map(|found| found.offset()),
         Some(member_offset(100)),
     );
 }
@@ -212,8 +224,12 @@ fn relocation_compare_and_set_preserves_a_newer_head() {
         fixture.publish(RecordKind::Put, 1, 2, 100);
         fixture.table.advance_applied(version(3));
         let old = fixture.get(1, version(3)).expect("original position");
-        let first_copy = old.moved_to(position(2, 200).address);
-        let stale_copy = old.moved_to(position(2, 900).address);
+        let first_copy = old
+            .moved_to(0, position(2, 200).offset(), position(2, 200).len())
+            .expect("valid first copy");
+        let stale_copy = old
+            .moved_to(0, position(2, 900).offset(), position(2, 900).len())
+            .expect("valid stale copy");
         if overwrite {
             fixture.publish(RecordKind::Put, 1, 4, 900);
             fixture.table.advance_applied(version(5));
@@ -348,7 +364,7 @@ fn a_reopen_reads_what_the_stored_region_names() {
         sequence: 1,
     };
     assert_eq!(
-        fixture.get(1, above).map(|found| found.address.offset),
+        fixture.get(1, above).map(|found| found.offset()),
         Some(member_offset(100)),
     );
     assert_eq!(fixture.table.stored_cut(), version(3));
@@ -603,10 +619,18 @@ fn a_forced_pass_whose_cut_moved_is_an_ordinary_store() {
 /// batch address (EFFECTIVE §1).
 #[test]
 fn the_fixture_member_address_is_the_member_frame() {
-    let member = position(3, 128).address;
-    assert_eq!(member.offset, 144, "128 + 8 (CRC header) + 8 (descriptor)");
-    assert_eq!(member.len, 24, "the descriptor length, not the batch's 64");
-    assert_eq!((member.partition, member.segment_generation), (0, 1));
+    let member = position(3, 128);
+    assert_eq!(
+        member.offset(),
+        144,
+        "128 + 8 (CRC header) + 8 (descriptor)"
+    );
+    assert_eq!(
+        member.len(),
+        24,
+        "the descriptor length, not the batch's 64"
+    );
+    assert_eq!(member.location_id(), 0, "partition 0 is location 0");
 }
 
 #[test]
@@ -620,6 +644,8 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
         cuts.clone(),
         Metrics::new(),
         &[0, 1],
+        &[],
+        VisibilityMode::Native,
     )
     .expect("open table");
     // A first open has stored nothing, so any configuration is acceptable.
@@ -638,6 +664,8 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
         CutSources::new(2, DurabilityTier::Native),
         Metrics::new(),
         &[0, 1],
+        &[],
+        VisibilityMode::Native,
     )
     .expect("reopen table");
     assert_eq!(reopened.opened_fronts().len(), 2);
@@ -660,6 +688,8 @@ fn the_stream_fronts_follow_the_partitions_the_table_was_opened_with() {
         CutSources::new(1, DurabilityTier::Native),
         Metrics::new(),
         &[7, 3],
+        &[],
+        VisibilityMode::Native,
     )
     .expect("open table");
     let fronts = table.stream_fronts();
@@ -853,16 +883,12 @@ fn an_out_of_order_cell_reopens_with_a_cut_that_replays_the_lower_version() {
     }
     fixture.table.advance_applied(version(301));
     assert_eq!(
-        fixture
-            .get(2, version(301))
-            .map(|found| found.address.offset),
+        fixture.get(2, version(301)).map(|found| found.offset()),
         Some(member_offset(2000)),
         "v200 survives the crash"
     );
     assert_eq!(
-        fixture
-            .get(1, version(301))
-            .map(|found| found.address.offset),
+        fixture.get(1, version(301)).map(|found| found.offset()),
         Some(member_offset(1000))
     );
 }
@@ -900,7 +926,7 @@ fn a_relocation_view_shows_a_flat_entry_above_q_and_apply_repoints_only_what_it_
         .expect("view at q = 3");
     let (key, seen) = view
         .iter()
-        .find(|(_, found)| found.batch == version(4))
+        .find(|(_, found)| found.batch() == version(4))
         .unwrap_or_else(|| {
             panic!(
                 "the flushed entry at q + 1 is in the view: state {}, view {:?}",
@@ -911,7 +937,7 @@ fn a_relocation_view_shows_a_flat_entry_above_q_and_apply_repoints_only_what_it_
                 view.iter().collect::<Vec<_>>()
             )
         });
-    assert_eq!(seen.address.offset, member_offset(200));
+    assert_eq!(seen.offset(), member_offset(200));
     let targets = [(0u32, 1u64, 10_000u64)];
 
     fixture
@@ -924,7 +950,7 @@ fn a_relocation_view_shows_a_flat_entry_above_q_and_apply_repoints_only_what_it_
         )
         .expect("stale expectation");
     assert_eq!(
-        fixture.get(1, version(5)).map(|found| found.address.offset),
+        fixture.get(1, version(5)).map(|found| found.offset()),
         Some(member_offset(200)),
         "an expectation the index no longer holds is skipped"
     );
@@ -940,7 +966,7 @@ fn a_relocation_view_shows_a_flat_entry_above_q_and_apply_repoints_only_what_it_
         )
         .expect("target span of another stream");
     assert_eq!(
-        fixture.get(1, version(5)).map(|found| found.address.offset),
+        fixture.get(1, version(5)).map(|found| found.offset()),
         Some(member_offset(200)),
         "an entry outside the target spans is not re-pointed"
     );
@@ -956,7 +982,7 @@ fn a_relocation_view_shows_a_flat_entry_above_q_and_apply_repoints_only_what_it_
         )
         .expect("matching expectation");
     assert_eq!(
-        fixture.get(1, version(5)).map(|found| found.address.offset),
+        fixture.get(1, version(5)).map(|found| found.offset()),
         Some(member_offset(900)),
         "the entry the pass read is re-pointed"
     );
@@ -973,7 +999,7 @@ fn a_relocation_view_shows_a_flat_entry_above_q_and_apply_repoints_only_what_it_
         )
         .expect("overwritten expectation");
     assert_eq!(
-        fixture.get(1, version(7)).map(|found| found.address.offset),
+        fixture.get(1, version(7)).map(|found| found.offset()),
         Some(member_offset(300)),
         "a newer overwrite is never replaced by a re-point of its predecessor"
     );
@@ -991,6 +1017,7 @@ fn a_relocation_view_shows_a_flat_entry_above_q_and_apply_repoints_only_what_it_
 fn varied(sequence: u64, offset: u64, operation_index: u32, payload_crc: u32) -> VersionPosition {
     VersionPosition::member(
         version(sequence),
+        0,
         PhysicalValueAddress {
             partition: 0,
             segment_generation: 1,
@@ -1011,6 +1038,7 @@ fn varied(sequence: u64, offset: u64, operation_index: u32, payload_crc: u32) ->
         },
         payload_crc,
     )
+    .expect("valid varied position")
 }
 
 /// Rows are compared on every field the encoding carries: the position's
@@ -1020,10 +1048,16 @@ fn assert_rows(table: &IndexTable<VersionPosition>, expected: &[(Bytes, VersionP
     assert_eq!(loaded.len(), expected.len(), "entry count");
     for ((loaded_key, loaded), (key, expected)) in loaded.iter().zip(expected) {
         assert_eq!(loaded_key, key);
-        assert_eq!(loaded.batch, expected.batch, "{key:?}");
-        assert_eq!(loaded.operation_index, expected.operation_index, "{key:?}");
-        assert_eq!(loaded.payload_crc, expected.payload_crc, "{key:?}");
-        assert_eq!(loaded.address, expected.address, "{key:?}");
+        assert_eq!(loaded.batch(), expected.batch(), "{key:?}");
+        assert_eq!(
+            loaded.operation_index(),
+            expected.operation_index(),
+            "{key:?}"
+        );
+        assert_eq!(loaded.payload_crc(), expected.payload_crc(), "{key:?}");
+        assert_eq!(loaded.location_id(), expected.location_id(), "{key:?}");
+        assert_eq!(loaded.offset(), expected.offset(), "{key:?}");
+        assert_eq!(loaded.len(), expected.len(), "{key:?}");
         assert!(loaded.same_physical(expected));
     }
 }
@@ -1039,6 +1073,7 @@ fn two_keyspace_table(dir: &tempdir::TempDir, cuts: &CutSources) -> HybridTable 
         &HybridIndexConfig::default(),
         cuts.clone(),
         Metrics::new(),
+        &[0, 1],
     )
     .expect("open table")
 }
@@ -1084,8 +1119,12 @@ fn a_flushed_cell_loads_back_through_the_real_index_wal_and_agrees_with_the_read
             let frame = frame.expect("the frame is present");
             assert_eq!(frame[0], 2, "WAL_ENTRY_INDEX");
             assert_eq!(frame[1], desc.id().0, "keyspace id");
-            // The Header index format puts a fixed header before the elements.
-            let elements = frame.len() - WalEntry::INDEX_PREFIX_SIZE - HEADER_SIZE;
+            // The Header index format puts a fixed header before the elements,
+            // and the V5 loader puts its fixed format tag before the body.
+            let elements = frame.len()
+                - WalEntry::INDEX_PREFIX_SIZE
+                - crate::distributed::hybrid::loader::BLOB_TAG_LEN
+                - HEADER_SIZE;
             assert_eq!(
                 elements % (4 + VersionPosition::LENGTH),
                 0,
@@ -1249,7 +1288,7 @@ fn a_reopened_cell_loads_its_flushed_entries_through_the_loader() {
         .expect("the reopened cell loads");
     let found: Vec<_> = view
         .iter()
-        .map(|(key, found)| (key.to_vec(), found.address.offset))
+        .map(|(key, found)| (key.to_vec(), found.offset()))
         .collect();
     assert!(
         found.contains(&(vec![1; 4], member_offset(200))),
@@ -1276,7 +1315,7 @@ fn a_dropped_key_resolves_absent_at_every_cut() {
     let ks = fixture.ks();
     let cell = fixture.table.shape().ks(ks).cell_id(&[1; 4]);
     assert_eq!(
-        fixture.get(1, version(3)).map(|found| found.address.offset),
+        fixture.get(1, version(3)).map(|found| found.offset()),
         Some(member_offset(100)),
         "premise: a cut below the latest version resolves the older one",
     );
@@ -1293,9 +1332,7 @@ fn a_dropped_key_resolves_absent_at_every_cut() {
     fixture.publish(RecordKind::Put, 1, 10, 1000);
     fixture.table.advance_applied(version(11));
     assert_eq!(
-        fixture
-            .get(1, version(11))
-            .map(|found| found.address.offset),
+        fixture.get(1, version(11)).map(|found| found.offset()),
         Some(member_offset(1000)),
         "the drop tombstone does not hide a later write",
     );
@@ -1336,9 +1373,471 @@ fn a_promoted_cell_is_not_pruned_by_the_drop() {
         .expect("a drop with nothing in the in-memory level");
     for cut in [version(3), version(5)] {
         assert_eq!(
-            fixture.get(1, cut).map(|found| found.address.offset),
+            fixture.get(1, cut).map(|found| found.offset()),
             Some(member_offset(100)),
             "cut {cut:?}: a promoted cell's entry is not pruned by the drop",
         );
     }
+}
+
+/// Deterministic wait for another thread's progress; the deadline is a
+/// liveness bound, never a latency assertion (TST-9).
+fn wait_for_progress(what: &str, condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::yield_now();
+    }
+}
+
+fn attached_counters(
+    table: &HybridTable,
+) -> std::sync::Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters> {
+    let counters =
+        std::sync::Arc::new(crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default());
+    table.attach_publication_counters(std::sync::Arc::clone(&counters));
+    counters
+}
+
+fn spawn_paused_put(
+    table: &HybridTable,
+    ks: KeySpace,
+    key: [u8; 4],
+    sequence: u64,
+    offset: u64,
+) -> std::thread::JoinHandle<Result<(), crate::distributed::storage::LocalDbError>> {
+    let table = table.clone();
+    std::thread::spawn(move || {
+        let value = Bytes::copy_from_slice(b"published");
+        table.insert_published(
+            &[PublishedMutation {
+                keyspace: ks,
+                key: &key,
+                kind: RecordKind::Put,
+                position: position(sequence, offset),
+                value: Some(&value),
+            }],
+            64,
+        )
+    })
+}
+
+/// The batch member loop is timed once per native-visibility batch, off the
+/// read fast path; a batch with no reader still records its hold.
+#[test]
+fn a_native_batch_records_its_insert_hold() {
+    let fixture = Fixture::new("hybrid-native-hold");
+    let counters = attached_counters(&fixture.table);
+    fixture.publish(RecordKind::Put, 1, 3, 128);
+    assert_eq!(
+        counters.native_insert_hold_samples(),
+        1,
+        "one native batch insert records exactly one hold sample",
+    );
+    assert_eq!(
+        counters.native_insert_park_samples(),
+        0,
+        "a batch with no reader records no park",
+    );
+}
+
+/// A reader that meets a held insert spins briefly, then parks on the insert
+/// gate; the park and the hold are both recorded, and the answer is the whole
+/// released batch.
+#[test]
+fn a_parked_live_read_records_its_park_and_sees_the_released_batch() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new("hybrid-native-park");
+    let counters = attached_counters(&fixture.table);
+    let ks = fixture.ks();
+    let (entered, resume) = fixture.table.pause_after_member(0);
+    let writer = spawn_paused_put(&fixture.table, ks, [1; 4], 3, 128);
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the batch pauses inside its member loop");
+
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let reader = {
+        let table = fixture.table.clone();
+        std::thread::spawn(move || {
+            let answer = table.get_value(ks, &[1; 4], table.live_cut());
+            let _ = answer_tx.send(answer);
+        })
+    };
+    wait_for_progress("the live read decides to park on the insert gate", || {
+        counters.native_insert_park_samples() > 0
+    });
+    assert!(
+        matches!(answer_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "a parked live read cannot answer while the batch insert is held",
+    );
+    resume.send(()).expect("the batch insert resumes");
+    writer
+        .join()
+        .expect("the writer joins")
+        .expect("the put publishes");
+    let answer = answer_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the parked read answers after the release")
+        .expect("the lookup succeeds")
+        .expect("the released member is visible");
+    match answer {
+        ResolvedValue::Position(found) => assert_eq!(
+            found.batch(),
+            version(3),
+            "the parked read resolves the released batch's member",
+        ),
+        ResolvedValue::Resident { .. } => panic!("the fixture's cache is disabled"),
+    }
+    reader.join().expect("the reader joins");
+    assert_eq!(
+        counters.native_insert_hold_samples(),
+        1,
+        "the released batch records its hold",
+    );
+    assert!(
+        counters.native_insert_hold_ns() > 0,
+        "the held member loop took a measurable time",
+    );
+    assert_eq!(
+        counters.native_insert_park_samples(),
+        1,
+        "the reader recorded exactly one park",
+    );
+}
+
+/// A reader whose spin sees the fence settle resolves without paying a futex
+/// round trip. The budget is raised above the test handshake so the reader is
+/// still spinning when the insert is released.
+#[test]
+fn a_live_read_spins_through_the_batch_tail_before_parking() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new("hybrid-native-spin");
+    attached_counters(&fixture.table);
+    fixture
+        .table
+        .set_fence_spin_budget_for_test(Duration::from_secs(30));
+    let ks = fixture.ks();
+    let (entered, resume) = fixture.table.pause_after_member(0);
+    let writer = spawn_paused_put(&fixture.table, ks, [1; 4], 3, 128);
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the batch pauses inside its member loop");
+
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let reader = {
+        let table = fixture.table.clone();
+        std::thread::spawn(move || {
+            let answer = table.get_value(ks, &[1; 4], table.live_cut());
+            let _ = answer_tx.send(answer);
+        })
+    };
+    wait_for_progress("the live read enters the bounded fence spin", || {
+        fixture.table.fence_spin_counts().0 > 0
+    });
+    resume.send(()).expect("the batch insert resumes");
+    writer
+        .join()
+        .expect("the writer joins")
+        .expect("the put publishes");
+    let answer = answer_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the spinning read answers after the release")
+        .expect("the lookup succeeds")
+        .expect("the released member is visible");
+    match answer {
+        ResolvedValue::Position(found) => assert_eq!(
+            found.batch(),
+            version(3),
+            "the spin resolves the released batch's member",
+        ),
+        ResolvedValue::Resident { .. } => panic!("the fixture's cache is disabled"),
+    }
+    reader.join().expect("the reader joins");
+    assert_eq!(
+        fixture.table.fence_spin_counts().1,
+        1,
+        "the spin observed the fence settle instead of waiting out its budget",
+    );
+    assert_eq!(
+        fixture.table.fence_spin_counts().2,
+        1,
+        "the bracketed resolve skipped the insert gate instead of parking",
+    );
+}
+
+// ---- V5 per-blob format tag ----
+
+fn blob_tag_bytes(format: u32, position_len: u16, reserved: u16) -> Vec<u8> {
+    let mut tag = Vec::with_capacity(crate::distributed::hybrid::loader::BLOB_TAG_LEN);
+    tag.extend_from_slice(b"THIX");
+    tag.extend_from_slice(&format.to_le_bytes());
+    tag.extend_from_slice(&position_len.to_le_bytes());
+    tag.extend_from_slice(&reserved.to_le_bytes());
+    tag
+}
+
+fn write_raw_index_blob(
+    table: &HybridTable,
+    ks: KeySpace,
+    body: Bytes,
+) -> crate::wal::position::WalPosition {
+    let write = PreparedWalWrite::new(&WalEntry::Index(ks, body));
+    let guard = table
+        .loader()
+        .index_writer()
+        .write(&write)
+        .expect("write raw index frame");
+    *guard.wal_position()
+}
+
+#[test]
+fn a_flushed_blob_carries_the_v5_tag_and_load_strips_it() {
+    let dir = tempdir::TempDir::new("hybrid-blob-tag").expect("scratch directory");
+    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let table = two_keyspace_table(&dir, &cuts);
+    let desc = table.shape().iter_ks().next().expect("keyspace");
+    let ks = desc.id();
+    let mut data = IndexTable::<VersionPosition>::default();
+    let key = Bytes::copy_from_slice(&[7; 4]);
+    let written = varied(11, 1_000, 3, 0x1234_5678);
+    data.insert(key.clone(), written);
+    let at = table.loader().flush(ks, &data).expect("flush");
+    let (_, frame) = table.loader().index_wal().read(at).expect("raw frame");
+    let frame = frame.expect("frame present");
+    let tag = &frame[WalEntry::INDEX_PREFIX_SIZE
+        ..WalEntry::INDEX_PREFIX_SIZE + crate::distributed::hybrid::loader::BLOB_TAG_LEN];
+    assert_eq!(
+        tag,
+        blob_tag_bytes(5, u16::try_from(VersionPosition::LENGTH).expect("len"), 0).as_slice(),
+        "the blob carries the V5 tag after the WAL entry prefix"
+    );
+    let loaded = table.loader().load(desc, at).expect("load strips the tag");
+    assert_rows(&loaded, &[(key, written)]);
+}
+
+#[test]
+fn an_untagged_or_v4_blob_is_refused_by_load_and_both_readers() {
+    let dir = tempdir::TempDir::new("hybrid-blob-untagged").expect("scratch directory");
+    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let table = two_keyspace_table(&dir, &cuts);
+    let desc = table.shape().iter_ks().next().expect("keyspace");
+    let ks = desc.id();
+    let mut data = IndexTable::<VersionPosition>::default();
+    data.insert(
+        Bytes::copy_from_slice(&[7; 4]),
+        varied(11, 1_000, 3, 0x1234_5678),
+    );
+    let body = desc.index_format().serialize_index(&data, desc);
+    let at = write_raw_index_blob(&table, ks, body);
+
+    let load_error = table
+        .loader()
+        .load(desc, at)
+        .expect_err("untagged load must fail");
+    assert_eq!(
+        load_error.kind(),
+        std::io::ErrorKind::InvalidData,
+        "{load_error}"
+    );
+    assert!(
+        load_error.to_string().contains("no V5 format tag"),
+        "{load_error}"
+    );
+
+    let reader_error = table
+        .loader()
+        .index_reader(at)
+        .err()
+        .expect("untagged random reader must fail");
+    assert_eq!(
+        reader_error.kind(),
+        std::io::ErrorKind::InvalidData,
+        "{reader_error}"
+    );
+    assert!(
+        reader_error.to_string().contains("no V5 format tag"),
+        "{reader_error}"
+    );
+
+    let scan_error = table
+        .loader()
+        .index_scan_reader(at)
+        .err()
+        .expect("untagged scan reader must fail");
+    assert_eq!(
+        scan_error.kind(),
+        std::io::ErrorKind::InvalidData,
+        "{scan_error}"
+    );
+    assert!(
+        scan_error.to_string().contains("no V5 format tag"),
+        "{scan_error}"
+    );
+}
+
+#[test]
+fn a_wrong_format_or_position_length_tag_is_refused() {
+    let dir = tempdir::TempDir::new("hybrid-blob-wrong-tag").expect("scratch directory");
+    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let table = two_keyspace_table(&dir, &cuts);
+    let desc = table.shape().iter_ks().next().expect("keyspace");
+    let ks = desc.id();
+    let mut data = IndexTable::<VersionPosition>::default();
+    data.insert(
+        Bytes::copy_from_slice(&[7; 4]),
+        varied(11, 1_000, 3, 0x1234_5678),
+    );
+    let body = desc.index_format().serialize_index(&data, desc);
+
+    let good_len = u16::try_from(VersionPosition::LENGTH).expect("position length");
+    let wrong_len = good_len + 1;
+    let cases: Vec<(u32, u16, u16, String)> = vec![
+        (4, good_len, 0, "format tag is 4".to_owned()),
+        (5, wrong_len, 0, format!("position length is {wrong_len}")),
+        (5, good_len, 1, "reserved bytes are nonzero".to_owned()),
+    ];
+    for (format, position_len, reserved, needle) in cases {
+        let mut tagged = blob_tag_bytes(format, position_len, reserved);
+        tagged.extend_from_slice(&body);
+        let at = write_raw_index_blob(&table, ks, Bytes::from(tagged));
+        let error = table
+            .loader()
+            .load(desc, at)
+            .expect_err("a wrong tag must fail closed");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains(&needle), "{error}");
+    }
+}
+
+// ---- V5 location-table crash recovery and lookup equivalence ----
+
+#[test]
+fn a_crash_before_the_first_region_store_does_not_reuse_a_stored_location_id() {
+    let dir = tempdir::TempDir::new("hybrid-location-crash-first").expect("scratch directory");
+    let first = HybridTable::open_with_partitions(
+        dir.path(),
+        shape(),
+        &HybridIndexConfig::default(),
+        CutSources::new(1, DurabilityTier::Native),
+        Metrics::new(),
+        &[0, 1],
+        &[],
+        VisibilityMode::Native,
+    )
+    .expect("open table");
+    // The serving generation's location IDs are allocated in memory, but the
+    // region is never stored: a crash here leaves no region on disk.
+    assert_eq!(first.locations().location_id(0, 1), Some(0));
+    assert_eq!(first.locations().location_id(1, 1), Some(1));
+    drop(first);
+    assert!(
+        !dir.path().join(crate::db::CONTROL_REGION_FILE).exists(),
+        "no region was stored before the crash"
+    );
+    let reopened = HybridTable::open_with_partitions(
+        dir.path(),
+        shape(),
+        &HybridIndexConfig::default(),
+        CutSources::new(2, DurabilityTier::Native),
+        Metrics::new(),
+        &[0, 1],
+        &[],
+        VisibilityMode::Native,
+    )
+    .expect("reopen table");
+    assert_eq!(reopened.locations().location_id(0, 2), Some(0));
+    assert_eq!(reopened.locations().location_id(1, 2), Some(1));
+    assert_eq!(
+        reopened.locations().location_id(0, 1),
+        None,
+        "the crashed serving generation was never persisted"
+    );
+}
+
+#[test]
+fn a_crash_between_the_location_append_and_the_region_store_keeps_the_stored_table() {
+    let dir = tempdir::TempDir::new("hybrid-location-crash-append").expect("scratch directory");
+    let first = HybridTable::open_with_partitions(
+        dir.path(),
+        shape(),
+        &HybridIndexConfig::default(),
+        CutSources::new(1, DurabilityTier::Native),
+        Metrics::new(),
+        &[0, 1],
+        &[],
+        VisibilityMode::Native,
+    )
+    .expect("open table");
+    first.advance_applied(version(2));
+    first.snapshot().expect("store the first region");
+    assert_eq!(first.locations().location_id(0, 1), Some(0));
+    assert_eq!(first.locations().location_id(1, 1), Some(1));
+    drop(first);
+
+    // Reopen at epoch 2: the location table appends the new serving
+    // generation in memory, then the process crashes before the region store.
+    let second = HybridTable::open_with_partitions(
+        dir.path(),
+        shape(),
+        &HybridIndexConfig::default(),
+        CutSources::new(2, DurabilityTier::Native),
+        Metrics::new(),
+        &[0, 1],
+        &[],
+        VisibilityMode::Native,
+    )
+    .expect("reopen table");
+    assert_eq!(second.locations().location_id(0, 2), Some(2));
+    assert_eq!(second.locations().location_id(1, 2), Some(3));
+    drop(second);
+
+    // The stored region still names only the first generation's rows; the
+    // next open appends the new serving generation after them.
+    let third = HybridTable::open_with_partitions(
+        dir.path(),
+        shape(),
+        &HybridIndexConfig::default(),
+        CutSources::new(3, DurabilityTier::Native),
+        Metrics::new(),
+        &[0, 1],
+        &[],
+        VisibilityMode::Native,
+    )
+    .expect("reopen after the crash");
+    assert_eq!(third.locations().location_id(0, 1), Some(0));
+    assert_eq!(third.locations().location_id(1, 1), Some(1));
+    assert_eq!(third.locations().location_id(0, 3), Some(2));
+    assert_eq!(third.locations().location_id(1, 3), Some(3));
+    assert_eq!(
+        third.locations().location_id(0, 2),
+        None,
+        "the crashed serving generation was never persisted"
+    );
+}
+
+#[test]
+fn v5_lookup_matches_the_logical_reference() {
+    let fixture = Fixture::new("hybrid-v5-lookup-equivalence");
+    fixture.publish(RecordKind::Put, 1, 2, 100);
+    fixture.publish(RecordKind::Put, 2, 3, 200);
+    fixture.publish(RecordKind::Put, 1, 4, 300);
+    fixture.publish(RecordKind::Delete, 2, 5, 400);
+    fixture.table.advance_applied(version(6));
+
+    let key1 = fixture.get(1, version(6)).expect("key 1 is live");
+    assert_eq!(key1.batch(), version(4));
+    assert_eq!(key1.offset(), member_offset(300));
+    assert!(fixture.get(2, version(6)).is_none(), "key 2 is deleted");
+
+    let key1_old = fixture.get(1, version(3)).expect("key 1 at cut 3");
+    assert_eq!(key1_old.batch(), version(2));
+    assert_eq!(key1_old.offset(), member_offset(100));
+    let key2_old = fixture.get(2, version(4)).expect("key 2 at cut 4");
+    assert_eq!(key2_old.batch(), version(3));
+    assert_eq!(key2_old.offset(), member_offset(200));
 }

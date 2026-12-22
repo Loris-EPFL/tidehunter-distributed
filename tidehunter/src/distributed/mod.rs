@@ -26,6 +26,7 @@ pub use hybrid::position::HYBRID_POSITION_ENCODED_LEN;
 pub mod native_publication;
 pub mod nvmeof;
 pub mod owner_events;
+pub mod pm_qos;
 pub mod r1_events;
 pub mod reference_directory;
 pub mod remote_db;
@@ -39,8 +40,10 @@ pub mod types;
 pub mod write_timeline;
 
 #[cfg(test)]
+#[path = "group_model_tests.rs"]
 mod group_model;
 #[cfg(test)]
+#[path = "model_tests.rs"]
 mod model;
 #[cfg(test)]
 pub(crate) mod test_bounds;

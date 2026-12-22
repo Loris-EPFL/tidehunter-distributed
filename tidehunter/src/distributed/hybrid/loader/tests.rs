@@ -26,7 +26,7 @@ fn frontier_is_the_minimum_of_durable_applied_and_latch() {
         v(2, 3),
     );
 
-    let held = latches.pin(v(2, 1));
+    let held = latches.pin(v(2, 1), 0);
     assert_eq!(
         compose_last_processed(durable.get(), applied.get(), latches.min_held()),
         v(2, 1),
@@ -41,7 +41,7 @@ fn frontier_is_the_minimum_of_durable_applied_and_latch() {
 #[test]
 fn a_latch_at_none_still_clamps_and_release_restores() {
     let latches = CutLatches::new();
-    let held = latches.pin(<BatchVersion as IndexCut>::NONE);
+    let held = latches.pin(<BatchVersion as IndexCut>::NONE, 0);
     assert_eq!(latches.min_held(), Some(<BatchVersion as IndexCut>::NONE));
     assert_eq!(
         compose_last_processed(v(3, 9), v(3, 9), latches.min_held()),
@@ -72,7 +72,7 @@ fn releasing_the_last_latch_never_exposes_a_none_minimum() {
         })
     };
     for _ in 0..20_000 {
-        drop(latches.pin(v(1, 5)));
+        drop(latches.pin(v(1, 5), 0));
     }
     stop.store(true, Ordering::Release);
     reader.join().expect("reader");
@@ -85,9 +85,9 @@ fn releasing_the_last_latch_never_exposes_a_none_minimum() {
 fn the_no_latch_sentinel_is_distinct_from_a_latch_at_none() {
     let latches = CutLatches::new();
     assert_eq!(latches.min_held(), None);
-    let none = latches.pin(<BatchVersion as IndexCut>::NONE);
+    let none = latches.pin(<BatchVersion as IndexCut>::NONE, 0);
     assert_eq!(latches.min_held(), Some(<BatchVersion as IndexCut>::NONE));
-    let real = latches.pin(v(1, 5));
+    let real = latches.pin(v(1, 5), 0);
     drop(none);
     assert_eq!(latches.min_held(), Some(v(1, 5)));
     drop(real);
@@ -444,4 +444,36 @@ fn a_paused_writer_never_yields_a_torn_cut() {
             "torn cut observed: {cut:?}",
         );
     }
+}
+
+#[test]
+fn combined_frontier_and_pin_bytes_are_one_consistent_snapshot() {
+    let cuts = CutSources::new(1, DurabilityTier::Native);
+    cuts.add_bytes(1_000);
+    cuts.set_applied(v(1, 8));
+    cuts.set_durable(v(1, 5));
+
+    let low = cuts.pin_cut(v(1, 3));
+    cuts.add_bytes(500);
+    assert_eq!(
+        cuts.last_processed_with_bytes(),
+        (v(1, 3), 1_000),
+        "a latch-clamped composed cut keeps its pin-time byte position",
+    );
+
+    drop(low);
+    assert_eq!(
+        cuts.last_processed_with_bytes(),
+        (v(1, 5), 1_500),
+        "with no lower latch the durable cut composes and bytes are the live counter",
+    );
+
+    let high = cuts.pin_cut(v(1, 9));
+    cuts.add_bytes(100);
+    assert_eq!(
+        cuts.last_processed_with_bytes(),
+        (v(1, 5), 1_600),
+        "a latch above durable does not supply bytes when durable clamps the cut",
+    );
+    drop(high);
 }

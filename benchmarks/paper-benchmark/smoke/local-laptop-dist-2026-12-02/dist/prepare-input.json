@@ -1,0 +1,48 @@
+{
+  "addresses": [
+    "198.18.0.11:9400",
+    "198.18.0.12:9400",
+    "198.18.0.13:9400",
+    "198.18.0.14:9400",
+    "198.18.0.15:9400"
+  ],
+  "coordinator_cache_bytes": 0,
+  "coordinator_read_memory_allowance_bytes": 3422552064,
+  "cpu_dma_latency": false,
+  "durability_tier": "native",
+  "guest_root": "/var/lib/th-reh/paper-e3/reh-papere3/fixture/cells/reh-papere3-paper-dist-native",
+  "live_nvmeof": {
+    "addresses": [
+      "198.18.0.11",
+      "198.18.0.12",
+      "198.18.0.13",
+      "198.18.0.14",
+      "198.18.0.15"
+    ],
+    "connect_timeout_ms": 30000,
+    "inline_reads": true,
+    "io_timeout_ms": 30000,
+    "lease_ahead": true,
+    "leased_write_window": null,
+    "max_inflight_bytes": 16777216,
+    "max_inflight_requests": 32,
+    "polled_writes": false,
+    "port_id": 1000,
+    "queue_geometry": {
+      "io_queues": 4,
+      "poll_queues": 0,
+      "queue_size": 128
+    },
+    "service": 4420,
+    "transport": "tcp"
+  },
+  "max_admitted_batches": 1000000,
+  "max_batches_per_partition": 796096,
+  "owner_wal_file_bytes": 2147475456,
+  "owner_wal_geometry": "paper",
+  "owner_wal_member_read": "async",
+  "polling": "adaptive",
+  "transport": {
+    "kind": "tcp"
+  }
+}

@@ -2158,6 +2158,40 @@ pub(super) fn hashed_index_key_shape() -> KeyShape {
     )
 }
 
+/// One cell whose dirty bound is two keys: WAL replay may buffer two entries
+/// before it spills, so a reopen of any real workload spills many times.
+pub(super) fn tiny_budget_shape() -> KeyShape {
+    KeyShape::new_single_config(
+        4,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::default().with_max_dirty_keys(2),
+    )
+}
+
+/// The same cell with a dirty bound above every record the tests write: replay
+/// buffers the whole log and never spills.
+pub(super) fn unbounded_budget_shape() -> KeyShape {
+    KeyShape::new_single_config(
+        4,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::default().with_max_dirty_keys(4096),
+    )
+}
+
+/// Every live key and value in the database's single keyspace, as the iterator
+/// yields them: tombstones and unloaded cells included in the read path.
+pub(super) fn read_all(db: &Arc<Db>) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+    let ks = db.single_ks();
+    db.iterator(ks)
+        .map(|item| {
+            let (key, value) = item.expect("iterator read");
+            (key.to_vec(), value.to_vec())
+        })
+        .collect()
+}
+
 fn lru_lookups(ks: &str, metrics: &Metrics) -> u64 {
     metrics
         .lookup_result

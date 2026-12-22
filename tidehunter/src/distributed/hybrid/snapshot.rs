@@ -432,6 +432,7 @@ pub(crate) fn rebuild_control_region(
         table.shape(),
         streams,
         table.cell_bytes(),
+        table.locations().stored(),
     );
     // Fail closed: a region over the stream or cell bound is never written
     // (and never truncated), so the previous region stays authoritative.

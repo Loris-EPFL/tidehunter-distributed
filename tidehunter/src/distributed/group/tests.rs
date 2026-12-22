@@ -531,3 +531,175 @@ fn payloads_shorter_than_the_group_header_are_truncated() {
         );
     }
 }
+
+/// The former decode path: detach the group payload, then decode each member
+/// through `CompleteBatch::decode`, which copies the member out of the frame.
+fn copied_member_decode(shape: &KeyShape, payload: &[u8], bl: BatchLimits) -> Vec<CompleteBatch> {
+    let count = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]) as usize;
+    let mut offset = GROUP_HEADER_LEN;
+    let mut members = Vec::with_capacity(count);
+    for _ in 0..count {
+        let encoded = CrcFrame::read_from_slice(payload, offset).expect("member frame");
+        let end = offset + FRAME_HEADER_LEN + encoded.len();
+        members.push(
+            CompleteBatch::decode(shape, Bytes::from(encoded.to_vec()), bl).expect("member decode"),
+        );
+        offset = (end + 7) & !7;
+    }
+    members
+}
+
+/// The zero-copy group decoder must return exactly what the copying path
+/// returned, for every group shape, and each batch must be a slice of the
+/// group payload rather than a fresh allocation.
+#[test]
+fn owned_decode_is_byte_identical_to_the_copied_member_path() {
+    let bl = BatchLimits {
+        max_operations: 8,
+        max_encoded_bytes: 256 * 1024,
+    };
+    let gl = GroupLimits {
+        max_batches: 32,
+        max_encoded_bytes: 4 * 1024 * 1024,
+    };
+    let shape = shape();
+    let keyspace = shape.iter_ks().next().unwrap().id();
+    let mut checked = 0usize;
+    for count in [1usize, 2, 5, 31] {
+        for value_len in [0usize, 1, 7, 8, 1023, 4088, 4089, 65535] {
+            let batches: Vec<_> = (0..count)
+                .map(|index| {
+                    CompleteBatch::new(
+                        &shape,
+                        BatchId {
+                            database: [1; 16],
+                            operation: [index as u8; 16],
+                        },
+                        BatchVersion {
+                            epoch: 2,
+                            sequence: index as u64,
+                        },
+                        vec![
+                            Mutation::Put {
+                                keyspace,
+                                key: Bytes::from(vec![index as u8; 32]),
+                                value: Bytes::from(vec![index as u8; value_len]),
+                            },
+                            Mutation::Delete {
+                                keyspace,
+                                key: Bytes::from(vec![(index as u8).wrapping_add(1); 32]),
+                            },
+                        ],
+                        bl,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            for live in [false, true] {
+                let group = if live {
+                    CompleteGroup::new_live(&shape, batches.clone(), bl, gl).unwrap()
+                } else {
+                    CompleteGroup::new(&shape, batches.clone(), bl, gl).unwrap()
+                };
+                let payload = group.encoded().as_ref().to_vec();
+                let copied = copied_member_decode(&shape, &payload, bl);
+                assert!(
+                    group
+                        .encoded()
+                        .range_of_slice(copied[0].encoded().as_ref())
+                        .is_none(),
+                    "the copying oracle must not share the group owner: count={count} value_len={value_len} live={live}"
+                );
+                let owned =
+                    CompleteGroup::decode_owned(&shape, Bytes::from(payload), bl, gl).unwrap();
+                let context = format!("count={count} value_len={value_len} live={live}");
+                assert_eq!(
+                    owned.batch_offsets(),
+                    group.batch_offsets(),
+                    "member offsets changed for {context}"
+                );
+                assert_eq!(
+                    owned.batches().len(),
+                    copied.len(),
+                    "member count changed for {context}"
+                );
+                for (index, (decoded, copied)) in owned.batches().iter().zip(&copied).enumerate() {
+                    let context = format!("batch {index} of {context}");
+                    assert_eq!(decoded.id(), copied.id(), "identity changed for {context}");
+                    assert_eq!(
+                        decoded.version(),
+                        copied.version(),
+                        "version changed for {context}"
+                    );
+                    assert_eq!(
+                        decoded.digest(),
+                        copied.digest(),
+                        "digest changed for {context}"
+                    );
+                    assert_eq!(
+                        decoded.mutations(),
+                        copied.mutations(),
+                        "mutations changed for {context}"
+                    );
+                    assert_eq!(
+                        decoded.encoded().as_ref(),
+                        copied.encoded().as_ref(),
+                        "payload bytes changed for {context}"
+                    );
+                    assert!(
+                        owned
+                            .encoded()
+                            .range_of_slice(decoded.encoded().as_ref())
+                            .is_some(),
+                        "batch payload must slice the group owner, not copy: {context}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 64, "corpus too small: {checked} groups");
+}
+
+/// The owned decoder keeps every check the copying decoder had: a corrupted
+/// member must be rejected even when the caller already handed over the bytes.
+#[test]
+fn owned_decode_rejects_every_corrupted_member_byte() {
+    let (bl, gl) = limits();
+    let group = CompleteGroup::new(&shape(), vec![batch(3, 1), batch(4, 2)], bl, gl).unwrap();
+    let payload = group.encoded().as_ref().to_vec();
+    for index in 0..payload.len() {
+        let mut bytes = payload.clone();
+        bytes[index] ^= 0x80;
+        assert!(
+            CompleteGroup::decode_owned(&shape(), Bytes::from(bytes), bl, gl).is_err(),
+            "byte {index} of the group payload must be rejected"
+        );
+    }
+}
+
+/// The per-batch digest check still runs on the zero-copy path. The stored
+/// digest is repaired underneath a recomputed inner frame CRC, so only the
+/// digest can catch the corruption.
+#[test]
+fn owned_decode_still_checks_the_stored_member_digest() {
+    let (bl, gl) = limits();
+    let group = CompleteGroup::new(&shape(), vec![batch(3, 1)], bl, gl).unwrap();
+    let mut payload = group.encoded().as_ref().to_vec();
+    let member = group.batch_offsets()[0] as usize;
+    let batch_start = member + FRAME_HEADER_LEN;
+    // Batch header: magic(8) + format(2) + reserved(2) + identity(32) +
+    // version(16) + count(4) before the 32-byte stored digest.
+    let digest = batch_start + 64;
+    payload[digest] ^= 1;
+    let batch_end = batch_start + group.batches()[0].encoded().len();
+    let crc = crc32fast::hash(&payload[batch_start..batch_end]);
+    payload[member + 4..member + 8].copy_from_slice(&crc.to_be_bytes());
+    assert!(
+        matches!(
+            CompleteGroup::decode_owned(&shape(), Bytes::from(payload), bl, gl),
+            Err(GroupError::Batch(CodecError::DigestMismatch))
+        ),
+        "a corrupted stored member digest must fail the owned decode path"
+    );
+}

@@ -14,6 +14,7 @@ build_timeout=$3
 with_valkey=$4
 focused=${5:-0}
 admission_options=${6:-0}
+paper_client=${7:-0}
 export HOME="$output/container-home"
 export CARGO_HOME="$HOME/cargo" RUSTUP_HOME="$HOME/rustup"
 export PATH="$CARGO_HOME/bin:$PATH"
@@ -24,6 +25,9 @@ bash "$engine/.github/scripts/setup.sh" fabric
 args=()
 if [[ $admission_options == 1 ]]; then
     args+=(--admission-options)
+fi
+if [[ $paper_client == 1 ]]; then
+    args+=(--paper-client)
 fi
 if [[ $with_valkey == 1 ]]; then
     if [[ $focused != 2 ]]; then

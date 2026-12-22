@@ -238,6 +238,32 @@ def _delta(before, after, source, peer, transport):
     return advancing
 
 
+def prepared_live_client(remote_config):
+    """The prepared live client, digest bound for the qualification record.
+
+    The engine draws each owner initiator identity at preparation time, so the
+    driver cannot derive it from the campaign inputs. The qualification guest
+    publishes the exact client document it passed to `admit`; the digest keeps
+    the record from being edited after admission.
+    """
+    live = remote_config.get('live_nvme') if isinstance(remote_config, dict) else None
+    if not isinstance(live, dict):
+        raise ValueError('prepared live client configuration missing')
+    encoded = json.dumps(live, sort_keys=True, separators=(',', ':')).encode()
+    return {'digest': hashlib.sha256(encoded).hexdigest(), 'live_nvme': live}
+
+
+def admit_prepared_live_client(record):
+    """Recover the published prepared live client, or refuse the proof."""
+    preparation = record.get('prepared_live_client') if isinstance(record, dict) else None
+    if (not isinstance(preparation, dict) or set(preparation) != {'digest', 'live_nvme'}
+            or not isinstance(preparation['live_nvme'], dict)
+            or preparation['digest'] != prepared_live_client(
+                {'live_nvme': preparation['live_nvme']})['digest']):
+        raise ValueError('prepared live owner identity missing or altered')
+    return {'live_nvme': preparation['live_nvme']}
+
+
 def _admit_target_reuse(proof, remote_config):
     """Return the reuse proof and independently derived initiators by database."""
     reuse = proof.get('target_reuse')
@@ -402,9 +428,14 @@ def admit(proof, transport, owner_fabric, coordinator_fabric, owner_control, coo
                                   and host_identity in (None, host_nqn))
                 else:
                     effective = initiators[database]
+                    ident_nqn = ident.get('nqn') if isinstance(ident, dict) else None
                     consistent = (host_nqn == effective['host_nqn'] and host_id == effective['host_id']
-                                  and isinstance(ident, dict) and cloud_campaign.scoped_live_subsystem(
-                                      ident.get('nqn'), effective['subsystem_scope']))
+                                  and isinstance(ident, dict)
+                                  and cloud_campaign.scoped_live_subsystem(
+                                      ident_nqn, effective['subsystem_scope'])
+                                  and (route.get('writer') is None
+                                       or cloud_campaign.scoped_live_subsystem_current(
+                                           ident_nqn, effective['subsystem_scope'])))
                 if not consistent:
                     raise ValueError('observed initiator identity is inconsistent')
                 host_identity = host_nqn
@@ -793,6 +824,7 @@ def _run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, 
                        target=target_kind, tier=tier, owner_launch=launch,
                        owner_receipt=peer.get('owner_receipt'), archive_binary=archive_binary,
                        remote_config=remote)
+        result['prepared_live_client'] = prepared_live_client(remote)
         if target_kind == 'spdk':
             metadata = json.loads((package / 'runtime/spdk/spdk.json').read_text())
             observations, daemon = peer.get('spdk_observations'), peer.get('spdk_daemon')

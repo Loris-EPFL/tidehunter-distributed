@@ -10,7 +10,9 @@
 //! kernel job's to prove.
 #![cfg(feature = "test_methods")]
 
-use super::pipeline_tests::{open_live_fixture_host, trusted_owner_host_config};
+use super::pipeline_tests::{
+    open_live_fixture_host, test_parallel_publication, trusted_owner_host_config,
+};
 use super::*;
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::durability::DurabilityTier;
@@ -181,16 +183,31 @@ impl Fixture {
                 .collect(),
             tls,
             timeout: Duration::from_secs(60),
+            admission_timeout: None,
             max_admitted_batches: 8192,
             max_pending_batches: 64,
             max_pending_bytes: 32 * 1024 * KIB as usize,
+            inbox_spin_us: 0,
+            ack_spin_us: 0,
             owner_append_occupancy: 16,
             pipelined_writes: true,
             leased_submit_redrain: true,
+            target_inflight: None,
+            max_wait_us: 0,
+            leased_min_batches_per_frame: 2.0,
+            leased_seal_mode: LeasedSealMode::Adaptive,
+            publication_combine_budget_us: 0,
+            publication_defer_finalize: false,
+            parallel_publication: test_parallel_publication(),
+            tracker_linger_us: 200,
             read_cache_bytes: 0,
             read_memory_allowance_bytes: 128 * 1024 * KIB as usize,
             read_lanes: Some(1),
+            read_grants_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_LANE,
+            read_pins_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_PINS_PER_LANE,
+            max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
             pin_read_lanes: false,
+            cpu_dma_latency: false,
             max_pending_reads: 64,
             max_pending_read_bytes: 16 * 1024 * KIB as usize,
             write_profile_limit: 0,
@@ -212,8 +229,14 @@ impl Fixture {
                 leased_durability: DurabilityTier::Native,
                 inline_reads: true,
                 queue_geometry: Default::default(),
+                archive_io_queues: None,
+                archive_queue_size: None,
+                archive_read_io_cap: None,
             },
             durable_cut: Default::default(),
+            recovery: Default::default(),
+            visibility: Default::default(),
+            frame_packing: Default::default(),
             index: Default::default(),
         };
         let mut node_roots = Vec::new();
@@ -307,15 +330,22 @@ struct BatchAddress {
 /// The owner address of the batch that holds member 0 of `sequence`.
 fn address(db: &Db, keyspace: KeySpace, sequence: u64) -> BatchAddress {
     let table = db.remote_for_test().hybrid_table();
+    // Live cut, not the published floor: a parallel tracker advances the floor
+    // in batches, so the floor can lag an acknowledged write whose member is
+    // already inserted; `live_cut` sees every inserted member in both modes.
     let member = table
-        .get(keyspace, &key(sequence, 0), table.current())
+        .get(keyspace, &key(sequence, 0), table.live_cut())
         .unwrap()
         .expect("the written batch is indexed");
-    assert_eq!(member.operation_index, 0, "member 0 was requested");
+    assert_eq!(member.operation_index(), 0, "member 0 was requested");
+    let location = table
+        .locations()
+        .resolve(member.location_id())
+        .expect("the member names a location");
     BatchAddress {
-        partition: member.address.partition,
-        segment_generation: member.address.segment_generation,
-        offset: member.address.offset
+        partition: location.partition,
+        segment_generation: location.generation,
+        offset: member.offset()
             - crate::crc::CrcFrame::CRC_HEADER_LENGTH as u64
             - crate::distributed::codec::HEADER_LEN as u64,
     }
@@ -329,7 +359,7 @@ fn member_address(db: &Db, keyspace: KeySpace, sequence: u64, member: u8) -> u64
         .get(keyspace, &key(sequence, member), table.current())
         .unwrap()
         .expect("the written member is indexed");
-    position.address.offset
+    position.offset()
 }
 
 fn observe(db: &Db) -> RelocationObservation {
@@ -1027,7 +1057,7 @@ fn no_stop_relocates_up_to_the_durable_end_on_both_arms() {
     let mut tries = 0u32;
     loop {
         let q = core.table.last_processed();
-        let published = core.publisher.lock().published_next;
+        let published = core.published_next();
         if q.epoch == core.epoch && q.sequence == published {
             break;
         }

@@ -223,18 +223,25 @@ jobs:
       - name: Build shared kernel TCP proof binary
         timeout-minutes: 10
         run: cargo +1.90 build --locked --offline -p kv-research --bin kv-research
-      - name: Gate single-owner abrupt-crash recovery in both durability tiers
+      - name: Gate single-owner recovery and write+read controller-loss resume in both durability tiers
         # CI uses 8 MiB WAL members with 4 MiB fragments, crossing both boundaries.
-        # Cloud qualification keeps its 1 GiB members.
+        # Cloud qualification keeps its 1 GiB members. Each tier loses its write
+        # controller and then its read controller; the read cells must resume on
+        # a new controller and must never poison the authority the writer shares.
         timeout-minutes: 7
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/kernel-nvme-tcp"
+          log="$RUNNER_TEMP/kernel-nvme-tcp/single-owner.log"
           df -B1 /var/lib /mnt "$GITHUB_WORKSPACE" | tee "$RUNNER_TEMP/kernel-nvme-tcp/disk-before.txt"
           timeout --signal=TERM --kill-after=25s 390s \
             sudo -n /usr/bin/python3 -B .github/scripts/kernel_nvme_tcp_ci.py qualify \
               --state "$KERNEL_TCP_STATE" --binary target/debug/kv-research \
-            2>&1 | tee "$RUNNER_TEMP/kernel-nvme-tcp/single-owner.log"
+            2>&1 | tee "$log"
+          if grep -E "read authority is poisoned|write core requires recovery" "$log"; then
+            echo "a controller-loss cell poisoned the authority" >&2
+            exit 1
+          fi
       - name: Run kernel TCP four-owner admission and second-open proof
         id: four_owner
         timeout-minutes: 13
@@ -246,6 +253,38 @@ jobs:
             sudo -n /usr/bin/python3 -B .github/scripts/kernel_nvme_tcp_ci.py run \
               --state "$KERNEL_TCP_STATE" --binary target/debug/kv-research \
             2>&1 | tee "$RUNNER_TEMP/kernel-nvme-tcp/run.log"
+      - name: Gate the three-database owner layout across two owners
+        id: owner_layout
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          # Six generated owner processes on one address: three databases at
+          # their own slot of each partition's 64-port window. Each database
+          # exports and seals; all six are killed and restarted so startup
+          # reconcile must remove only its own objects; a second coordinator
+          # then writes live so the namespaces are published again before the
+          # per-port scope check. The negative pass gives two databases one
+          # pool base and requires the second to refuse with
+          # "refusing to share configfs object".
+          timeout --signal=TERM --kill-after=60s 420s \
+            sudo -n /usr/bin/python3 -B .github/scripts/kernel_nvme_tcp_ci.py layout \
+              --state "$KERNEL_TCP_STATE" --binary target/debug/kv-research \
+            2>&1 | tee "$RUNNER_TEMP/kernel-nvme-tcp/owner-layout.log"
+      - name: Gate coordinator reopen over a killed coordinator and owner restart
+        id: owner_restart
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          # One database and one owner. The coordinator is SIGKILLed at its
+          # write gate, so no clean close disconnects its controller or seals
+          # its WAL. The owner is killed and restarted as a new incarnation,
+          # then the same coordinator root is reopened. Recovery must retire the
+          # leftover controller, read a non-empty replay page through a fresh
+          # controller, and never report a lost controller or a short read.
+          timeout --signal=TERM --kill-after=60s 420s \
+            sudo -n /usr/bin/python3 -B .github/scripts/kernel_nvme_tcp_ci.py restart \
+              --state "$KERNEL_TCP_STATE" --binary target/debug/kv-research \
+            2>&1 | tee "$RUNNER_TEMP/kernel-nvme-tcp/owner-restart.log"
       - name: Prove namespace write protection blocks remote writes
         timeout-minutes: 8
         run: |
@@ -298,6 +337,7 @@ jobs:
             echo "### Kernel NVMe/TCP recovery proofs"
             echo "Kernel: $(uname -r)"
             echo "Single-owner abrupt-crash recovery (gating): both history modes, both tiers."
+            echo "Single-owner controller loss (gating): the active write controller is deleted and the next write must resume through a new controller."
             if [ -f "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/single-owner/summary.json" ]; then
               echo '```json'
               cat "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/single-owner/summary.json"
@@ -306,6 +346,22 @@ jobs:
               echo "No single-owner summary; inspect setup and single-owner logs."
             fi
             echo "Four-owner admission and second-open proof."
+            echo "Three-database, two-owner campaign layout: distinct pools, export, seal, reopen, reconcile and the shared-pool refusal."
+            echo "Coordinator reopen over an abrupt coordinator kill and an owner restart: non-empty replay through a fresh controller."
+            if [ -f "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/owner-restart/restart.json" ]; then
+              echo '```json'
+              cat "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/owner-restart/restart.json"
+              echo '```'
+            else
+              echo "No owner-restart receipt; inspect the owner-restart log."
+            fi
+            if [ -f "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/owner-layout/layout.json" ]; then
+              echo '```json'
+              cat "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/owner-layout/layout.json"
+              echo '```'
+            else
+              echo "No owner-layout receipt; inspect the owner-layout log."
+            fi
             echo "No RDMA, independent SSD, HA or performance qualification."
             if [ -f "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/proof/proof.json" ]; then
               echo '```json'

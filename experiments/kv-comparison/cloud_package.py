@@ -36,15 +36,24 @@ FOCUSED_SOURCE_CLOSURE = frozenset({
     "experiments/gcp-rdma/gcp_image_receipt.py", "experiments/gcp-rdma/gcp_qualify_bootstrap.py",
     "experiments/gcp-rdma/gcp_runtime.py", "experiments/gcp-rdma/gcp_bootstrap.py",
     "experiments/gcp-rdma/manual_campaign.py", "experiments/gcp-rdma/workflow_input.py",
+    "experiments/gcp-rdma/nvmeof_path_probe.py",
     "experiments/gcp-rdma/prepare.py", "experiments/gcp-rdma/build-container.sh",
     "experiments/kv-comparison/cloud_package.py", "experiments/kv-comparison/ci_prepare.py",
     "experiments/kv-comparison/cloud_controller.py",
+    "experiments/kv-comparison/kernel_logs.py",
     "experiments/kv-comparison/ack_contract.py",
 })
 VALKEY_COMMIT = "fe8d406c0b5a64ec897f6455e4de684629883764"
 VALKEY_ARTIFACTS = ("src/valkey-server", "src/valkey-cli", "src/valkey-benchmark",
                     "deps/libvalkey/lib/libvalkey.a", "deps/libvalkey/lib/libvalkey_rdma.a")
 TARGET = "x86_64-unknown-linux-gnu"
+# Measured campaign codegen. Both arms build with this profile and CPU, and every
+# package manifest names them, so a campaign row states its codegen.
+BUILD_PROFILE = "bench-release"
+BUILD_LTO = "fat"
+TARGET_CPU = "x86-64-v3"
+CODEGEN = {"cargo_profile": BUILD_PROFILE, "lto": BUILD_LTO, "target_cpu": TARGET_CPU,
+           "panic": "abort"}
 MAX_GLIBC = (2, 39)  # Ubuntu 24.04, not the build host's version.
 MAX_GLIBCXX = (3, 4, 33)  # Ubuntu 24.04 libstdc++6 (GCC 14).
 MAX_SOURCE = 256 * 1024 * 1024
@@ -70,6 +79,7 @@ REQUIRED = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.to
             "experiments/gcp-rdma/gcp_live_qualification.py", "experiments/gcp-rdma/gcp_worker.py",
             "experiments/gcp-rdma/gcp_qualify_bootstrap.py", "experiments/kv-comparison/control_execution.py",
             "experiments/kv-comparison/cloud_package.py", "experiments/kv-comparison/cloud_controller.py",
+            "experiments/kv-comparison/kernel_logs.py",
             "experiments/kv-comparison/cloud_campaign.py", "experiments/kv-comparison/cloud_layout.py",
             "experiments/kv-comparison/analyze.py", "experiments/kv-comparison/campaign.py",
             "experiments/kv-comparison/ack_contract.py",
@@ -89,7 +99,6 @@ REQUIRED = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.to
             "experiments/kv-comparison/nvme_campaign_owner.py",
             "experiments/kv-comparison/nvme_campaign_native.py",
             "experiments/kv-comparison/nvme_campaign_trace.py",
-            "benchmarks/kv-research/src/backends/tidehunter/nvmeof_campaign.rs",
             "benchmarks/kv-research/src/backends/tidehunter/live_qualification.rs",
             "tidehunter/src/distributed/nvmeof/live_storage.rs",
             "tidehunter/src/distributed/nvmeof/live_io.rs",
@@ -126,6 +135,158 @@ def encode(value):
 
 def dump(path, value):
     path.write_bytes(encode(value))
+
+
+_ENGINE_CHECKOUT_RE = re.compile(rb"tidehunter-distributed-[0-9a-f]+/([0-9a-f]{7,40})/")
+ENGINE_COMPILED_PATHS = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "tidehunter",
+    "tidehunter-fabric",
+    "tidehunter-sync-core",
+    "third-party/minibytes",
+)
+HARNESS_REVISION_PREFIXES = ("experiments/",)
+
+
+def embedded_tidehunter_revision(path):
+    """Read the TideHunter git revision embedded by Cargo in a Sui tool binary."""
+    path = Path(path)
+    regular(path)
+    revisions = set()
+    overlap = b""
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(8 * 1024 * 1024)
+            if not chunk:
+                break
+            data = overlap + chunk
+            revisions.update(match.group(1).decode("ascii")
+                             for match in _ENGINE_CHECKOUT_RE.finditer(data))
+            overlap = data[-256:]
+    if not revisions:
+        raise ValueError("sui-tool binary lacks an embedded TideHunter engine revision")
+    if len(revisions) != 1:
+        raise ValueError(
+            "sui-tool binary embeds multiple TideHunter engine revisions: "
+            + ", ".join(sorted(revisions)))
+    return revisions.pop()
+
+
+def _engine_code_identity(repo, revision):
+    repo = Path(repo).resolve(strict=True)
+    try:
+        commit = command(["git", "rev-parse", "--verify", f"{revision}^{{commit}}"], cwd=repo)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError(f"cannot resolve engine revision {revision}") from exc
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError(f"engine revision {revision} did not resolve to one commit")
+    paths = {}
+    for path in ENGINE_COMPILED_PATHS:
+        try:
+            paths[path] = command(
+                ["git", "rev-parse", "--verify", f"{commit}:{path}"], cwd=repo)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise ValueError(f"engine revision {commit[:7]} lacks {path}") from exc
+    tree_sha256 = hashlib.sha256(json.dumps(
+        paths, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return commit, paths, tree_sha256
+
+
+def admit_sui_tool_engines(tools, revision, repo):
+    """Admit one or more named Sui tools and report their shared engine identity."""
+    admitted = {}
+    for name in sorted(tools):
+        admitted[name] = admit_sui_tool_engine(Path(tools[name]), revision, repo)
+    if not admitted:
+        return None
+    primary = dict(next(iter(admitted.values())))
+    primary["tools"] = admitted
+    return primary
+
+
+def check_sui_tool_engine_metadata(manifest):
+    """Require every staged Sui restore tool to be bound to recorded engine metadata."""
+    files = manifest.get("files") or {}
+    present = [name for name in ("runtime/bin/sui-tool", "runtime/bin/sui-tool-native")
+               if name in files]
+    if not present:
+        return None
+    engine = manifest.get("sui_tool_engine")
+    if not isinstance(engine, dict):
+        raise ValueError("Sui restore package lacks recorded sui_tool_engine metadata")
+    required = {"embedded_revision", "embedded_commit", "package_revision",
+                "tree_sha256", "paths", "sha256"}
+    if (not required <= set(engine) or not isinstance(engine.get("paths"), dict)
+            or engine.get("package_revision") != manifest.get("revision")):
+        raise ValueError("Sui restore package engine metadata is incomplete or mismatched")
+    tool_meta = engine.get("tools")
+    if tool_meta is None and len(present) == 1:
+        tool_meta = {present[0].rsplit("/", 1)[-1]: engine}
+    if (not isinstance(tool_meta, dict)
+            or set(tool_meta) != {name.rsplit("/", 1)[-1] for name in present}):
+        raise ValueError("Sui restore package engine metadata does not cover its staged tools")
+    for tool in present:
+        meta = tool_meta[tool.rsplit("/", 1)[-1]]
+        if (not isinstance(meta, dict) or not required <= set(meta)
+                or not isinstance(meta.get("paths"), dict)
+                or meta.get("package_revision") != manifest.get("revision")):
+            raise ValueError(f"Sui restore {tool} engine metadata is incomplete or mismatched")
+        if meta.get("sha256") != files[tool].get("sha256"):
+            raise ValueError(f"Sui restore {tool} digest does not match engine metadata")
+        if meta.get("tree_sha256") != engine.get("tree_sha256") or meta.get("paths") != engine.get("paths"):
+            raise ValueError(f"Sui restore {tool} engine identity differs from the package engine identity")
+    if len(present) == 1 and engine.get("sha256") != files[present[0]].get("sha256"):
+        raise ValueError("Sui restore package engine metadata digest mismatch")
+    return engine
+
+
+def _harness_only_revision_diff(repo, embedded_commit, package_commit):
+    """Prove the package revision only advances the harness beyond the engine."""
+    try:
+        command(["git", "merge-base", "--is-ancestor",
+                 embedded_commit, package_commit], cwd=repo)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError(
+            f"sui-tool embedded TideHunter engine {embedded_commit[:7]} is not "
+            f"an ancestor of package revision {package_commit[:7]}") from exc
+    changed = command(
+        ["git", "diff", "--no-renames", "--name-only",
+         embedded_commit, package_commit], cwd=repo)
+    outside = [path for path in changed.splitlines()
+               if path and not path.startswith(HARNESS_REVISION_PREFIXES)]
+    if outside:
+        raise ValueError(
+            f"sui-tool embedded TideHunter engine {embedded_commit[:7]} and "
+            f"package revision {package_commit[:7]} differ outside the harness: "
+            + ", ".join(outside[:8]))
+
+
+def admit_sui_tool_engine(path, revision, repo):
+    """Admit the Sui tool when its embedded engine code matches the package revision.
+
+    The tool may have been built from an earlier engine commit (for example a
+    harness-only commit after the Sui build); compare the compiled engine paths
+    at both revisions and prove every differing path is a harness file.
+    """
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("package revision must be a full lowercase commit")
+    embedded = embedded_tidehunter_revision(path)
+    embedded_commit, embedded_paths, _ = _engine_code_identity(repo, embedded)
+    package_commit, package_paths, package_sha = _engine_code_identity(repo, revision)
+    if embedded_paths != package_paths:
+        changed = ", ".join(path for path in ENGINE_COMPILED_PATHS
+                            if embedded_paths[path] != package_paths[path])
+        raise ValueError(
+            f"sui-tool embedded TideHunter engine {embedded_commit[:7]} differs from "
+            f"package revision {package_commit[:7]} on: {changed}")
+    _harness_only_revision_diff(repo, embedded_commit, package_commit)
+    return {"embedded_revision": embedded,
+            "embedded_commit": embedded_commit,
+            "package_revision": package_commit,
+            "tree_sha256": package_sha,
+            "sha256": identity(path)["sha256"],
+            "paths": package_paths}
 
 
 def identity(path):
@@ -477,14 +638,37 @@ def admit_admission_options(receipt, build_command, binary):
     return expected
 
 
+def paper_benchmark_command(build_command):
+    """Keep the sealed generic target/CPU flags; the paper stress client builds
+    with its default features: no engine, fabric or rocks features."""
+    return build_command[:build_command.index("-p")] + [
+        "-p", "paper-benchmark", "--bin", "paper-benchmark"]
+
+
+def admit_paper_client(receipt, build_command, binary):
+    if receipt is None:
+        if binary.exists():
+            raise ValueError("unbound paper-benchmark executable")
+        return None
+    expected = elf_identity(binary)
+    if (not isinstance(receipt, dict) or set(receipt) != {"build_command", "binary"}
+            or receipt["build_command"] != paper_benchmark_command(build_command)
+            or receipt["binary"] != expected or not binary.stat().st_mode & 0o111
+            or any(name.startswith(("libfabric", "libfdb")) for name in expected["needed"])):
+        raise ValueError("paper-benchmark build command, ELF or dependency binding differs")
+    return expected
+
+
 def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_source=None, target_dir=None,
-          *, focused=False, focused_valkey=False, admission_options=False):
+          *, focused=False, focused_valkey=False, admission_options=False, paper_client=False):
     if platform.machine() != "x86_64" or version_tuple(command(["getconf", "GNU_LIBC_VERSION"]).split()[-1]) > MAX_GLIBC:
         raise ValueError("build host must be x86_64 and glibc<=2.39; use Dockerfile.cloud-build")
     if not 1 <= timeout <= 7200:
         raise ValueError("build timeout must be 1..7200 seconds")
     if type(admission_options) is not bool:
         raise ValueError("admission_options must be a boolean")
+    if type(paper_client) is not bool:
+        raise ValueError("paper_client must be a boolean")
     if (type(focused) is not bool or type(focused_valkey) is not bool
             or focused and focused_valkey
             or focused and (valkey_source is not None or fdb_prefix is not None)
@@ -531,10 +715,12 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
         raise ValueError("pkg-config selected a different libfabric prefix")
     fabric_library = (libdir / "libfabric.so.1").resolve(strict=True)
     fabric = {"version": fabric_version, "path": str(fabric_library), **elf_identity(fabric_library)}
-    # Fixed generic CPU, frozen lockfile/cache, explicit target; never inherit target-cpu=native.
-    flags = ["-C", "target-cpu=x86-64", f"--remap-path-prefix={source}=/tidehunter-src"]
+    # Fixed x86-64-v3 CPU (AVX2/BMI2; Z4M Emerald Rapids supports it), frozen
+    # lockfile/cache, explicit target; never inherit target-cpu=native.
+    flags = ["-C", f"target-cpu={TARGET_CPU}", f"--remap-path-prefix={source}=/tidehunter-src"]
     argv = ["cargo", "--config", "build.rustflags=" + json.dumps(flags),
-            "--config", f"target.{TARGET}.rustflags=" + json.dumps(flags), "build", "--release", "--frozen",
+            "--config", f"target.{TARGET}.rustflags=" + json.dumps(flags), "build",
+            "--profile", BUILD_PROFILE, "--frozen",
             "--target", TARGET, "-p", "kv-research", "--bin", "kv-research",
             "--no-default-features", "--features", ",".join(features)]
     rustc = command(["rustc", "-vV"], cwd=source, env=environment)
@@ -543,6 +729,7 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
     if identity(Path(__file__).resolve())["sha256"] != metadata["sha256"]["experiments/kv-comparison/cloud_package.py"]:
         raise ValueError("executing packager differs from frozen source")
     admission = None
+    paper = None
     deadline = time.monotonic() + timeout
     with (output / "build.log").open("xb") as log:
         subprocess.run(argv, cwd=source, env=environment, stdout=log, stderr=subprocess.STDOUT,
@@ -552,17 +739,28 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
             subprocess.run(admission_argv, cwd=source, env=environment,
                            stdout=log, stderr=subprocess.STDOUT,
                            timeout=max(1, deadline - time.monotonic()), check=True)
-            shutil.copyfile(target / TARGET / "release/examples/admission_options", output / "admission-options")
+            shutil.copyfile(target / TARGET / BUILD_PROFILE / "examples/admission_options", output / "admission-options")
             (output / "admission-options").chmod(0o755)
             admission = {"build_command": admission_argv, "binary": elf_identity(output / "admission-options")}
             admit_admission_options(admission, argv, output / "admission-options")
+        if paper_client:
+            paper_argv = paper_benchmark_command(argv)
+            subprocess.run(paper_argv, cwd=source, env=environment,
+                           stdout=log, stderr=subprocess.STDOUT,
+                           timeout=max(1, deadline - time.monotonic()), check=True)
+            shutil.copyfile(target / TARGET / BUILD_PROFILE / "paper-benchmark",
+                            output / "paper-benchmark")
+            (output / "paper-benchmark").chmod(0o755)
+            paper = {"build_command": paper_argv,
+                     "binary": elf_identity(output / "paper-benchmark")}
+            admit_paper_client(paper, argv, output / "paper-benchmark")
     admit_source(snapshot_dir, source)
     if ((not focused and fdb_identity(fdb_prefix) != fdb)
             or elf_identity(fabric_library) != {k: v for k, v in fabric.items() if k not in {"version", "path"}}):
         raise ValueError("native build dependency changed during compilation")
     if valkey and valkey_source_identity(valkey_source) != valkey:
         raise ValueError("Valkey build dependency changed during compilation")
-    shutil.copyfile(target / TARGET / "release/kv-research", output / "kv-research")
+    shutil.copyfile(target / TARGET / BUILD_PROFILE / "kv-research", output / "kv-research")
     (output / "kv-research").chmod(0o755)
     binary = elf_identity(output / "kv-research")
     linkage = linked_libraries(output / "kv-research", environment)
@@ -575,7 +773,9 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
     elif str((fdb_prefix / "lib/libfdb_c.so").resolve()) not in resolved or str(fabric_library) not in resolved:
         raise ValueError("executable did not link the admitted FDB and libfabric libraries")
     receipt = {"schema_version": 1, "source_sha256": metadata["snapshot_sha256"], "source_tree_sha256": metadata["tree_sha256"],
-               "features": features, "valkey_rdma": valkey, "target": TARGET, "cpu": "x86-64", "build_command": argv, "rustc": rustc,
+               "features": features, "valkey_rdma": valkey, "target": TARGET,
+               "cpu": TARGET_CPU, "codegen": dict(CODEGEN),
+               "build_command": argv, "rustc": rustc,
                "cargo_target_directory": str(target),
                "cargo": command(["cargo", "--version"], cwd=source, env=environment), "glibc": command(["getconf", "GNU_LIBC_VERSION"]),
                "binary": binary, "fdb": fdb, "fabric_build": fabric, "linkage": linkage,
@@ -587,6 +787,8 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
         receipt["build_profile"] = profile
     if admission is not None:
         receipt["admission_options"] = admission
+    if paper is not None:
+        receipt["paper_client"] = paper
     dump(output / "build.json", receipt)
     return receipt
 
@@ -606,7 +808,8 @@ def admit_build(snapshot_dir, build_dir, fdb_prefix, valkey_source=None, *, focu
     if (receipt.get("schema_version") != 1 or receipt.get("source_sha256") != source["snapshot_sha256"]
             or receipt.get("source_tree_sha256") != source["tree_sha256"] or receipt.get("features") != features
             or receipt.get("valkey_rdma") != valkey
-            or receipt.get("target") != TARGET or receipt.get("cpu") != "x86-64" or receipt.get("runtime_efa") != EFA
+            or receipt.get("target") != TARGET or receipt.get("cpu") != TARGET_CPU
+            or receipt.get("codegen") != CODEGEN or receipt.get("runtime_efa") != EFA
             or receipt.get("binary") != elf_identity(build_dir / "kv-research")
             or receipt.get("fdb") != (None if focused else fdb_identity(fdb_prefix))
             or receipt.get("build_log") != identity(build_dir / "build.log")):
@@ -620,6 +823,8 @@ def admit_build(snapshot_dir, build_dir, fdb_prefix, valkey_source=None, *, focu
     elif "build_profile" in receipt:
         raise ValueError("unexpected focused build profile")
     admit_admission_options(receipt.get("admission_options"), receipt.get("build_command", []), build_dir / "admission-options")
+    admit_paper_client(receipt.get("paper_client"), receipt.get("build_command", []),
+                       build_dir / "paper-benchmark")
     admit_source(snapshot_dir, build_dir / "source")
     return source, receipt
 
@@ -741,7 +946,8 @@ def _stage_case_binaries(output, packages, seals):
 
 
 def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None, spdk_prefix=None, nvmet_fix_prefix=None,
-          *, focused=False, focused_valkey=False, case_packages=None, case_binaries=None):
+          *, focused=False, focused_valkey=False, case_packages=None, case_binaries=None, sui_tool=None,
+          sui_tool_native=None):
     source, receipt = admit_build(snapshot_dir, build_dir, fdb_prefix, valkey_source,
                                   focused=focused, focused_valkey=focused_valkey)
     profile = "focused_valkey" if focused_valkey else "focused"
@@ -761,6 +967,22 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
     if receipt.get("admission_options") is not None:
         shutil.copyfile(build_dir / "admission-options", output / "runtime/bin/admission-options")
         (output / "runtime/bin/admission-options").chmod(0o755)
+    if receipt.get("paper_client") is not None:
+        shutil.copyfile(build_dir / "paper-benchmark", output / "runtime/bin/paper-benchmark")
+        (output / "runtime/bin/paper-benchmark").chmod(0o755)
+    sui_tool_paths = {}
+    if sui_tool is not None:
+        sui_tool_paths["sui-tool"] = Path(sui_tool)
+    if sui_tool_native is not None:
+        sui_tool_paths["sui-tool-native"] = Path(sui_tool_native)
+    sui_tool_engine = None
+    for name, original in sorted(sui_tool_paths.items()):
+        regular(original)
+        target = output / "runtime/bin" / name
+        shutil.copyfile(original, target)
+        target.chmod(0o755)
+    if sui_tool_paths:
+        sui_tool_engine = admit_sui_tool_engines(sui_tool_paths, source["revision"], repo)
     if not focused:
         shutil.copyfile(fdb_prefix / "lib/libfdb_c.so", output / "runtime/lib/libfdb_c.so")
         dump(output / "runtime/fdb-client.json", receipt["fdb"])
@@ -802,9 +1024,12 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
                 "binary_sha256": receipt["binary"]["identity"]["sha256"],
                 "binary_blake2b512": receipt["binary"]["identity"]["blake2b512"], "features": receipt["features"],
                 "paths": {"repository_root": "source", "binary": "runtime/bin/kv-research", "fdb_library_dir": "runtime/lib"},
-                "runtime_efa": EFA, "files": {name: identity(path) for name, path in sorted(files.items())}}
+                "runtime_efa": EFA, "codegen": dict(receipt["codegen"]),
+                "files": {name: identity(path) for name, path in sorted(files.items())}}
     if focused:
         manifest["build_profile"] = profile
+    if sui_tool_engine is not None:
+        manifest["sui_tool_engine"] = sui_tool_engine
     if case_binaries is not None:
         manifest["case_binaries"] = case_binaries
         _case_binary_inventory(output, manifest, case_binaries)
@@ -831,6 +1056,8 @@ def verify_directory(directory, runtime=False, provider="aws"):
     focused = profile in {"focused", "focused_valkey"}
     if "build_profile" in manifest and not focused:
         raise ValueError("unknown runtime build profile")
+    if manifest.get("codegen") != CODEGEN:
+        raise ValueError("runtime codegen differs from the admitted profile")
     if focused and runtime and provider != "gcp":
         raise ValueError("focused runtime is only admitted for GCP")
     if (manifest.get("schema_version") != 1
@@ -873,6 +1100,7 @@ def verify_directory(directory, runtime=False, provider="aws"):
     nvmet_fix = admit_nvmet_assets(directory, files, manifest.get("nvmet_fix"))
     if any(manifest.get(key) != source[key] for key in ("revision", "branch", "dirty")):
         raise ValueError("runtime source revision/branch/dirty metadata differs")
+    check_sui_tool_engine_metadata(manifest)
     build_receipt = json.loads((directory / "build.json").read_text())
     binary = directory / "runtime/bin/kv-research"
     library = directory / "runtime/lib/libfdb_c.so"
@@ -880,7 +1108,8 @@ def verify_directory(directory, runtime=False, provider="aws"):
     if (manifest["source_sha256"] != source["snapshot_sha256"] or manifest["source_tree_sha256"] != source["tree_sha256"]
             or build_receipt["source_sha256"] != manifest["source_sha256"] or build_receipt["features"] != manifest["features"]
             or build_receipt["source_tree_sha256"] != manifest["source_tree_sha256"]
-            or build_receipt.get("target") != TARGET or build_receipt.get("cpu") != "x86-64"
+            or build_receipt.get("target") != TARGET or build_receipt.get("cpu") != TARGET_CPU
+            or build_receipt.get("codegen") != CODEGEN
             or build_receipt.get("runtime_efa") != EFA or build_receipt.get("schema_version") != 1
             or build_receipt["binary"]["identity"] != identity(binary) or native != build_receipt["fdb"]
             or manifest["binary_sha256"] != identity(binary)["sha256"]
@@ -1019,6 +1248,8 @@ def main():
     compile_parser.add_argument("--focused-valkey", action="store_true")
     compile_parser.add_argument("--admission-options", action="store_true",
                                 help="seal the standalone pinned admission-model example")
+    compile_parser.add_argument("--paper-client", action="store_true",
+                                help="seal the paper stress client binary for the W4 paper windows")
     compile_parser.add_argument("--fabric-prefix", type=Path, required=True)
     compile_parser.add_argument("--timeout", type=int, default=5400)
     compile_parser.add_argument("--valkey-source", type=Path)
@@ -1034,6 +1265,10 @@ def main():
     pack.add_argument("--valkey-source", type=Path)
     pack.add_argument("--spdk-prefix", type=Path)
     pack.add_argument("--nvmet-fix-prefix", type=Path)
+    pack.add_argument("--sui-tool", type=Path,
+                      help="seal the Sui fork mainnet restore binary as runtime/bin/sui-tool")
+    pack.add_argument("--sui-tool-native", type=Path,
+                      help="seal the native single-host Sui restore binary as runtime/bin/sui-tool-native")
     verify = sub.add_parser("verify")
     choice = verify.add_mutually_exclusive_group(required=True)
     choice.add_argument("--directory", type=Path)
@@ -1050,13 +1285,14 @@ def main():
             parser.error("--fdb-prefix is required for a full build")
         result = build(args.snapshot, args.output, args.fdb_prefix, args.fabric_prefix, args.timeout,
                        args.valkey_source, args.target_dir, focused=args.focused, focused_valkey=args.focused_valkey,
-                       admission_options=args.admission_options)
+                       admission_options=args.admission_options, paper_client=args.paper_client)
     elif args.action == "stage":
         if not (args.focused or args.focused_valkey) and args.fdb_prefix is None:
             parser.error("--fdb-prefix is required for a full package")
         result = stage(args.repo, args.snapshot, args.build, args.fdb_prefix, args.output,
                        args.valkey_source, args.spdk_prefix, args.nvmet_fix_prefix,
-                       focused=args.focused, focused_valkey=args.focused_valkey)
+                       focused=args.focused, focused_valkey=args.focused_valkey,
+                       sui_tool=args.sui_tool, sui_tool_native=args.sui_tool_native)
         result = {k: v for k, v in result.items() if k != "files"}
     else:
         if args.archive:

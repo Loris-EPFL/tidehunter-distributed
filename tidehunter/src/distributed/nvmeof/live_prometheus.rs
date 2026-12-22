@@ -1,6 +1,10 @@
 //! Pull-only aggregate live NVMe metrics. Namespace identities are evidence,
 //! never metric labels. CQ time includes the kernel, fabric, target and storage.
-use super::live_metrics::{LiveNvmeMetrics, LiveNvmeStats};
+use super::live_metrics::{
+    FRAME_BATCH_BUCKETS, FRAME_LAST_BLOCK_BUCKETS, FRAME_MEMBER_BUCKETS, LiveNvmeMetrics,
+    LiveNvmeStats,
+};
+use crate::lock_metrics;
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::{Counter, Gauge, Metric, MetricFamily, MetricType};
 use std::collections::HashMap;
@@ -8,6 +12,46 @@ use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
+
+/// Prometheus names of `LiveNvmeCounts::leased_frame_member_buckets`, in
+/// bucket order: 1, 2, 3-4, 5-8, 9-16, 17-32, 33-64, 65-128, 129-256,
+/// 257-512, >512 members per released frame.
+const FRAME_MEMBER_BUCKET_METRICS: [&str; FRAME_MEMBER_BUCKETS] = [
+    "leased_frame_members_1_total",
+    "leased_frame_members_2_total",
+    "leased_frame_members_3_4_total",
+    "leased_frame_members_5_8_total",
+    "leased_frame_members_9_16_total",
+    "leased_frame_members_17_32_total",
+    "leased_frame_members_33_64_total",
+    "leased_frame_members_65_128_total",
+    "leased_frame_members_129_256_total",
+    "leased_frame_members_257_512_total",
+    "leased_frame_members_gt_512_total",
+];
+/// Prometheus names of `LiveNvmeCounts::leased_frame_batch_buckets`, in bucket
+/// order: 1, 2, 3-4, 5-8, 9-16, >16 batches per released frame.
+const FRAME_BATCH_BUCKET_METRICS: [&str; FRAME_BATCH_BUCKETS] = [
+    "leased_frame_batches_1_total",
+    "leased_frame_batches_2_total",
+    "leased_frame_batches_3_4_total",
+    "leased_frame_batches_5_8_total",
+    "leased_frame_batches_9_16_total",
+    "leased_frame_batches_gt_16_total",
+];
+/// Prometheus names of `LiveNvmeCounts::leased_frame_last_block_buckets`, in
+/// bucket order: the exact multiple, then 1..=512, ..., 3585..=4095 bytes.
+const FRAME_LAST_BLOCK_BUCKET_METRICS: [&str; FRAME_LAST_BLOCK_BUCKETS] = [
+    "leased_frame_last_block_exact_total",
+    "leased_frame_last_block_1_512_total",
+    "leased_frame_last_block_513_1024_total",
+    "leased_frame_last_block_1025_1536_total",
+    "leased_frame_last_block_1537_2048_total",
+    "leased_frame_last_block_2049_2560_total",
+    "leased_frame_last_block_2561_3072_total",
+    "leased_frame_last_block_3073_3584_total",
+    "leased_frame_last_block_3585_4095_total",
+];
 
 fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
     let c = s.counts;
@@ -31,10 +75,40 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Waits on the acknowledgement path: at least one leased frame in flight",
         ),
         (
+            "leased_worker_spin_hits_total",
+            c.leased_worker_spin_hits,
+            false,
+            "Acknowledgement waits that found a completion already posted and did not park",
+        ),
+        (
+            "leased_worker_spin_skips_total",
+            c.leased_worker_spin_skips,
+            false,
+            "Acknowledgement waits whose pre-park spin the expected-completion gate turned off",
+        ),
+        (
+            "leased_inbox_spin_hits_total",
+            c.leased_inbox_spin_hits,
+            false,
+            "Worker inbox spins that found a READY owner-queue entry and did not park",
+        ),
+        (
+            "leased_inbox_spin_skips_total",
+            c.leased_inbox_spin_skips,
+            false,
+            "Worker inbox spins whose budget expired with nothing ready, so the worker parked",
+        ),
+        (
             "leased_worker_wait_timeouts_total",
             c.leased_worker_wait_timeouts,
             false,
             "Timed-out waits on the acknowledgement path: at least one leased frame in flight",
+        ),
+        (
+            "leased_worker_wait_polls_total",
+            c.leased_worker_wait_polls,
+            false,
+            "ppoll slices spent by parked acknowledgement waits, one syscall each, at most 20 per wait",
         ),
         (
             "leased_flushes_total",
@@ -61,6 +135,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Non-FUA frames captured by submitted namespace flushes",
         ),
         (
+            "leased_flush_bytes_total",
+            c.leased_flush_bytes,
+            false,
+            "Leased frame bytes made durable by submitted namespace flushes",
+        ),
+        (
+            "leased_flush_covered_frames_max",
+            c.max_leased_flush_covered_frames,
+            true,
+            "Most non-FUA frames one submitted namespace flush captured",
+        ),
+        (
             "read_lane_pin_failures_total",
             c.read_lane_pin_failures,
             false,
@@ -71,6 +157,60 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.leased_bytes,
             false,
             "Completed leased frame bytes",
+        ),
+        (
+            "leased_frame_encoded_bytes_total",
+            c.leased_frame_encoded_bytes,
+            false,
+            "Exact encoded length of released leased frames before block rounding",
+        ),
+        (
+            "leased_payload_bytes_total",
+            c.leased_payload_bytes,
+            false,
+            "User key and value bytes carried by released leased frames",
+        ),
+        (
+            "leased_page_bytes_total",
+            c.leased_page_bytes,
+            false,
+            "Bytes submitted in packed page writes to the owner namespace (write amplification numerator)",
+        ),
+        (
+            "leased_pages_total",
+            c.leased_pages,
+            false,
+            "Whole-page writes issued by packed mode",
+        ),
+        (
+            "leased_packed_overlapped_writes_total",
+            c.leased_packed_overlapped_writes,
+            false,
+            "Packed page writes issued while another page write of the extent was in flight",
+        ),
+        (
+            "leased_packed_page_deferrals_total",
+            c.leased_packed_page_deferrals,
+            false,
+            "Packed frames whose page flush was deferred by the accumulation policy",
+        ),
+        (
+            "leased_packed_page_deferral_seconds_total",
+            c.leased_packed_page_deferral_ns,
+            false,
+            "Time from packed frames deferred by accumulation to the covering page write submission",
+        ),
+        (
+            "leased_packed_page_overlap_waits_total",
+            c.leased_packed_page_overlap_waits,
+            false,
+            "Packed frames whose flush was blocked by an in-flight page write of the extent",
+        ),
+        (
+            "leased_packed_page_overlap_wait_seconds_total",
+            c.leased_packed_page_overlap_wait_ns,
+            false,
+            "Time from packed frames blocked by an in-flight page write to the covering page write submission",
         ),
         (
             "leased_skip_markers_total",
@@ -131,6 +271,324 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.adoption_history_full_settles,
             false,
             "Successful settles forced by full leased prefix history",
+        ),
+        (
+            "adoption_queue_wait_seconds_total",
+            c.adoption_queue_wait_ns,
+            false,
+            "Adoption request queue seconds: first refused submission to the submitted request",
+        ),
+        (
+            "adoption_queue_wait_samples_total",
+            c.adoption_queue_wait_samples,
+            false,
+            "Asynchronous adoption requests that waited for the control slot",
+        ),
+        (
+            "adoption_queue_deferrals_total",
+            c.adoption_queue_deferrals,
+            false,
+            "Adoption intents that found the control slot busy",
+        ),
+        (
+            "adoption_frontier_frames_total",
+            c.adoption_frontier_frames,
+            false,
+            "Frames covered by submitted asynchronous adoption frontiers",
+        ),
+        (
+            "adoption_frontier_samples_total",
+            c.adoption_frontier_samples,
+            false,
+            "Submitted asynchronous adoption requests carrying a frame count",
+        ),
+        (
+            "control_adoption_waits_total",
+            c.control_adoption_waits,
+            false,
+            "Checkpoint or lifecycle control requests that waited for a pending adoption",
+        ),
+        (
+            "control_adoption_wait_seconds_total",
+            c.control_adoption_wait_ns,
+            false,
+            "Control request seconds waiting for a pending adoption: closing-extent wait plus adoption round",
+        ),
+        (
+            "wait_readable_seconds_total",
+            c.wait_readable_ns,
+            false,
+            "Acknowledged write to readable published prefix seconds",
+        ),
+        (
+            "wait_readable_samples_total",
+            c.wait_readable_samples,
+            false,
+            "Acknowledged writes that waited for the published prefix",
+        ),
+        (
+            "native_fence_reresolves_total",
+            c.native_fence_reresolves,
+            false,
+            "Live resolutions that re-resolved or parked because a native-visibility batch insert overlapped them",
+        ),
+        (
+            "native_insert_hold_seconds_total",
+            c.native_insert_hold_ns,
+            false,
+            "Native-visibility batch member-loop seconds, the hold a live reader waits for",
+        ),
+        (
+            "native_insert_hold_samples_total",
+            c.native_insert_hold_samples,
+            false,
+            "Native-visibility batches whose member-loop hold was timed",
+        ),
+        (
+            "native_insert_park_seconds_total",
+            c.native_insert_park_ns,
+            false,
+            "Native-visibility live reads' seconds parked on the insert gate",
+        ),
+        (
+            "native_insert_park_samples_total",
+            c.native_insert_park_samples,
+            false,
+            "Native-visibility live reads that parked on the insert gate",
+        ),
+        (
+            "native_ack_waits_avoided_total",
+            c.native_ack_waits_avoided,
+            false,
+            "Acknowledged writes that skipped the published-floor wait in native visibility",
+        ),
+        (
+            "publication_lag_seconds_total",
+            c.publication_lag_ns,
+            false,
+            "Receipt hand-off to watermark seconds, summed over published receipt messages",
+        ),
+        (
+            "publication_lag_samples_total",
+            c.publication_lag_samples,
+            false,
+            "Receipt messages whose hand-off to watermark interval was measured",
+        ),
+        (
+            "actor_busy_seconds_total",
+            c.actor_busy_ns,
+            false,
+            "Publication actor busy seconds over its passes",
+        ),
+        (
+            "actor_busy_samples_total",
+            c.actor_busy_samples,
+            false,
+            "Publication passes the actor timed",
+        ),
+        (
+            "actor_passes_total",
+            c.actor_passes,
+            false,
+            "Publication passes the actor ran",
+        ),
+        (
+            "actor_spin_hits_total",
+            c.actor_spin_hits,
+            false,
+            "Control messages the publication actor took during its pre-park spin",
+        ),
+        (
+            "actor_parks_total",
+            c.actor_parks,
+            false,
+            "Pre-park spins that found nothing and fell back to the blocking control receive",
+        ),
+        (
+            "inline_installs_total",
+            c.inline_installs,
+            false,
+            "Frames published inline by the owner worker without a receipt message",
+        ),
+        (
+            "inline_fallback_queue_nonempty_total",
+            c.inline_fallback_queue_nonempty,
+            false,
+            "Inline publication attempts refused because a receipt was queued",
+        ),
+        (
+            "inline_fallback_actor_draining_total",
+            c.inline_fallback_actor_draining,
+            false,
+            "Inline publication attempts refused because the actor held the publication lock for its turn",
+        ),
+        (
+            "inline_fallback_lock_busy_total",
+            c.inline_fallback_lock_busy,
+            false,
+            "Inline publication attempts refused because another inline pass held the publication lock",
+        ),
+        (
+            "inline_fallback_not_frontier_total",
+            c.inline_fallback_not_frontier,
+            false,
+            "Inline publication attempts refused because the frame was not at the publication frontier",
+        ),
+        (
+            "publication_combine_hits_total",
+            c.publication_combine_hits,
+            false,
+            "Flat-combining retries that took the publication lock and ran the combined drain",
+        ),
+        (
+            "publication_combine_gives_up_total",
+            c.publication_combine_gives_up,
+            false,
+            "Flat-combining retries that found the publication lock held at their budget and left the burst to the actor",
+        ),
+        (
+            "publication_queue_depth_max",
+            c.max_publication_queue_depth,
+            true,
+            "Deepest per-owner receipt inbox backlog observed at a hand-off",
+        ),
+        (
+            "floor_wait_seconds_total",
+            c.floor_wait_ns,
+            false,
+            "Caller seconds waiting on the published floor",
+        ),
+        (
+            "floor_wait_samples_total",
+            c.floor_wait_samples,
+            false,
+            "Caller waits on the published floor",
+        ),
+        (
+            "floor_wait_parks_total",
+            c.floor_wait_parks,
+            false,
+            "Floor waits that parked on a shard instead of finding the watermark covering them",
+        ),
+        (
+            "leased_ack_spin_hits_total",
+            c.leased_ack_spin_hits,
+            false,
+            "Caller ack spins that found the slot outcome installed and did not park",
+        ),
+        (
+            "leased_ack_spin_skips_total",
+            c.leased_ack_spin_skips,
+            false,
+            "Caller ack spins whose budget expired, so the caller parked on the slot",
+        ),
+        (
+            "leased_seal_members_total",
+            c.leased_seal_members,
+            false,
+            "Member values carried by sealed leased frames",
+        ),
+        (
+            "leased_seal_samples_total",
+            c.leased_seal_samples,
+            false,
+            "Sealed leased frames whose member count was recorded",
+        ),
+        (
+            "leased_seal_members_max",
+            c.max_leased_seal_members,
+            true,
+            "Widest sealed leased frame by member count",
+        ),
+        (
+            "leased_slots_in_flight_total",
+            c.leased_slots_in_flight,
+            false,
+            "Leased frames in flight summed over submissions",
+        ),
+        (
+            "leased_slots_in_flight_samples_total",
+            c.leased_slots_in_flight_samples,
+            false,
+            "Submissions whose in-flight count was recorded",
+        ),
+        (
+            "leased_slots_in_flight_max",
+            c.max_leased_slots_in_flight,
+            true,
+            "Deepest leased window occupancy after a submission",
+        ),
+        (
+            "leased_copy_lane_jobs_total",
+            c.leased_copy_lane_jobs,
+            false,
+            "Member copies handed to a leased copy lane",
+        ),
+        (
+            "leased_copy_inline_total",
+            c.leased_copy_inline,
+            false,
+            "Member copies the ordering thread filled: lane full, stopped, absent, or too late",
+        ),
+        (
+            "resume_attempts_total",
+            c.resume_attempts,
+            false,
+            "Write-resume attempts that reached the reconnect",
+        ),
+        (
+            "resume_rewrites_total",
+            c.resume_rewrites,
+            false,
+            "Write resumes that rewrote retained frames",
+        ),
+        (
+            "resume_frames_total",
+            c.resume_frames,
+            false,
+            "Retained frames rewritten by write resumes",
+        ),
+        (
+            "resume_refused_total",
+            c.resume_refused,
+            false,
+            "Write resumes refused by a decision check or by the budget",
+        ),
+        (
+            "resume_failed_step_session_total",
+            c.resume_failed_step_session,
+            false,
+            "Write-resume attempts that failed in the session rebuild",
+        ),
+        (
+            "resume_failed_step_probe_total",
+            c.resume_failed_step_probe,
+            false,
+            "Write-resume attempts that failed in the extent probe",
+        ),
+        (
+            "resume_failed_step_data_total",
+            c.resume_failed_step_data,
+            false,
+            "Write-resume attempts that failed in the data rewrite",
+        ),
+        (
+            "resume_failed_step_declare_total",
+            c.resume_failed_step_declare,
+            false,
+            "Write-resume attempts that failed in the adoption declaration",
+        ),
+        (
+            "resume_failed_step_reopen_total",
+            c.resume_failed_step_reopen,
+            false,
+            "Write-resume attempts that failed in the detached-queue reopen",
+        ),
+        (
+            "resume_failed_step_bound_total",
+            c.resume_failed_step_bound,
+            false,
+            "Write-resume attempts that failed the final budget or lease check",
         ),
         (
             "leased_failed_writes_total",
@@ -254,6 +712,48 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         "Successful leased block writes including skips: submission return to local CQE harvest; includes worker wake delay; not device time; excludes failed writes and drain",
     );
     stage!(
+        "leased_put_admission",
+        leased_put_admission_ns,
+        leased_put_admission_samples,
+        "Sampled leased put caller admission: write entry to the window READY (validation, credit reservation, allocation, slot encode)",
+    );
+    stage!(
+        "leased_put_encode",
+        leased_put_encode_ns,
+        leased_put_encode_samples,
+        "Sampled leased put frame encode and copy: the leased group build",
+    );
+    stage!(
+        "leased_put_submit",
+        leased_put_submit_ns,
+        leased_put_submit_samples,
+        "Sampled leased put WAL append submission: build complete to submission return (lease or extent step, receipts, io_uring submit)",
+    );
+    stage!(
+        "leased_put_completion",
+        leased_put_completion_ns,
+        leased_put_completion_samples,
+        "Sampled leased put owner completion: its frame's submission return to the local CQE harvest",
+    );
+    stage!(
+        "leased_put_ack",
+        leased_put_ack_ns,
+        leased_put_ack_samples,
+        "Sampled leased put caller acknowledgement: wait for the published prefix to cover it, after its frame completed and published",
+    );
+    stage!(
+        "leased_put_readable_own",
+        leased_put_readable_own_ns,
+        leased_put_readable_own_samples,
+        "Sampled leased put readable ack until its own batch published; zero means it was already published when the wait began",
+    );
+    stage!(
+        "leased_put_readable_prefix",
+        leased_put_readable_prefix_ns,
+        leased_put_readable_prefix_samples,
+        "Sampled leased put readable ack after its own batch published, waiting for an earlier unresolved batch; own plus prefix is the readable wait",
+    );
+    stage!(
         "extent_switch",
         extent_switch_ns,
         extent_switch_samples,
@@ -346,10 +846,22 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         "Aggregate namespace setup time in seconds"
     );
     stage!(
+        "grant_resolve",
+        grant_resolve_ns,
+        grant_resolve_samples,
+        "Residual WAL grant resolve exchanges (miss before a subsystem grant or file pin exists) in seconds"
+    );
+    stage!(
         "read_io",
         read_io_ns,
         read_io_samples,
         "Aggregate read I/O wait time in seconds"
+    );
+    stage!(
+        "read_io_inline",
+        read_io_inline_ns,
+        read_io_inline_samples,
+        "Inline flight I/O stage in seconds: submitting enter return to that flight's CQE harvest; excludes CRC and decode"
     );
     stage!(
         "delivery",
@@ -416,13 +928,43 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "grant_evictions_total",
             c.grant_evictions,
             false,
-            "Cached file grants retired to make room",
+            "Steady-state cached subsystem grants evicted by the per-lane grant capacity",
+        ),
+        (
+            "lane_poll_unsupported_grants_total",
+            c.lane_poll_unsupported_grants,
+            false,
+            "Lane grants whose block device has queue/io_poll=0 and used the interrupt ring",
         ),
         (
             "copy_bytes_avoided_total",
             c.copy_bytes_avoided,
             false,
             "Member bytes delivered as slices of the I/O block instead of a copy",
+        ),
+        (
+            "read_eio_retries_total",
+            c.read_eio_retries,
+            false,
+            "Read CQEs that returned EIO and were resubmitted",
+        ),
+        (
+            "read_eio_exhausted_total",
+            c.read_eio_exhausted,
+            false,
+            "Read operations that still returned EIO after every retry",
+        ),
+        (
+            "write_eio_retries_total",
+            c.write_eio_retries,
+            false,
+            "Write CQEs that returned EIO and were rewritten",
+        ),
+        (
+            "write_eio_exhausted_total",
+            c.write_eio_exhausted,
+            false,
+            "Write operations that still failed after every rewrite",
         ),
         (
             "leased_frame_batches_total",
@@ -435,6 +977,12 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.write_submit_calls,
             false,
             "Write-queue io_uring enter calls that consumed an SQE",
+        ),
+        (
+            "read_enters_total",
+            c.read_enters,
+            false,
+            "Read-path io_uring enter calls: submit, wait or polled reap",
         ),
         (
             "owner_drains_total",
@@ -509,6 +1057,39 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Submissions of a leased group deferred earlier for credit",
         ),
     ]);
+    for (name, bucket) in FRAME_MEMBER_BUCKET_METRICS
+        .iter()
+        .zip(c.leased_frame_member_buckets.iter())
+    {
+        values.push((
+            *name,
+            *bucket,
+            false,
+            "Released leased frames by member-count bucket",
+        ));
+    }
+    for (name, bucket) in FRAME_BATCH_BUCKET_METRICS
+        .iter()
+        .zip(c.leased_frame_batch_buckets.iter())
+    {
+        values.push((
+            *name,
+            *bucket,
+            false,
+            "Released leased frames by batch-count bucket",
+        ));
+    }
+    for (name, bucket) in FRAME_LAST_BLOCK_BUCKET_METRICS
+        .iter()
+        .zip(c.leased_frame_last_block_buckets.iter())
+    {
+        values.push((
+            *name,
+            *bucket,
+            false,
+            "Released block-layout leased frames by last-block fill bucket",
+        ));
+    }
     // Each evidence entry contains cumulative per-owner counters. Use only the
     // latest snapshot per partition, not the sum of overlapping snapshots.
     let mut latest = HashMap::new();
@@ -619,7 +1200,24 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             false,
             "Fence evidence entries dropped due to bounded capacity",
         ),
+        (
+            "namespace_watch_degraded_total",
+            crate::distributed::nvmeof::live_connect::namespace_watch_degraded_total(),
+            false,
+            "Namespace resolutions that fell back from kernel uevents to bounded sysfs rescans",
+        ),
     ]);
+    // Always-on lock evidence of the whole process: one row per class and part,
+    // named exactly as the JSON delta fields, so a scrape and an artifact rank
+    // the same locks.
+    lock_metrics::visit(&s.locks, &mut |name, value| {
+        values.push((
+            name,
+            value,
+            false,
+            "Lock acquisitions, contention, blocking wait and sampled hold (process-global)",
+        ));
+    });
     values
 }
 

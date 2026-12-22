@@ -79,6 +79,7 @@ impl Cached {
             &HybridIndexConfig::default(),
             cuts.clone(),
             metrics.clone(),
+            &[0],
         )
         .expect("a keyspace with a value cache opens");
         Self {
@@ -153,7 +154,9 @@ impl Cached {
             Some(ResolvedValue::Position(found)) => {
                 panic!(
                     "key {key} at {cut:?} was not resident; the index named {}:{} member {}",
-                    found.batch.epoch, found.batch.sequence, found.operation_index,
+                    found.batch().epoch,
+                    found.batch().sequence,
+                    found.operation_index(),
                 )
             }
             None => None,
@@ -176,7 +179,9 @@ impl Cached {
             Some(ResolvedValue::Resident { value, .. }) => Some(value),
             Some(ResolvedValue::Position(found)) => panic!(
                 "key {key} was not resident; the index named {}:{} member {}",
-                found.batch.epoch, found.batch.sequence, found.operation_index,
+                found.batch().epoch,
+                found.batch().sequence,
+                found.operation_index(),
             ),
             None => None,
         }
@@ -233,7 +238,7 @@ fn a_cut_below_an_overwrite_never_serves_the_newer_resident_value() {
     fixture.table.advance_applied(version(5));
     assert_eq!(
         fixture.lookup(1, version(3)).map(|found| match found {
-            ResolvedValue::Position(position) => position.batch,
+            ResolvedValue::Position(position) => position.batch(),
             ResolvedValue::Resident { .. } => panic!("a cut below the overwrite is not resident"),
         }),
         Some(version(2)),
@@ -433,7 +438,7 @@ fn an_unloaded_cell_is_read_from_its_owner_not_its_lru() {
     // The cut-checked lookup names the member position the owner read needs.
     match fixture.lookup(1, version(3)) {
         Some(ResolvedValue::Position(found)) => assert_eq!(
-            found.batch,
+            found.batch(),
             version(2),
             "the cut resolves the member the put wrote",
         ),
@@ -520,7 +525,7 @@ fn a_concurrent_overwrite_never_lets_a_later_read_return_the_old_value() {
                     .try_into()
                     .expect("the fixture publishes eight-byte values"),
             ),
-            Some(ResolvedValue::Position(position)) => position.batch.sequence,
+            Some(ResolvedValue::Position(position)) => position.batch().sequence,
             None => panic!("the key is present at every cut this test samples"),
         }
     }
@@ -579,5 +584,116 @@ fn a_concurrent_overwrite_never_lets_a_later_read_return_the_old_value() {
         fixture.value_now(1).as_deref(),
         Some(&LAST.to_be_bytes()[..]),
         "after the last publication every later read sees it",
+    );
+}
+
+/// The native batch fence exists so a resolution that overlaps one batch's
+/// insert cannot be answered from a *lower* cut: the publisher may insert a
+/// later batch before an earlier one, and a cut at the earlier batch's sequence
+/// would hide the newer, already-inserted value. This is the regression the
+/// seqlock fence prevents.
+///
+/// Batch C writes key 9 at sequence 20 and is published first. A paused batch B
+/// (sequence 10, keys 1 and 2) then holds the insert fence after its first
+/// member. A live read of key 9 must park and resolve after B, returning C's
+/// resident value; it must never answer from a cut below B, which would make
+/// key 9 absent (C is above that cut).
+#[test]
+fn an_unrelated_batch_insert_does_not_hide_a_newer_resident_value() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let fixture = Cached::new("hybrid-fence-unrelated-batch", 16, 1);
+    let ks = fixture.ks();
+    fixture.publish(RecordKind::Put, 9, 20, b"newer");
+    let live = |key: u8| match fixture.lookup(key, fixture.table.live_cut()) {
+        Some(ResolvedValue::Resident { value, .. }) => Some(value),
+        Some(ResolvedValue::Position(found)) => panic!(
+            "key {key} was not resident; the index named {}:{}",
+            found.batch().epoch,
+            found.batch().sequence
+        ),
+        None => None,
+    };
+    assert_eq!(live(9).as_deref(), Some(&b"newer"[..]));
+
+    let (entered, resume) = fixture.table.pause_after_member(0);
+    let writer = {
+        let table = fixture.table.clone();
+        thread::spawn(move || {
+            let value = Bytes::copy_from_slice(b"b");
+            let one = [1u8; 4];
+            let two = [2u8; 4];
+            let mutations = [
+                PublishedMutation {
+                    keyspace: ks,
+                    key: &one,
+                    kind: RecordKind::Put,
+                    position: position(10, 1_000),
+                    value: Some(&value),
+                },
+                PublishedMutation {
+                    keyspace: ks,
+                    key: &two,
+                    kind: RecordKind::Put,
+                    position: position(10, 2_000),
+                    value: Some(&value),
+                },
+            ];
+            table.insert_published(&mutations, 64)
+        })
+    };
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the insert paused after its first member");
+
+    let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let reader = {
+        let table = fixture.table.clone();
+        thread::spawn(move || {
+            let _ = started_tx.send(());
+            let answer = table.get_value(ks, &[9; 4], table.live_cut());
+            let _ = result_tx.send(answer);
+        })
+    };
+    started_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the reader started");
+    // The reader must not answer from the in-progress batch's window.
+    assert!(
+        matches!(result_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "a live read returned while an unrelated batch's insert was in progress"
+    );
+    resume.send(()).expect("the insert resumes");
+    writer
+        .join()
+        .expect("the insert thread joins")
+        .expect("publish");
+    let answer = result_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the read resolves after the insert")
+        .expect("lookup");
+    match answer {
+        Some(ResolvedValue::Resident { value, .. }) => {
+            assert_eq!(
+                value.as_ref(),
+                b"newer",
+                "the read must return the newer resident value, not a cut below the paused batch"
+            );
+        }
+        Some(ResolvedValue::Position(found)) => panic!(
+            "key 9 was not resident; the index named {}:{}",
+            found.batch().epoch,
+            found.batch().sequence
+        ),
+        None => panic!("the read answered from a cut below the paused batch"),
+    }
+    reader.join().expect("the reader joins");
+    assert_eq!(
+        live(9).as_deref(),
+        Some(&b"newer"[..]),
+        "the value must not regress after the insert completes"
     );
 }

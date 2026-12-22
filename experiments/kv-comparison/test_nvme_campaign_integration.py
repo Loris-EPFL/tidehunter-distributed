@@ -21,7 +21,8 @@ class CampaignModeTests(unittest.TestCase):
         names = (*cloud_campaign.LIVE_NVME_COUNTERS,
                  'leased_frames', 'leased_skip_markers', 'fua_writes', 'grant_misses',
                  'controller_connect_ns', 'controller_connect_samples', 'leased_flushes',
-                 'leased_flush_covered_frames', 'read_lane_pin_failures')
+                 'leased_flush_covered_frames', 'read_lane_pin_failures',
+                 'lane_poll_unsupported_grants')
         start = dict.fromkeys(names, 7)
         counters = dict.fromkeys(names, 0)
         counters.update(values)
@@ -324,12 +325,18 @@ class CampaignModeTests(unittest.TestCase):
             value = 554 if name == 'adoption_async_exchanges' else 0
             current['end']['live_nvmeof'][name] = value
             current['live_nvmeof']['counters'][name] = value
+        # The current engine counts every live read submission under read_rpc_count.
         current['start']['coordinator']['read_rpc_count'] = 0
-        current['end']['coordinator']['read_rpc_count'] = 0
-        current['deltas']['coordinator']['counters']['read_rpc_count'] = 0
+        current['end']['coordinator']['read_rpc_count'] = 1
+        current['deltas']['coordinator']['counters']['read_rpc_count'] = 1
         self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(current, mixed, self.exported(mixed))['qualified'])
+        bad = copy.deepcopy(current)
+        bad['deltas']['coordinator']['counters']['read_rpc_count'] = 2
+        self.assertIn('mixed workload coordinator read RPC evidence differs',
+                      cloud_campaign.qualify_live_nvme_measurement(bad, mixed, self.exported(mixed))['reasons'])
         for name, value, reason in (
-                ('metadata_requests', 554 + mixed['read_lanes'] + 2, 'permanent export sent owner requests for reads'),
+                ('metadata_requests', 554 + mixed['read_lanes'] * mixed.get('owner_count', 5) + 2,
+                 'permanent export sent owner requests for reads'),
                 ('unknown_writes', 1, 'live NVMe errors or unknown writes observed')):
             bad = copy.deepcopy(current)
             bad['end']['live_nvmeof'][name] = bad['start']['live_nvmeof'][name] + value
@@ -358,7 +365,8 @@ class CampaignModeTests(unittest.TestCase):
                           cloud_campaign.qualify_live_nvme_measurement(current, job, self.exported(job))['reasons'])
         for field, value, reason in (
                 ('namespace_connects', job.get('owner_count', 1) + 1, 'permanent export made more than one controller connect'),
-                ('metadata_requests', job['read_lanes'] + 2, 'permanent export sent owner requests for reads')):
+                ('metadata_requests', job['read_lanes'] * job.get('owner_count', 5) + 2,
+                 'permanent export sent owner requests for reads')):
             bad = copy.deepcopy(evidence)
             bad['end']['live_nvmeof'][field] = value
             bad['live_nvmeof']['counters'][field] = value
@@ -625,6 +633,79 @@ class CampaignModeTests(unittest.TestCase):
             cloud_campaign.make_matrix(spec)
 
 
+class CacheDeclaredReadAdmissionTest(unittest.TestCase):
+    """A declared cache may serve every measured read; the route stays proven."""
+
+    @staticmethod
+    def evidence(**values):
+        names = (*cloud_campaign.LIVE_NVME_COUNTERS,
+                 'leased_frames', 'leased_skip_markers', 'fua_writes', 'grant_misses',
+                 'controller_connect_ns', 'controller_connect_samples', 'leased_flushes',
+                 'leased_flush_covered_frames', 'read_lane_pin_failures',
+                 'lane_poll_unsupported_grants')
+        start = dict.fromkeys(names, 7)
+        counters = dict.fromkeys(names, 0)
+        counters.update(values)
+        end = {name: start[name] + value for name, value in counters.items()}
+        return {'measurement_attempted': True, 'measurement_drained': True,
+                'start': {'live_nvmeof': start, 'coordinator': {'read_profile_live_inline': 0}},
+                'end': {'live_nvmeof': end, 'coordinator': {'read_profile_live_inline': 0}},
+                'deltas': {'coordinator': {'available': True,
+                                           'counters': {'read_profile_live_inline': 0}}},
+                'live_nvmeof': {'available': True, 'counters': counters}}
+
+    @staticmethod
+    def read_job(**changes):
+        job = {'backend': 'tidehunter_nvme_rdma', 'group': 'G18R',
+               'mix': cloud_campaign.mix(read=100), 'live_inline_reads': True,
+               'concurrency': 16, 'measurement_operations': 10, 'value_size': 8192,
+               'durability_tier': 'native', 'read_lanes': 2,
+               'value_cache_size': 0, 'coordinator_cache_bytes': 0}
+        job.update(changes)
+        return job
+
+    def test_cache_declared_all_hit_admits_with_record(self):
+        for cache in ({'value_cache_size': 1000}, {'coordinator_cache_bytes': 1024**3}):
+            job = self.read_job(**cache)
+            evidence = self.evidence()
+            if job['coordinator_cache_bytes']:
+                evidence['start']['coordinator']['hits'] = 0
+                evidence['end']['coordinator']['hits'] = 10
+                evidence['deltas']['coordinator']['counters']['hits'] = 10
+            result = cloud_campaign.qualify_live_nvme_measurement(evidence, job)
+            self.assertTrue(result['qualified'], (cache, result['reasons']))
+            self.assertTrue(result['cache_served_all_reads'])
+            self.assertEqual(result['read_sources']['completed_read_ops'], 0)
+            self.assertEqual(result['read_sources']['value_cache_size'],
+                             job['value_cache_size'])
+            self.assertEqual(result['read_sources']['coordinator_cache_bytes'],
+                             job['coordinator_cache_bytes'])
+
+    def test_cache_off_zero_live_reads_still_rejects(self):
+        result = cloud_campaign.qualify_live_nvme_measurement(self.evidence(), self.read_job())
+        self.assertFalse(result['qualified'])
+        self.assertIn('no completed live NVMe reads observed', result['reasons'])
+        self.assertFalse(result['cache_served_all_reads'])
+
+    def test_cache_declared_read_only_cell_requires_preload_writes(self):
+        job = self.read_job(value_cache_size=1000)
+        evidence = self.evidence()
+        for boundary in (evidence['start']['live_nvmeof'], evidence['end']['live_nvmeof']):
+            boundary['completed_write_ops'] = 0
+            boundary['completed_write_bytes'] = 0
+        result = cloud_campaign.qualify_live_nvme_measurement(evidence, job)
+        self.assertFalse(result['qualified'])
+        self.assertIn('no completed live NVMe writes during preload', result['reasons'])
+
+    def test_one_zero_read_counter_is_not_all_hit(self):
+        job = self.read_job(value_cache_size=1000)
+        result = cloud_campaign.qualify_live_nvme_measurement(
+            self.evidence(completed_read_ops=5), job)
+        self.assertFalse(result['qualified'])
+        self.assertIn('incomplete completed live NVMe read counters', result['reasons'])
+        self.assertFalse(result['cache_served_all_reads'])
+
+
 class HostCpuIntervalTests(unittest.TestCase):
     def test_kernel_work_is_host_scoped_and_reboots_are_unavailable(self):
         def snapshot(boot, counters):
@@ -758,7 +839,9 @@ class ControllerBoundaryTests(unittest.TestCase):
 
     def test_shared_tcp_source_reuses_prepared_owner_dataset(self):
         options = {'external_remote_config': {'read_lanes': 1}, 'evidence': 'old'}
-        self.c.shared_tide = {'identity': ('source', 'tcp', 'synchronous', 'adaptive'), 'options': copy.deepcopy(options)}
+        self.c.shared_tide = {'identity': ('source', 'tcp', 'synchronous',
+                                          ('native', 'native'), 'adaptive'),
+                              'options': copy.deepcopy(options)}
         job = {'backend': 'tidehunter_nvme_tcp', 'sealed_dataset': {'source_id': 'source'}, 'read_lanes': 4,
                'durability_tier': 'synchronous'}
         self.c.prepare_tide = Mock(side_effect=AssertionError('must reuse prepared dataset'))

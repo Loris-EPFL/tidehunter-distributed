@@ -209,11 +209,30 @@ pub struct BackendInfo {
     pub configuration: serde_json::Value,
 }
 
+/// Logical id of the relocation marker, outside every dataset and interference
+/// id, so the marker never aliases a measured key.
+pub const RELOCATION_MARKER_KEY_ID: u64 = u64::MAX;
+
+/// Payload of the marker entry. Its keyspace exists only to carry this record,
+/// and that keyspace's relocation filter stops at every entry in it.
+pub const RELOCATION_MARKER_VALUE: &[u8] = b"kv-relocation-stop-v1";
+
 /// Generic dispatch avoids a boxed future/allocation on every local cache hit.
 /// A timed-out mutation has an unknown outcome; cancellation is not rollback.
 /// `get_many` returns exactly one entry per key, in caller order, or an error.
 pub trait KvBackend: Send + Sync + 'static {
     fn info(&self) -> BackendInfo;
+    /// True when one store call runs to completion on the calling thread.
+    ///
+    /// The runner then issues the call on the phase's dispatch thread instead
+    /// of handing it to a dedicated worker thread. The measured interval is
+    /// unchanged: `scheduled_ns` is still the admission attempt and the sample
+    /// still ends when the response bytes are materialized. A backend must not
+    /// report this while a call awaits inside the engine, because one dispatch
+    /// thread can then hold only one call in flight.
+    fn dispatches_on_caller(&self) -> bool {
+        false
+    }
     /// Cold, nonblocking local engine health observation. `None` means that
     /// this backend exposes no local background-thread health capability.
     fn check_background_health(&self) -> Option<BackendResult<()>> {
@@ -252,6 +271,26 @@ pub trait KvBackend: Send + Sync + 'static {
     /// boundary. Backends must not sample owners while it is open.
     fn set_measurement_window(&self, _open: bool) {}
 
+    /// Request one background relocation pass after the measurement phase.
+    /// The request returns at once; the completion gate bounds the pass because
+    /// the worker has no non-test completion signal.
+    fn start_relocation(&self) -> BackendResult<()> {
+        Err(unsupported("post-measurement relocation"))
+    }
+
+    /// Write one relocation marker into the backend's filtered marker keyspace,
+    /// if it declares one, and report whether it did. The marker is the pass's
+    /// deterministic terminal: a `StopRelocation` record in the scanned region,
+    /// independent of the frozen scan cut. A backend without a marker keyspace
+    /// reports `false` and writes nothing; the audit dataset is never touched.
+    fn write_relocation_marker(
+        &self,
+        _key: tidehunter::minibytes::Bytes,
+        _value: tidehunter::minibytes::Bytes,
+    ) -> impl Future<Output = BackendResult<bool>> + Send {
+        async { Ok(false) }
+    }
+
     /// Observe read counters outside timed API calls. Unsupported backends report absence.
     fn read_observation(&self) -> BackendResult<serde_json::Value> {
         Ok(
@@ -274,6 +313,13 @@ pub trait KvBackend: Send + Sync + 'static {
     /// Capture and disable the selected read profile.
     fn finish_read_profile(&self) -> impl Future<Output = BackendResult<serde_json::Value>> + Send {
         async { Err(unsupported("measurement-phase read profiling")) }
+    }
+
+    /// True when the backend publishes cumulative read-profile counters that
+    /// stay valid without the finite sample. The runner then harvests them at
+    /// every measurement boundary, armed or not.
+    fn supports_read_profile(&self) -> bool {
+        false
     }
 
     /// Arm bounded write diagnostics at the measurement boundary.
@@ -392,60 +438,4 @@ pub fn unsupported(operation: &str) -> Box<dyn std::error::Error + Send + Sync> 
 }
 
 #[cfg(test)]
-mod ack_contract_tests {
-    use super::*;
-
-    #[test]
-    fn contracts_serialize_and_reject_unsupported_stores() {
-        assert_eq!(AckContract::default(), AckContract::Synced);
-        for contract in [
-            AckContract::Synced,
-            AckContract::OsBuffered,
-            AckContract::PeriodicSync,
-            AckContract::PageCache,
-        ] {
-            let encoded = serde_json::to_value(contract).unwrap();
-            assert_eq!(encoded, contract.as_str());
-            assert_eq!(
-                serde_json::from_value::<AckContract>(encoded).unwrap(),
-                contract
-            );
-            for store in ["valkey_tcp", "valkey_rdma", "kvrocks", "garnet"] {
-                let expected = contract == AckContract::Synced
-                    || matches!(
-                        (store, contract),
-                        (
-                            "valkey_tcp" | "valkey_rdma",
-                            AckContract::OsBuffered | AckContract::PeriodicSync
-                        ) | ("kvrocks", AckContract::PageCache)
-                    );
-                assert_eq!(contract.validate_for(store).is_ok(), expected);
-            }
-        }
-        assert!(serde_json::from_value::<AckContract>(serde_json::json!("unknown")).is_err());
-        for invalid in [
-            serde_json::json!({"synced": null}),
-            serde_json::json!(null),
-            serde_json::json!(1),
-            serde_json::json!(false),
-        ] {
-            assert!(serde_json::from_value::<AckContract>(invalid).is_err());
-        }
-    }
-
-    #[test]
-    fn relaxed_acknowledgements_match_the_campaign_contract() {
-        assert_eq!(AckContract::Synced.acknowledgement(), None);
-        for contract in [
-            AckContract::OsBuffered,
-            AckContract::PeriodicSync,
-            AckContract::PageCache,
-        ] {
-            // These strings are a cross-language admission contract, not a
-            // durability inference made by the benchmark client.
-            let text = contract.acknowledgement().unwrap();
-            let python = include_str!("../../../experiments/kv-comparison/ack_contract.py");
-            assert!(python.contains(&format!("return \"{text}\"")));
-        }
-    }
-}
+mod ack_contract_tests;

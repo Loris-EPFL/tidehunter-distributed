@@ -9,21 +9,22 @@
 //! position through the ordinary position read. Recovery replay stays
 //! sealed-only.
 //!
-//! The position is built by the one constructor publication uses,
-//! [`VersionPosition::member`], from the batch address and the member
-//! descriptor. Its `payload_crc` here is the CRC-32 of the member payload the
-//! owner just read (after the member's `[len u32][checksum u32]` header): it
-//! only verifies that transfer. It is never stored. The copy ladder re-points
-//! positions taken from the index view and reuses their `payload_crc`, so a
-//! corrupt survivor can never launder a matching CRC into the index.
+//! The position is an owner-side full-address DTO ([`OwnerPosition`]): the
+//! owner has no location table, so it carries `(partition, generation)`
+//! directly and the coordinator translates it at the boundary. Its
+//! `payload_crc` here is the CRC-32 of the member payload the owner just read
+//! (after the member's `[len u32][checksum u32]` header): it only verifies
+//! that transfer. It is never stored. The copy ladder re-points positions
+//! taken from the index view and reuses their `payload_crc`, so a corrupt
+//! survivor can never launder a matching CRC into the index.
 //!
 //! The scan reads only bytes the owner already adopted (`end` at or below the
 //! adopted end), so it never races a leased write; a corrupt group below that
 //! end is an error, never an end of history.
-use super::wal_replay::FRAME_BOUNDARY;
+use super::wal_replay::{FRAME_BOUNDARY, ReplayStart, StartProof};
 use super::*;
 use crate::distributed::codec::MEMBER_HEADER_LEN;
-use crate::distributed::hybrid::position::VersionPosition;
+use crate::distributed::types::OwnerPosition;
 use minibytes::Bytes;
 
 /// One put member of a scanned batch: its keyspace, index position and reduced
@@ -31,9 +32,9 @@ use minibytes::Bytes;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RelocationPut {
     pub keyspace: u8,
-    /// Crate-internal: `VersionPosition` is not a public type; the page is
-    /// only produced and consumed inside the crate and by serde.
-    pub(crate) position: VersionPosition,
+    /// Crate-internal: the owner-side full-address position; the coordinator
+    /// translates it to a `VersionPosition` at the boundary.
+    pub(crate) position: OwnerPosition,
     pub reduced_key: Bytes,
 }
 
@@ -62,8 +63,10 @@ pub struct RelocationPage {
 impl PartitionLog {
     /// Metadata of the complete batches in `[from, end)`. `end` must not
     /// exceed the adopted end; otherwise the page is empty with the current
-    /// `available_end`, a deferral and not an error. Takes `state` only to
-    /// copy the root and adopted end; reads and decoding run without it.
+    /// `available_end`, a deferral and not an error. A deferred page raises a
+    /// barrier demand so the syncer's adoption publishes leased bytes above
+    /// the adopted end before it persists. Takes `state` only to copy the
+    /// root and adopted end; reads and decoding run without it.
     pub fn relocation_page(
         &self,
         from: u64,
@@ -91,6 +94,15 @@ impl PartitionLog {
             }
         }
         if end > available_end {
+            // The cut is above the adopted end: leased bytes become visible
+            // in `appended_end` only when the syncer's adoption publishes
+            // them. Raise a barrier demand so the serving round adopts before
+            // it persists; the coordinator's next poll then sees the fresh
+            // end. Memory-only: this worker runs no file I/O, and a failed or
+            // ended frontier leaves the page deferred as before.
+            if let Some(frontier) = self.frontier.get() {
+                let _ = frontier.request_barrier_sync();
+            }
             return Ok(RelocationPage {
                 start,
                 available_end,
@@ -103,7 +115,12 @@ impl PartitionLog {
         // `end` whole, up to the adopted end, and name only its batches that
         // start below `end`.
         let page = self.replay_groups(
-            from..end,
+            ReplayStart {
+                at: from,
+                end,
+                proof: StartProof::Walk,
+                live: self.live_stream,
+            },
             available_end,
             root.as_deref(),
             None,
@@ -144,13 +161,14 @@ impl PartitionLog {
                         .encoded()
                         .get(member_start + MEMBER_HEADER_LEN..member_end)
                         .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
-                    let position = VersionPosition::member(
-                        batch.version(),
-                        receipt.address(),
-                        descriptor.operation_index,
-                        *descriptor,
-                        crc32fast::hash(payload),
-                    );
+                    let address = OwnerPosition::member_address(receipt.address(), *descriptor)
+                        .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
+                    let position = OwnerPosition {
+                        batch: batch.version(),
+                        operation_index: descriptor.operation_index,
+                        payload_crc: crc32fast::hash(payload),
+                        address,
+                    };
                     puts.push(RelocationPut {
                         keyspace: keyspace.0,
                         position,

@@ -153,13 +153,14 @@ fn write_range(db: &Arc<Db>, fixture: &Fixture, partition: u32, first: u64, coun
 fn durable_end(db: &Arc<Db>, partition: u32, generation: u64) -> u64 {
     db.remote_for_test()
         .write_core()
-        .publisher
-        .lock()
-        .checkpoint_state()
-        .positions
-        .get(&(partition, generation))
+        .with_publisher(move |state| {
+            state
+                .positions
+                .get(&(partition, generation))
+                .map(|position| position.durable_end)
+        })
+        .expect("publisher capture")
         .unwrap_or_else(|| panic!("no position for partition {partition} generation {generation}"))
-        .durable_end
 }
 
 /// Sorted WAL file indexes of `generation` on owner `owner`.
@@ -263,7 +264,8 @@ fn a_latched_position_survives_a_pass_driven_by_another_stream() {
         .expect("index read")
         .expect("the key is indexed");
     assert_eq!(
-        overwrite.batch, cut,
+        overwrite.batch(),
+        cut,
         "premise: the overwrite's version is the pinned cut"
     );
     let old_position = db
@@ -272,11 +274,14 @@ fn a_latched_position_survives_a_pass_driven_by_another_stream() {
         .get(ks, &key(KEY), cut)
         .expect("pin-cut index read")
         .expect("the pinned cut names the old position");
+    let old_address = old_position
+        .resolve_address(db.remote_for_test().hybrid_table().locations())
+        .expect("pinned position location resolves");
     assert_eq!(
-        old_position.address.segment_generation, pinned_generation,
+        old_address.segment_generation, pinned_generation,
         "premise: the pinned cut resolves generation 1's position: {old_position:?}"
     );
-    let old_file = old_position.address.offset / FILE;
+    let old_file = old_address.offset / FILE;
     assert_eq!(
         old_file, 0,
         "premise: generation 1's first write is in WAL file 0"

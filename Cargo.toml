@@ -2,8 +2,11 @@
 members = [
     "tidehunter",
     "tidehunter-fabric",
+    "tidehunter-sync-core",
     "benchmarks/random_access_speed_test",
     "benchmarks/benchmark",
+    "benchmarks/paper-benchmark",
+    "benchmarks/paper-benchmark/generator",
     "benchmarks/kv-research",
     "benchmarks/read_window_test",
     "benchmarks/index_benchmark",
@@ -13,6 +16,16 @@ members = [
     "tools/tideconsole",
 ]
 resolver = "2"
+
+# The measured campaign binary only. Thinner codegen shrinks per-call CPU in the
+# engine and harness; CI and test builds keep the default release profile.
+[profile.bench-release]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+# .cargo/config.toml sets the release panic strategy to abort; restate it here so
+# the measured profile never changes it implicitly. A server panic is fatal.
+panic = "abort"
 
 [workspace.dependencies]
 rand = "0.8.5"

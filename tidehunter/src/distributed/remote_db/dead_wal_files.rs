@@ -46,6 +46,7 @@ use super::file_inventory::{
 use super::relocation::shadow_needs_cap;
 use super::write_core::core::WriteCore;
 use super::{Client, LocalDbError};
+use crate::distributed::hybrid::location::LocationTable;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::storage::{RetireProof, RetirementWitness, WalInode};
 use crate::distributed::tcp::checkpoint::RetirementResult;
@@ -120,17 +121,21 @@ impl RetirementGate {
     pub(in crate::distributed::remote_db) fn merge(
         &mut self,
         shadowed: &[(VersionPosition, BatchVersion)],
+        locations: &LocationTable,
     ) {
         for &(position, shadowing) in shadowed {
-            let address = position.address;
+            let Some(entry) = locations.resolve(position.location_id()) else {
+                continue;
+            };
+            let offset = position.offset();
             let witness = self
                 .shadows
-                .entry((address.partition, address.segment_generation))
+                .entry((entry.partition, entry.generation))
                 .or_insert(ShadowWitness {
-                    floor: address.offset,
+                    floor: offset,
                     shadowing,
                 });
-            witness.floor = witness.floor.min(address.offset);
+            witness.floor = witness.floor.min(offset);
             witness.shadowing = witness.shadowing.max(shadowing);
         }
         debug_assert!(
@@ -192,7 +197,7 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     core: &WriteCore,
     gate: &mut RetirementGate,
 ) -> Result<(), LocalDbError> {
-    let snapshot = take_snapshot(core, gate);
+    let snapshot = take_snapshot(core, gate)?;
     let tls_config = core
         .config
         .tls
@@ -259,7 +264,7 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     Ok(())
 }
 
-fn take_snapshot(core: &WriteCore, gate: &mut RetirementGate) -> Snapshot {
+fn take_snapshot(core: &WriteCore, gate: &mut RetirementGate) -> Result<Snapshot, LocalDbError> {
     // Two guards of the deleted Exact design are replaced, not lost:
     // `install_seq`/the installed-cut bound existed to freeze one image while
     // walking its references, and `referenced_files` existed because a file
@@ -269,8 +274,9 @@ fn take_snapshot(core: &WriteCore, gate: &mut RetirementGate) -> Snapshot {
     // guarantees every live value in a reclaimed file was copied first. Reads
     // hold their cut latches (I6), which clamps the frontier they need.
     let (starts, durable_end, retained) = {
-        let mut publisher = core.publisher.lock();
-        let state = publisher.checkpoint_state();
+        // One consistent view from the actor: `published_next` names a prefix
+        // every position below covers, and no lock is held across the store.
+        let state = core.capture_publisher()?;
         let mut starts = BTreeMap::new();
         let mut durable_end = BTreeMap::new();
         let retained = state.retained_epochs.clone();
@@ -434,12 +440,12 @@ fn take_snapshot(core: &WriteCore, gate: &mut RetirementGate) -> Snapshot {
              region this process stored; missing (partition, generation): {missing:?}"
         );
     }
-    Snapshot {
+    Ok(Snapshot {
         watermark,
         durable_end,
         persisted_cut_next,
         retained,
-    }
+    })
 }
 
 /// Serving stream: retire durably sealed whole files at or below the
@@ -467,7 +473,11 @@ fn retire_serving_stream(
     };
     for chunk in proofs.chunks(MAX_PROOFS_PER_REQUEST) {
         let files: Vec<u64> = chunk.iter().map(|proof| proof.file_start).collect();
-        if !core.reads.evict_retirement_grants(node, core.epoch, &files) {
+        let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(files);
+        if !core
+            .reads
+            .evict_retirement_grants(node, core.epoch, &offsets)
+        {
             core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
             break;
         }
@@ -533,7 +543,11 @@ fn retire_sealed_stream(
         if dead.is_empty() {
             return Ok(());
         }
-        if !core.reads.evict_retirement_grants(node, generation, &dead) {
+        let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(dead.clone());
+        if !core
+            .reads
+            .evict_retirement_grants(node, generation, &offsets)
+        {
             core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }

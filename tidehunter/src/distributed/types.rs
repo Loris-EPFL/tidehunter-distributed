@@ -31,6 +31,39 @@ pub struct MutationVersion {
     pub operation_index: u32,
 }
 
+/// Full-address position used by owner-side relocation scan DTOs. The owner
+/// has no location table, so it carries `(partition, generation)` directly;
+/// the coordinator translates it to a [`VersionPosition`] at the boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OwnerPosition {
+    pub batch: BatchVersion,
+    pub operation_index: u32,
+    pub payload_crc: u32,
+    pub address: PhysicalValueAddress,
+}
+
+impl OwnerPosition {
+    /// The member frame address inside a batch at `batch_address`: the batch
+    /// offset plus the native CRC header plus the descriptor offset, with the
+    /// descriptor length. `None` on overflow. Shared by the owner scan DTO,
+    /// publication and replay so the three cannot drift.
+    pub fn member_address(
+        batch_address: PhysicalValueAddress,
+        descriptor: RecordDescriptor,
+    ) -> Option<PhysicalValueAddress> {
+        let offset = batch_address
+            .offset
+            .checked_add(crate::crc::CrcFrame::CRC_HEADER_LENGTH as u64)?
+            .checked_add(u64::from(descriptor.offset))?;
+        Some(PhysicalValueAddress {
+            partition: batch_address.partition,
+            segment_generation: batch_address.segment_generation,
+            offset,
+            len: descriptor.len,
+        })
+    }
+}
+
 /// Location of a complete batch frame, never a user mutation version.
 ///
 /// `offset` is relative to the named segment generation; `len` includes the
@@ -43,9 +76,11 @@ pub struct PhysicalValueAddress {
     pub len: u32,
 }
 
-/// BLAKE2b-256 of the complete canonical authority record, excluding this field.
-/// This binds stable identity, original order and mutations. It authenticates
-/// neither a caller nor its current fencing authority.
+/// IEEE CRC-32 of the complete canonical authority record, excluding this field,
+/// in the first four bytes (big endian); the other bytes are zero. It detects
+/// accidental corruption of the whole batch. Identity comes from the batch id,
+/// version and address that every comparison of this value also checks. It
+/// authenticates neither a caller nor its current fencing authority.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct PayloadDigest(pub [u8; 32]);
 

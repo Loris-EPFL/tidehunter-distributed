@@ -139,8 +139,28 @@ pub enum WriteOrder {
     Stale,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Number of full-table clones made on this thread. Flush completion must
+    /// mutate in place when the cell is the only owner; tests reset and assert
+    /// this to catch an accidental extra `Arc` keeping `make_mut` cloning.
+    static INDEX_TABLE_CLONE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "experimental-distributed"))]
+pub(crate) fn reset_clone_count() {
+    INDEX_TABLE_CLONE_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(all(test, feature = "experimental-distributed"))]
+pub(crate) fn clone_count() -> u64 {
+    INDEX_TABLE_CLONE_COUNT.with(std::cell::Cell::get)
+}
+
 impl<P: IndexPosition> Clone for IndexTable<P> {
     fn clone(&self) -> Self {
+        #[cfg(test)]
+        INDEX_TABLE_CLONE_COUNT.with(|count| count.set(count.get() + 1));
         Self {
             data: self.data.clone(),
             key_bytes: self.key_bytes,
@@ -1668,6 +1688,25 @@ impl<P: IndexPosition> IndexTable<P> {
     /// Bytes occupied by the flat buffer. Always O(1).
     pub fn flat_key_bytes(&self) -> usize {
         self.flat.len()
+    }
+
+    /// Number of entries in the flat buffer. O(1): fixed rows divide the
+    /// buffer length, and the varlen form carries its count in the first word.
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    pub(crate) fn flat_entry_count(&self) -> usize {
+        flat_count::<P>(&self.flat, self.key_size)
+    }
+
+    /// Number of unique keys in the dirty/in-flight overlay. O(1).
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    pub(crate) fn data_map_entries(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Bytes of unique keys stored in the dirty/in-flight overlay. O(1).
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    pub(crate) fn data_map_key_bytes(&self) -> usize {
+        self.key_bytes
     }
 
     /// Promote BTreeMap entries below `last_processed` into the flat array,

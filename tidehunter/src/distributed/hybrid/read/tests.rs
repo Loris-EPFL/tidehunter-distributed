@@ -2,8 +2,8 @@
 //! member integrity.
 //!
 //! These are the S8 acceptance tests that need no engine: the retry policy, the
-//! cache rekey (a relocated position keeps its cache entry), the CRC check over
-//! the fetched member and the native key binding behind it. The crash-cut test
+//! identity-keyed cache (a relocated position keeps its cache entry), the CRC
+//! check over the fetched member and the native key binding behind it. The crash-cut test
 //! for a held latch and the end-to-end count of re-resolves belong to the
 //! snapshot and golden suites (S12), which own a real engine and a crash hook.
 
@@ -11,7 +11,7 @@ use super::*;
 use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::remote_db::read_cache::ReadCache;
-use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::wal::position::IndexPosition;
 use std::io;
@@ -34,17 +34,8 @@ fn keyspace(shape: &KeyShape) -> KeySpace {
 
 /// A position at `batch`/`operation_index` naming `address` with `crc`.
 fn position(epoch: u64, sequence: u64, address: u64, crc: u32) -> VersionPosition {
-    VersionPosition::from_member(
-        BatchVersion { epoch, sequence },
-        0,
-        PhysicalValueAddress {
-            partition: 1,
-            segment_generation: epoch,
-            offset: address,
-            len: 64,
-        },
-        crc,
-    )
+    VersionPosition::from_parts(BatchVersion { epoch, sequence }, 0, address, 64, 0, crc)
+        .expect("valid test position")
 }
 
 /// One member frame `[length][crc][entry]` holding a put of `key`/`value`.
@@ -148,7 +139,7 @@ fn retry_runs_the_second_attempt_once_for_a_retired_address() {
 }
 
 #[test]
-fn retry_after_a_second_failure_is_the_typed_evicted_error() {
+fn retry_after_a_second_retired_failure_is_the_typed_evicted_error() {
     let mut attempts = 0;
     let error = retry_once(
         Err::<u32, _>(retired()),
@@ -159,7 +150,10 @@ fn retry_after_a_second_failure_is_the_typed_evicted_error() {
         || Ok(()),
         || {
             attempts += 1;
-            Err(LocalDbError::new("generation is not served"))
+            Err(LocalDbError::with_kind(
+                io::ErrorKind::NotFound,
+                "the re-resolved member is gone",
+            ))
         },
     )
     .unwrap_err();
@@ -174,11 +168,39 @@ fn retry_after_a_second_failure_is_the_typed_evicted_error() {
     // classifies by kind (`member_read_is_retired`), so the wording is the
     // fixture's own, not the owner's.
     assert!(error.message().contains("member file is gone"));
-    assert!(error.message().contains("generation is not served"));
+    assert!(error.message().contains("the re-resolved member is gone"));
     // `Other`, not `NotFound`: `NotFound` is the value path's retry marker
     // (`member_read_is_retired`), and a typed eviction is terminal
     // (`LocalDbError::evicted_during_read`).
     assert_eq!(error.kind(), io::ErrorKind::Other);
+}
+
+#[test]
+fn a_second_attempt_deadline_keeps_its_kind_and_is_not_an_eviction() {
+    // A latched view maps only a typed eviction to absent. A deadline on the
+    // re-resolved read stays a deadline, so the caller sees the timeout instead
+    // of a spurious absence.
+    let mut attempts = 0;
+    let error = retry_once(
+        Err::<u32, _>(retired()),
+        BatchVersion {
+            epoch: 1,
+            sequence: 8,
+        },
+        || Ok(()),
+        || {
+            attempts += 1;
+            Err(LocalDbError::with_kind(
+                io::ErrorKind::TimedOut,
+                "owner read timed out",
+            ))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(!error.is_evicted_during_read());
+    assert!(error.message().contains("owner read timed out"));
 }
 
 #[test]
@@ -371,12 +393,9 @@ fn a_relocated_position_hits_the_same_cache_entry() {
     let shape = shape();
     let ks = keyspace(&shape);
     let original = position(1, 4, 4096, 17);
-    let relocated = original.moved_to(PhysicalValueAddress {
-        partition: 1,
-        segment_generation: 2,
-        offset: 8192,
-        len: 64,
-    });
+    let relocated = original
+        .moved_to(1, 8192, 64)
+        .expect("valid relocated position");
     assert!(
         !original.same_physical(&relocated),
         "the fixture must really move the bytes"
@@ -386,7 +405,7 @@ fn a_relocated_position_hits_the_same_cache_entry() {
     let prepared = cache.prepare(original.identity(), ks.0, &value);
     assert!(cache.insert_prepared(prepared));
     // The re-pointed position resolves to the same logical write, so the cache
-    // serves it without another owner fetch.
+    // serves it without another owner fetch or a cache rekey.
     assert_eq!(relocated.identity(), original.identity());
     assert_eq!(cache.get(relocated.identity(), ks.0), Some(value));
 }

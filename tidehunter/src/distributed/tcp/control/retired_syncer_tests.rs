@@ -56,6 +56,7 @@ fn retiring_the_syncer_adopts_a_written_frame_before_the_seal_and_fence() {
                 through: first.len() as u64,
                 close: false,
                 lease_next: false,
+                witness: None,
             },
         ) else {
             panic!("expected the first frame to be adopted")

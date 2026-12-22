@@ -151,6 +151,12 @@ pub(super) fn reserve(
             hex(&database)
         ))
     })?;
+    if generation > u64::from(u32::MAX) {
+        return Err(LocalDbError::new(format!(
+            "fencing generation {generation} exceeds the u32 position cap for database {}",
+            hex(&database)
+        )));
+    }
     for entry in &mut manifest.generations {
         if entry.state == GenerationState::Reserved {
             entry.state = GenerationState::Aborted;
@@ -274,6 +280,11 @@ pub(super) fn owner_history(
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TrimCrash {
+    /// The archive retirement helper returned; the trim intent is not committed.
+    AfterArchiveRetire,
+    /// The archive retirement request was accepted; the coordinator has not
+    /// acknowledged it yet.
+    AfterArchiveRetireRequest,
     /// Every owner reported readiness; nothing was committed.
     BeforeCommit,
     /// The manifest excludes the generation and names it in `trim_pending`.
@@ -291,7 +302,10 @@ pub(super) fn maintain(
     record: &mut Option<CutRecord>,
     #[cfg(test)] crash: Option<TrimCrash>,
 ) -> Result<(), LocalDbError> {
-    let pending = core.publisher.lock().manifest.trim_pending;
+    let pending = core
+        .publisher
+        .request(|reply| super::write_core::publisher_actor::ControlMsg::Manifest { reply })?
+        .trim_pending;
     if let Some(generation) = pending {
         finish_trim(
             core,
@@ -302,8 +316,10 @@ pub(super) fn maintain(
         )?;
     }
     let candidates: Vec<u64> = {
-        let publisher = core.publisher.lock();
-        retained_below(&publisher.manifest, core.epoch)
+        let manifest = core
+            .publisher
+            .request(|reply| super::write_core::publisher_actor::ControlMsg::Manifest { reply })?;
+        retained_below(&manifest, core.epoch)
             .into_iter()
             .map(|(generation, _)| generation)
             .collect()
@@ -314,6 +330,20 @@ pub(super) fn maintain(
         }
         if !owners_ready(core, generation)? {
             continue;
+        }
+        // An archived generation retires through the archive retirement
+        // protocol before the trim intent is committed: the owner revokes the
+        // archive namespace, unlinks the file and clears the cleanup root.
+        // The helper is idempotent, so a crash-cut retry repeats it safely.
+        super::archive_retirement::retire_archived_generation(
+            core,
+            generation,
+            #[cfg(test)]
+            crash,
+        )?;
+        #[cfg(test)]
+        if crash == Some(TrimCrash::AfterArchiveRetire) {
+            return Err(injected(core, "after archive retire"));
         }
         #[cfg(test)]
         if crash == Some(TrimCrash::BeforeCommit) {
@@ -349,11 +379,13 @@ fn coordinator_eligible(core: &WriteCore, record: Option<&CutRecord>, generation
         .iter()
         .map(|endpoint| endpoint.partition)
         .collect();
-    let mut publisher = core.publisher.lock();
-    let state = publisher.checkpoint_state();
+    let Ok(state) = core.capture_publisher() else {
+        // No proof of no live position: never trim on an unavailable view.
+        return false;
+    };
     generation_unused(
-        state.positions,
-        state.callback_starts,
+        &state.positions,
+        &state.callback_starts,
         &fronts,
         generation,
         &partitions,
@@ -421,27 +453,11 @@ fn owners_ready(core: &WriteCore, generation: u64) -> Result<bool, LocalDbError>
 /// a generation any more: the stored index carries addresses, and the
 /// eligibility proof already showed the control region covers the stream.
 fn commit_trim(core: &Arc<WriteCore>, generation: u64) -> Result<(), LocalDbError> {
-    let manifest = {
-        let mut publisher = core.publisher.lock();
-        let state = publisher.checkpoint_state();
-        // Replay planning and the watermark drop the stream now; a crash
-        // before the owners trim repeats `finish_trim` from `trim_pending`.
-        for streams in state.retained_epochs.iter_mut() {
-            streams.retain(|stream| *stream != generation);
-        }
-        state
-            .positions
-            .retain(|(_, stream), _| *stream != generation);
-        state
-            .callback_starts
-            .retain(|(_, stream), _| *stream != generation);
-        state
-            .manifest
-            .generations
-            .retain(|entry| entry.generation != generation);
-        state.manifest.trim_pending = Some(generation);
-        state.manifest.clone()
-    };
+    // Replay planning and the watermark drop the stream on the actor; a crash
+    // before the owners trim repeats `finish_trim` from `trim_pending`.
+    let manifest = core.publisher.request(|reply| {
+        super::write_core::publisher_actor::ControlMsg::TrimCommit { generation, reply }
+    })??;
     persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
 }
 
@@ -477,14 +493,9 @@ fn finish_trim(
     if crash == Some(TrimCrash::BeforeClear) {
         return Err(injected(core, "before trim intent clear"));
     }
-    let manifest = {
-        let mut publisher = core.publisher.lock();
-        if publisher.manifest.trim_pending != Some(generation) {
-            return Err(LocalDbError::new("authority trim intent changed"));
-        }
-        publisher.manifest.trim_pending = None;
-        publisher.manifest.clone()
-    };
+    let manifest = core.publisher.request(|reply| {
+        super::write_core::publisher_actor::ControlMsg::ClearTrimIntent { generation, reply }
+    })??;
     persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
 }
 
@@ -492,7 +503,7 @@ fn finish_trim(
 /// rename, and the graceful shutdown checkpoint is suppressed so the next open
 /// sees exactly the durable state at this boundary.
 #[cfg(test)]
-fn injected(core: &WriteCore, point: &str) -> LocalDbError {
+pub(super) fn injected(core: &WriteCore, point: &str) -> LocalDbError {
     core.test_hooks.lock().skip_shutdown_checkpoint = true;
     LocalDbError::new(format!("injected coordinator crash {point}"))
 }

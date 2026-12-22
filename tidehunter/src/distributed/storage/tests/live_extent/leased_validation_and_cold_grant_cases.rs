@@ -179,8 +179,46 @@ fn leased_many_small_frames_respect_the_round_frame_budget() {
     assert_eq!(diagnostics.parallel_rounds, 2);
 }
 
+/// The owner starts the parallel validation split at 256 KiB of planned frames.
+/// The point-read write phase adopts 8 KiB values, so confirm that one round of
+/// 29 such frames reaches the split instead of only timing it.
 #[test]
-fn prewritten_live_files_are_ready_before_inline_and_background_grants() {
+fn leased_8k_frames_reach_the_parallel_validation_split() {
+    let (_temp, config, log) = parallel_adoption_fixture();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let count = 29u64;
+    let mut end = 0;
+    for sequence in 0..count {
+        let (_, frame) = encoded(&config, vec![sized_batch(&config, sequence, 8 * 1024)]);
+        write(&extent, end, &frame);
+        end += frame.len() as u64;
+    }
+    let adoption = log
+        .adopt_live_extent(authority(&config), extent.token, end, false)
+        .unwrap()
+        .0;
+    assert_eq!(adoption.receipt_count, count);
+    let diagnostics = log.live_test_diagnostics().adoption;
+    assert_eq!(diagnostics.frames, count);
+    assert_eq!(
+        diagnostics.rounds, 1,
+        "29 frames fit the round frame and byte caps"
+    );
+    assert_eq!(
+        diagnostics.parallel_rounds, 1,
+        "256 KiB of planned frames starts the split"
+    );
+    assert!(
+        diagnostics.validate_worker_ns > 0,
+        "the split timed both validation workers"
+    );
+}
+
+/// Files created in this run are fallocated only: they read as zeros without
+/// a zero fill, stay ready before every grant, and a later grant never zeroes
+/// an earlier write. The prewrite knob adds no whole-file fill for them.
+#[test]
+fn fresh_live_files_are_ready_before_inline_and_background_grants() {
     let temp = tempdir::TempDir::new("live-prewritten-files").unwrap();
     let mut config = live_config();
     config.fragment_bytes = 16 * 1024;
@@ -217,18 +255,39 @@ fn prewritten_live_files_are_ready_before_inline_and_background_grants() {
         .unwrap();
     assert!(bytes.iter().all(|byte| *byte == 0));
     let stats = log.live_file_preparation_stats();
-    assert!(stats.live_file_prewrite_bytes >= 2 * config.wal_file_bytes);
-    assert!(stats.live_file_prewrite_ns > 0);
+    assert_eq!(
+        stats.live_file_prewrite_bytes, 0,
+        "files created in this run are fallocated only: no whole-file zero fill"
+    );
+    assert_eq!(
+        stats.live_file_prewrite_ns, 0,
+        "no zero fill ran, so none is timed"
+    );
 }
 
+/// An opted-out owner (`wal_prewrite: false`) still fills on the synchronous
+/// tier: the first grant's cold path materializes exactly its fragment, so no
+/// budget is spent on the rest of the file.
 #[test]
-fn default_live_preparation_does_not_prewrite() {
+fn default_live_preparation_materializes_the_granted_fragment() {
     let (_temp, config, log) = fixture();
+    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
+        .unwrap();
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        0,
+        "the owner open writes no bytes"
+    );
     log.lease_live_extent(authority(&config)).unwrap();
-    log.prepare_next_live_file().unwrap();
     let stats = log.live_file_preparation_stats();
-    assert_eq!(stats.live_file_prewrite_bytes, 0);
-    assert_eq!(stats.live_file_prewrite_ns, 0);
+    assert_eq!(
+        stats.live_file_prewrite_bytes, config.fragment_bytes,
+        "the first grant fills one fragment, not the file"
+    );
+    assert!(
+        stats.live_file_prewrite_ns > 0,
+        "materialization timed the data barrier"
+    );
 }
 
 #[test]
