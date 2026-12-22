@@ -35,9 +35,22 @@ use smallvec::SmallVec;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+#[cfg(feature = "experimental-distributed")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{cmp, thread};
+
+#[cfg(feature = "experimental-distributed")]
+static NEXT_VALUE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "experimental-distributed")]
+fn next_value_epoch() -> u64 {
+    // Relaxed suffices: the stamp is compared only for equality under the row
+    // lock, and every caller needs a value distinct from all earlier stamps,
+    // including those of dropped and recycled cells.
+    NEXT_VALUE_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
 
 /// What a write hands the index once the value is in the log: the position
 /// to index, and (by dropping it) the release of whatever holds the durable
@@ -2901,7 +2914,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             value_lru,
             value_cache_generation,
             #[cfg(feature = "experimental-distributed")]
-            value_epoch: 0,
+            value_epoch: next_value_epoch(),
             value_cache_bytes: 0,
             last_reported_key_bytes: 0,
             last_reported_flat_bytes: 0,
@@ -2967,7 +2980,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         // resolution and drops a refill that finds it changed.
         #[cfg(feature = "experimental-distributed")]
         {
-            self.value_epoch = self.value_epoch.wrapping_add(1);
+            self.value_epoch = next_value_epoch();
         }
     }
 

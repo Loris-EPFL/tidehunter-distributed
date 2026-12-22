@@ -215,6 +215,46 @@ fn a_value_cache_opens_and_a_published_put_is_resident() {
 }
 
 #[test]
+fn a_recycled_cell_does_not_accept_a_stale_refill_epoch() {
+    let shape = Arc::new(KeyShape::new_single_config(
+        4,
+        16,
+        KeyType::prefix_uniform(1, 0),
+        KeySpaceConfig::new().with_value_cache_size(16),
+    ));
+    let fixture = Cached::with_shape("hybrid-cache-recycled-epoch", shape);
+    fixture.publish(RecordKind::Put, 1, 2, b"one");
+    fixture.table.advance_applied(version(3));
+    let key = [1u8; 4];
+    let reduced = Bytes::copy_from_slice(&key);
+    let stale_epoch = fixture.table.value_epoch(fixture.ks(), &key);
+    let cell = fixture.cell(1);
+    fixture
+        .table
+        .drop_cells(fixture.ks(), cell.clone(), cell, version(3))
+        .expect("drop the key's cell");
+    fixture.publish(RecordKind::Put, 1, 5, b"two");
+    fixture.table.advance_applied(version(6));
+    assert_eq!(
+        fixture.value_now(1).as_deref(),
+        Some(&b"two"[..]),
+        "the re-created cell holds the newer value",
+    );
+    fixture.table.refill_value(
+        fixture.ks(),
+        reduced,
+        Bytes::copy_from_slice(&key),
+        Bytes::from_static(b"one"),
+        stale_epoch,
+    );
+    assert_eq!(
+        fixture.value_now(1).as_deref(),
+        Some(&b"two"[..]),
+        "a refill carrying an epoch from the dropped cell must not restore the old value",
+    );
+}
+
+#[test]
 fn an_overwrite_replaces_the_resident_value() {
     let fixture = Cached::new("hybrid-cache-overwrite", 16, 1);
     fixture.publish(RecordKind::Put, 1, 2, b"one");
