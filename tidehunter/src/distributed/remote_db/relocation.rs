@@ -340,7 +340,7 @@ impl ConcurrentRemoteDatabase {
     ) -> Result<RelocationReport, LocalDbError> {
         self.ensure_healthy()?;
         let core = self.write_core();
-        let (cut, streams) = self.freeze_relocation_scan()?;
+        let (cut, streams, any_adopted_start) = self.freeze_relocation_scan()?;
         let file = core.config.storage.wal_file_bytes;
         let pct = core.config.index.relocation_max_reclaim_pct;
         // Native reports the callbacks its filters produced even when the
@@ -538,11 +538,12 @@ impl ConcurrentRemoteDatabase {
             .map(|span| (span.partition, span.generation))
             .collect();
         let range = stripe_range(core.config.index.relocation_stripe_bytes, file);
-        // A stream with an adopted start already moved old files below it. Do
+        // A retained stream with an adopted start already moved old files
+        // below it, including a finished stream with no target this pass. Do
         // not copy another stripe while that retirement is incomplete: a
         // pinned or unsealed file below an adopted start would otherwise grow
-        // extra copies past one stripe on every pass.
-        if spans.iter().any(|span| span.start > 0) {
+        // extra copies on every pass.
+        if any_adopted_start {
             let retired = {
                 let _retirement = core.retirement.lock();
                 core_retire_dead_wal_files(core)?
@@ -1029,7 +1030,7 @@ impl ConcurrentRemoteDatabase {
     /// publication-actor capture.
     fn freeze_relocation_scan(
         &self,
-    ) -> Result<(Option<BatchVersion>, Vec<StreamScan>), LocalDbError> {
+    ) -> Result<(Option<BatchVersion>, Vec<StreamScan>, bool), LocalDbError> {
         let core = self.write_core();
         let q = core.table.last_processed();
         // One consistent view from the actor: `published_next` and the scan
@@ -1048,9 +1049,16 @@ impl ConcurrentRemoteDatabase {
         }
         let q = (q != BatchVersion::NONE).then_some(q);
         let mut streams = Vec::new();
+        let mut any_adopted_start = false;
         for (node, generations) in state.retained_epochs.iter().enumerate() {
             let partition = core.config.endpoints[node].partition;
             for &generation in generations {
+                let from = state
+                    .callback_starts
+                    .get(&(partition, generation))
+                    .copied()
+                    .unwrap_or(0);
+                any_adopted_start |= from > 0;
                 let Some(position) = state.positions.get(&(partition, generation)) else {
                     continue;
                 };
@@ -1063,11 +1071,6 @@ impl ConcurrentRemoteDatabase {
                 // byte left to scan. The clean-tail target is rounded up to
                 // the end of the last file, so the start can lie above the
                 // end; the owner refuses a page whose start is above its end.
-                let from = state
-                    .callback_starts
-                    .get(&(partition, generation))
-                    .copied()
-                    .unwrap_or(0);
                 if generation < core.epoch && from >= position.durable_end {
                     continue;
                 }
@@ -1081,7 +1084,7 @@ impl ConcurrentRemoteDatabase {
             }
         }
         streams.sort_by_key(|stream| (stream.partition, stream.generation));
-        Ok((q, streams))
+        Ok((q, streams, any_adopted_start))
     }
 
     /// One dedicated authenticated session per owner: relocation pages never

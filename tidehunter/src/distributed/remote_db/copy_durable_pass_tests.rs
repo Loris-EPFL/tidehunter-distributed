@@ -1737,6 +1737,24 @@ fn a_striped_pass_holds_at_most_one_stripe_of_copies() {
     let db = open(&fixture);
     let ks = fill_stripes(&db);
     assert_multiple_stripes(&db, ks);
+    let first_stripe_end = 2 * FILE;
+    let before_positions: Vec<Option<u64>> = (0..STRIPE_KEYS)
+        .map(|sequence| {
+            if STRIPE_DELETED.contains(&sequence) {
+                None
+            } else {
+                Some(indexed_address(&db, ks, &key(sequence)).offset)
+            }
+        })
+        .collect();
+    let expected_survivors = before_positions
+        .iter()
+        .filter(|position| position.is_some_and(|offset| offset < first_stripe_end))
+        .count() as u64;
+    assert!(
+        expected_survivors > 0,
+        "premise: the first stripe holds live survivors"
+    );
     let (before, after, result) = {
         let core = db.remote_for_test().write_core();
         let epoch = core.epoch;
@@ -1752,13 +1770,41 @@ fn a_striped_pass_holds_at_most_one_stripe_of_copies() {
         result.is_err(),
         "premise: the injected stripe boundary interrupts the pass: {result:?}"
     );
+    for sequence in 0..STRIPE_KEYS {
+        let Some(before) = before_positions[sequence as usize] else {
+            continue;
+        };
+        let after = indexed_address(&db, ks, &key(sequence)).offset;
+        if before < first_stripe_end {
+            assert_ne!(
+                after, before,
+                "key {sequence} below the stripe end {first_stripe_end} was not re-pointed"
+            );
+        } else {
+            assert_eq!(
+                after, before,
+                "key {sequence} at or above the stripe end {first_stripe_end} moved"
+            );
+        }
+    }
     let copied = after - before;
     assert!(copied > 0, "premise: the first stripe copied survivors");
+    // The stripe's copy frames pack into 512 KiB fragments. Every full
+    // fragment holds at least `FRAGMENT - MAX_FRAME` payload bytes, because a
+    // frame that does not fit moves to the next fragment, and the offset also
+    // includes the unused tail of the partial start fragment. Bound the
+    // appended bytes as the payload plus that worst fragment padding.
+    const FRAME_OVERHEAD: u64 = 8 * KIB;
+    let max_frame = u64::try_from(fixture.config.storage.group_limits.max_encoded_bytes).unwrap()
+        + FRAME_OVERHEAD;
+    let min_fill = FRAGMENT - max_frame;
+    let payload = expected_survivors * (STRIPE_VALUE as u64 + KIB);
+    let fragments = 1 + payload.div_ceil(min_fill);
+    let bound = fragments * FRAGMENT;
     assert!(
-        copied <= 2 * FILE + 64 * KIB,
-        "one stripe must hold at most one stripe of copies before retirement: \
-        appended {copied} bytes, stripe {} bytes",
-        2 * FILE
+        copied <= bound,
+        "one stripe holds at most its survivors plus fragment padding: \
+        appended {copied} bytes, bound {bound} bytes, payload {payload}, fragments {fragments}"
     );
     db.remote_for_test()
         .write_core()
@@ -1943,7 +1989,7 @@ fn a_pass_stops_before_the_next_stripe_while_a_retired_file_remains() {
     let blocked = pass(&db);
     assert_eq!(
         blocked.gate,
-        crate::RelocationGate::NoWork,
+        super::relocation::RelocationGate::NoWork,
         "a pass whose pre-copy retirement is incomplete must do nothing: {blocked:?}"
     );
     assert_eq!(blocked.copied_survivors, 0, "{blocked:?}");

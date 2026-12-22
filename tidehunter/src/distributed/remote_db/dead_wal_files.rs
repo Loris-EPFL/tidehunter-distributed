@@ -70,6 +70,10 @@ struct StreamWatermark {
 /// Version B cut of the serving generation.
 struct Snapshot {
     watermark: BTreeMap<(u32, u64), StreamWatermark>,
+    /// Adopted callback start of every retained stream, including a stream
+    /// with no position or replay row: a non-zero start still means files
+    /// below it must be retired before the next stripe copies.
+    callback_starts: BTreeMap<(u32, u64), u64>,
     /// Contiguous durable end per stream, from the publisher positions. It
     /// bounds the per-owner span budget, never a victim's coverage.
     durable_end: BTreeMap<(u32, u64), u64>,
@@ -135,6 +139,9 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
             let (Some(&watermark), Some(&stream_end)) =
                 (snapshot.watermark.get(&key), snapshot.durable_end.get(&key))
             else {
+                if snapshot.callback_starts.get(&key).copied().unwrap_or(0) > 0 {
+                    complete = false;
+                }
                 continue;
             };
             if generation == core.epoch {
@@ -172,32 +179,34 @@ fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
     // rule (never ahead of an unapplied batch), and the relocation term below
     // guarantees every live value in a reclaimed file was copied first. Reads
     // hold their cut latches (I6), which clamps the frontier they need.
-    let (starts, durable_end, retained) = {
+    let (starts, adopted_starts, durable_end, retained) = {
         // One consistent view from the actor: `published_next` names a prefix
         // every position below covers, and no lock is held across the store.
         let state = core.capture_publisher()?;
         let mut starts = BTreeMap::new();
+        let mut adopted_starts = BTreeMap::new();
         let mut durable_end = BTreeMap::new();
         let retained = state.retained_epochs.clone();
         for (node, generations) in state.retained_epochs.iter().enumerate() {
             let partition = core.config.endpoints[node].partition;
             for &generation in generations {
                 let key = (partition, generation);
-                // A stream without a position has no proven end: nothing of it
-                // can be proven dead, so it is skipped, never read as empty.
-                let Some(position) = state.positions.get(&key) else {
-                    continue;
-                };
                 // No adopted start means no relocation pass reached this
                 // stream yet: no byte of it can be proven dead, with or
                 // without a filter. An unfiltered shape still copies every
                 // record it reclaims, so the term is never vacuous.
                 let callback_from = state.callback_starts.get(&key).copied().unwrap_or(0);
+                adopted_starts.insert(key, callback_from);
+                // A stream without a position has no proven end: nothing of it
+                // can be proven dead, so it is skipped, never read as empty.
+                let Some(position) = state.positions.get(&key) else {
+                    continue;
+                };
                 starts.insert(key, callback_from);
                 durable_end.insert(key, position.durable_end);
             }
         }
-        (starts, durable_end, retained)
+        (starts, adopted_starts, durable_end, retained)
     };
     // Per stream, never one global term: independent owner offset spaces.
     //
@@ -274,6 +283,7 @@ fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
     }
     Ok(Snapshot {
         watermark,
+        callback_starts: adopted_starts,
         durable_end,
         persisted_cut_next,
         retained,

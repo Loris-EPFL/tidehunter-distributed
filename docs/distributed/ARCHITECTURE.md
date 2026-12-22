@@ -57,7 +57,9 @@ owner streams in `(fencing generation, partition)` order. It never compares
 offsets of different streams. Each stripe stores its covering snapshot, adopts
 its callback starts and retires its files before the next stripe copies. Copy
 batches route to an owner by batch id, so one owner can hold up to one stripe
-of extra copies before that retirement. If retirement leaves any file below an
+of relocated survivor bytes plus the unused ends of the owner WAL fragments
+those copy frames occupy (a frame that does not fit moves to the next
+fragment), before that retirement. If retirement leaves any file below an
 adopted start on an owner (Busy, a pin, an unsealed or a moved file), the pass
 ends after that stripe. A pass with any adopted start above zero runs
 retirement before its first copy and copies nothing when a file remains, so
