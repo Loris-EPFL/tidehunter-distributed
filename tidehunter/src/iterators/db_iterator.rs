@@ -65,18 +65,6 @@ impl IterationSource {
             }
         }
     }
-
-    /// Hand a distributed source the key past which the walk can stop. Native
-    /// sources keep their own bounds and ignore it.
-    #[cfg(feature = "experimental-distributed")]
-    fn set_stop_bound(&mut self, stop: Option<Bytes>) {
-        #[cfg(feature = "experimental-distributed")]
-        if let IterationSource::Distributed(source) = self {
-            source.set_stop_bound(stop);
-            return;
-        }
-        let _ = stop;
-    }
 }
 
 pub struct DbIterator {

@@ -3126,6 +3126,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         }
     }
 
+    #[cfg(all(test, feature = "experimental-distributed"))]
     #[inline]
     fn pending_flushed_at(&self) -> Option<u64> {
         if P::SEPARATE_CADENCE {

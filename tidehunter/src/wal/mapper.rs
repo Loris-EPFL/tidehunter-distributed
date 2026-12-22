@@ -400,6 +400,7 @@ impl WalMapper {
             Self {
                 jh: None,
                 sender: Some(sender),
+                strict_join: false,
                 #[cfg(feature = "experimental-distributed")]
                 // Message-loop fixtures never grant or fill: the dummy
                 // geometry only keeps the fragment-to-file division total.

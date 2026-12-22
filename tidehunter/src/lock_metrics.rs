@@ -611,9 +611,11 @@ mod tests;
 /// split: every acquisition records one relaxed counter bump and a sampled
 /// hold clock. The native `WalPosition` rows use the upstream plain
 /// `ShardedMutex` with no instrumentation.
-pub(crate) struct EvidenceShardedMutex<V>(Box<[Mutex<V>]>);
+#[doc(hidden)]
+pub struct EvidenceShardedMutex<V>(Box<[Mutex<V>]>);
 
-pub(crate) struct EvidenceShardGuard<'a, V> {
+#[doc(hidden)]
+pub struct EvidenceShardGuard<'a, V> {
     guard: MutexGuard<'a, V>,
     _hold: LockHold,
 }
