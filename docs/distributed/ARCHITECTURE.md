@@ -206,8 +206,7 @@ advances only after the insert.
 ## 5. Recovery
 
 Recovery is native recovery over a remote value WAL. The coordinator loads the
-control region (V4; a version 3 or an unversioned region fails with a named
-error). The region names, per owner stream, the byte offset where replay
+control region (V5; any other version fails with a named error). The region names, per owner stream, the byte offset where replay
 starts, and per cell, the byte position up to which the cell is stored. The
 coordinator then reads each owner stream (`hybrid/replay.rs`), merges the
 streams in batch-version order and hands whole batches to the index. A batch at
@@ -560,7 +559,7 @@ Accepted weakenings against the Exact index (owner decision, 2026-11-20):
 `tidehunter/src/distributed/`:
 
 - Coordinator index: `hybrid/` (`position.rs` 28-byte encoded version position,
-  `loader.rs` cut fronts and allocation watermarks, `region.rs` control-region V4,
+  `loader.rs` cut fronts and allocation watermarks, `region.rs` control-region V5,
   `replay.rs` owner-stream merge and version B filter, `snapshot.rs` snapshot
   pass, `table.rs` the index stack, `read.rs` value reader, `config.rs`
   `HybridIndexConfig`). The native index code itself is in the engine root
