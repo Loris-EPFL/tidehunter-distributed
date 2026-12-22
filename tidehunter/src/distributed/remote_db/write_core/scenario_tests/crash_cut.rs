@@ -258,3 +258,42 @@ fn replay_start(core: &WriteCore, owner: usize, partition: u32) -> u64 {
         .expect("every served partition has a published front")
         .replay_from
 }
+
+/// A crash with one version unresolved and many more confirmed above it than
+/// `max_pending_batches`: the held frame reached its owner's file, so reopen
+/// recovers the whole prefix, the confirmed versions included.
+#[test]
+fn a_crash_above_a_held_owner_recovers_the_long_confirmed_suffix() {
+    let fixture = hold_owner_fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_hold_next_completion();
+    let held = spawn_write(&core, fixture.operation(0, 1), vec![put(1000, 1)]);
+    wait_for("the held owner frame is in flight", || {
+        core.clients[0].client.lock().leased_flights_in_flight() == 1
+    });
+    for index in 0..200u32 {
+        core.write(
+            fixture.operation(1 + index % 4, 100 + u64::from(index)),
+            vec![put(2000 + index, 0x80)],
+            None,
+        )
+        .unwrap();
+    }
+    core.begin_failure(&LocalDbError::new("test: coordinator crash"));
+    core.finish_failure();
+    assert!(held.recv_timeout(WAIT).unwrap().is_err());
+    core.clients[0].client.lock().leased_test_release_held();
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 1000), Some(vec![1; 32]));
+    for index in 0..200u32 {
+        assert_eq!(value(&mut reopened, 2000 + index), Some(vec![0x80; 32]));
+    }
+    reopened.shutdown().unwrap();
+}
