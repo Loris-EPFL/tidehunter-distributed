@@ -12,9 +12,10 @@
 //! * `lock_<name>_wait_ns` — the blocking interval of those acquisitions only.
 //! * `lock_<name>_hold_ns` / `lock_<name>_hold_samples` — one clocked hold per
 //!   acquisition for the cold and short classes, every 64th for the classes
-//!   that every operation takes (see [`LockClass::hold_stride`]), so the sampled
-//!   mean is the reported hold. Every contended acquisition is timed whatever
-//!   its stride.
+//!   that every operation takes (see [`LockClass::hold_stride`]). Every
+//!   contended acquisition is timed whatever its stride, so for a sampled class
+//!   `hold_ns / hold_samples` gives contended holds more than their share: under
+//!   contention it is above the mean hold.
 //!
 //! Cost, per acquisition: one relaxed increment on the acquiring thread's
 //! shard of the class (`SHARDS` lines, so cores at the same lock never write
