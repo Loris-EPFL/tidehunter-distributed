@@ -40,8 +40,8 @@ fn cached_shape(cache: usize, cells: usize) -> Arc<KeyShape> {
     ))
 }
 
-/// The same shape, but filtered so relocation may drop index rows. Reads must
-/// resolve the index before any resident value: a filter drop keeps the LRU.
+/// The same shape, but filtered so relocation may drop index rows. A filter
+/// drop invalidates the dropped keys' resident values too.
 fn filtered_shape(cache: usize, cells: usize) -> Arc<KeyShape> {
     Arc::new(KeyShape::new_single_config(
         4,
@@ -421,14 +421,10 @@ fn the_cache_holds_at_most_value_cache_size_keys() {
     );
 }
 
-/// The unloaded-cell gap, deliberately kept: a flush that unloads a cell leaves
-/// the published value in the coordinator's per-cell LRU, but the cut-checked
-/// lookup cannot consult it, so the read names the member position and fetches
-/// from the owner. Serving that LRU would require native `Db::get` semantics,
-/// which also see a batch sparse publication installed above the published
-/// prefix; the total-order read contract wins over the saved owner round trip.
+/// After a flush folds the dirty overlay into a blob and unloads the cell, a
+/// cut that covers the flushed prefix answers from the resident value cache.
 #[test]
-fn an_unloaded_cell_is_read_from_its_owner_not_its_lru() {
+fn an_unloaded_cell_serves_its_resident_value_from_the_lru() {
     let fixture = Cached::new("hybrid-cache-unloaded", 16, 1);
     fixture.publish(RecordKind::Put, 1, 2, b"one");
     fixture.table.advance_applied(version(3));
@@ -439,22 +435,23 @@ fn an_unloaded_cell_is_read_from_its_owner_not_its_lru() {
         "premise: the forced flush folded the overlay into the blob and unloaded the cell",
     );
 
-    // The cut-checked lookup names the member position the owner read needs.
     match fixture.lookup(1, version(3)) {
-        Some(ResolvedValue::Position(found)) => assert_eq!(
-            found.batch(),
-            version(2),
-            "the cut resolves the member the put wrote",
-        ),
-        Some(ResolvedValue::Resident { .. }) => {
-            panic!("the cut-checked path must not serve the LRU of an unloaded cell")
+        Some(ResolvedValue::Resident { value, .. }) => {
+            assert_eq!(
+                value.as_ref(),
+                b"one",
+                "the resident value answers the read"
+            );
+        }
+        Some(ResolvedValue::Position(_)) => {
+            panic!("the unloaded cell must serve its resident value")
         }
         None => panic!("the put is in the blob"),
     }
     assert_eq!(
         fixture.lru_hits(),
-        0,
-        "the unloaded cell's resident value is never consulted",
+        1,
+        "the unloaded cell's resident value was consulted",
     );
 }
 
@@ -484,9 +481,8 @@ fn a_read_after_an_overwrite_and_a_delete_sees_the_new_state() {
     );
 }
 
-/// A filtered keyspace stays index-first: a relocation drop removes the key's
-/// versions and leaves one `Removed` tombstone but deliberately keeps the
-/// resident value, and only the cut-checked lookup answers not-found before it.
+/// A filtered keyspace never serves a relocation-dropped key, even after its
+/// resident value was removed by the drop.
 #[test]
 fn a_filtered_keyspace_never_serves_a_relocation_dropped_resident_value() {
     let fixture = Cached::filtered("hybrid-cache-filtered", 16, 1);
@@ -510,6 +506,45 @@ fn a_filtered_keyspace_never_serves_a_relocation_dropped_resident_value() {
     assert!(
         fixture.lookup_now(1).is_none(),
         "the lookup resolves the index first for a filtered keyspace",
+    );
+    fixture.flush_to_unloaded(version(3));
+    assert_eq!(
+        fixture.state(1),
+        "Unloaded",
+        "premise: the forced pass unloaded the filtered cell",
+    );
+    assert!(
+        fixture.lookup(1, version(3)).is_none(),
+        "the dropped resident value must not reappear when the cell unloads",
+    );
+}
+
+/// A dirty unloaded cell (a flush unloaded it, then another key became dirty)
+/// still serves an unchanged cached key whose index entry remains in the blob.
+#[test]
+fn a_dirty_unloaded_cell_serves_an_unchanged_cached_key() {
+    let fixture = Cached::new("hybrid-cache-dirty-unloaded", 16, 1);
+    fixture.publish(RecordKind::Put, 1, 2, b"one");
+    fixture.table.advance_applied(version(3));
+    fixture.flush_to_unloaded(version(3));
+    assert_eq!(fixture.state(1), "Unloaded", "premise: the cell unloaded");
+
+    fixture.publish(RecordKind::Put, 2, 4, b"two");
+    fixture.table.advance_applied(version(5));
+    assert_eq!(
+        fixture.state(1),
+        "DirtyUnloaded",
+        "premise: the second key dirties the unloaded cell",
+    );
+    assert_eq!(
+        fixture.value_now(1).as_deref(),
+        Some(&b"one"[..]),
+        "the unchanged cached key is served without an owner round trip",
+    );
+    assert_eq!(
+        fixture.lru_hits(),
+        1,
+        "the resident value answered the read"
     );
 }
 
