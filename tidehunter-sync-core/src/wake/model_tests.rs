@@ -3,10 +3,11 @@
 //! The model is the engine's wait reduced to its producers: a READY queue entry
 //! (the parked flag handshake, then `unpark`), a control sender (send, then
 //! `unpark`) and a close (drop the sender, then `unpark`). The worker first
-//! makes an unrelated park that can consume a producer's token.
+//! makes an unrelated park that can consume a producer's token. It runs with
+//! and without the entry: without it, only the channel check keeps a control.
 //!
-//! Invariant: the worker sees the entry, the control and the close; a lost wake
-//! shows as a deadlock. `shuttle` executes every atomic operation as `SeqCst`,
+//! Invariant: the worker sees every entry, the control and the close; a lost
+//! wake shows as a deadlock. `shuttle` executes every atomic operation as `SeqCst`,
 //! so the model proves that no interleaving loses a wake, not the memory
 //! orderings.
 
@@ -38,13 +39,13 @@ fn park_only(receiver: &Receiver<()>) -> Option<Result<(), TryRecvError>> {
     control(receiver)
 }
 
-fn model(wait: Wait) {
+fn model(wait: Wait, with_entry: bool) {
     let parked = Arc::new(AtomicBool::new(false));
     let entry = Arc::new(AtomicBool::new(false));
     let (sender, receiver) = mpsc::sync_channel(1);
     let worker = thread::current();
 
-    let ready = {
+    let ready = with_entry.then(|| {
         let (parked, entry, worker) = (Arc::clone(&parked), Arc::clone(&entry), worker.clone());
         thread::spawn(move || {
             entry.store(true, Ordering::SeqCst);
@@ -52,7 +53,7 @@ fn model(wait: Wait) {
                 worker.unpark();
             }
         })
-    };
+    });
     let controls = thread::spawn(move || {
         sender.send(()).expect("the worker holds the receiver");
         worker.unpark();
@@ -63,7 +64,7 @@ fn model(wait: Wait) {
     // An earlier, unrelated park: it returns once any producer unparked.
     thread::park();
     let (mut seen_entry, mut seen_control, mut closed) = (false, false, false);
-    while !(seen_entry && closed) {
+    while !(closed && (seen_entry || !with_entry)) {
         parked.store(true, Ordering::SeqCst);
         seen_entry = entry.load(Ordering::SeqCst);
         if !seen_entry {
@@ -86,17 +87,21 @@ fn model(wait: Wait) {
         parked.store(false, Ordering::SeqCst);
     }
     assert!(seen_control, "the control arrived before the close");
-    ready.join().expect("ready producer");
+    if let Some(ready) = ready {
+        ready.join().expect("ready producer");
+    }
     controls.join().expect("control producer");
 }
 
 #[test]
 fn no_interleaving_loses_a_wake() {
-    shuttle::check_random(|| model(check_then_park), ITERATIONS);
+    for with_entry in [false, true] {
+        shuttle::check_random(move || model(check_then_park, with_entry), ITERATIONS);
+    }
 }
 
 #[test]
 #[should_panic(expected = "deadlock")]
 fn parking_without_the_check_loses_a_control() {
-    shuttle::check_random(|| model(park_only), ITERATIONS);
+    shuttle::check_random(|| model(park_only, false), ITERATIONS);
 }
