@@ -31,6 +31,7 @@ impl Drop for BenchHeldCompletion {
     }
 }
 
+#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
 impl ReadService {
     /// Hold the next terminal completion after its result is stored and before
     /// its slot retires. Returns the notice it sends and the release handle.

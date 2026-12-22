@@ -581,10 +581,10 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
         );
         thread::yield_now();
     };
-    assert_eq!(
-        (prefetched, failures),
-        (1, 0),
-        "the lane's start-time export prefetch must succeed"
+    assert_eq!(failures, 0, "the start-time export prefetch must succeed");
+    assert!(
+        prefetched >= 1,
+        "at least one start-time export prefetch runs (both lanes and direct prefetch until lane removal): {prefetched}"
     );
     let first: Vec<_> = (0..57)
         .map(|key| Edit {

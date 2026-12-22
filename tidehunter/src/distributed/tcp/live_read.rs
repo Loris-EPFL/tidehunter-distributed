@@ -1210,6 +1210,7 @@ type ControlTurnPause = Arc<
     >,
 >;
 
+#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
 impl ControlTurn {
     /// Whether a control turn is in progress. Acquire: pairs with the Release
     /// store in [`Self::enter`], so a caller that observes this hold sees the
@@ -1406,6 +1407,7 @@ impl Default for LiveReadCache {
     }
 }
 
+#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
 impl LiveReadCache {
     /// Resolve this grant's descriptor, not the controller pool's original
     /// binding: a shared controller may now serve a different namespace.

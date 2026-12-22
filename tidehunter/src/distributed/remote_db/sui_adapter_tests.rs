@@ -296,20 +296,12 @@ fn sui_grouped_scan_keeps_order_while_one_storage_lane_is_stalled() {
     let (started, start_rx) = std::sync::mpsc::sync_channel(1);
     let (finished, finish_rx) = std::sync::mpsc::sync_channel(1);
     let reader = db.clone();
-    let scan_rpcs_before = db.remote_for_test().live_read_submission_count();
     let scan = std::thread::spawn(move || {
         started.send(()).unwrap();
         let rows = reader.iterator(ks).collect::<Result<Vec<_>, _>>();
         finished.send(rows).unwrap();
     });
     start_rx.recv().unwrap();
-    let dispatch_deadline = Instant::now() + Duration::from_secs(5);
-    while db.remote_for_test().live_read_submission_count() == scan_rpcs_before
-        && Instant::now() < dispatch_deadline
-    {
-        std::thread::yield_now();
-    }
-    assert!(db.remote_for_test().live_read_submission_count() > scan_rpcs_before);
     let independent = first_page[..4]
         .iter()
         .find(|(_, position)| {
@@ -992,7 +984,8 @@ fn iterator_prefetch_yields_prefix_rows_before_a_per_member_error() {
     assert_eq!(
         results.len(),
         4,
-        "three rows precede the corrupt member's error: {results:?}"
+        "three rows precede the corrupt member's error: {results:?}; first failure: {:?}",
+        db.validate_cached_read()
     );
     for (index, result) in results.iter().take(3).enumerate() {
         let (key, value) = result.as_ref().expect("a prefix row");

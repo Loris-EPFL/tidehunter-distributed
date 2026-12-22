@@ -24,7 +24,8 @@ macro_rules! read_diagnostics {
             owner_requests: OwnerRequestShards,
             $(pub(super) $name: AtomicU64,)+
         }
-        impl ReadDiagnostics {
+        #[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+impl ReadDiagnostics {
             fn visit(&self, set: &mut impl FnMut(&'static str, u64)) {
                 set("read_profile_limit", self.limit.load(Ordering::Relaxed));
                 set("read_profile_enabled", u64::from(self.limit.load(Ordering::Relaxed) != 0));
@@ -251,6 +252,7 @@ impl OwnerRequestShards {
     }
 }
 
+#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
 impl ReadDiagnostics {
     /// One completed owner read request on `slot` (an owner lane): its
     /// admission-to-completion duration goes into the fixed log2 histogram.
@@ -395,6 +397,7 @@ impl FlightShards {
     }
 }
 
+#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
 impl ReadDiagnostics {
     /// One sampled completion of the actor route on `slot` (an owner lane).
     pub(super) fn nvme_complete(&self, slot: usize, elapsed_ns: Option<u64>, failed: bool) {

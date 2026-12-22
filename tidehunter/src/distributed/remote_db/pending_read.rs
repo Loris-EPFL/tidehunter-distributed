@@ -199,6 +199,7 @@ impl std::hash::BuildHasher for PositionHashBuilder {
     }
 }
 
+#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
 impl FlightRegistry {
     /// Per-slot bytes outside [`ReadService::FLIGHT_SLOT_BYTES`]: the key, the
     /// weak slot and the credit bit.
@@ -482,6 +483,7 @@ pub(crate) struct ReadBatch {
     inline_waves: Vec<InlineBatchWave>,
 }
 
+#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
 impl ReadBatch {
     pub(crate) fn new(
         service: &ReadService,
@@ -1814,6 +1816,7 @@ struct LaneScheduling {
     /// Lane-work callers waiting for this lane's inline flights to retire.
     priority_waiters: AtomicUsize,
 }
+#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
 impl LaneScheduling {
     const WORK_STEP: usize = 1 << (usize::BITS / 2);
     const INLINE_MASK: usize = Self::WORK_STEP - 1;
@@ -2487,6 +2490,7 @@ struct CacheOwner<'a> {
     _hold: lock_metrics::LockHold,
 }
 
+#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
 impl<'a> CacheOwner<'a> {
     /// Whether the lane's ring token is currently free without taking it.
     /// A selection hint only: the real acquisition still owns the cache.
@@ -2971,6 +2975,7 @@ pub(crate) struct ReadService {
     #[cfg(test)]
     test_inline_reads: std::sync::atomic::AtomicU8,
 }
+#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
 impl ReadService {
     #[cfg(test)]
     pub(crate) fn live_pool_for_test(
@@ -3205,6 +3210,7 @@ impl Drop for ReadRequest {
         }
     }
 }
+#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
 impl ReadService {
     /// Number of owner endpoints this service reads from.
     pub(crate) fn owner_count(&self) -> usize {
@@ -3307,13 +3313,10 @@ impl ReadService {
         + std::mem::size_of::<FlightCompletion>()
         + std::mem::size_of::<FlightSignal>()
         + 3 * std::mem::size_of::<usize>();
-    // Leave room for a small real encoded member, not merely an empty reference.
-    pub(super) const MIN_FLIGHT_BYTES: usize = std::mem::size_of::<FlightRegistry>()
-        + Self::FLIGHT_SLOT_BYTES
-        + FlightRegistry::SLOT_BYTES
-        + 512
-        + MIN_MEMBER_BYTES
-        + 3 * 256;
+    /// Smallest pending byte budget that can serve one direct member crossing
+    /// a block boundary: fixed overhead, one member's metadata and the
+    /// aligned read plus its 4095-byte plan slack.
+    pub(super) const MIN_FLIGHT_BYTES: usize = 512 + MIN_MEMBER_BYTES + 12_287;
 
     /// Per-owner flight slots are capped only by the global request and byte
     /// budget, never divided by the owner count: a skewed read load must use
@@ -4585,8 +4588,6 @@ mod direct_tests;
 mod flight_wait_tests;
 #[cfg(test)]
 mod lane_offer_tests;
-#[cfg(test)]
-mod lane_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

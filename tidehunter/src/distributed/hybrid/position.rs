@@ -370,6 +370,7 @@ impl VersionPosition {
 
     /// Test-only: replaces the payload CRC to simulate a corrupted member.
     #[cfg(test)]
+    #[allow(dead_code, reason = "lane-only test hook until lane removal")]
     pub(crate) fn with_payload_crc(self, payload_crc: u32) -> Self {
         Self {
             payload_crc,
