@@ -880,25 +880,8 @@ class FairMatrix(unittest.TestCase):
     def test_next_matrix_carries_arms_caps_and_repetitions(self):
         jobs = fair_campaign.matrix("next")
         self.assertEqual({job["repeat"] for job in jobs}, {0, 1, 2})
-        arms = [job for job in jobs if job.get("fair_role") == "publication_arm"]
-        self.assertTrue(arms)
-        for arm in arms:
-            self.assertEqual(arm["remote_config_overrides"],
-                             fair_campaign.PUBLICATION_ARM_OVERRIDES)
-        controls = {job["case_id"]: job for job in jobs
-                    if job.get("fair_role") == "source"}
-        for arm in arms:
-            control = controls[arm["fair_control_case"]]
-            self.assertEqual(control["remote_config_overrides"],
-                             fair_campaign.PUBLICATION_CONTROL_OVERRIDES)
-            differing = {key for key in fair_campaign.PUBLICATION_ARM_OVERRIDES
-                         if fair_campaign.PUBLICATION_ARM_OVERRIDES[key]
-                         != fair_campaign.PUBLICATION_CONTROL_OVERRIDES[key]}
-            self.assertEqual(differing,
-                             {"parallel_publication", "publication_defer_finalize"})
-        twin_sources = {job["fair_twin_source"] for job in jobs
-                        if job.get("fair_role") == "native_twin"}
-        self.assertFalse({arm["case_id"] for arm in arms} & twin_sources)
+        self.assertFalse([job for job in jobs
+                          if job.get("fair_role") == "publication_arm"])
         packs = [job for job in jobs if job.get("fair_role") == "pack_arm"]
         self.assertTrue(any((job.get("mix") or {}).get("read") == 100
                             for job in packs))
@@ -911,36 +894,12 @@ class FairMatrix(unittest.TestCase):
             fair_campaign.cloud_spec("fair_next_mem_1")["fleet_memory_mib"],
             24 * 1024)
 
-    def test_fair_publication_arm_binds_the_prepared_document(self):
-        jobs = fair_campaign.matrix("next")
-        arm = next(job for job in jobs
-                   if job.get("fair_role") == "publication_arm")
-        control = next(job for job in jobs
-                       if job["case_id"] == arm["fair_control_case"])
-        prepared = {"parallel_publication": False,
-                    "publication_defer_finalize": False,
-                    "leased_seal_mode": "work_conserving"}
-        configs = {}
-        for job in (arm, control):
-            config = cloud_campaign.make_run_config(
-                job, Path("/tmp/fair-publication-arm"),
-                {"external_remote_config": dict(prepared)}, "revision")
-            configs[job["case_id"]] = config["backend"]["options"]["external_remote_config"]
-        self.assertIs(configs[arm["case_id"]]["parallel_publication"], True)
-        self.assertIs(configs[arm["case_id"]]["publication_defer_finalize"], True)
-        self.assertIs(configs[arm["case_id"]]["leased_seal_mode"], "work_conserving")
-        self.assertIs(configs[control["case_id"]]["parallel_publication"], False)
-        self.assertIs(configs[control["case_id"]]["publication_defer_finalize"], False)
-        cloud_campaign.admit_publication_arm(arm, configs[arm["case_id"]])
-        with self.assertRaises(ValueError):
-            cloud_campaign.admit_publication_arm(arm, prepared)
-
     def test_diag1_measures_each_fix_once(self):
         jobs = fair_campaign.matrix("diag1")
-        self.assertEqual(len(jobs), 37)
+        self.assertEqual(len(jobs), 34)
         self.assertEqual({job["repeat"] for job in jobs}, {0})
         self.assertEqual({job["fair_question"] for job in jobs},
-                         {"q1", "q2", "q5", "q6"})
+                         {"q1", "q2", "q6"})
         kernel = [job for job in jobs
                   if job.get("case_kind") in fair_campaign.DIAG_KERNEL_CASE_KINDS]
         self.assertEqual(len(kernel), 6)
@@ -955,21 +914,6 @@ class FairMatrix(unittest.TestCase):
         for job in poll_arms:
             self.assertEqual(job["live_poll_queues"], 4)
             self.assertTrue(job["live_polled_writes"])
-        publication = [job for job in jobs
-                       if job.get("fair_role") == "publication_arm"]
-        self.assertEqual(len(publication), 1)
-        batch = publication[0]
-        self.assertEqual(batch["fair_question"], "q5")
-        self.assertEqual(batch["value_size"], 1024)
-        self.assertEqual(batch["concurrency"], 16)
-        self.assertEqual(batch["batch_size"], 32)
-        self.assertEqual(batch["fair_arm"], fair_campaign.PUBLICATION_ARM)
-        self.assertEqual(batch["remote_config_overrides"],
-                         fair_campaign.PUBLICATION_ONLY_OVERRIDES)
-        differing = {key for key in fair_campaign.PUBLICATION_ONLY_OVERRIDES
-                     if fair_campaign.PUBLICATION_ONLY_OVERRIDES[key]
-                     != fair_campaign.PUBLICATION_CONTROL_OVERRIDES[key]}
-        self.assertEqual(differing, {"parallel_publication"})
         self.assertFalse([job for job in jobs
                           if job.get("fair_role") == "spin_arm"])
         # The hand-off spin cells are prepared behind the profile flag.
@@ -1023,7 +967,7 @@ class FairMatrix(unittest.TestCase):
         document = fair_campaign.plan("diag1")
         window = next(row for row in document["windows"]
                       if row["fleet"] == "fair_diag1_mem_1")
-        self.assertEqual(window["case_count"], 25)
+        self.assertEqual(window["case_count"], 23)
         self.assertEqual(window["skip_case_ids"], [])
         self.assertFalse(window.get("reviewed_remainder", False))
         self.assertEqual(window["spec"]["matrix_sha256"],
@@ -1120,15 +1064,15 @@ class FairMatrix(unittest.TestCase):
 
     def test_the_reduced_next_window_prices_to_the_approved_set(self):
         document = fair_campaign.plan("next-reduced", spent_cents=16297)
-        self.assertEqual(document["cells"], 108)
+        self.assertEqual(document["cells"], 99)
         self.assertEqual(len(document["windows"]), 4)
         self.assertTrue(document["budget"]["fits"])
         # The native window is a replay remainder too, so it carries the same
-        # six cells instead of the whole 42-cell fleet.
-        self.assertEqual(round(document["estimated_usd"], 2), 92.95)
-        self.assertEqual(round(document["total_ceiling_usd"], 2), 120.87)
+        # six cells instead of the whole 33-cell fleet.
+        self.assertEqual(round(document["estimated_usd"], 2), 83.42)
+        self.assertEqual(round(document["total_ceiling_usd"], 2), 96.71)
         counts = [window["case_count"] for window in document["windows"]]
-        self.assertEqual(counts, [18, 6, 12, 6])
+        self.assertEqual(counts, [12, 6, 12, 6])
         kernel = document["windows"][2]
         self.assertEqual(kernel["fleet"], "fair_nextreduced_kernel")
         self.assertEqual(kernel["skip_case_ids"], [])
@@ -1184,7 +1128,7 @@ class FairMatrix(unittest.TestCase):
         self.assertEqual(native["hosts"], 1)
         self.assertEqual({jobs[case_id]["fair_label"] for case_id in native["cases"]},
                          {"replay-k4-c1-o1", "replay-k4-c8-o1"})
-        self.assertEqual(len(native["skip_case_ids"]), 36)
+        self.assertEqual(len(native["skip_case_ids"]), 33)
         self.assertFalse(set(native["cases"]) & set(native["skip_case_ids"]))
         for case_id in native["cases"]:
             self.assertEqual(jobs[case_id]["backend"], "native")
@@ -1200,8 +1144,6 @@ class FairMatrix(unittest.TestCase):
         labels = {job.get("fair_label") for job in fair_campaign.matrix("next-reduced")}
         self.assertIn("poll-read-uniform-s1024-c1-o1", labels)
         self.assertIn("poll-read-uniform-s1024-c1-o1-poll2", labels)
-        self.assertIn("pub-put-new-s1024-c36-o5", labels)
-        self.assertIn("pub-put-new-s1024-c36-o5-par", labels)
         self.assertIn("spin-put-new-s1024-c16-o1", labels)
         self.assertIn("spin-put-new-s1024-c16-o1-inbox20", labels)
         self.assertIn("put-batch32-c1-o1", labels)

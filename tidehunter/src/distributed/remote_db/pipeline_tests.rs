@@ -105,13 +105,7 @@ pub(super) fn coordinator_config(
         target_inflight: None,
         max_wait_us: 0,
         leased_min_batches_per_frame: 2.0,
-        // The fixture keeps the earlier publication default (single-writer,
-        // adaptive seal, no deferred finalize) as the A/B control; the engine
-        // default is now parallel publication. `.parallel()` opts in.
         leased_seal_mode: LeasedSealMode::Adaptive,
-        publication_combine_budget_us: 0,
-        publication_defer_finalize: false,
-        parallel_publication: false,
         tracker_linger_us: 200,
         read_cache_bytes: 64 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
@@ -129,19 +123,9 @@ pub(super) fn coordinator_config(
         resume_transient_writes: true,
         live_nvme: live_config(DurabilityTier::Native),
         durable_cut: Default::default(),
-        recovery: None,
-        visibility: Default::default(),
         frame_packing: Default::default(),
         index: Default::default(),
     }
-}
-
-/// Test-only switch: when `TH_TEST_PARALLEL_PUBLICATION` is set in the
-/// environment, every fixture-built coordinator config turns parallel
-/// publication on. The production default is untouched, and this function
-/// is compiled only under `cfg(test)` with the rest of the module.
-pub(super) fn test_parallel_publication() -> bool {
-    std::env::var_os("TH_TEST_PARALLEL_PUBLICATION").is_some()
 }
 
 /// Owner host whose databases use the ordinary-file live target fixture; the
@@ -229,22 +213,6 @@ impl Fixture {
         group_max_batches: u32,
     ) -> Self {
         Self::new_with_config(max_batches, shape, group_max_batches, |_| {})
-    }
-
-    /// Opt one test into the earlier read visibility (`global_prefix`). Absent,
-    /// a fixture opens in the default `native` mode. Call before `open`.
-    pub(super) fn global_prefix(mut self) -> Self {
-        self.config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
-        self
-    }
-
-    /// Opt one test into parallel publication: harvesters publish their own
-    /// frames on their threads and the actor is an off-path tracker. Call
-    /// before `open`. Absent, the fixture keeps the single-writer A/B
-    /// control; the engine default is now parallel publication.
-    pub(super) fn parallel(mut self) -> Self {
-        self.config.parallel_publication = true;
-        self
     }
 
     /// Opt out of the parallel tracker's timed linger park: zero the linger
@@ -360,9 +328,6 @@ impl Fixture {
             },
         );
         configure(&mut config);
-        if test_parallel_publication() {
-            config.parallel_publication = true;
-        }
         let shutdown = Arc::new(ServeShutdown::new().unwrap());
         let mut hosts = Vec::new();
         let mut host_configs = Vec::new();
@@ -1422,11 +1387,10 @@ fn drain_refills_a_ready_node_while_the_first_logical_group_is_stalled() {
         2
     );
     assert_eq!(db.core.published_next(), 0);
-    // Native visibility (the default): a batch is readable once its own insert
-    // completes, as native applies each write at insert time, so these durable
-    // batches behind the unresolved prefix are visible while the first logical
-    // group is still held. `global_prefix` hides them until the prefix crosses
-    // (see `write_core/scenario_tests/visibility.rs`).
+    // Native visibility: a batch is readable once its own insert completes, as
+    // native applies each write at insert time, so these durable batches behind
+    // the unresolved prefix are visible while the first logical group is still
+    // held (see `write_core/scenario_tests/visibility.rs`).
     let epoch = db.epoch();
     for sequence in 2..6u64 {
         settle_publication_sequence(&db, epoch, sequence);

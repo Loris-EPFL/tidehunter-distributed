@@ -12,10 +12,10 @@ class W4SelectionTests(unittest.TestCase):
     def test_matrix_counts_match_the_reviewed_registry(self):
         main = cloud_campaign.make_focused_matrix("campaign_b_w4_k")
         rehearsal = cloud_campaign.make_focused_matrix("campaign_b_w4_k_rehearsal")
-        self.assertEqual(len(main), 26)
-        self.assertEqual(len(rehearsal), 21)
-        self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k"], 26)
-        self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"], 21)
+        self.assertEqual(len(main), 24)
+        self.assertEqual(len(rehearsal), 20)
+        self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k"], 24)
+        self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"], 20)
         self.assertEqual(main, w4_campaign.matrix(w4_campaign.SELECTION))
         self.assertEqual(rehearsal, w4_campaign.matrix(w4_campaign.REHEARSAL_SELECTION))
         self.assertEqual(cloud_campaign.selection_owner_hosts("campaign_b_w4_k"), 5)
@@ -37,19 +37,13 @@ class W4SelectionTests(unittest.TestCase):
                 self.assertEqual(job["client_shards"], job["concurrency"])
                 self.assertIsNone(job["offered_ops_per_second"])
                 overrides = job["remote_config_overrides"]
-                self.assertTrue(overrides)
-                if job["arm"] == "P":
-                    self.assertEqual(overrides, cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
-                else:
-                    expected = cloud_campaign.CAMPAIGN_B_ARM_D_OVERRIDES
-                    self.assertEqual(overrides, expected)
+                self.assertEqual(job["arm"], "P")
+                self.assertEqual(overrides, cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
                 cloud_campaign.validate_focused_job(job)
 
     def test_timed_ceilings_follow_the_e10_rule(self):
         profiles = {job["profile"]: job for job in w4_campaign.matrix(w4_campaign.SELECTION)}
         # W1 measured rates x the 3x margin x the measured seconds.
-        self.assertEqual(profiles["CB4K-put64-c8-d-r0"]["measurement_operations"],
-                         3 * 84_000 * 60)
         self.assertEqual(profiles["CB4K-put64-c8-p-r0"]["measurement_operations"],
                          3 * 104_000 * 60)
         self.assertEqual(profiles["CB4K-many64-4k-base-r0"]["measurement_operations"],
@@ -158,7 +152,7 @@ class W4SelectionTests(unittest.TestCase):
                  cloud_campaign.FLOOR_CASE_KINDS]
         floors_cells = [job for job in rehearsal if job["case_kind"] in
                         cloud_campaign.FLOOR_CASE_KINDS]
-        self.assertEqual(len(kinds), 12)
+        self.assertEqual(len(kinds), 11)
         self.assertEqual(len(floors_cells), 9)
         for job in kinds:
             with self.subTest(case=job["case_id"]):
