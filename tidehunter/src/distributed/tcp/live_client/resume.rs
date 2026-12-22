@@ -1196,14 +1196,20 @@ impl Client {
     fn rewrite_retained(&mut self, deadline: Instant) -> Result<u64, TcpError> {
         // The bytes of each retained page write, rebuilt from its frames
         // before the retained set moves out; empty for other writes.
+        let mut scratch = Vec::new();
         let images = self
             .live_leased
             .retained
             .iter()
             .map(|frame| match &frame.payload {
-                RetainedBytes::Packed { start, len, frames } => {
+                RetainedBytes::Packed {
+                    start,
+                    len,
+                    prefix,
+                    frames,
+                } => {
                     let mut page = vec![0; *len];
-                    super::fill_page(*start, frames, &mut page)?;
+                    super::fill_page(*start, prefix, frames, &mut page, &mut scratch)?;
                     Ok(page)
                 }
                 _ => Ok(Vec::new()),
@@ -1436,9 +1442,12 @@ impl Client {
                 )?;
                 (id, group.len())
             }
-            RetainedBytes::Packed { start, len, frames } => {
-                let mut page = vec![0; *len];
-                super::fill_page(*start, frames, &mut page)?;
+            RetainedBytes::Packed {
+                start,
+                len,
+                prefix,
+                frames,
+            } => {
                 let id = self.next_live_io_id()?;
                 let offset = start % extent.extent.segment.bytes;
                 self.write_frame(
@@ -1450,7 +1459,11 @@ impl Client {
                     },
                     // The whole page range, including the already-written
                     // prefix of its first page: a rewrite is byte-identical.
-                    &mut super::FrameSeal::Packed(&page),
+                    &mut super::FrameSeal::Page {
+                        base: *start,
+                        prefix,
+                        frames,
+                    },
                     false,
                     None,
                 )?;
@@ -1521,6 +1534,7 @@ impl Client {
         let write_end = crate::distributed::group::packed::page_ceil(appended);
         let write_len = usize::try_from(write_end - start)
             .map_err(|_| TcpError::new("packed resume page length overflow"))?;
+        let (prefix, frames) = packed.retained(start, appended);
         let frame = RetainedFrame {
             token: packed.token,
             start,
@@ -1528,7 +1542,8 @@ impl Client {
             payload: RetainedBytes::Packed {
                 start,
                 len: write_len,
-                frames: packed.frames_in(start, appended),
+                prefix,
+                frames,
             },
         };
         self.rewrite_frame(&frame, deadline)?;
