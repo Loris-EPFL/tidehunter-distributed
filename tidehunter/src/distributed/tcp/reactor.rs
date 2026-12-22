@@ -2145,12 +2145,7 @@ pub(super) fn serve_session(
                         )?;
                     }
                     IdleWait::Forever => {
-                        stream.wait_idle(
-                            None,
-                            shutdown,
-                            &node.close_wake,
-                            diagnostics.as_mut(),
-                        )?;
+                        stream.wait_idle(None, shutdown, &node.close_wake, diagnostics.as_mut())?;
                     }
                     IdleWait::Skip => {
                         let (yielded, spun) =

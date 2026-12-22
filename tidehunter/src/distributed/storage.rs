@@ -1463,9 +1463,8 @@ impl PartitionLog {
             // while it is prepared.
             let config = self.config();
             let fragment = range.start - range.start % config.fragment_bytes;
-            let file = crate::wal::position::WalFileId::from_u64(
-                range.start / config.wal_file_bytes,
-            );
+            let file =
+                crate::wal::position::WalFileId::from_u64(range.start / config.wal_file_bytes);
             let preparer = state
                 .writer
                 .as_ref()

@@ -206,9 +206,8 @@ fn recover_stage(directory: &Path) {
         serde_json::from_slice(&fs::read(directory.join("restart.json")).unwrap()).unwrap();
     let case: DropCase =
         serde_json::from_slice(&fs::read(directory.join("case.json")).unwrap()).unwrap();
-    let shutdown = Arc::new(
-        crate::distributed::tcp::ServeShutdown::new().expect("owner shutdown wake"),
-    );
+    let shutdown =
+        Arc::new(crate::distributed::tcp::ServeShutdown::new().expect("owner shutdown wake"));
     let servers = restart.serve_owners(&shutdown);
     // Recovery and every later read of the recovered files go through the
     // ordinary-file live fixture.

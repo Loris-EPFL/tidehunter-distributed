@@ -28,9 +28,7 @@ fn wait_host_io(
     if stream.is_fabric() {
         let wait_deadline = deadline.unwrap_or_else(|| Instant::now() + HOST_FABRIC_WAIT);
         let _ = stream.progress(Some(wait_deadline))?;
-        if !stream.supports_fabric_idle_wait()
-            && !shutdown.is_some_and(ServeShutdown::is_stopped)
-        {
+        if !stream.supports_fabric_idle_wait() && !shutdown.is_some_and(ServeShutdown::is_stopped) {
             thread::sleep(HOST_FABRIC_WAIT);
         }
         return Ok(());
@@ -94,9 +92,7 @@ fn receive_request(
             Err(error) => return Err(error),
         }
         if !progressed {
-            let partial = stream
-                .input_started
-                .map(|began| began + limits.io_timeout);
+            let partial = stream.input_started.map(|began| began + limits.io_timeout);
             let deadline = match (idle_deadline, partial) {
                 (Some(left), Some(right)) => Some(left.min(right)),
                 (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
