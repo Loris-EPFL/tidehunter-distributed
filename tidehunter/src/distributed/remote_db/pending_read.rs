@@ -121,20 +121,6 @@ pub(crate) fn member_read_is_retired(error: &LocalDbError) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
 }
 
-/// Whether an owner refusal poisons the authority. Deadlines, the one
-/// retryable retired-member error and an allowed controller loss do not.
-pub(super) fn read_error_poisons(error: &LocalDbError, allow_controller_loss: bool) -> bool {
-    let kind = error.kind();
-    if kind == std::io::ErrorKind::TimedOut || member_read_is_retired(error) {
-        return false;
-    }
-    let controller_loss = matches!(
-        kind,
-        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
-    );
-    !(allow_controller_loss && controller_loss)
-}
-
 /// Map a transport error to a database error without losing its kind.
 pub(crate) fn transport_error(error: crate::distributed::tcp::TcpError) -> LocalDbError {
     LocalDbError::with_kind(error.kind(), error.to_string())
@@ -369,6 +355,33 @@ impl ReadService {
     /// True while the finite read profile still selects reads.
     pub(crate) fn profile_timing(&self) -> bool {
         self.state.diagnostics.timing()
+    }
+
+    /// Count a relocation pass deferred by a filter read.
+    pub(crate) fn note_relocation_deferral(&self) {
+        self.state
+            .diagnostics
+            .relocation_deferrals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Arm one completion result override on the ring of the next read.
+    #[cfg(test)]
+    pub(crate) fn arm_next_completion_result_for_test(&self, result: i32) {
+        self.direct.arm_next_completion_result_for_test(result);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_errors_for_test(&self) -> u64 {
+        self.state.diagnostics.read_errors.load(Ordering::Relaxed)
+    }
+
+    #[cfg(all(test, feature = "test_methods"))]
+    pub(crate) fn relocation_deferrals_for_test(&self) -> u64 {
+        self.state
+            .diagnostics
+            .relocation_deferrals
+            .load(Ordering::Relaxed)
     }
 
     #[allow(
