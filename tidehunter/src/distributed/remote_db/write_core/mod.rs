@@ -1,10 +1,12 @@
 //! Bounded caller allocation, per-owner handoff and publication state.
 //!
-//! Publication is one pass at a time: the publication actor owns the normal
-//! path and an owner worker may run the same pass inline (`publisher_actor`).
-//! Both take one publication lock, so `PublisherState` has one writer at a
-//! time. Callers observe the published watermark through `PublishedFloor` and
-//! park on it; cold paths send control requests.
+//! When parallel publication is disabled, publication is one pass at a time:
+//! the publication actor owns the normal path and an owner worker may run the
+//! same pass inline (`publisher_actor`). Both take one publication lock, so
+//! `PublisherState` has one writer at a time. When it is enabled, harvesters
+//! publish their own frames and the actor is an off-path tracker. Callers
+//! observe the published watermark through `PublishedFloor` and park on it;
+//! cold paths send control requests.
 //!
 //! Lock order: the fresh-range gate, then key shards in ascending index, then
 //! owner order; release all of them before taking slot data. Admission is never

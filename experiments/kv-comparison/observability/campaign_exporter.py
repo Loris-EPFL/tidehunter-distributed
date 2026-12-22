@@ -111,12 +111,9 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "adoption_frontier_frames", "adoption_frontier_samples",
     "control_adoption_waits", "control_adoption_wait_ns",
     "wait_readable_ns", "wait_readable_samples",
-    # Native visibility (default): live resolutions that resolved again behind
-    # the batch fence, the batch member-loop hold and a live read's park on the
-    # insert gate, and acknowledgements that needed no floor wait. Monotonic
-    # counts in live_metrics.rs.
-    "native_fence_reresolves", "native_insert_hold_ns", "native_insert_hold_samples",
-    "native_insert_park_ns", "native_insert_park_samples", "native_ack_waits_avoided",
+    # Native visibility (default): acknowledgements that needed no floor wait.
+    # Monotonic count in live_metrics.rs.
+    "native_ack_waits_avoided",
     # Read controller loss: the verified-lost read resumes (monotonic event count).
     "read_controller_resumes",
     # Always-on lock evidence (kv-research `lock_metrics.rs` delta block):
@@ -183,7 +180,9 @@ LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_l
                     "max_leased_slots_in_flight", "max_leased_flush_covered_frames",
                     # Deepest per-slot dependent mailbox observed at a gate
                     # registration (parallel publication).
-                    "max_parallel_dependents")
+                    "max_parallel_dependents",
+                    # Most batches inside `insert_published` at once.
+                    "max_native_commits_in_flight")
 
 
 def live_nvmeof_expected_counters():
@@ -192,7 +191,12 @@ def live_nvmeof_expected_counters():
 
 
 # Sealed Q0 binaries and earlier reports can still carry these counters.
-ARCHIVE_LIVE_NVME_FIELDS = ("reserve_exchanges", "complete_exchanges", "payload_rpc_requests")
+# `native_fence_reresolves` and `native_insert_{hold,park}_*` were removed with
+# the hybrid insert gate; older artifacts that still emit them stay readable.
+ARCHIVE_LIVE_NVME_FIELDS = ("reserve_exchanges", "complete_exchanges", "payload_rpc_requests",
+                            "native_fence_reresolves", "native_insert_hold_ns",
+                            "native_insert_hold_samples", "native_insert_park_ns",
+                            "native_insert_park_samples")
 ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
                             "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace")
 ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | {

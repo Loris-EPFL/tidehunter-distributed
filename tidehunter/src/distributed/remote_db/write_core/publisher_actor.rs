@@ -295,11 +295,11 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// from frames that were already submitted, and a reserved hand-off is
     /// never refused.
     pub(super) budgets: Vec<Arc<PublicationBudget>>,
-    /// The one publication state. The actor and an owner worker's inline fast
-    /// path write it; the lock makes one publication pass at a time, which is
-    /// the actor design's single-writer rule. The actor holds it across
-    /// `drain_receipts` and its pass, so a drained message is never in flight
-    /// while a worker can take the lock and publish a later frame.
+    /// The publication state. In serial mode the actor and an owner worker's
+    /// inline fast path write it, and the lock makes one publication pass at a
+    /// time. In parallel mode the actor is an off-path tracker and harvesters
+    /// publish their own frames; the lock still makes one `PublisherState`
+    /// writer at a time.
     state: Mutex<PublisherState>,
     /// Parallel publication mode flag (`config.parallel_publication`), fixed
     /// at open. When true, harvesters publish their own frames and the actor

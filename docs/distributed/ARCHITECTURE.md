@@ -164,35 +164,37 @@ is the earlier contract, unchanged.
 |---|---|---|
 | A returned put guarantees | Its own batch is inserted | Its batch is inserted and every earlier batch of every owner is published |
 | Live read cut | All inserted entries (`HybridTable::live_cut`, a maximum epoch and sequence) | Published watermark (`HybridTable::current`) |
-| Batch atomic for live readers | Yes: the batch fence (`TableInner::insert_fence`) makes a resolution inside one member loop resolve again after it | Yes: the cut excludes the whole batch |
-| Same-key versions visible out of order | No: the dependency registry inserts a lower version first | No |
+| Batch atomic for live readers | Yes: one `Transaction` commit makes every pending member of the batch visible at once | Yes: the cut excludes the whole batch |
+| Same-key versions visible out of order | No: the dependency registry publishes a lower version first | No |
 | Cross-key order between concurrent batches | Insert order (any order) | Version order |
 | Snapshot, held checkpoint, iterator at a held cut, relocation, `DropCells`, durable cut, recovery | Global published floor (unchanged) | Global published floor |
 | Sui `Db::checkpoint()` | Drains, then pins (as `RemoteDatabase::checkpoint`) | Drains, then pins |
 | Acknowledgement waits for another owner or batch | No: the slot outcome is installed after its own insert | Yes, for the published prefix |
 
-The fence is one `AtomicU64` on the table. The publication actor sets bit 0
-before the first member of one batch lands and clears it with a `Release` store
-after the last; the remaining bits are a monotone insert generation. A live
-read samples the word, resolves, and samples it again: an unchanged even value
-proves that no batch insert completed during the resolution, so the answer is
-one whole-batch state. Otherwise it resolves again, and after a bounded number
-of attempts it parks on the insert gate (`RwLock`), which the actor holds for
-exactly one member loop. `global_prefix` takes neither side of the gate.
-Lock order is gate then `LargeTable` row lock; flush, promotion, relocation and
-replay take row locks without the gate, so the two cannot form a cycle. The
-fence needs one publication thread; the engine has one publication actor and no
-insert fan-out setting, so both modes satisfy it.
+There is no table-wide insert gate or fence. A multi-mutation batch stages
+every member in its cell's `PendingTable` under one `LargeTable` row lock per
+`(keyspace, mutex)` group, then makes the whole batch visible with one
+`Transaction::commit`; a single-mutation batch calls `LargeTable::insert` or
+`remove` directly. A live read promotes committed pending entries under the
+cell's row lock, so it sees the batch whole or not at all; an uncommitted entry
+stays invisible. A batch becomes visible as a whole per lookup; a multi-key read
+or a scan over several cells can see a commit between two of its steps, as in
+single-node. Parallel harvesters publish batches concurrently, and only
+groups on the same mutex shard contend on a row lock. Lock order is row locks
+only (the promotion queue lock is never held with a row lock); flush, promotion,
+relocation and replay take row locks without any insert gate, so no cycle can
+form.
 
 Native visibility makes a live reader observe a batch before the global
 published floor covers it, and an acknowledgement return before the floor
 covers it. The durable cut, the stored control region and recovery are
 unchanged: recovery keeps a prefix of the version order, and the set of batches
 that can be visible and then lost is the same set, only visible for longer. A
-live iterator (`sui/iter.rs` `live_iterator`, `cut: None`) keeps its previous
-behaviour: it walks the live index with no fence and can observe one member of
-an in-progress batch. The `native` fence covers point and batch reads; a held
-checkpoint never covers an in-progress batch, because the published floor
+live iterator (`sui/iter.rs` `live_iterator`, `cut: None`) walks the same
+pending-entry index: an uncommitted batch's members stay invisible until its
+`Transaction::commit`, then the whole committed batch is visible cell by cell
+(there is no cross-cell snapshot for iterators). A held checkpoint never
+covers an in-progress batch, because the published floor
 advances only after the insert.
 
 ## 5. Recovery
