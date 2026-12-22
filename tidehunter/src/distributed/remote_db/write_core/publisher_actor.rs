@@ -479,15 +479,19 @@ impl Drop for HarvestGuard<'_> {
     }
 }
 
-/// Records one frame's `publish_one` wall time on every exit path, as the
+/// The publications that are timed: every 64th sequence, the stride of the row
+/// shards' hold samples.
+const PUBLISH_SAMPLE_STRIDE: u64 = 64;
+
+/// Records one sampled publication's wall time on every exit path, as the
 /// actor's busy sample records one pass. Evidence only.
 struct PublishOneTimer<'a> {
     started: Instant,
-    counters: Option<&'a LiveNvmeCounters>,
+    counters: &'a LiveNvmeCounters,
 }
 
 impl<'a> PublishOneTimer<'a> {
-    fn new(counters: Option<&'a LiveNvmeCounters>) -> Self {
+    fn new(counters: &'a LiveNvmeCounters) -> Self {
         Self {
             started: Instant::now(),
             counters,
@@ -497,9 +501,8 @@ impl<'a> PublishOneTimer<'a> {
 
 impl Drop for PublishOneTimer<'_> {
     fn drop(&mut self) {
-        if let Some(counters) = self.counters {
-            counters.record_publish_one(super::super::elapsed(self.started));
-        }
+        self.counters
+            .record_publish_one(super::super::elapsed(self.started));
     }
 }
 
@@ -1156,7 +1159,12 @@ impl PublisherHandle {
         SlotPublication { batch, routing, .. }: SlotPublication,
         work: &mut SmallVec<[u64; 16]>,
     ) -> Result<BatchVersion, LocalDbError> {
-        let _timer = PublishOneTimer::new(self.shared.counters.as_deref());
+        let _timer = self
+            .shared
+            .counters
+            .as_deref()
+            .filter(|_| sequence.is_multiple_of(PUBLISH_SAMPLE_STRIDE))
+            .map(PublishOneTimer::new);
         core.ensure_healthy()?;
         let address = durable.appended().address();
         let snapshot = self.shared.epochs.load();
