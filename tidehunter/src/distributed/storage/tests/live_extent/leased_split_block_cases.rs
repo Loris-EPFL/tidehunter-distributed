@@ -27,7 +27,7 @@ fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
             let state = log.state.lock();
             Arc::clone(&state.open_live_extent.as_ref().unwrap().round)
         };
-        assert_eq!(gate.lock().buffers[0].len(), high_water);
+        assert_eq!(gate.lock().buffer.len(), high_water);
     }
     assert_eq!(log.receipt_page(0, receipts.len()).unwrap(), receipts);
 }
@@ -515,7 +515,7 @@ fn position_root_does_not_authorize_an_above_cut_read() {
 
 #[test]
 fn leased_prelease_completes_and_opportunistic_scan_waits_during_validation() {
-    let (_temp, config, log) = parallel_adoption_fixture();
+    let (_temp, config, log) = adoption_fixture();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (_, frame) = encoded(&config, vec![sized_batch(&config, 0, 600 * 1024)]);
     write(&extent, 0, &frame);
@@ -569,8 +569,8 @@ fn leased_prelease_completes_and_opportunistic_scan_waits_during_validation() {
 }
 
 #[test]
-fn leased_parallel_publication_matches_frame_by_frame_authority() {
-    let (_temp, config, log) = parallel_adoption_fixture();
+fn leased_round_publication_matches_frame_by_frame_authority() {
+    let (_temp, config, log) = adoption_fixture();
     let other_temp = tempdir::TempDir::new("live-serial-adoption").unwrap();
     let serial = PartitionLog::create_live(
         &other_temp.path().join("stream"),
@@ -622,22 +622,19 @@ fn leased_parallel_publication_matches_frame_by_frame_authority() {
     let diagnostics = log.live_test_diagnostics().adoption;
     assert_eq!(diagnostics.frames, 12);
     assert_eq!(diagnostics.rounds, 1);
-    assert_eq!(diagnostics.parallel_rounds, 1);
     assert_eq!(diagnostics.bytes, end);
-    assert_eq!(serial.live_test_diagnostics().adoption.parallel_rounds, 0);
 }
 
 #[test]
-fn leased_parallel_validation_publishes_only_the_prefix_before_corruption() {
+fn leased_round_validation_publishes_only_the_prefix_before_corruption() {
     for digest_defect in [false, true] {
         for opportunistic in [false, true] {
-            let (_temp, config, log) = parallel_adoption_fixture();
+            let (_temp, config, log) = adoption_fixture();
             let extent = log.lease_live_extent(authority(&config)).unwrap().0;
             let mut end = 0;
             let mut corrupt_start = 0;
             let mut prefix = Vec::new();
-            // Equal frame sizes split after frame 5. Frame 7 fails in the
-            // second worker's half, after all of the first half is valid.
+            // Frame 7 fails after seven valid frames of the same round.
             for sequence in 0..12 {
                 let (group, mut frame) =
                     encoded(&config, vec![sized_batch(&config, sequence, 64 * 1024)]);
@@ -712,14 +709,13 @@ fn leased_parallel_validation_publishes_only_the_prefix_before_corruption() {
             }
             let diagnostics = log.live_test_diagnostics().adoption;
             assert_eq!(diagnostics.rounds, 1);
-            assert_eq!(diagnostics.parallel_rounds, 1);
         }
     }
 }
 
 #[test]
 fn leased_concurrent_declared_adopters_share_one_round_and_publish_once() {
-    let (_temp, config, log) = parallel_adoption_fixture();
+    let (_temp, config, log) = adoption_fixture();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
     for sequence in 0..4 {
@@ -843,7 +839,7 @@ fn leased_seal_during_validation_discards_the_stale_round() {
 
 #[test]
 fn leased_crash_after_validation_before_publication_recovers_acknowledged_bytes() {
-    let (temp, config, log) = parallel_adoption_fixture();
+    let (temp, config, log) = adoption_fixture();
     log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
