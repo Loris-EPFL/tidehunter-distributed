@@ -441,25 +441,6 @@ pub(crate) fn mutex_lock<'a, T>(class: LockClass, lock: &'a Mutex<T>) -> MutexPr
     }
 }
 
-/// One non-blocking acquisition: `None` when the mutex is busy, which is a
-/// contention for `class`. Nothing blocked, so no wait is recorded.
-pub(crate) fn try_mutex_lock<'a, T>(
-    class: LockClass,
-    lock: &'a Mutex<T>,
-) -> Option<MutexProbe<'a, T>> {
-    let acquisitions = acquisition(class);
-    match lock.try_lock() {
-        Some(guard) => Some(MutexProbe {
-            guard,
-            _arm: sampled_hold(class, acquisitions),
-        }),
-        None => {
-            contended(class);
-            None
-        }
-    }
-}
-
 /// One acquisition of a mutex whose critical section parks on a condition.
 /// The acquisition and its wait are recorded; no hold is, because the parked
 /// interval releases the mutex and is a condition wait, not a hold.

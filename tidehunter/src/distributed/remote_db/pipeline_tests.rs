@@ -55,7 +55,6 @@ pub(super) fn live_config() -> LiveClientConfig {
         io_timeout_ms: PROGRESS_CAP.as_millis() as u64,
         lease_ahead: true,
         polled_writes: false,
-        inline_reads: true,
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
@@ -106,11 +105,7 @@ pub(super) fn coordinator_config(
         tracker_linger_us: 200,
         read_cache_bytes: 64 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
-        read_lanes: Some(2),
-        read_grants_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_LANE,
-        read_pins_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_PINS_PER_LANE,
-        max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
-        pin_read_lanes: false,
+        read_grants_per_owner: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER,
         cpu_dma_latency: false,
         max_pending_reads: 256,
         max_pending_read_bytes: 64 * 1024 * 1024,
@@ -219,12 +214,6 @@ impl Fixture {
     /// window and mask it. Call before `open`.
     pub(super) fn no_linger(mut self) -> Self {
         self.config.tracker_linger_us = 0;
-        self
-    }
-
-    /// Kept for tests that used to opt into synchronous persistence. All
-    /// owners use the native contract now; nothing changes.
-    pub(super) fn synchronous(self) -> Self {
         self
     }
 
@@ -2324,41 +2313,35 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
 /// publication step.
 #[test]
 fn acknowledged_writes_are_visible_to_reads() {
-    for synchronous in [false, true] {
-        let fixture = if synchronous {
-            Fixture::new().synchronous()
-        } else {
-            Fixture::new()
-        };
-        let mut db = fixture.open();
-        db.write_batch(fixture.operation(0, 0), vec![put(0, 1)])
-            .unwrap();
+    let fixture = Fixture::new();
+    let mut db = fixture.open();
+    db.write_batch(fixture.operation(0, 0), vec![put(0, 1)])
+        .unwrap();
+    assert_eq!(
+        value(&mut db, 0),
+        Some(vec![1; 32]),
+        "an acknowledged write is visible"
+    );
+    // A second acknowledged write joins the first: the publication prefix
+    // has advanced over both, and both stay readable.
+    db.write_batch(fixture.operation(1, 1), vec![put(1, 2)])
+        .unwrap();
+    for (key, byte) in [(0u32, 1u8), (1, 2)] {
         assert_eq!(
-            value(&mut db, 0),
-            Some(vec![1; 32]),
-            "an acknowledged write is visible (synchronous: {synchronous})"
+            value(&mut db, key),
+            Some(vec![byte; 32]),
+            "acknowledged row {key} is visible"
         );
-        // A second acknowledged write joins the first: the publication prefix
-        // has advanced over both, and both stay readable.
-        db.write_batch(fixture.operation(1, 1), vec![put(1, 2)])
-            .unwrap();
-        for (key, byte) in [(0u32, 1u8), (1, 2)] {
-            assert_eq!(
-                value(&mut db, key),
-                Some(vec![byte; 32]),
-                "acknowledged row {key} is visible (synchronous: {synchronous})"
-            );
-        }
-        // `drain` acknowledges an enqueued window.
-        db.submit(fixture.operation(2, 2), vec![put(2, 3)]).unwrap();
-        db.drain().unwrap();
-        assert_eq!(
-            value(&mut db, 2),
-            Some(vec![3; 32]),
-            "a drained write is visible (synchronous: {synchronous})"
-        );
-        db.shutdown().unwrap();
     }
+    // `drain` acknowledges an enqueued window.
+    db.submit(fixture.operation(2, 2), vec![put(2, 3)]).unwrap();
+    db.drain().unwrap();
+    assert_eq!(
+        value(&mut db, 2),
+        Some(vec![3; 32]),
+        "a drained write is visible"
+    );
+    db.shutdown().unwrap();
 }
 
 #[test]

@@ -151,7 +151,6 @@ fn fixture() -> Fixture {
         },
         |_| {},
     )
-    .synchronous()
 }
 
 /// Wait until the writer submitted the frame whose completion it holds.
@@ -418,14 +417,11 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
             config.timeout = Duration::from_secs(5);
             leased::configure(config, leased::profile(0));
             // Publication can cache an acknowledged frame before owner adoption.
-            // This test must read that frame through the live lane instead.
+            // This test must read that frame through the owner control path.
             config.read_cache_bytes = 0;
-            // One read lane, warmed below.
-            config.read_lanes = Some(1);
         },
         |_| {},
-    )
-    .synchronous();
+    );
     let original = fixture.open();
     let writer = original.core.clients[0].client.clone();
     let log = fixture.nodes[0].log_for_test(original.epoch());
@@ -541,14 +537,11 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
             config.timeout = Duration::from_secs(5);
             leased::configure(config, leased::profile(0));
             // Publication can cache an acknowledged frame before owner adoption.
-            // This test must read that frame through the live lane instead.
+            // This test must read that frame through the owner control path.
             config.read_cache_bytes = 0;
-            // One read lane, never warmed: its first request is the read below.
-            config.read_lanes = Some(1);
         },
         |_| {},
-    )
-    .synchronous();
+    );
     let original = fixture.open();
     let log = fixture.nodes[0].log_for_test(original.epoch());
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
@@ -575,10 +568,10 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
         );
         thread::yield_now();
     };
-    assert_eq!(
-        (prefetched, failures),
-        (1, 0),
-        "the lane's start-time export prefetch must succeed"
+    assert_eq!(failures, 0, "the start-time export prefetch must succeed");
+    assert!(
+        prefetched >= 1,
+        "at least one start-time export prefetch runs (both lanes and direct prefetch until lane removal): {prefetched}"
     );
     let first: Vec<_> = (0..57)
         .map(|key| Edit {

@@ -5,38 +5,8 @@
 use super::pipeline_tests::Fixture;
 use super::tests::recovery_metrics;
 use super::*;
-use crate::distributed::hybrid::position::VersionPosition;
-use crate::index::index_format::IndexIterCaches;
 use std::sync::{Arc, mpsc};
 use std::thread;
-
-/// Every index entry of `ks` at `cut` in walk order: `(reduced key, position)`,
-/// the index level of the Sui iterator without any value fetch.
-fn index_entries(
-    db: &ConcurrentRemoteDatabase,
-    ks: KeySpace,
-    cut: BatchVersion,
-) -> Vec<(Bytes, VersionPosition)> {
-    let table = db.hybrid_table();
-    let mut caches = IndexIterCaches::new();
-    let mut cell = table.ks_desc(ks).first_cell();
-    let mut previous = None;
-    let mut entries = Vec::new();
-    while let Some(entry) = table
-        .next_entry(ks, cell, previous, &None, false, &mut caches, Some(cut))
-        .unwrap()
-    {
-        cell = entry
-            .cell
-            .expect("an index entry names the cell it was found in");
-        previous = Some(entry.key.clone());
-        let ResolvedValue::Position(position) = entry.value else {
-            panic!("a latched walk answered from the value cache");
-        };
-        entries.push((entry.key, position));
-    }
-    entries
-}
 
 #[test]
 fn sui_adapter_pages_reverse_bounds_snapshot_and_reopen() {
@@ -236,129 +206,6 @@ fn sui_scan_filters_reduced_boundary_candidates_by_verified_full_key() {
     reverse.reverse();
     assert!(reverse.next().is_none());
 }
-#[test]
-fn sui_grouped_scan_keeps_order_while_one_storage_lane_is_stalled() {
-    use crate::distributed::sui::Db;
-    let mut fixture = Fixture::new();
-    fixture.config.read_lanes = Some(1);
-    let db = Db::open_remote_local_fixture(
-        &fixture.temp.path().join("authority"),
-        fixture.shape.clone(),
-        fixture.config.clone(),
-    )
-    .unwrap();
-    let ks = db.ks("root");
-    let epoch = db.remote_for_test().epoch;
-    let partition_for_sequence = |sequence: u64| {
-        let mut operation = [0u8; 16];
-        operation[..8].copy_from_slice(&epoch.to_le_bytes());
-        operation[8..].copy_from_slice(&sequence.to_le_bytes());
-        fixture
-            .config
-            .inventory(epoch)
-            .partition_for(BatchId {
-                database: fixture.config.storage.database,
-                operation,
-            })
-            .unwrap()
-    };
-    db.insert(ks, 0u32.to_be_bytes().to_vec(), vec![0; 32])
-        .unwrap();
-    let first_partition = partition_for_sequence(0);
-    let other_sequence = (1..32)
-        .find(|sequence| partition_for_sequence(*sequence) != first_partition)
-        .unwrap();
-    for sequence in 1..=other_sequence {
-        let key = if sequence == other_sequence {
-            1
-        } else {
-            100 + sequence as u32
-        };
-        db.insert(ks, key.to_be_bytes().to_vec(), vec![key as u8; 32])
-            .unwrap();
-    }
-    for key in [2u32, 3] {
-        db.insert(ks, key.to_be_bytes().to_vec(), vec![key as u8; 32])
-            .unwrap();
-    }
-    db.flush().unwrap();
-    db.wait_for_background_threads_to_finish().unwrap();
-    let db = Db::open_remote_local_fixture(
-        &fixture.temp.path().join("authority"),
-        fixture.shape.clone(),
-        fixture.config.clone(),
-    )
-    .unwrap();
-    let cut = db.remote_for_test().published_cut().unwrap();
-    let first_page = index_entries(db.remote_for_test(), ks, cut);
-    assert!(first_page.len() >= 4);
-    let stalled_partition = db
-        .remote_for_test()
-        .hybrid_table()
-        .locations()
-        .resolve(first_page[0].1.location_id())
-        .expect("the position names a location")
-        .partition;
-    let stalled_node = db.remote_for_test().write_core().partition_indexes[&stalled_partition];
-    assert!(first_page[..4].iter().any(|(_, position)| {
-        db.remote_for_test()
-            .hybrid_table()
-            .locations()
-            .resolve(position.location_id())
-            .expect("the position names a location")
-            .partition
-            != stalled_partition
-    }));
-    let lane = db.remote_for_test().reads.lane_client(stalled_node, 0);
-    let held = lane.lock();
-    let (started, start_rx) = std::sync::mpsc::sync_channel(1);
-    let (finished, finish_rx) = std::sync::mpsc::sync_channel(1);
-    let reader = db.clone();
-    let scan_rpcs_before = db.remote_for_test().live_read_submission_count();
-    let scan = std::thread::spawn(move || {
-        started.send(()).unwrap();
-        let rows = reader.iterator(ks).collect::<Result<Vec<_>, _>>();
-        finished.send(rows).unwrap();
-    });
-    start_rx.recv().unwrap();
-    let dispatch_deadline = Instant::now() + Duration::from_secs(5);
-    while db.remote_for_test().live_read_submission_count() == scan_rpcs_before
-        && Instant::now() < dispatch_deadline
-    {
-        std::thread::yield_now();
-    }
-    assert!(db.remote_for_test().live_read_submission_count() > scan_rpcs_before);
-    let independent = first_page[..4]
-        .iter()
-        .find(|(_, position)| {
-            db.remote_for_test()
-                .hybrid_table()
-                .locations()
-                .resolve(position.location_id())
-                .expect("the position names a location")
-                .partition
-                != stalled_partition
-        })
-        .unwrap()
-        .0
-        .clone();
-    assert_eq!(
-        db.get(ks, &independent).unwrap().unwrap().as_ref(),
-        &[independent[3]; 32]
-    );
-    assert!(matches!(
-        finish_rx.try_recv(),
-        Err(std::sync::mpsc::TryRecvError::Empty)
-    ));
-    drop(held);
-    let rows = finish_rx
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap()
-        .unwrap();
-    scan.join().unwrap();
-    assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
-}
-
 #[test]
 fn sui_adapter_concurrent_reads_with_one_credit_and_atomic_batch_failure() {
     use crate::distributed::sui::Db;
@@ -1010,7 +857,8 @@ fn iterator_prefetch_yields_prefix_rows_before_a_per_member_error() {
     assert_eq!(
         results.len(),
         4,
-        "three rows precede the corrupt member's error: {results:?}"
+        "three rows precede the corrupt member's error: {results:?}; first failure: {:?}",
+        db.validate_cached_read()
     );
     for (index, result) in results.iter().take(3).enumerate() {
         let (key, value) = result.as_ref().expect("a prefix row");
@@ -1021,6 +869,76 @@ fn iterator_prefetch_yields_prefix_rows_before_a_per_member_error() {
         panic!("the corrupt member fails as an I/O error");
     };
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
+fn multi_get_reports_one_corrupt_key_without_stopping_the_database() {
+    use crate::distributed::sui::Db;
+    use std::io;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    let corrupt = [0xABu8; 32];
+    for first in (0..8u32).step_by(4) {
+        let mut batch = db.write_batch();
+        for key in first..first + 4 {
+            let value = if key == 3 {
+                corrupt.to_vec()
+            } else {
+                vec![key as u8; 32]
+            };
+            batch.write(ks, key_bytes(key), value);
+        }
+        batch.commit().expect("commit");
+    }
+    let remote = db.remote_for_test();
+    remote.write_core().wait_settled().expect("settled");
+    remote.flush_durable().expect("durable");
+    let flipped: usize = (0..fixture.nodes.len())
+        .map(|owner| damage_wal_value(fixture.owner_database_root(owner), &corrupt))
+        .sum();
+    assert!(flipped > 0, "the corrupt member was found in an owner WAL");
+    let keys: Vec<Vec<u8>> = (0..8u32).map(key_bytes).collect();
+    let results = db.multi_get(ks, &keys);
+    assert_eq!(results.len(), keys.len(), "every key has a result");
+    for (key, result) in results.iter().enumerate() {
+        if key == 3 {
+            let crate::db::DbError::Io(error) = result.as_ref().expect_err("the corrupt key fails")
+            else {
+                panic!("the corrupt key fails as an I/O error");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        } else {
+            let value = result
+                .as_ref()
+                .expect("a healthy key succeeds")
+                .as_ref()
+                .expect("a healthy key is present");
+            assert_eq!(
+                value.as_ref(),
+                vec![key as u8; 32].as_slice(),
+                "healthy key {key} returns its value"
+            );
+        }
+    }
+    assert!(
+        db.remote_for_test().validate_cached_read().is_ok(),
+        "one corrupt key does not poison the authority: {:?}",
+        db.remote_for_test().validate_cached_read()
+    );
+    let value = db
+        .get(ks, &key_bytes(0))
+        .expect("a later read succeeds")
+        .expect("the key is present");
+    assert_eq!(
+        value.as_ref(),
+        vec![0u8; 32].as_slice(),
+        "the later read returns the value"
+    );
     let _ = db.wait_for_background_threads_to_finish();
 }
 

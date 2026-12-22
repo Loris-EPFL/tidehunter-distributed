@@ -37,14 +37,7 @@ pub struct LiveNamespace {
     pub(crate) block_size: u32,
     pub(crate) access: LiveNamespaceAccess,
     pub(crate) controller_lease: Option<std::sync::Arc<()>>,
-    /// Test only: a unique identity for this namespace handle, so a test can
-    /// fail reads of one dead controller without keying on a reused fd.
-    #[cfg(test)]
-    pub(crate) test_id: u64,
 }
-
-#[cfg(test)]
-static NEXT_TEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -401,8 +394,6 @@ impl LiveNamespace {
             block_size: binding.block_size,
             access: binding.access,
             controller_lease: None,
-            #[cfg(test)]
-            test_id: NEXT_TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
     /// Local-file functional qualification only. This does not qualify NVMe hardware.
@@ -454,8 +445,6 @@ impl LiveNamespace {
             block_size,
             access,
             controller_lease: None,
-            #[cfg(test)]
-            test_id: NEXT_TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
     pub fn bytes(&self) -> u64 {

@@ -294,10 +294,8 @@ fn mixed_workload(db: &Arc<Db>) -> Vec<String> {
 
 #[test]
 fn a_cached_and_an_uncached_database_answer_identically() {
-    // The synchronous tier makes every acknowledged write survive the reopen the
-    // second half of this test relies on.
-    let cached = fixture("remote-cache-on", cached_shape(16)).synchronous();
-    let uncached = fixture("remote-cache-off", cached_shape(0)).synchronous();
+    let cached = fixture("remote-cache-on", cached_shape(16));
+    let uncached = fixture("remote-cache-off", cached_shape(0));
     let cached_db = open(&cached);
     let uncached_db = open(&uncached);
     let cached_seen = mixed_workload(&cached_db);
@@ -479,7 +477,7 @@ fn a_batch_of_unloaded_cells_answers_from_the_cache() {
 /// folded into the same batch, and an absent key costs nothing.
 #[test]
 fn a_mixed_batch_fetches_each_owner_once_for_the_misses_only() {
-    let fixture = fixture("remote-cache-batch-mixed", cached_shape(16)).synchronous();
+    let fixture = fixture("remote-cache-batch-mixed", cached_shape(16));
     let ks = KeySpace(0);
     let db = open(&fixture);
     for cell in 0..4u32 {
@@ -748,13 +746,12 @@ fn a_filtered_keyspace_batch_stays_index_first() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// The per-slot batch re-reads every slot through the scalar path when the
-/// batched fetch reports a retired member (`NotFound`), and fails the call for
-/// any other kind. The strict batch keeps its contract: a failed owner page
-/// fails the call.
+/// A failed batched fetch re-reads every slot through the scalar path, so a
+/// retired member or another read error fails only its own key. A deadline
+/// fails the whole batch: the re-reads would wait it out once per slot.
 #[test]
-fn a_retired_batch_member_falls_back_and_other_kinds_fail() {
-    let slot_fixture = fixture("remote-cache-batch-fallback", cached_shape(16)).synchronous();
+fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_the_call() {
+    let slot_fixture = fixture("remote-cache-batch-fallback", cached_shape(16));
     let ks = KeySpace(0);
     let db = open(&slot_fixture);
     for cell in 1..=4u32 {
@@ -768,8 +765,7 @@ fn a_retired_batch_member_falls_back_and_other_kinds_fail() {
     let db = open(&slot_fixture);
     let reader = &db.remote_for_test().reader;
 
-    // (a) `NotFound` is the retired-member kind: the per-slot batch re-reads
-    // every slot through the scalar path and answers the values it resolved.
+    // (a) A retired member: every slot answers through the scalar path.
     let keys = [key(1), key(2)];
     reader.set_read_many_fault_for_test(Some(io::ErrorKind::NotFound));
     let values = db.multi_get(ks, &keys);
@@ -782,36 +778,55 @@ fn a_retired_batch_member_falls_back_and_other_kinds_fail() {
         );
     }
 
-    // (c) A non-retryable kind fails the per-slot batch call, and so every slot.
-    // Cells 3 and 4 are still cold: (a) read only cells 1 and 2.
+    // (b) A deadline fails every slot. Cells 3 and 4 are still cold: (a) read
+    // only cells 1 and 2.
     let keys = [key(3), key(4)];
-    reader.set_read_many_fault_for_test(Some(io::ErrorKind::PermissionDenied));
+    reader.set_read_many_fault_for_test(Some(io::ErrorKind::TimedOut));
     let values = db.multi_get(ks, &keys);
     reader.set_read_many_fault_for_test(None);
     for (slot, value) in values.iter().enumerate() {
-        assert!(
-            value.is_err(),
-            "a non-retryable batched failure fails slot {slot}",
+        assert!(value.is_err(), "a page deadline fails slot {slot}");
+    }
+
+    // (c) Any other read error falls back too. (b) fetched nothing, so cells 3
+    // and 4 are still cold.
+    reader.set_read_many_fault_for_test(Some(io::ErrorKind::PermissionDenied));
+    let values = db.multi_get(ks, &keys);
+    reader.set_read_many_fault_for_test(None);
+    for (slot, cell) in [3u8, 4].into_iter().enumerate() {
+        assert_eq!(
+            values[slot].as_ref().unwrap().as_deref(),
+            Some([cell; 8].as_slice()),
+            "the scalar fallback answers slot {slot}",
         );
     }
 
-    // (b) The strict batch keeps its contract: the failed page fails the call.
+    // (d) The cut batch has the same rule.
     let cut_fixture = fixture("remote-cache-batch-fallback-cut", cached_shape(0));
     let cut_db = cut_fixture.open();
     cut_db
         .write_batch([7; 16], vec![put(&key(1), 1), put(&key(2), 2)])
         .expect("write");
     cut_db.drain().expect("drain");
+    let cut = cut_db.core.table.current();
+    cut_db
+        .reader
+        .set_read_many_fault_for_test(Some(io::ErrorKind::TimedOut));
+    let outcome = cut_db.get_many_at_cut(ks, &[key(1), key(2)], cut, None, false);
+    assert!(outcome.is_err(), "a page deadline fails the cut batch");
     cut_db
         .reader
         .set_read_many_fault_for_test(Some(io::ErrorKind::NotFound));
-    let cut = cut_db.core.table.current();
     let outcome = cut_db.get_many_at_cut(ks, &[key(1), key(2)], cut, None, false);
     cut_db.reader.set_read_many_fault_for_test(None);
-    assert!(
-        outcome.is_err(),
-        "a cut batch fails the call on a failed owner page",
-    );
+    let values = outcome.expect("a member error leaves the cut batch answered");
+    for (slot, cell) in [1u8, 2].into_iter().enumerate() {
+        assert_eq!(
+            values[slot].as_ref().unwrap().as_deref(),
+            Some([cell; 8].as_slice()),
+            "the scalar fallback answers cut slot {slot}",
+        );
+    }
 
     db.wait_for_background_threads_to_finish().unwrap();
     cut_db.shutdown().unwrap();

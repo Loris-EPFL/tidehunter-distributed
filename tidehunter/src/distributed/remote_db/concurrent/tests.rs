@@ -23,55 +23,18 @@ fn get(db: &ConcurrentRemoteDatabase, key: u32) -> Option<Vec<u8>> {
 }
 
 /// Native parity for read admission: load alone never fails an ordinary read
-/// (it passes no deadline), and only an explicit deadline can expire. The only
-/// credit is held by a caller's request, so the parked wait is proven from the
-/// admission state at the wait, never from a timing bound. The read's terminal
-/// completion is held so its flight cannot retire and change the generation
-/// while the waiter is observed.
+/// (it passes no deadline), and only an explicit deadline can expire.
 #[test]
 fn ordinary_reads_never_fail_on_load_and_explicit_deadlines_expire() {
     let mut fixture = Fixture::new();
-    // No cache: the read must take a credit, and the fixture's default I/O
-    // timeout stays in force so the acknowledged put cannot fail on load.
     fixture.config.read_cache_bytes = 0;
+    fixture.config.max_pending_reads = 1;
     let original = fixture.open();
-    original
-        .write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
     let db = Arc::new(ConcurrentRemoteDatabase::new(original).unwrap());
-    let position = db
-        .hybrid_table()
-        .get(
-            KeySpace(0),
-            &1u32.to_be_bytes(),
-            db.hybrid_table().current(),
-        )
-        .unwrap()
-        .expect("the acknowledged put has an index position");
-    let partition = db
-        .hybrid_table()
-        .locations()
-        .resolve(position.location_id())
-        .expect("the position names a location")
-        .partition;
-    let node = db
-        .config
-        .endpoints
-        .iter()
-        .position(|endpoint| endpoint.partition == partition)
-        .expect("an endpoint owns the position");
-    // The caller keeps the credit: it is released when this request is
-    // consumed, whatever its lane does meanwhile. Hold the terminal completion
-    // first, so the flight cannot retire and change the generation under the
-    // waiter: the caller's credit is then the only admission change it can see.
-    let (completed, completion) = db.reads.bench_hold_completion();
-    let address = position
-        .resolve_address(db.hybrid_table().locations())
-        .expect("the position resolves");
-    let held = db.reads.submit_positions(node, &[address], None).unwrap();
-    completed
-        .recv_timeout(WAIT)
-        .expect("the held read reaches its terminal completion");
+    let held = db
+        .reads
+        .hold_admission_for_test(1, 0)
+        .expect("the test holds the only read credit");
     let observed = db.read_admission_generation();
     let (entered, resume) = db.reads.pause_admission_wait();
     let waiter_db = Arc::clone(&db);
@@ -79,9 +42,6 @@ fn ordinary_reads_never_fail_on_load_and_explicit_deadlines_expire() {
     let waiter = thread::spawn(move || {
         let _ = finished.send(waiter_db.wait_read_admission(observed, None));
     });
-    // Observable state: the waiter reached the admission wait with the only
-    // credit still held and the generation unchanged, so it cannot have
-    // returned.
     let (credits, generation) = entered
         .recv_timeout(WAIT)
         .expect("the waiter must reach the admission wait");
@@ -91,16 +51,12 @@ fn ordinary_reads_never_fail_on_load_and_explicit_deadlines_expire() {
         "the waiter must observe no credit change"
     );
     resume.send(()).expect("the paused waiter resumes");
-    // Retiring the held completion changes the generation and wakes the waiter;
-    // the caller's member then reads the stored result.
-    completion.release();
-    held.finish_member().expect("the held read completes");
+    drop(held);
     result
         .recv_timeout(WAIT)
-        .expect("a retired read must wake the waiter")
+        .expect("a retired credit must wake the waiter")
         .expect("a wait with no deadline must not fail on load");
     waiter.join().unwrap();
-    // An explicit deadline is honoured: an already expired one is reported.
     let error = db
         .wait_read_admission(
             db.read_admission_generation(),
@@ -726,7 +682,7 @@ fn write_profile_is_sampled_only_on_owning_append_connections() {
 
 #[test]
 fn wait_metrics_reconcile_concurrent_tcp_puts_beyond_timeline_limit() {
-    let fixture = Fixture::new().synchronous();
+    let fixture = Fixture::new();
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
     db.arm_write_timeline(1, 1).unwrap();
     let gate = std::sync::Barrier::new(4);
@@ -1034,8 +990,7 @@ fn snapshot_stores_the_post_drain_owner_fronts() {
         2,
         |config| config.index.snapshot_unload_threshold = 0,
         |_| {},
-    )
-    .synchronous();
+    );
     let db = fixture.open();
     for seed in 1..=3u64 {
         db.write_batch(fixture.operation(0, seed), vec![put(seed as u32, 1)])
@@ -1095,8 +1050,7 @@ fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
             config.max_pending_bytes = 16 * 1024 * 1024;
         },
         |_| {},
-    )
-    .synchronous();
+    );
     let db = Arc::new(fixture.open());
     let metrics = db.core.table.metrics();
     let samples = || {
