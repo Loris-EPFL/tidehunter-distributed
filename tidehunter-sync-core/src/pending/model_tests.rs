@@ -100,14 +100,15 @@ fn dirty_handoff(early_mark: bool) {
     let dirty = Arc::new(DirtyFlag::new());
     let queue = Arc::new(DirtyQueue::<usize>::new(4));
     let (marked_tx, marked_rx) = sync_channel::<usize>(1);
-    let (promoted_tx, promoted_rx) = sync_channel::<usize>(1);
+    let mut promoted_txs = Vec::new();
     let mut producers = Vec::new();
     for index in 0..2 {
+        let (promoted_tx, promoted_rx) = sync_channel::<usize>(1);
+        promoted_txs.push(promoted_tx);
         let row = Arc::clone(&row);
         let dirty = Arc::clone(&dirty);
         let queue = Arc::clone(&queue);
         let marked_tx = marked_tx.clone();
-        let promoted_rx = promoted_rx.clone();
         producers.push(thread::spawn(move || {
             if early_mark {
                 if dirty.mark() {
@@ -127,7 +128,6 @@ fn dirty_handoff(early_mark: bool) {
         }));
     }
     drop(marked_tx);
-    drop(promoted_rx);
     let consumer = {
         let row = Arc::clone(&row);
         let dirty = Arc::clone(&dirty);
@@ -145,7 +145,7 @@ fn dirty_handoff(early_mark: bool) {
                         }
                     }
                 }
-                let _ = promoted_tx.send(index);
+                let _ = promoted_txs[index].send(index);
             }
         })
     };
