@@ -978,20 +978,27 @@ fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
         "the durable cut advanced so the snapshot stores a region"
     );
     // A tail batch above the stored snapshot stays unsynced.
-    db.write_batch(fixture.operation(0, 3), vec![put(12, 3)])
+    let tail = db
+        .write_batch(fixture.operation(0, 3), vec![put(12, 3)])
         .unwrap();
     let durable_end = log.durable_progress().synced_end;
+    let tail_end = {
+        let address = db
+            .core
+            .durable_receipt(tail.sequence)
+            .expect("the tail has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    assert!(
+        durable_end < tail_end,
+        "premise: the tail is above the owner synced end: synced={durable_end}, tail={tail_end}"
+    );
     // Fail the owner's next persist so shutdown cannot sync the tail, then
     // model a power loss that keeps only bytes below its synced end.
     log.fail_next_persist();
-    let frontier = log.frontier().expect("live frontier").clone();
     drop(log);
-    assert!(
-        crate::distributed::durability::frontier::flush_all(&[frontier], None)
-            .into_synced()
-            .is_err(),
-        "premise: the injected owner persist failure fired"
-    );
     super::tests::fail_stop_without_checkpoint(db);
     fixture.stop_owners();
     lose_wal_bytes_above(&fixture, 0, epoch, durable_end);
