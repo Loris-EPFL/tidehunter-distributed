@@ -21,6 +21,7 @@ use crate::distributed::types::PayloadDigest;
 fn a_receipt_the_window_pushed_out_reapplies() {
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
         config.max_pending_batches = 2;
+        config.fixed_window = true;
     });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
