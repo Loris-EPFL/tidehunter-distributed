@@ -4579,7 +4579,9 @@ impl super::Client {
                 "leased batch sequence is not above the last framed one; reopen required",
             ));
         }
-        let last_framed = batches.last().map(|batch| (epoch, batch.version().sequence));
+        let last_framed = batches
+            .last()
+            .map(|batch| (epoch, batch.version().sequence));
         // The build, encode, submit and completion of this frame are the
         // sampled put's stages when the token rode in with its batch: statistics
         // only, never a data-path decision.

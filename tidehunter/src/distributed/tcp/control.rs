@@ -2959,8 +2959,7 @@ impl ControlContext {
                     let mut receipts = Vec::new();
                     let mut plans = Vec::new();
                     for decoded in page.groups {
-                        for (batch, receipt) in
-                            decoded.group.batches().iter().zip(decoded.receipts)
+                        for (batch, receipt) in decoded.group.batches().iter().zip(decoded.receipts)
                         {
                             plans.push(
                                 log.lease_replayed_batch(receipt, decoded.frame_end)

@@ -596,8 +596,7 @@ fn a_sequence_below_the_last_framed_one_stops_the_writer_before_it_writes() {
     let written = fixture.metrics.snapshot().counts.completed_write_ops;
     let error = client
         .submit_and_drain_leased_group(1, vec![fixture.batch(1)], &WriteTimeline::default(), 2)
-        .err()
-        .expect("a lower sequence must not be framed");
+        .expect_err("a lower sequence must not be framed");
     assert!(
         error.to_string().contains("not above the last framed one"),
         "the refusal names the order: {error}"

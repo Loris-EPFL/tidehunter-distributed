@@ -261,14 +261,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     // frame 1 and compare the drained frames as a set.
     let second = submitted_id(
         client
-            .submit_leased_group(
-                1,
-                vec![fixture.page_batch(1, 1)],
-                &timeline,
-                2,
-                true,
-                false,
-            )
+            .submit_leased_group(1, vec![fixture.page_batch(1, 1)], &timeline, 2, true, false)
             .expect("the fixture submits a second frame"),
     );
     let entered = submitted_writes(&client);
