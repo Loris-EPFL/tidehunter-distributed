@@ -816,7 +816,7 @@ impl LiveTargetManager {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
         }
-        self.revoke_unpublished_file(file.device, file.inode)?;
+        self.revoke_unpublished_file(&file.path)?;
         if let Some(export) = self
             .exports
             .iter()
@@ -1626,16 +1626,15 @@ impl LiveTargetManager {
         self.pins.remove(&(nqn.to_owned(), nsid));
     }
 
-    /// Remove the exports of one WAL inode that wait in an unpublished
+    /// Remove the exports of one WAL file that wait in an unpublished
     /// subsystem ahead of the deferred teardown: the file is about to be
     /// exported again or is unlinked. The teardown removes the subsystem.
-    fn revoke_unpublished_file(&mut self, device: u64, inode: u64) -> io::Result<()> {
+    fn revoke_unpublished_file(&mut self, path: &Path) -> io::Result<()> {
         let waiting: Vec<(String, u32)> = self
             .exports
             .iter()
             .filter(|export| {
-                (export.file.device, export.file.inode) == (device, inode)
-                    && self.unpublished.contains(&export.binding.nqn)
+                export.file.path == path && self.unpublished.contains(&export.binding.nqn)
             })
             .map(|export| (export.binding.nqn.clone(), export.binding.nsid))
             .collect();
@@ -1997,12 +1996,9 @@ impl LiveTargetManager {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
         }
-        self.revoke_unpublished_file(file.device, file.inode)?;
-        if self
-            .exports
-            .iter()
-            .any(|e| e.file.device == file.device && e.file.inode == file.inode)
-        {
+        self.revoke_unpublished_file(&file.path)?;
+        // By path: the file is unlinked, so a newer one may hold its inode.
+        if self.exports.iter().any(|e| e.file.path == file.path) {
             return Err(invalid("WAL namespace is still registered"));
         }
         if self.sealed_file(&file.path)?.as_ref() != Some(file) {
