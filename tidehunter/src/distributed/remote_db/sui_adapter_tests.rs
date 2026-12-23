@@ -1909,6 +1909,23 @@ fn iterator_pages_of_large_records_are_bounded_by_bytes() {
         );
     }
     assert_eq!(returned, ROWS);
+
+    // Four records of a quarter of the bound fill a page, inside a wider window.
+    for key in 0..16 {
+        db.insert(ks, key_bytes(key), vec![key as u8; LEN / 4])
+            .expect("overwrite");
+    }
+    let before = reader.fetched_members_for_test();
+    let fetched: Vec<u64> = db
+        .iterator(ks)
+        .take(8)
+        .map(|row| {
+            row.expect("readable");
+            reader.fetched_members_for_test() - before
+        })
+        .collect();
+    // Pages of 1, 2, 4 and 4 rows.
+    assert_eq!(fetched, [1, 3, 3, 7, 7, 7, 7, 11]);
     let _ = db.wait_for_background_threads_to_finish();
 }
 
