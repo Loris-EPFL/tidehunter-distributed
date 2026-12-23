@@ -33,11 +33,11 @@ pub enum Admit {
 
 /// A byte budget granted in arrival order.
 ///
-/// A read above the limit takes all of it, so it runs alone. An owner that
-/// holds bytes takes more only up to half the limit; a waiter held back by
-/// that rule is passed by the waiters of other owners, not by later ones of
-/// its own owner, so it cannot starve. A waiter held back by the limit is
-/// passed by nobody.
+/// A read above the limit takes all of it, so it runs alone. With two or more
+/// owners, an owner that holds bytes takes more only up to half the limit; a
+/// waiter held back by that rule is passed by the waiters of other owners, not
+/// by later ones of its own owner, so it cannot starve. A waiter held back by
+/// the limit is passed by nobody.
 #[derive(Debug)]
 pub struct ByteGate {
     state: Mutex<Gate>,
@@ -79,9 +79,15 @@ impl Gate {
     }
 
     fn verdict(&self, bytes: &[OwnerBytes], limit: usize) -> Verdict {
+        // One owner has nobody to leave bytes for.
+        let share = if self.owners.len() > 1 {
+            limit / 2
+        } else {
+            limit
+        };
         let over_share = bytes.iter().any(|&(owner, held)| {
             self.blocked[owner]
-                || (self.owners[owner] != 0 && self.owners[owner] + held.min(limit) > limit / 2)
+                || (self.owners[owner] != 0 && self.owners[owner] + held.min(limit) > share)
         });
         if over_share {
             Verdict::OwnerFull
@@ -260,7 +266,8 @@ pub enum Claim {
 }
 
 /// Ring slots split into a shared pool and a reserve per owner. With two or
-/// more owners each keeps `slots / (4 * owners)` slots for its own reads.
+/// more owners each keeps `slots / (4 * owners)` slots for its own reads, and
+/// at least one while there are two slots per owner.
 pub struct RingPools {
     shared: RingPool,
     /// Slots `shared_slots + owner * reserve_slots ..` belong to `owner`.
@@ -274,7 +281,11 @@ impl RingPools {
     #[must_use]
     pub fn new(slots: usize, owners: usize) -> Self {
         let slots = slots.max(1);
-        let reserve_slots = if owners > 1 { slots / (4 * owners) } else { 0 };
+        let reserve_slots = if owners > 1 {
+            (slots / (4 * owners)).max(usize::from(slots >= 2 * owners))
+        } else {
+            0
+        };
         let reserved = if reserve_slots == 0 { 0 } else { owners };
         let shared_slots = slots - reserved * reserve_slots;
         Self {

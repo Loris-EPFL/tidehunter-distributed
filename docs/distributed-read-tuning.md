@@ -29,16 +29,22 @@ Read blocks are bounded by `max_pending_read_bytes`, apart from the rings.
 Each ring holds up to 64 KiB of blocks (less when the budget is below twice
 that per ring) without any shared accounting. A read with more block bytes
 takes all of them from a byte gate before it claims a ring; the gate holds the
-budget less what the rings hold. It grants in arrival order, and an owner that
-holds bytes takes more only up to half the gate. A value larger than the gate
+budget less what the rings hold. It grants in arrival order; with two or more
+owners, an owner that holds bytes takes more only up to half the gate. A value
+larger than the gate
 is read alone, so every value the frame bound admits (64 MiB) can be read.
 
-With two or more owners, each keeps `max_pending_reads / (4 * owners)` rings
-for its own reads (12 of 256 for 5 owners); the rest are shared. A dead or slow
-owner can hold the shared rings and its own reserve, never another's, until its
-reads reach their deadline; a ring whose I/O the kernel holds stays with the
-reaper until the completion, at most 30 s. A page of several owners claims a
-shared ring, or else splits so that each owner's part uses its reserve.
+With two or more owners, each keeps `max_pending_reads / (4 * owners)` rings,
+at least one while there are `2 * owners` rings, for its own reads (12 of 256
+for 5 owners); the rest are shared, so one owner can use the shared rings and
+its reserve (208 of 256). With fewer than `2 * owners` rings there is no
+reserve. A dead or slow owner can hold the shared rings and its own reserve,
+never another's, until its reads reach their deadline; a ring whose I/O the
+kernel holds stays with the reaper until the completion, at most 30 s. It can
+also hold the whole byte gate that long with one value above half of it, which
+an owner holding nothing may take; other large reads then wait behind it. A
+page of several owners claims a shared ring, or else splits so that each
+owner's part uses its reserve.
 
 A queue is one NVMe-oF I/O queue pair: one RDMA QP, one CQ, and its MRs. Each
 owner has one current controller and one archive controller. The open
