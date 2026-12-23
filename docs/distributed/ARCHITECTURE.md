@@ -225,8 +225,27 @@ controllers (`nvmet_port_del_ctrls`). The unlink is not a drain: the deletion
 is asynchronous, so no write is kept off by it. That rests on the protect and
 drain of the fence and on no writer being left on the other files. A background
 thread then disables and removes the namespaces, 16 per hold of the lifecycle
-gate. A file that is deleted or
-exported again meanwhile is revoked first (`nvmeof/live_target.rs`).
+gate. A file that is deleted or exported again meanwhile is revoked first
+(`nvmeof/live_target.rs`). A failed removal of an old port link refuses the
+open. A failed later teardown does not: it is retried, and each failure counts
+in the target's errors.
+
+Cost per file on a GitHub VM (loopback NVMe/TCP, one subsystem of 256,
+`measure_per_namespace_operation_costs`):
+
+| Operation | ms |
+|---|---|
+| Export (archive open, owner) | 1.3 |
+| Connect and scan (coordinator attach) | 2 |
+| Write protection (`Set Features`) | 0.55 |
+| Disable and enable (fence drain) | 7 to 9 |
+| Sealed marker write and `fsync` | 1.7 |
+| Disconnect (the host removes the disks) | 19 |
+| Revoke (deferred teardown) | 9 |
+
+An archive open and attach then takes about 1.5 s for 500 files per owner,
+10 s for 4,096 and 30 to 50 s for 16,384. `nvmet` holds one global lock over
+every enable and disable, so threads do not shorten those.
 
 ## 7. Lifecycle
 

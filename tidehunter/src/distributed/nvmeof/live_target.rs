@@ -1497,6 +1497,15 @@ impl LiveTargetManager {
     /// subsystems are gone.
     pub fn teardown_step(&mut self, nqns: &[String], limit: usize) -> io::Result<bool> {
         self.check_owned(nqns)?;
+        let result = self.teardown_listed(nqns, limit);
+        // The caller retries; the count shows the failure in the metrics.
+        if result.is_err() {
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
+    }
+
+    fn teardown_listed(&mut self, nqns: &[String], limit: usize) -> io::Result<bool> {
         let mut budget = limit;
         for nqn in nqns {
             let sub = PathBuf::from("subsystems").join(nqn);
