@@ -1449,6 +1449,9 @@ pub(super) struct LeasedWriter {
     leased_write_span_ewma_ns: Option<u64>,
     worker_wake: Option<std::os::fd::RawFd>,
     worker_wake_registered: bool,
+    /// Highest exclusive end of an extent granted to this writer, for the
+    /// coordinator's stream room.
+    granted_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
     queue_rebound: bool,
     /// Frames submitted but not yet adopted, oldest first. Bound:
     /// `resume_retain_bytes`; full retention turns the next submission into
@@ -1921,7 +1924,14 @@ mod packed_tests;
 mod tests;
 
 impl LeasedWriter {
+    fn note_grant(&self, end: u64) {
+        // Relaxed: a hint that publishes no other data.
+        self.granted_end
+            .fetch_max(end, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn install(&mut self, leased: super::LiveLeased, expected: &super::PartitionConfig) {
+        self.note_grant(leased.extent.end);
         // Client.expected is the immutable handshake identity. Retain one config
         // for shared receipt arithmetic, updating only the granted epoch/generation.
         let receipt_config = self.receipt_config.get_or_insert_with(|| expected.clone());
@@ -2383,6 +2393,7 @@ impl super::Client {
                     self.live_leased.lost_prelease = Some(leased);
                     return Ok(());
                 }
+                self.live_leased.note_grant(leased.extent.end);
                 self.live_leased.next = Some(leased);
                 Ok(())
             })
@@ -3167,6 +3178,11 @@ impl super::Client {
             return Err(super::TcpError::new("test group release differs"));
         }
         Ok(released.remove(0).1.into_vec())
+    }
+
+    /// The gauge this writer raises to the end of each granted extent.
+    pub(crate) fn granted_end(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.live_leased.granted_end)
     }
 
     pub(crate) fn set_worker_wake(&mut self, fd: std::os::fd::RawFd) {

@@ -272,7 +272,7 @@ fn default_resident_first() -> bool {
 /// owner-wide grant table and one owner-wide pin table.
 const LIVE_READ_GRANT_METADATA_BYTES: usize = 8192 + 256;
 const LIVE_READ_PIN_METADATA_BYTES: usize = 128;
-const OWNER_LIVE_PIN_CAPACITY: usize = 1024 - 64;
+const OWNER_LIVE_PIN_CAPACITY: usize = 16 * 1024 - 64;
 const DEFAULT_PENDING_READS: usize = 256;
 const READ_RING_RETAIN_BYTES: usize = 64 * 1024;
 const READ_PENDING_BYTES: usize = 64 * 1024 * 1024;
