@@ -25,7 +25,7 @@ DIST = engine_fields.DISTRIBUTED
 SETTINGS_TABLES = (
     (matched_settings.NATIVE_CONFIG_FIELDS, "tidehunter/src/config.rs", "Config"),
     (matched_settings.HYBRID_INDEX_FIELDS, DIST + "/hybrid/config.rs", "HybridIndexConfig"),
-    (matched_settings.REMOTE_CONFIG_FIELDS, DIST + "/remote_db.rs", "RemoteDatabaseConfigDef"),
+    (matched_settings.REMOTE_CONFIG_FIELDS, DIST + "/remote_db.rs", "RemoteDatabaseConfig"),
 )
 # The campaign refuses an owner receipt whose keys differ from these.
 RECEIPTS = (

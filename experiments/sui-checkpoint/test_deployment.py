@@ -20,7 +20,7 @@ import deployment
 
 CONFIG_FIELDS = {'root', 'databases'}
 DATABASE_FIELDS = {'storage', 'endpoints', 'tls', 'timeout', 'max_admitted_batches',
-                   'max_pending_batches', 'max_pending_bytes', 'pipelined_writes',
+                   'max_pending_batches', 'max_pending_bytes',
                    'write_profile_limit', 'read_cache_bytes', 'read_memory_allowance_bytes',
                    'max_pending_reads', 'max_pending_read_bytes', 'live_nvme'}
 STORAGE_FIELDS = {'partitions', 'batch_limits', 'group_limits', 'fragment_bytes',

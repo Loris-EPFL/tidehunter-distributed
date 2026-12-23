@@ -440,6 +440,7 @@ impl ReadService {
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "test-utils"))]
     pub(super) fn ensure_idle(&self) -> Result<(), LocalDbError> {
         if !self.direct.idle() {
             return Err(LocalDbError::new(
@@ -504,14 +505,6 @@ impl ReadService {
             limit,
             Instant::now() + self.timeout,
         )
-    }
-
-    pub(super) fn profiles(
-        &self,
-        enabled: bool,
-        reset: bool,
-    ) -> Result<Vec<super::super::tcp::ConnectionProfile>, LocalDbError> {
-        self.direct.profiles(enabled, reset)
     }
 
     pub(super) fn stop(&self) -> Result<(), LocalDbError> {

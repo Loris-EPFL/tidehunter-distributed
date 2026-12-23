@@ -82,10 +82,12 @@ pub use relocation_scan::{RelocationBatch, RelocationPage, RelocationPut};
 mod file_seal;
 mod leased_member;
 mod lifecycle;
-pub(crate) use leased_member::{RecordReadPlan, member_address_of_reference};
+pub(crate) use leased_member::RecordReadPlan;
+#[cfg(test)]
+pub(crate) use leased_member::member_address_of_reference;
 use lifecycle::Lifecycle;
 mod write_profile;
-pub use write_profile::{PersistenceCapture, RecordReadProfile, StorageWriteProfile};
+pub use write_profile::{PersistenceCapture, StorageWriteProfile};
 use write_profile::{WriteStage, WriteTiming, duration_ns};
 
 /// Full static inventory for one database epoch, copied durably to every node.
@@ -3755,6 +3757,7 @@ impl PartitionLog {
         self.plan_reference_read(reference, &member)
     }
 
+    #[cfg(test)]
     fn plan_reference_read(
         self: &Arc<Self>,
         reference: &ValueRecordReference,
@@ -3843,7 +3846,8 @@ impl PartitionLog {
     /// deletes them. The descriptor is validated before it is reduced to the
     /// member address [`Self::resolve_live_member`] serves, so a forged or
     /// foreign reference fails here exactly as before.
-    pub fn resolve_live_record(
+    #[cfg(test)]
+    pub(crate) fn resolve_live_record(
         self: &Arc<Self>,
         reference: &ValueRecordReference,
     ) -> Result<super::nvmeof::live_storage::LiveRecordLease, StorageError> {
@@ -4162,32 +4166,6 @@ impl PartitionLog {
             )
             .map_err(StorageError::Wal)?;
         bytes.ok_or(StorageError::Invalid("authoritative record disappeared"))
-    }
-
-    pub fn read_record_profiled(
-        &self,
-        reference: &ValueRecordReference,
-    ) -> Result<(Mutation, RecordReadProfile), StorageError> {
-        use std::time::Instant;
-        let started = Instant::now();
-        self.load_durable_record_authority(reference)?;
-        let _admission = self.read_admission()?;
-        let membership_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let started = Instant::now();
-        let bytes = self.read_member_range(reference, WalMemberReadPolicy::Mapped)?;
-        let wal_range_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let started = Instant::now();
-        let shape = self.shape.load();
-        let mutation = CompleteBatch::decode_record(shape.as_ref(), reference, bytes)?;
-        let verification_decode_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        Ok((
-            mutation,
-            RecordReadProfile {
-                membership_ns,
-                wal_range_ns,
-                verification_decode_ns,
-            },
-        ))
     }
 
     /// The newest batch of an operation id that is still in the window.

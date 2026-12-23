@@ -3,10 +3,10 @@
 //! positions). Every wait follows a signal (a channel, a frontier counter, or a
 //! test-only barrier of the frontier) up to `PROGRESS_CAP`; no check relies on a sleep.
 
+use super::DurabilityConfig;
 use super::frontier::{
     FlushTarget, Frontier, FrontierConfig, FrontierError, SyncPolicy, Syncer, flush_all,
 };
-use super::{DurabilityConfig, ReceiptDurability, native};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -159,67 +159,22 @@ fn invalid_frontier_config_is_rejected() {
 }
 
 #[test]
-fn native_ack_does_not_wait_for_fsync() {
-    let f = Frontier::with_config(lazy(0, 8)).unwrap();
-    let stall = stalled(&f);
-
-    // No fsync is due at all (lazy cadence): the ack is still immediate.
-    f.complete(0, 100, 1).unwrap();
-    assert_eq!(
-        native::acknowledge(&f, 100, Some(Instant::now())),
-        Ok(ReceiptDurability::Appended)
-    );
-    assert_eq!(f.synced(), 0);
-
-    // An fsync is stalled in flight: the next ack is still immediate.
-    f.request_sync().unwrap();
-    assert_eq!(stall.entered.recv_timeout(LIMIT), Ok(100));
-    f.complete(100, 200, 1).unwrap();
-    assert_eq!(
-        native::acknowledge(&f, 200, Some(Instant::now())),
-        Ok(ReceiptDurability::Appended)
-    );
-    assert_eq!(f.synced(), 0);
-
-    // An earlier position still unfinished: the native ack waits for it (contiguity).
-    f.complete(300, 400, 1).unwrap();
-    assert_eq!(
-        native::acknowledge(&f, 400, expired()),
-        Err(FrontierError::Timeout)
-    );
-    f.complete(200, 300, 1).unwrap();
-    assert_eq!(
-        native::acknowledge(&f, 400, Some(Instant::now())),
-        Ok(ReceiptDurability::Appended)
-    );
-    drop(stall.release);
-}
-
-#[test]
 fn flush_waits_for_everything_appended_before_it() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
     let stall = stalled(&f);
     f.complete(0, 10, 1).unwrap();
-    assert_eq!(
-        native::acknowledge(&f, 10, soon()),
-        Ok(ReceiptDurability::Appended)
-    );
 
     let first = {
         let f = Arc::clone(&f);
-        thread::spawn(move || native::flush(&f, soon()))
+        thread::spawn(move || f.finish_flush(f.begin_flush()?, soon()))
     };
     assert_eq!(stall.entered.recv_timeout(LIMIT), Ok(10));
     // `flush_waits` counts only waits that blocked. The first flusher may still be between
     // `begin_flush` and its wait; release the fsync only once it is parked.
     f.wait_parked_flush_waits(1, soon_instant());
 
-    // Acknowledged after the first flush began, before the second one begins.
+    // Appended after the first flush began, before the second one begins.
     f.complete(10, 20, 1).unwrap();
-    assert_eq!(
-        native::acknowledge(&f, 20, soon()),
-        Ok(ReceiptDurability::Appended)
-    );
     let ticket = f.begin_flush().unwrap();
     assert_eq!(ticket, 20);
 
@@ -251,7 +206,8 @@ fn flush_waits_for_everything_appended_before_it() {
 fn flush_of_a_synced_owner_returns_without_waiting() {
     let f = Frontier::with_config(lazy(500, 8)).unwrap();
     let (syncer, calls) = recording(&f);
-    assert_eq!(native::flush(&f, Some(Instant::now())), Ok(500));
+    let now = Some(Instant::now());
+    assert_eq!(f.finish_flush(f.begin_flush().unwrap(), now), Ok(500));
     assert!(calls.lock().unwrap().is_empty());
     syncer.shutdown().unwrap();
 }
@@ -259,24 +215,18 @@ fn flush_of_a_synced_owner_returns_without_waiting() {
 #[test]
 fn only_waits_that_park_are_counted() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
-    // Already reached: every kind returns from its lock-free check.
-    assert_eq!(f.wait_appended(0, soon()), Ok(()));
+    // Already reached: the wait returns from its lock-free check.
     assert_eq!(f.wait_flush(0, soon()), Ok(0));
-
-    // Not reached: the wait parks until its deadline and is counted.
-    assert_eq!(f.wait_appended(10, expired()), Err(FrontierError::Timeout));
 
     // Not reached, but the frontier already failed: the locked path returns before it
     // parks, so these calls did not block and are not counted.
     f.complete(0, 10, 1).unwrap();
     f.fail("test failure");
-    assert_eq!(f.wait_appended(20, soon()), Err(FrontierError::Failed));
     assert_eq!(f.wait_flush(10, soon()), Err(FrontierError::Failed));
     assert_eq!(f.wait_flush(10, soon()), Err(FrontierError::Failed));
 
     let stats = f.stats();
-    assert_eq!((stats.appended_waits, stats.flush_waits), (1, 0));
-    assert!(stats.appended_wait_ns > 0);
+    assert_eq!(stats.flush_waits, 0);
     assert_eq!(
         (stats.flush_wait_ns, stats.flush_wait_max_ns),
         (0, 0),
@@ -308,7 +258,6 @@ fn one_fsync_covers_everything_completed_meanwhile() {
     assert_eq!(stats.fsync_batches, 10);
     assert_eq!(stats.fsync_bytes, 100);
     assert_eq!(stats.max_batches_per_fsync, 9);
-    assert!((stats.batches_per_fsync() - 5.0).abs() < f64::EPSILON);
     assert_eq!(
         stats.peak_lag_bytes, 90,
         "lag at the start of the second fsync"
@@ -480,6 +429,24 @@ fn full_completion_buffer_blocks_non_head_writers_only() {
 }
 
 #[test]
+fn a_blocked_writer_wakes_when_the_frontier_reaches_its_start() {
+    let f = Frontier::with_config(lazy(0, 1)).unwrap();
+    f.complete(20, 30, 1).unwrap();
+    let (done_tx, done) = mpsc::channel();
+    let blocked = {
+        let f = Arc::clone(&f);
+        thread::spawn(move || done_tx.send(f.complete(10, 20, 1)).unwrap())
+    };
+    f.wait_full_waits(1, soon_instant());
+    // Advances to 10 and drains nothing: the buffer stays full, and the
+    // blocked writer now starts at the frontier.
+    f.complete(0, 10, 1).unwrap();
+    assert_eq!(done.recv_timeout(LIMIT).unwrap(), Ok(()));
+    blocked.join().unwrap();
+    assert_eq!(f.appended(), 30);
+}
+
+#[test]
 fn stop_and_failure_release_blocked_writers() {
     for fail in [false, true] {
         let f = Frontier::with_config(lazy(0, 1)).unwrap();
@@ -517,7 +484,8 @@ fn failed_fsync_fails_every_waiter_and_never_advances_synced() {
     })
     .unwrap();
     f.complete(0, 10, 1).unwrap();
-    assert_eq!(native::flush(&f, soon()), Err(FrontierError::Failed));
+    let flushed = f.begin_flush().and_then(|end| f.finish_flush(end, soon()));
+    assert_eq!(flushed, Err(FrontierError::Failed));
     assert_eq!(f.synced(), 0);
     assert_eq!(f.complete(10, 20, 1), Err(FrontierError::Failed));
     assert_eq!(f.request_sync(), Err(FrontierError::Failed));
@@ -531,7 +499,8 @@ fn syncer_panic_fails_the_frontier() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
     let syncer = Syncer::spawn("panicking", Arc::clone(&f), |_| panic!("injected")).unwrap();
     f.complete(0, 10, 1).unwrap();
-    assert_eq!(native::flush(&f, soon()), Err(FrontierError::Failed));
+    let flushed = f.begin_flush().and_then(|end| f.finish_flush(end, soon()));
+    assert_eq!(flushed, Err(FrontierError::Failed));
     assert_eq!(syncer.shutdown(), Err(FrontierError::Failed));
 }
 
@@ -598,11 +567,6 @@ fn flush_all_reports_each_owner_and_waits_for_the_healthy_ones() {
 
 #[test]
 fn config_defaults_to_native_and_parses_from_yaml() {
-    assert_eq!(
-        ReceiptDurability::Appended.as_str(),
-        "appended",
-        "the receipt label is the native one"
-    );
     let empty: DurabilityConfig = serde_yaml::from_str("{}").unwrap();
     assert_eq!(empty, DurabilityConfig::default());
     let parsed: DurabilityConfig =
@@ -687,14 +651,6 @@ fn concurrent_writers_keep_acknowledgements_and_checkpoints_behind_the_device() 
                         thread::yield_now(); // reorder completions
                     }
                     f.complete(start, start + len, 1).unwrap();
-                    match (w + i) % 3 {
-                        0 | 1 => {
-                            let ack = native::acknowledge(&f, start + len, soon()).unwrap();
-                            assert_eq!(ack, ReceiptDurability::Appended);
-                            assert!(f.appended() >= start + len);
-                        }
-                        _ => {}
-                    }
                 }
             })
         })
@@ -704,7 +660,7 @@ fn concurrent_writers_keep_acknowledgements_and_checkpoints_behind_the_device() 
     }
     checkpoints.join().unwrap();
     let total = next.load(Ordering::SeqCst);
-    assert_eq!(native::flush(&f, soon()), Ok(total));
+    assert_eq!(f.finish_flush(f.begin_flush().unwrap(), soon()), Ok(total));
     assert_eq!(device.load(Ordering::SeqCst), total);
     let stats = f.stats();
     assert_eq!(stats.appended.batches, WRITERS * PER_WRITER);

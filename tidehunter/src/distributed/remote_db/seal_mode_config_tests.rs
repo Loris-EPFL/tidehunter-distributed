@@ -1,11 +1,8 @@
-//! The `leased_seal_mode` key of the coordinator config document and the
-//! refusal of the removed publication mode keys.
+//! The `leased_seal_mode` key of the coordinator config document.
 //!
 //! Absent `leased_seal_mode` means `work_conserving`, the default: every
-//! assembled frame seals on the turn that found it. Unknown values fail at
-//! parse. The removed `parallel_publication`, `publication_defer_finalize` and
-//! `publication_combine_budget_us` keys fail at parse with their named removal
-//! messages; new documents never write them.
+//! assembled frame seals on the turn that found it. Unknown values and unknown
+//! keys fail at parse.
 
 use super::pipeline_tests::coordinator_config;
 use super::*;
@@ -32,8 +29,7 @@ fn document() -> RemoteDatabaseConfig {
     config
 }
 
-/// An absent seal key means the work-conserving default, and the document
-/// round-trips without any removed publication key.
+/// An absent seal key means the work-conserving default.
 #[test]
 fn absent_seal_key_means_the_work_conserving_default() {
     let mut value = serde_yaml::to_value(document()).expect("a document value");
@@ -56,16 +52,6 @@ fn absent_seal_key_means_the_work_conserving_default() {
         yaml.contains("leased_seal_mode: work_conserving"),
         "the default seal mode names itself:\n{yaml}"
     );
-    for removed in [
-        "parallel_publication",
-        "publication_defer_finalize",
-        "publication_combine_budget_us",
-    ] {
-        assert!(
-            !yaml.contains(removed),
-            "a new document never names {removed}:\n{yaml}"
-        );
-    }
 }
 
 #[test]
@@ -93,57 +79,7 @@ fn the_seal_mode_round_trips_by_name() {
 }
 
 #[test]
-fn removed_serial_publication_mode_is_refused_with_its_name() {
-    for value in [
-        serde_yaml::Value::from(false),
-        serde_yaml::Value::from(true),
-    ] {
-        let mut document = serde_yaml::to_value(document()).expect("a document value");
-        document
-            .as_mapping_mut()
-            .expect("a mapping")
-            .insert("parallel_publication".into(), value);
-        let error = serde_yaml::from_value::<RemoteDatabaseConfig>(document)
-            .expect_err("a removed publication mode key must fail at parse")
-            .to_string();
-        assert!(
-            error.contains("remote_db.parallel_publication") && error.contains("remove the key"),
-            "the refusal must name the removed setting and the action: {error}"
-        );
-        if error.contains("false") {
-            assert!(
-                error.contains("serial publication is gone"),
-                "the false value must say that serial publication is removed: {error}"
-            );
-        }
-    }
-}
-
-#[test]
-fn removed_publication_knobs_are_refused_with_their_names() {
-    for (key, value) in [
-        ("publication_defer_finalize", serde_yaml::Value::from(false)),
-        ("publication_combine_budget_us", serde_yaml::Value::from(20)),
-    ] {
-        let mut document = serde_yaml::to_value(document()).expect("a document value");
-        document
-            .as_mapping_mut()
-            .expect("a mapping")
-            .insert(key.into(), value);
-        let error = serde_yaml::from_value::<RemoteDatabaseConfig>(document)
-            .expect_err("a removed publication knob must fail at parse")
-            .to_string();
-        assert!(
-            error.contains(&format!("remote_db.{key}"))
-                && error.contains("removed")
-                && error.contains("remove the key"),
-            "the refusal must name the removed setting: {error}"
-        );
-    }
-}
-
-#[test]
-fn json_owner_identities_round_trip_and_removed_key_is_named() {
+fn json_owner_identities_round_trip_and_unknown_keys_fail() {
     let mut config = document();
     config.live_nvme.owner_identities.insert(
         0,
@@ -166,17 +102,15 @@ fn json_owner_identities_round_trip_and_removed_key_is_named() {
         parsed.live_nvme.owner_identities,
         config.live_nvme.owner_identities
     );
-    for removed in [false, true] {
-        let mut value: serde_json::Value =
-            serde_json::from_str(&json).expect("parse the JSON document");
-        value["parallel_publication"] = serde_json::Value::Bool(removed);
-        let document = serde_json::to_string(&value).expect("rewrite the JSON document");
-        let error = serde_json::from_str::<RemoteDatabaseConfig>(&document)
-            .expect_err("a removed publication key in JSON must fail")
-            .to_string();
-        assert!(
-            error.contains("remote_db.parallel_publication") && error.contains("remove the key"),
-            "the JSON refusal must name the removed key: {error}"
-        );
-    }
+    let mut value: serde_json::Value =
+        serde_json::from_str(&json).expect("parse the JSON document");
+    value["pipelined_writes"] = serde_json::Value::Bool(true);
+    let document = serde_json::to_string(&value).expect("rewrite the JSON document");
+    let error = serde_json::from_str::<RemoteDatabaseConfig>(&document)
+        .expect_err("an unknown key in JSON must fail")
+        .to_string();
+    assert!(
+        error.contains("unknown field `pipelined_writes`"),
+        "the refusal must name the key: {error}"
+    );
 }

@@ -145,31 +145,25 @@ fn snapshot_serializes_flat_and_round_trips() {
 fn unknown_fields_deserialize_as_zero() {
     let json = serde_json::json!({
         "lock_a_class_this_reader_never_had_acquisitions": 7,
-        "lock_lane_driver_acquisitions": 3,
+        "lock_admission_acquisitions": 3,
     });
     let snapshot: LockSnapshot =
         serde_json::from_value(json).expect("unknown lock fields are skipped");
     assert_eq!(
-        snapshot.values(LockClass::ReadDriver)[0],
+        snapshot.values(LockClass::AdmissionBudget)[0],
         3,
         "the known field must survive the skip"
     );
 }
 
-/// The hot classes sample their holds and the cold ones time every hold, so
-/// the hold mean of a hot class is a sample mean and its stride bounds the
-/// clock reads.
+/// Every class samples its holds, so the hold mean is a sample mean and the
+/// stride bounds the clock reads.
 #[test]
 fn hold_sampling_follows_the_class_stride() {
     for class in LockClass::ALL {
         let stride = class.hold_stride();
-        assert!(
-            stride == 1 || stride == 64,
-            "{class:?}: unexpected hold stride {stride}"
-        );
         let before = counts(class)[4];
-        // Index `stride` is the first unsampled index of a strided class and a
-        // sampled one of a class that times every hold.
+        // One stride and one more: two sampled indices, the rest unsampled.
         for index in 0..=stride {
             drop(sampled_hold(class, index));
         }
@@ -178,13 +172,11 @@ fn hold_sampling_follows_the_class_stride() {
             after > before,
             "{class:?}: {stride} sampled acquisitions armed no hold"
         );
-        if stride > 1 {
-            assert!(
-                after - before < stride,
-                "{class:?}: {} hold samples for {stride} acquisitions is not sampling",
-                after - before
-            );
-        }
+        assert!(
+            after - before < stride,
+            "{class:?}: {} hold samples for {stride} acquisitions is not sampling",
+            after - before
+        );
     }
 }
 
@@ -193,7 +185,7 @@ fn hold_sampling_follows_the_class_stride() {
 /// forced waiter.
 #[test]
 fn two_threads_at_a_barrier_record_both_sides() {
-    let class = LockClass::ReadFlights;
+    let class = LockClass::AdmissionBudget;
     let before = counts(class);
     let lock = Mutex::new(0u8);
     let barrier = Barrier::new(2);
