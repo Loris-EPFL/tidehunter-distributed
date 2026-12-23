@@ -2282,9 +2282,7 @@ impl super::Client {
     /// first read find its namespace open. A failure only leaves the switch to
     /// open the namespace itself.
     fn attach_next_file(&mut self) {
-        use crate::distributed::nvmeof::{
-            live_namespace::LiveNamespaceAccess,
-        };
+        use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
         let Some(next) = &self.live_leased.next else {
             return;
         };

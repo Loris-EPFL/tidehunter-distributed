@@ -1,8 +1,8 @@
 //! Bounded controller sharing. Connection setup and shutdown are blocking and
 //! must run outside the reactor. A cached lease needs no pool lock to open I/O.
 use super::live_connect::{
-    DELETE_MAX_DEADLINE_SECS, LateConnect, LateReturn, LiveConnectTarget,
-    LiveConnectionRegistry, LiveController, LiveNamespaceResolver,
+    DELETE_MAX_DEADLINE_SECS, LateConnect, LateReturn, LiveConnectTarget, LiveConnectionRegistry,
+    LiveController, LiveNamespaceResolver,
 };
 use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
@@ -985,8 +985,14 @@ impl LiveControllerPool {
                 },
             ));
         }
-        self.registry
-            .connect(target, host_nqn, host_id, access, owner_incarnation, deadline)
+        self.registry.connect(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            owner_incarnation,
+            deadline,
+        )
     }
 
     /// Must run on a bounded setup worker, never the reactor. Existing in-flight
@@ -1000,16 +1006,8 @@ impl LiveControllerPool {
         access: LiveNamespaceAccess,
         deadline: Instant,
     ) -> io::Result<(Arc<LiveControllerLease>, LivePoolAcquisition)> {
-        self.acquire_inner(
-            target,
-            host_nqn,
-            host_id,
-            access,
-            None,
-            deadline,
-            None,
-        )
-        .map(|(lease, acquisition, _)| (lease, acquisition))
+        self.acquire_inner(target, host_nqn, host_id, access, None, deadline, None)
+            .map(|(lease, acquisition, _)| (lease, acquisition))
     }
     /// `get_or_connect` that also reports the blocking connect and eviction
     /// durations. The pool lock is held only for map operations: a controller
@@ -1028,7 +1026,15 @@ impl LiveControllerPool {
         LivePoolAcquisition,
         LivePoolTimings,
     )> {
-        self.acquire_inner(target, host_nqn, host_id, access, owner_incarnation, deadline, None)
+        self.acquire_inner(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            owner_incarnation,
+            deadline,
+            None,
+        )
     }
 
     /// File grant: tag the subsystem controller with the WAL subsystem it
@@ -1074,7 +1080,15 @@ impl LiveControllerPool {
         LivePoolAcquisition,
         LivePoolTimings,
     )> {
-        self.acquire_inner(target, host_nqn, host_id, access, owner_incarnation, deadline, None)
+        self.acquire_inner(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            owner_incarnation,
+            deadline,
+            None,
+        )
     }
 
     /// The initiator device budget for `transport`, or `None` when the
@@ -1342,7 +1356,14 @@ impl LiveControllerPool {
         }
         drop(state);
         let started = Instant::now();
-        let result = self.connect(target, host_nqn, host_id, access, owner_incarnation, deadline);
+        let result = self.connect(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            owner_incarnation,
+            deadline,
+        );
         let connect_time = started.elapsed();
         let mut state = self
             .state

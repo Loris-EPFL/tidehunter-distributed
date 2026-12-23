@@ -689,10 +689,12 @@ impl LiveController {
                 || registry.intent_matches_owner(target, host_nqn, host_id, owner_incarnation)?
             {
                 match registry.try_adopt_controller(target, host_nqn, host_id, deadline) {
-                    Ok(Some(mut controller)) => match controller.resolve_verified(access, deadline) {
+                    Ok(Some(mut controller)) => match controller.resolve_verified(access, deadline)
+                    {
                         Ok(binding) => return Ok((controller, binding)),
                         Err(error) => {
-                            let cleanup = controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT);
+                            let cleanup =
+                                controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT);
                             if cleanup.is_err() {
                                 return Err(connect_error_after_cleanup(error, cleanup));
                             }

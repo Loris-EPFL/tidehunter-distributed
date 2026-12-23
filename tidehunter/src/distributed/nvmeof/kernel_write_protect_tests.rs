@@ -8,9 +8,7 @@
 // nvmet is a Linux kernel target.
 #![cfg(target_os = "linux")]
 
-use super::live_connect::{
-    LiveConnectTarget, LiveConnectionRegistry, RegistryMode,
-};
+use super::live_connect::{LiveConnectTarget, LiveConnectionRegistry, RegistryMode};
 #[cfg(target_os = "linux")]
 use super::live_connect::{
     LiveController, delete_keep_alive_tmo, get_keep_alive_timer, set_keep_alive_timer_for_test,

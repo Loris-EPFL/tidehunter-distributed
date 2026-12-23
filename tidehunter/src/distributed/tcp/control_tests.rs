@@ -728,10 +728,10 @@ fn position_root_does_not_replace_read_barriers() {
 }
 
 pub(super) mod live_fencing {
-    use crate::distributed::nvmeof::live_storage::LiveWalSegment;
     use super::*;
     use crate::distributed::group::CompleteGroup;
     use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+    use crate::distributed::nvmeof::live_storage::LiveWalSegment;
     use crate::distributed::nvmeof::live_target::{LiveFileIdentity, LiveTargetManager};
     use crate::distributed::nvmeof::{LiveTargetConfig, NvmeofTransport};
     use std::os::unix::fs::FileExt;

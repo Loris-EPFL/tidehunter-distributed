@@ -22,7 +22,6 @@ mod relocated;
 mod replay;
 
 pub use super::frame::Stream;
-pub use replay::ReplayBatch;
 use super::frame::{self, Kind, RecordHeader};
 pub(crate) use super::types::{
     BatchId, BatchVersion, MutationVersion, PhysicalValueAddress, RecordDescriptor, RecordKind,
@@ -34,6 +33,7 @@ use crate::db::{MAX_KEY_LEN, WalEntry};
 use crate::key_shape::{KeyIndexing, KeyShape, KeySpace};
 use bytes::{BufMut, BytesMut};
 use minibytes::Bytes;
+pub use replay::ReplayBatch;
 use smallvec::SmallVec;
 use std::fmt;
 

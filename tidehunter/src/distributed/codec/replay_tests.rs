@@ -45,8 +45,7 @@ fn replay_bytes_keep_the_descriptors_and_keys_but_no_value() {
     let bytes = batch.replay_bytes();
     assert!(bytes.len() < 100, "no value travels: {}", bytes.len());
 
-    let ReplayBatch::Points(members) =
-        ReplayBatch::decode(&shape(), bytes, len(&batch)).unwrap()
+    let ReplayBatch::Points(members) = ReplayBatch::decode(&shape(), bytes, len(&batch)).unwrap()
     else {
         panic!("a point batch");
     };

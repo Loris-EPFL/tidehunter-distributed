@@ -38,8 +38,8 @@ impl CompleteBatch {
                     let start = descriptor.offset as usize;
                     member(
                         descriptor.len,
-                        &self.encoded[start + MEMBER_HEADER_LEN
-                            ..start + descriptor.value_offset as usize],
+                        &self.encoded
+                            [start + MEMBER_HEADER_LEN..start + descriptor.value_offset as usize],
                     );
                 }
             }
@@ -100,8 +100,9 @@ impl ReplayBatch {
                 };
             }
             let mutation = decode_native(shape, &bytes.slice(start..start + entry_len))?;
-            let mut descriptor = describe_mutation(members.len() as u32, offset as usize, &mutation)
-                .ok_or(CodecError::InvalidMutation)?;
+            let mut descriptor =
+                describe_mutation(members.len() as u32, offset as usize, &mutation)
+                    .ok_or(CodecError::InvalidMutation)?;
             // The owner cut the value: the record's length covers it.
             let value_len = record_len
                 .checked_sub(descriptor.value_offset)

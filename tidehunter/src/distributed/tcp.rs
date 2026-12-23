@@ -90,9 +90,9 @@ mod tests;
 #[cfg(test)]
 mod transport_security_tests;
 
-use super::codec::{CompleteBatch, ReplayBatch};
 #[cfg(test)]
 use super::codec::Mutation;
+use super::codec::{CompleteBatch, ReplayBatch};
 use super::storage::StorageError;
 use super::storage::{DurableBatch, PartitionConfig, PartitionStats, ScanStart};
 use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
