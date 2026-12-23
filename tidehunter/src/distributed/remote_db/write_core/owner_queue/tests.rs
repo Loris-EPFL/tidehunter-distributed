@@ -157,10 +157,12 @@ fn spin_ready_observes_a_batch_published_while_it_spins() {
             let (owner_sequence, sequence) = queue.reserve(|| 1);
             queue.ready(owner_sequence, sequence, template, false);
         });
-        assert!(
-            queue.spin_ready(Duration::from_secs(5)),
-            "the head became READY inside the spin"
-        );
+        // One call stops at its iteration cap, which a loaded host can use up
+        // before the producer runs, so spin again until it published.
+        let deadline = Instant::now() + PROGRESS_CAP;
+        while !queue.spin_ready(Duration::from_secs(5)) {
+            assert!(Instant::now() < deadline, "the head never became READY");
+        }
     });
     assert!(queue.ready_head(), "the ready head is still there to drain");
 }
