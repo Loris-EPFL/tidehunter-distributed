@@ -115,13 +115,14 @@ impl WriteCore {
         }
     }
 
-    /// The store that covers one relocation stripe: the ordinary store, or the
-    /// forced one when that does not cover `q`. A store that captured a range
-    /// drop which is not yet durable waits for it without a time bound, as
-    /// native's value WAL sync does, and runs again. After
-    /// [`RELOCATION_STORE_ATTEMPTS`] stores that each captured a new drop it
-    /// returns the unstored result, and the pass defers. Setting `cancel` ends
-    /// the wait.
+    /// The store that covers one relocation stripe: always the forced one, which
+    /// flushes every dirty cell. A re-point is in no WAL, so this store must
+    /// write it before the old file goes, and a periodic store leaves a cell it
+    /// flushed recently. A store that captured a range drop which is not yet
+    /// durable waits for it without a time bound, as native's value WAL sync
+    /// does, and runs again. After [`RELOCATION_STORE_ATTEMPTS`] stores that
+    /// each captured a new drop it returns the unstored result, and the pass
+    /// defers. Setting `cancel` ends the wait.
     pub(in crate::distributed::remote_db) fn relocation_store(
         &self,
         q: BatchVersion,
@@ -130,13 +131,7 @@ impl WriteCore {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            let (older, durable_ends) = self.region_streams()?;
-            let first = self.table.snapshot_with(&older, &durable_ends)?;
-            let store = if first.deferred_sync.is_none() && !(first.stored && first.cut >= q) {
-                self.snapshot_table_for_relocation(q)?
-            } else {
-                first
-            };
+            let store = self.snapshot_table_for_relocation(q)?;
             // Without a durable cut every applied write is durable already.
             let Some(floor) = store.deferred_sync.filter(|_| {
                 self.durable_cut.get().is_some() && attempts < RELOCATION_STORE_ATTEMPTS
