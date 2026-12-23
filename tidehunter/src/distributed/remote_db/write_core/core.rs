@@ -4,9 +4,8 @@
 
 use super::super::{
     AuthorityManifest, AuthorityWriteStats, ControlHandle, LocalDbError, LocalDbStats,
-    MutationVersion, ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, ShutdownStats,
-    StreamPosition, WriteProfileSnapshot, WriteTimeline, concurrent, failure_context,
-    record_first_failure,
+    MutationVersion, ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, StreamPosition,
+    WriteProfileSnapshot, WriteTimeline, concurrent, failure_context, record_first_failure,
 };
 use super::floor::{FloorWait, PublishedFloor};
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
@@ -102,11 +101,6 @@ pub(in crate::distributed::remote_db) struct CoreCounters {
     /// Encode time of the segments: `prepare_wall_ns` and `prepare_task_ns`.
     pub prepare_ns: ShardedCounter,
     pub concurrent_admitted: ShardedCounter,
-    // ShutdownStats
-    pub shutdown_drain_ns: AtomicU64,
-    pub shutdown_checkpoint_ns: AtomicU64,
-    pub shutdown_join_ns: AtomicU64,
-    pub shutdown_seal_ns: AtomicU64,
     /// The open's recovery outcome; immutable after construction.
     recovery: RecoveryStats,
 }
@@ -125,10 +119,6 @@ impl CoreCounters {
             prepare_calls: ShardedCounter::new(),
             prepare_ns: ShardedCounter::new(),
             concurrent_admitted: ShardedCounter::new(),
-            shutdown_drain_ns: AtomicU64::new(0),
-            shutdown_checkpoint_ns: AtomicU64::new(0),
-            shutdown_join_ns: AtomicU64::new(0),
-            shutdown_seal_ns: AtomicU64::new(0),
             recovery,
         }
     }
@@ -171,15 +161,6 @@ impl CoreCounters {
             prepare_task_ns: prepare_ns,
             concurrent_admitted: self.concurrent_admitted.load(Ordering::Relaxed),
             ..super::super::PipelineStats::default()
-        }
-    }
-
-    pub(in crate::distributed::remote_db) fn shutdown(&self) -> ShutdownStats {
-        ShutdownStats {
-            drain_ns: self.shutdown_drain_ns.load(Ordering::Relaxed),
-            checkpoint_ns: self.shutdown_checkpoint_ns.load(Ordering::Relaxed),
-            join_ns: self.shutdown_join_ns.load(Ordering::Relaxed),
-            seal_ns: self.shutdown_seal_ns.load(Ordering::Relaxed),
         }
     }
 }

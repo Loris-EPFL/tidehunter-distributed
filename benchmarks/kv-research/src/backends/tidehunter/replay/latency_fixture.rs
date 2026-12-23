@@ -249,7 +249,6 @@ fn remote_config(db: u8, addresses: &[String]) -> BackendResult<RemoteDatabaseCo
         "max_pending_batches": 64,
         "max_pending_bytes": 32 * 1024 * 1024,
         "owner_append_occupancy": 16,
-        "pipelined_writes": true,
         "read_cache_bytes": 0,
         "read_memory_allowance_bytes": 128 * 1024 * 1024,
         "max_pending_reads": 64,

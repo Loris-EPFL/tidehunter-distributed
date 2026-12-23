@@ -33,7 +33,7 @@
 //! the acquisition path writes.
 
 // The hybrid row shards live on the native route, so this module is compiled in
-// every build; the read-path and write_core classes exist only in the
+// every build; the adapter and write_core classes exist only in the
 // distributed build, and a native build has no site that constructs them.
 #![cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
 
@@ -53,9 +53,9 @@ use tidehunter_sync_core::CacheLine;
 ///
 /// The stride follows the cost of the clock, not the importance of the lock:
 /// a timed hold is two clock reads and two writes of words all threads share.
-/// The per-lane and per-owner read-path locks, the hybrid row shards and the
-/// write-path locks (Sui gate, admission, sequencer slot, owner queue) are
-/// taken on every operation, so their holds are sampled.
+/// The hybrid row shards and the write-path locks (Sui gate, admission,
+/// sequencer slot, owner queue) are taken on every operation, so their holds
+/// are sampled.
 macro_rules! lock_classes {
     ($($(#[$attr:meta])* $variant:ident => $name:literal; $stride:literal),+ $(,)?) => {
         /// One instrumented lock, named after the structure it guards.
@@ -99,36 +99,6 @@ macro_rules! lock_classes {
 }
 
 lock_classes!(
-    /// The per-lane `driver: Mutex<ReactorLane>` lending slot. It holds the
-    /// live read cache only while nobody owns it; taking it out is a few
-    /// instructions, never a syscall. Sampled holds.
-    ReadDriver => "lane_driver"; 64,
-    /// The per-lane ring-owner token: exclusive ownership of the lane's live
-    /// read cache, held across `io_uring_enter`. The driver slot is taken only
-    /// to lend the cache out or return it, never across a syscall. Sampled
-    /// holds: one ownership turn per inline leader iteration.
-    ReadRing => "lane_ring"; 64,
-    /// The per-owner flight registry. There is no lock left: `acquisitions`
-    /// counts slot-claim attempts, `contended` counts failed claim
-    /// compare-and-swaps, `wait_ns` is the claim retry time and nothing parks.
-    ReadFlights => "flight_registry"; 64,
-    /// The per-lane `client: Mutex<Client>` that a lane turn holds across its
-    /// submissions and one poll. One acquisition per turn, so every hold.
-    ReadClient => "lane_client"; 1,
-    /// The per-owner `lanes: RwLock<Vec<Lane>>` read acquisitions of the
-    /// admission path: two per inline read and one per lane wave. The control,
-    /// teardown and status walks take it too and are not charged, so the class
-    /// measures the path a read pays for.
-    ReadLanes => "lanes"; 1,
-    /// The fixed `inline_wakers[slot]` weak-flight slots, two per inline read.
-    ReadInlineWaker => "inline_waker"; 64,
-    /// `BatchSignal::wait_lock`: the batch readiness predicate.
-    ReadBatchSignal => "batch_signal"; 1,
-    /// `FlightSignal::wait_lock`: subscription, retirement and the per-flight
-    /// wait. Acquired a few times per flight.
-    ReadFlightSignal => "flight_signal"; 1,
-    /// `InlineFlight::signal`: the follower park that a wake notifies under.
-    ReadInlineSignal => "inline_signal"; 1,
     /// The hybrid index row shards (`ShardedMutex<Row>`), one acquisition per
     /// key resolve on both the native and the distributed route. Sampled holds:
     /// the existing `large_table_contention` histogram already times every
