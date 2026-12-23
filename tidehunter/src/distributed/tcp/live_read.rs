@@ -585,7 +585,6 @@ impl LiveReadCache {
         self.connect_timeout_ms
     }
 
-    /// Index a newly opened grant in the direct lookup table.
     /// Before another grant: at the capacity, retire the least recently used
     /// idle one. When every grant has a read in flight the cache goes over its
     /// capacity, because a read must not fail for want of a grant; the busy
@@ -611,6 +610,7 @@ impl LiveReadCache {
         Ok(())
     }
 
+    /// Index a newly opened grant in the direct lookup table.
     fn push_grant(&mut self, grant: Grant) -> usize {
         let index = self.grants.len();
         let key = grant.scope.key();
