@@ -1310,6 +1310,9 @@ fn connect_target(
 #[derive(Default)]
 pub(super) struct LeasedWriter {
     current: Option<Extent>,
+    /// Epoch and sequence of the last batch this writer framed. Frames of a log
+    /// carry increasing sequences, and each epoch has its own log.
+    framed: Option<(u64, u64)>,
     closing: Option<Extent>,
     next: Option<super::LiveLeased>,
     attacher: Attacher,
@@ -4563,6 +4566,20 @@ impl super::Client {
                 "leased batch epoch differs from stream",
             ));
         }
+        // Design §7. Adoption refuses a break of this order only after native
+        // may have confirmed the frame, so refuse it before it is written.
+        if let Some(first) = batches.first()
+            && self
+                .live_leased
+                .framed
+                .is_some_and(|last| (epoch, first.version().sequence) <= last)
+        {
+            self.live_write_failed = true;
+            return Err(super::TcpError::new(
+                "leased batch sequence is not above the last framed one; reopen required",
+            ));
+        }
+        let last_framed = batches.last().map(|batch| (epoch, batch.version().sequence));
         // The build, encode, submit and completion of this frame are the
         // sampled put's stages when the token rode in with its batch: statistics
         // only, never a data-path decision.
@@ -4862,6 +4879,7 @@ impl super::Client {
         self.live_leased.next_flight_id = id;
         timeline.live_group_event(sample, Stage::LiveIoStarted);
         let copy_started = sampled.then(Instant::now);
+        self.live_leased.framed = last_framed;
         self.live_leased.packed.append(
             cursor,
             &group,

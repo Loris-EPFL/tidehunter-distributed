@@ -166,6 +166,8 @@ fn connect_session(
         #[cfg(test)]
         synthetic_permanent_pin: false,
         #[cfg(test)]
+        recovery_read_kind_count: None,
+        #[cfg(test)]
         test_replies: std::collections::VecDeque::new(),
         #[cfg(test)]
         test_requests: Vec::new(),

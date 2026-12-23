@@ -101,7 +101,7 @@ pub enum RecordKind {
 /// Bounded metadata derived from a fully validated complete batch.
 ///
 /// `offset` and `len` address the member (native length, entry CRC and entry)
-/// inside the batch payload, excluding its outer native CRC header. `value_offset`
+/// inside the batch, whose 12-byte header comes first. `value_offset`
 /// is relative to that member. A delete has a zero-length value at the member end.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct RecordDescriptor {

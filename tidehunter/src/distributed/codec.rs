@@ -417,6 +417,13 @@ impl CompleteBatch {
             .map(|header| header.crc)
     }
 
+    /// The kind and record count word of the batch header.
+    pub(crate) fn kind_count(&self) -> [u8; 4] {
+        let mut word = [0; 4];
+        word.copy_from_slice(&self.encoded()[8..super::frame::BATCH_HEADER_LEN]);
+        word
+    }
+
     /// The batch kind its header carries.
     pub(crate) fn kind(&self) -> Kind {
         self.kind

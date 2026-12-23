@@ -2024,6 +2024,10 @@ pub struct Client {
     /// synthetic token. Never set in production.
     #[cfg(test)]
     synthetic_permanent_pin: bool,
+    /// Test-only: what a live recovery read returns as the kind and record
+    /// count word of each batch header, as a damaged read would.
+    #[cfg(test)]
+    recovery_read_kind_count: Option<[u8; 4]>,
     /// Test-only injected control replies, consumed in order before the real
     /// exchange. Used to exercise coordinator protocol fallbacks without an
     /// owner.
