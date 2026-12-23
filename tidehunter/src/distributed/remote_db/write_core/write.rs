@@ -225,8 +225,9 @@ impl WriteCore {
         if let (Some(started), Some(counters)) = (ack_started, staged) {
             counters.record_timing(LiveTimingStage::LeasedPutAck, elapsed(started), 1);
         }
-        // No queued routing/value handle retains caller backing after bind.
-        // Release even arbitrarily large source allocations before returning.
+        // Of the caller's buffers only the index keeps any: a key or cached
+        // value `Bytes` it was given, with that `Bytes`' whole backing buffer,
+        // as native's index does. Release the rest before returning.
         drop(inputs);
         self.stats
             .storage_wait_ns
