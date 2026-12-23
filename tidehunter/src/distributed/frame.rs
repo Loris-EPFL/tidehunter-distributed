@@ -123,6 +123,18 @@ pub(crate) fn encoded_len(batches: &[BatchSource<'_>]) -> usize {
     })
 }
 
+/// Where the records of each batch go in the frame of `batches`, for a writer
+/// that copies them there itself and then calls [`seal`].
+pub(crate) fn records_offsets<'a>(
+    batches: &'a [BatchSource<'_>],
+) -> impl Iterator<Item = usize> + 'a {
+    batches.iter().scan(FRAME_HEADER_LEN, |at, batch| {
+        let records = *at + BATCH_HEADER_LEN;
+        *at = (records + batch.records.len()).next_multiple_of(ALIGN);
+        Some(records)
+    })
+}
+
 /// Write the frame of `batches` for `offset` of `stream` to the front of `out`
 /// and return its length. Every byte of that length is written, padding
 /// included: `out` may hold an older frame. Nothing is written on an error.
@@ -136,11 +148,29 @@ pub(crate) fn encode(
     out: &mut [u8],
 ) -> Result<usize, FrameError> {
     let len = write_frame(stream, offset, batches, out)?;
-    debug_assert!(
-        accept(&out[..len], stream, offset).is_ok(),
-        "encode built a frame at {offset} that accept refuses"
-    );
+    debug_check(&out[..len], stream, offset);
     Ok(len)
+}
+
+/// [`encode`] for an `out` that already holds every batch's records at
+/// [`records_offsets`]: writes the headers, the padding and the CRC.
+pub(crate) fn seal(
+    stream: &Stream,
+    offset: u64,
+    batches: &[BatchSource<'_>],
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    let len = check_frame(offset, batches, out.len())?;
+    write_headers(stream, offset, batches, &mut out[..len]);
+    debug_check(&out[..len], stream, offset);
+    Ok(len)
+}
+
+fn debug_check(frame: &[u8], stream: &Stream, offset: u64) {
+    debug_assert!(
+        accept(frame, stream, offset).is_ok(),
+        "the writer built a frame at {offset} that accept refuses"
+    );
 }
 
 /// [`encode`] without the check of its own result.
@@ -150,6 +180,17 @@ fn write_frame(
     batches: &[BatchSource<'_>],
     out: &mut [u8],
 ) -> Result<usize, FrameError> {
+    let len = check_frame(offset, batches, out.len())?;
+    for (at, batch) in records_offsets(batches).zip(batches) {
+        out[at..at + batch.records.len()].copy_from_slice(batch.records);
+    }
+    write_headers(stream, offset, batches, &mut out[..len]);
+    Ok(len)
+}
+
+/// The length of the frame of `batches`, if `accept` would take it and it fits
+/// `room` bytes.
+fn check_frame(offset: u64, batches: &[BatchSource<'_>], room: usize) -> Result<usize, FrameError> {
     if batches.is_empty() || !offset.is_multiple_of(ALIGN as u64) {
         return Err(FrameError::Malformed);
     }
@@ -167,18 +208,23 @@ fn write_frame(
         previous = Some(batch.sequence);
     }
     let len = encoded_len(batches);
-    let body = len - FRAME_HEADER_LEN;
-    if body > MAX_BODY_BYTES {
+    if len > MAX_FRAME_BYTES || len > room {
         return Err(FrameError::TooLarge);
     }
-    let body = u32::try_from(body).map_err(|_| FrameError::TooLarge)?;
-    let out = out.get_mut(..len).ok_or(FrameError::TooLarge)?;
+    Ok(len)
+}
+
+/// Everything of the checked `frame` but the records: batch headers, padding,
+/// length and CRC.
+fn write_headers(stream: &Stream, offset: u64, batches: &[BatchSource<'_>], frame: &mut [u8]) {
+    // At most `MAX_BODY_BYTES`, so it fits.
+    let body = (frame.len() - FRAME_HEADER_LEN) as u32;
     let mut crc = FrameCrc::new(stream, offset, body);
     let mut at = FRAME_HEADER_LEN;
     for batch in batches {
         let mut header = [0; BATCH_HEADER_LEN];
         header[..8].copy_from_slice(&batch.sequence.to_be_bytes());
-        // At most `COUNT_MASK`, checked above.
+        // At most `COUNT_MASK`, checked by `check_frame`.
         let word = (batch.kind as u32) << COUNT_BITS | batch.headers.len() as u32;
         header[8..].copy_from_slice(&word.to_be_bytes());
         crc.update(&header);
@@ -186,18 +232,15 @@ fn write_frame(
             crc.update(&record.len.to_be_bytes());
             crc.update(&record.crc.to_be_bytes());
         }
-        out[at..at + BATCH_HEADER_LEN].copy_from_slice(&header);
-        at += BATCH_HEADER_LEN;
-        out[at..at + batch.records.len()].copy_from_slice(batch.records);
-        at += batch.records.len();
+        frame[at..at + BATCH_HEADER_LEN].copy_from_slice(&header);
+        at += BATCH_HEADER_LEN + batch.records.len();
         let end = at.next_multiple_of(ALIGN);
-        out[at..end].fill(0);
+        frame[at..end].fill(0);
         crc.update(&[0; ALIGN][..end - at]);
         at = end;
     }
-    out[..4].copy_from_slice(&body.to_be_bytes());
-    out[4..FRAME_HEADER_LEN].copy_from_slice(&crc.finish().to_be_bytes());
-    Ok(len)
+    frame[..4].copy_from_slice(&body.to_be_bytes());
+    frame[4..FRAME_HEADER_LEN].copy_from_slice(&crc.finish().to_be_bytes());
 }
 
 /// True when `records` is exactly the records that `headers` describe. A

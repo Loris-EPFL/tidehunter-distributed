@@ -340,6 +340,23 @@ fn sequences_must_increase_within_and_across_frames() {
 }
 
 #[test]
+fn sealing_copied_records_gives_the_bytes_of_encode() {
+    let sources = sources();
+    let batches: Vec<_> = sources.iter().map(Source::borrowed).collect();
+    let mut out = vec![0xaa; encoded_len(&batches)];
+    for (at, batch) in records_offsets(&batches).zip(&batches) {
+        out[at..at + batch.records.len()].copy_from_slice(batch.records);
+    }
+    assert_eq!(
+        seal(&stream(), OFFSET, &batches, &mut out),
+        Ok(out.len()),
+        "seal of {} batches",
+        batches.len()
+    );
+    assert_eq!(out, encoded(&sources, &stream(), OFFSET));
+}
+
+#[test]
 fn encode_needs_a_batch_and_room_for_the_frame() {
     let sources = sources();
     let batches: Vec<_> = sources.iter().map(Source::borrowed).collect();
