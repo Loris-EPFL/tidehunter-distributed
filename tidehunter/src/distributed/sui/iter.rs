@@ -422,7 +422,7 @@ impl HybridIterSource {
             reverse,
         };
         loop {
-            let found = self.walk_one(step, cell.clone(), prev_key.clone(), cache, timing)?;
+            let found = self.walk_one(step, cell, prev_key, cache, timing)?;
             let Some(found) = found else {
                 return Ok(None);
             };
@@ -572,7 +572,14 @@ impl HybridIterSource {
         rows.push((key.clone(), position));
         timing.walked_entries = timing.walked_entries.saturating_add(1);
         if let Some(cell) = cell {
-            self.walk_page(step, cell.clone(), key.clone(), window - 1, &mut rows, timing);
+            self.walk_page(
+                step,
+                cell.clone(),
+                key.clone(),
+                window - 1,
+                &mut rows,
+                timing,
+            );
         }
         let values = self.fetch(step.ks, &rows, timing);
         self.install(rows, values, timing);

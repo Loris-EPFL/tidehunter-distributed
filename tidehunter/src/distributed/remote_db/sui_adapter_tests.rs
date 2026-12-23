@@ -1830,6 +1830,51 @@ fn live_iterator_steps_match_native_under_writes_between_them() {
     let _ = remote.wait_for_background_threads_to_finish();
 }
 
+/// A retired record makes the step look its key up again. A key inserted just
+/// before it in between must not hide it.
+#[test]
+fn live_iterator_keeps_a_moved_row_when_a_key_appears_before_it() {
+    use crate::distributed::sui::Db;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    let put = move |db: &Arc<Db>, key: u32, version: u8| {
+        db.insert(ks, key_bytes(key), vec![version; 8])
+            .expect("insert");
+    };
+    for key in [10, 20, 30] {
+        put(&db, key, 0);
+    }
+    let mut iterator = db.iterator(ks);
+    // The second page holds 20 and 30.
+    for _ in 0..2 {
+        iterator.next().expect("a row").expect("readable");
+    }
+    // The buffered 30 is stale now, so the step reads it by itself.
+    put(&db, 30, 1);
+    let writer = Arc::clone(&db);
+    db.remote_for_test()
+        .reader
+        .retire_next_read_for_test(Box::new(move || {
+            put(&writer, 25, 0);
+            // The same value at a new position, as a relocation leaves it.
+            put(&writer, 30, 1);
+        }));
+    let (key, value) = iterator.next().expect("the moved row").expect("readable");
+    assert_eq!(
+        (key.as_ref(), value.as_ref()),
+        (&key_bytes(30)[..], &[1; 8][..])
+    );
+    assert!(iterator.next().is_none());
+    drop(iterator);
+    let inserted = db.get(ks, &key_bytes(25)).expect("point read");
+    assert!(inserted.is_some(), "the hook ran");
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
 /// A page deadline names its owner: the iterator fails at that owner's first
 /// row and does not wait for the owner a second time.
 #[test]

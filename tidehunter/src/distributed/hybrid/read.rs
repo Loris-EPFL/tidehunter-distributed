@@ -166,6 +166,10 @@ pub(crate) struct ValueReader {
     /// Test-only failure of every single fetch.
     #[cfg(test)]
     read_fault: std::sync::Mutex<Option<io::ErrorKind>>,
+    /// Test-only one-shot hook of the next single fetch: it runs, then that
+    /// fetch fails as a retired member.
+    #[cfg(test)]
+    retire_next: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test-only owner that never answers, with the batches that asked it.
     #[cfg(test)]
     dead_owner: std::sync::Mutex<Option<(usize, usize)>>,
@@ -207,6 +211,8 @@ impl ValueReader {
             #[cfg(test)]
             read_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
+            retire_next: std::sync::Mutex::new(None),
+            #[cfg(test)]
             dead_owner: std::sync::Mutex::new(None),
             #[cfg(test)]
             fetched_members: AtomicU64::new(0),
@@ -223,6 +229,12 @@ impl ValueReader {
     #[cfg(all(test, feature = "test_methods"))]
     pub(crate) fn set_read_fault_for_test(&self, kind: Option<io::ErrorKind>) {
         *self.read_fault.lock().expect("read fault lock") = kind;
+    }
+
+    /// Test-only: see `retire_next`.
+    #[cfg(test)]
+    pub(crate) fn retire_next_read_for_test(&self, before: Box<dyn FnOnce() + Send>) {
+        *self.retire_next.lock().expect("retire hook lock") = Some(before);
     }
 
     /// Arm or clear a test-only failure of every [`Self::read_many`] call.
@@ -458,6 +470,18 @@ impl ValueReader {
         #[cfg(test)]
         if let Some(kind) = *self.read_fault.lock().expect("read fault lock") {
             return Err(LocalDbError::with_kind(kind, "test: injected read failure"));
+        }
+        #[cfg(test)]
+        {
+            // The guard drops with this statement: the hook may read.
+            let hook = self.retire_next.lock().expect("retire hook lock").take();
+            if let Some(hook) = hook {
+                hook();
+                return Err(LocalDbError::with_kind(
+                    io::ErrorKind::NotFound,
+                    "test: the member was retired",
+                ));
+            }
         }
         #[cfg(test)]
         self.fetched_members.fetch_add(1, Ordering::Relaxed);
