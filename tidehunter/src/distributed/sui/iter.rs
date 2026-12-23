@@ -435,7 +435,7 @@ impl HybridIterSource {
             };
             let row = match self.buffered(step, &found.key, position, found.cell.as_ref(), timing) {
                 Some(row) => Some(row),
-                None => self.read_alone(step, &found.key, position, &cell, &prev_key, timing)?,
+                None => self.read_alone(step, &found.key, position, timing)?,
             };
             if let Some((full_key, value)) = row {
                 let table = self.db.hybrid_table();
@@ -629,15 +629,14 @@ impl HybridIterSource {
             }));
     }
 
-    /// Read the step's entry by itself, with the one re-resolve of a retired
-    /// file: the walk step that found it is repeated.
+    /// Read the step's entry by itself. A retired file is re-resolved once, by a
+    /// lookup of the same key: a key inserted before it meanwhile does not hide
+    /// it.
     fn read_alone(
-        &mut self,
+        &self,
         step: Step<'_>,
         key: &Bytes,
         position: VersionPosition,
-        cell: &CellId,
-        prev_key: &Option<Bytes>,
         timing: &mut CallTiming,
     ) -> Result<Option<(Bytes, Bytes)>, LocalDbError> {
         let table = self.db.hybrid_table();
@@ -652,23 +651,11 @@ impl HybridIterSource {
                 "the owner of this row missed the deadline of its page",
             ));
         }
-        let cut = self.cut;
+        let cut = self.cut.unwrap_or_else(|| table.live_cut());
         let mut re_resolved = false;
-        let resolve = || -> Result<Option<ResolvedValue>, LocalDbError> {
+        let resolve = || {
             re_resolved = true;
-            let mut fresh = IndexIterCaches::new();
-            Ok(table
-                .next_entry(
-                    step.ks,
-                    cell.clone(),
-                    prev_key.clone(),
-                    step.end_cell_exclusive,
-                    step.reverse,
-                    &mut fresh,
-                    cut,
-                )?
-                .filter(|again| again.key == *key)
-                .map(|again| again.value))
+            table.resolve_value(step.ks, key, cut)
         };
         let started = Instant::now();
         #[cfg(test)]
