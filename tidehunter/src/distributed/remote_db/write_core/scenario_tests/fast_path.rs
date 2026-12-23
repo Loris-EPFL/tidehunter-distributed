@@ -102,29 +102,55 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
     core.write_timeline.arm(32, 1).unwrap();
     let warmup = on_owner(0, || core.write(vec![put(90, 0)], None)).unwrap();
     let base = warmup.sequence + 1;
-    let _hold = core.clients[0]
-        .client
-        .lock()
-        .leased_test_hold(HeldWrite::Frame(0));
-    {
+    let (first_frame, next_frame) = {
+        let mut client = core.clients[0].client.lock();
+        (
+            client.leased_test_hold(HeldWrite::Frame(0)),
+            client.leased_test_hold(HeldWrite::Frame(1)),
+        )
+    };
+    // The caller of `base` applies it, so holding that caller before its claim
+    // lets the worker submit the successor first, on any host.
+    let (hook, claiming, resume_claim) = gate();
+    let parks = {
         let mut hooks = core.test_hooks.lock();
         hooks.fail_publication = Some(base);
         // The successor's frame goes out, but its publication is held, so it
         // cannot apply before the failure of `base` is recorded.
         hooks.hold_publication = Some(base + 1);
-    }
+        hooks.before_handoff_claim = Some(hook);
+        hooks.caller_parks
+    };
     let first_sample = core.write_timeline.begin(1);
     let first = spawn_traced(&core, vec![put(1, 11)], first_sample);
     wait_for("the first frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
     });
+    wait_for("the first caller parks", || {
+        core.test_hooks.lock().caller_parks > parks
+    });
+    // Taking the slot lock after the park count proves that the caller released
+    // it, so the worker sees a waiting caller and hands `base` to it.
+    drop(core.sequencer.slot(base).data.lock());
     let formed = core.clients[0].accounting.formed_groups.lock().len();
     let next_sample = core.write_timeline.begin(2);
     let next = spawn_traced(&core, vec![put(1, 12), put(2, 12)], next_sample);
     wait_for("the second batch reached the worker's local queue", || {
         core.clients[0].accounting.formed_groups.lock().len() == formed + 1
     });
-    core.clients[0].client.lock().leased_test_release_held();
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_release(first_frame);
+    claiming.recv_timeout(WAIT).unwrap();
+    wait_for("the successor's frame completed", || {
+        core.clients[0].client.lock().leased_test_held_completions() == 1
+    });
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_release(next_frame);
+    resume_claim.send(()).unwrap();
     let error = first.recv_timeout(WAIT).unwrap().unwrap_err();
     assert_eq!(
         error.uncertain_version,
