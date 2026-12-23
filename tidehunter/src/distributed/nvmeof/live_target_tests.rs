@@ -10,6 +10,11 @@ use std::time::{Duration, Instant};
 use tempdir::TempDir;
 
 impl LiveTargetManager {
+    /// Seal and remove one export. The subsystem goes with its last namespace.
+    pub(crate) fn revoke(&mut self, binding: &LiveTargetBinding) -> io::Result<()> {
+        self.revoke_all(&[binding])
+    }
+
     /// Test shorthand for the archive open's unpublish and deferred teardown.
     fn revoke_except_subsystems(&mut self, keep_nqns: &[String]) -> io::Result<()> {
         let old = self.owned_subsystem_nqns_except(keep_nqns)?;

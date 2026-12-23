@@ -452,13 +452,4 @@ impl LiveNamespace {
             controller_lease: None,
         })
     }
-    pub fn bytes(&self) -> u64 {
-        self.bytes
-    }
-    pub fn block_size(&self) -> u32 {
-        self.block_size
-    }
-    pub fn access(&self) -> LiveNamespaceAccess {
-        self.access
-    }
 }

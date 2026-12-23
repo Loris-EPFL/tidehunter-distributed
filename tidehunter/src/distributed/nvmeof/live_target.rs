@@ -1368,10 +1368,6 @@ impl LiveTargetManager {
         result
     }
 
-    /// Seal and remove one export. The subsystem goes with its last namespace.
-    pub fn revoke(&mut self, binding: &LiveTargetBinding) -> io::Result<()> {
-        self.revoke_all(&[binding])
-    }
     /// Publish one fully staged archive shard: add the public host and port
     /// links once.
     pub fn publish_archive_shard(&mut self, nqn: &str) -> io::Result<()> {

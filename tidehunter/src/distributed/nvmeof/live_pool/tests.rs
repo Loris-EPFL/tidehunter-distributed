@@ -3,6 +3,24 @@ use super::*;
 use crate::distributed::nvmeof::live_connect::RegistryMode;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 
+impl LiveControllerPool {
+    /// A pool without a shared resource budget.
+    pub(crate) fn new(
+        registry: LiveConnectionRegistry,
+        max_controllers: usize,
+        max_pending: usize,
+    ) -> io::Result<Self> {
+        if max_controllers == 0 || max_pending == 0 || max_pending > max_controllers {
+            return Err(invalid("invalid controller pool limits"));
+        }
+        Self::with_resource_budget(registry, max_controllers, max_pending, None)
+    }
+
+    pub(crate) fn shutdown(&self, deadline: Instant) -> io::Result<()> {
+        self.shutdown_with(deadline, None, false)
+    }
+}
+
 fn local_resolver(dir: &std::path::Path) -> Arc<LiveNamespaceResolver> {
     let registry =
         LiveConnectionRegistry::open(&dir.join("resolver-registry"), RegistryMode::Retire).unwrap();

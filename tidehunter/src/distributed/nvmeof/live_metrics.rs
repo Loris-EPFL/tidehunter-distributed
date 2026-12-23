@@ -104,9 +104,10 @@ macro_rules! counter_fields {
         }
 
         impl LiveNvmeCounters {
-            /// Copy of every counter of this producer. Evidence readers and
-            /// tests take deltas from it; the snapshot is not a barrier.
-            pub fn counts(&self) -> LiveNvmeCounts {
+            /// Copy of every counter of this producer, for test deltas; the
+            /// snapshot is not a barrier.
+            #[cfg(test)]
+            pub(crate) fn counts(&self) -> LiveNvmeCounts {
                 self.snapshot()
             }
 

@@ -581,17 +581,6 @@ impl LiveControllerPool {
         cache_local_member(&lease, target, access, path)
     }
 
-    pub fn new(
-        registry: LiveConnectionRegistry,
-        max_controllers: usize,
-        max_pending: usize,
-    ) -> io::Result<Self> {
-        if max_controllers == 0 || max_pending == 0 || max_pending > max_controllers {
-            return Err(invalid("invalid controller pool limits"));
-        }
-        Self::with_resource_budget(registry, max_controllers, max_pending, None)
-    }
-
     pub(crate) fn raise_capacity(&self, controllers: usize) {
         // Relaxed: raised during open, before the threads that read it start.
         self.capacity.fetch_max(controllers, Ordering::Relaxed);
@@ -1621,14 +1610,10 @@ impl LiveControllerPool {
                 .0;
         }
     }
+    /// Disconnects every tracked controller, with `per_controller` for each.
     /// All accepted I/O must be drained, all namespace descriptors dropped and
-    /// every externally held lease released before shutdown. Failed disconnects
-    /// retain their entry and durable intent for retry or startup reconciliation.
-    pub fn shutdown(&self, deadline: Instant) -> io::Result<()> {
-        self.shutdown_with(deadline, None, false)
-    }
-
-    /// [`Self::shutdown`] with `per_controller` for each tracked controller.
+    /// every externally held lease released before. Failed disconnects retain
+    /// their entry and durable intent for retry or startup reconciliation.
     /// Idle controllers are disconnected in a bounded parallel batch: one
     /// udev settle covers the batch and each controller gets its own deadline
     /// when its worker starts its delete. The per-controller bound scales with
