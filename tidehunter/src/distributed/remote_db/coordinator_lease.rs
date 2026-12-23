@@ -33,10 +33,10 @@ const FAILED: u8 = 2;
 /// The holder's deadline ends this much before the grant it measured, so the
 /// owner's grant always expires later than the holder's right.
 const DEADLINE_MARGIN: Duration = Duration::from_millis(500);
-/// The shortest bound of one renewal attempt, so that an attempt that starts at
-/// the end of the lease can still get an answer: the owner's grant outlasts the
+/// The shortest bound of one renewal exchange, so that a renewer that wakes at
+/// the end of the lease can still renew: the owner's grant outlasts the
 /// holder's right by [`DEADLINE_MARGIN`].
-const MIN_RENEW_ATTEMPT: Duration = Duration::from_millis(50);
+const MIN_RENEW_EXCHANGE: Duration = Duration::from_millis(50);
 /// One test-only decision per renewal attempt: `true` sends the request,
 /// `false` drops it, so a test can stop one owner's renewals without a clock
 /// or a stopped owner.
@@ -160,14 +160,23 @@ impl LeaseValidity {
             .unwrap_or(self.base)
     }
 
-    /// The bound of one renewal attempt, a connect or an exchange: the cadence,
-    /// and at most half of what is left of the right, so that another attempt
-    /// still fits when this one gets no answer.
-    fn attempt_budget(&self, cadence: Duration) -> Duration {
-        let left = self
-            .admitted_until()
-            .saturating_duration_since(Instant::now());
-        cadence.min(left / 2).max(MIN_RENEW_ATTEMPT)
+    /// What is left of the holder's right.
+    fn left(&self) -> Duration {
+        self.admitted_until()
+            .saturating_duration_since(Instant::now())
+    }
+
+    /// The bound of one renewal exchange: the cadence, and at most half of what
+    /// is left of the right, so that another attempt still fits when this one
+    /// gets no answer.
+    fn exchange_budget(&self, cadence: Duration) -> Duration {
+        cadence.min(self.left() / 2).max(MIN_RENEW_EXCHANGE)
+    }
+
+    /// The bound of one reconnect: that of an exchange, and never past the end
+    /// of the right.
+    fn connect_budget(&self, cadence: Duration) -> Duration {
+        self.exchange_budget(cadence).min(self.left())
     }
 
     /// Install a grant measured from `sent`. The deadline ends
@@ -456,7 +465,7 @@ fn renew_loop(
         let dropped = false;
         if !dropped {
             let sent = base.elapsed();
-            let within = validity.attempt_budget(cadence);
+            let within = validity.exchange_budget(cadence);
             match client.renew_coordinator_lease_within(epoch, holder, duration_ms, within) {
                 Ok(granted) => {
                     validity.store_grant(sent, granted);
@@ -472,14 +481,14 @@ fn renew_loop(
                     // its refusal is expected and a new session buys nothing.
                     if !closing.load(Ordering::Acquire)
                         && let Ok(mut fresh) =
-                            connect(wake.clone(), validity.attempt_budget(cadence))
+                            connect(wake.clone(), validity.connect_budget(cadence))
                     {
                         let sent = base.elapsed();
                         if let Ok(granted) = fresh.renew_coordinator_lease_within(
                             epoch,
                             holder,
                             duration_ms,
-                            validity.attempt_budget(cadence),
+                            validity.exchange_budget(cadence),
                         ) {
                             validity.store_grant(sent, granted);
                             cadence = Duration::from_millis(u64::from(granted) / 5)
