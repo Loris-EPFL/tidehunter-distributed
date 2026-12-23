@@ -214,7 +214,9 @@ fn engine_op_counts(metrics: &Metrics, ks: &str) -> BTreeMap<(&'static str, Stri
         counts.insert((op, ks_label.to_string()), count);
     }
     for kind in ["record", "tombstone"] {
-        let bytes = metrics.wal_written_bytes_type.with_label_values(&[kind, ks]);
+        let bytes = metrics
+            .wal_written_bytes_type
+            .with_label_values(&[kind, ks]);
         counts.insert((kind, ks.to_string()), bytes.get());
     }
     for operation in ["put", "delete"] {
