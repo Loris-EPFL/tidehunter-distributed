@@ -3309,6 +3309,33 @@ fn a_lost_acquire_resumes_the_write() {
         .expect("the pooled lease is released");
 }
 
+/// A controller lost while a packed queue is bound, with every earlier write
+/// completed, carries no unknown write: the writer resumes without a rewrite.
+#[test]
+fn a_packed_queue_open_break_with_no_write_outstanding_resumes() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    client.set_frame_packing(crate::distributed::remote_db::FramePacking::Pack);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the first frame completes");
+    client.live_writer = None;
+    client.leased_test_fail_next_queue_open();
+    submit(&mut client, &fixture, 1);
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts both frames");
+    assert_eq!(released.len(), 2, "both frames are confirmed once");
+    assert_eq!(fixture.node.log_for_test(1).receipt_count(), 2);
+    assert!(
+        client.leased_test_rewrites().is_empty(),
+        "nothing is rewritten"
+    );
+    assert_eq!(counters(&fixture).resume_attempts, 1, "one resume episode");
+}
+
 /// A definitive target connect rejection with no controller present is a
 /// transient break: the write resumes through the pool and rewrites the
 /// unadopted suffix byte-identically in the block layout. The packed layout
