@@ -6,7 +6,7 @@ fn spec(root: PathBuf, owners: Vec<FixtureOwner>) -> FixtureSpec {
     BenchmarkGeometry {
         fragment_bytes: 4 * MIB as u64,
         wal_file_bytes: 64 * MIB as u64,
-        max_admitted_batches: 262_144,
+        max_batches_per_partition: 262_144,
         index: None,
     }
     .spec(root, owners)
@@ -37,7 +37,6 @@ fn benchmark_spec_translates_to_the_leased_per_owner_route() {
         assert!(!live.polled_writes);
         assert_eq!(live.host_id, spec.host_id);
         assert_eq!(config.read_cache_bytes, 0);
-        assert_eq!(config.max_admitted_batches, 262_144);
         assert_eq!(config.storage.max_batches_per_partition, 262_144);
         assert_eq!(config.storage.partitions, [0, 1]);
         assert_eq!(config.endpoints[0].address, "127.0.0.1:4000");

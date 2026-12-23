@@ -237,7 +237,6 @@ struct ExternalPreparationInput {
     owner_wal_geometry: OwnerWalGeometry,
     #[serde(default)]
     owner_wal_file_bytes: Option<u64>,
-    max_admitted_batches: usize,
     coordinator_cache_bytes: usize,
     /// Absent resolves to the worst-case live read lane charge for this owner
     /// count, so a prepared document opens on any coordinator host.
@@ -412,8 +411,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         || !matches!(input.addresses.len(), 1 | 2 | 4 | 5 | 16)
         || input.max_batches_per_partition == 0
         || input.max_batches_per_partition > 1_000_000
-        || input.max_admitted_batches == 0
-        || input.max_admitted_batches > 1_000_000
         || input
             .read_grants_per_owner
             .is_some_and(|grants| !(1..=256).contains(&grants))
@@ -565,7 +562,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         &addresses,
         &shape,
         storage,
-        input.max_admitted_batches,
         input.transport.clone(),
         &owner_transports,
         input.owner_wal_member_read,
@@ -1118,7 +1114,6 @@ async fn open_with_shape_and_index(
         },
         "client": {
             "timeout_ms": remote_config.timeout.as_millis(),
-            "max_admitted_batches": remote_config.max_admitted_batches,
             "max_pending_batches": remote_config.max_pending_batches,
             "max_pending_bytes": remote_config.max_pending_bytes,
             "owner_append_occupancy": remote_config.owner_append_occupancy,
@@ -1325,7 +1320,7 @@ fn open_local_fixture(
     let mut spec = BenchmarkGeometry {
         fragment_bytes: geometry.fragment_bytes,
         wal_file_bytes: geometry.wal_file_bytes,
-        max_admitted_batches: max_batches,
+        max_batches_per_partition: max_batches,
         index,
     }
     .spec(root, addresses);

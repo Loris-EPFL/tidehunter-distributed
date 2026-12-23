@@ -295,8 +295,6 @@ pub struct RemoteDatabaseConfig {
     /// behind a slow owner (backpressure) instead of failing their outcome wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_timeout: Option<Duration>,
-    /// Resident suffix identities and ordering slots, not a lifetime write limit.
-    pub max_admitted_batches: usize,
     /// Unfinished batches and writes waiting for an outcome. Every owner keeps
     /// at least one write window, so with many owners the total can be above
     /// it; with few owners they split it.
@@ -908,8 +906,6 @@ impl RemoteDatabaseConfig {
                 .endpoints
                 .iter()
                 .any(|e| e.address.is_empty() || e.server_name.is_empty())
-            || self.max_admitted_batches == 0
-            || self.max_admitted_batches > 1_000_000
             || self.max_pending_batches == 0
             || self.max_pending_batches > 4096
             || self.max_pending_bytes == 0

@@ -317,7 +317,7 @@ kv-research --prepare-external-case input.json --output FRESH_DIR
 `input.json` specifies an absolute `guest_root`, one, two, four, five, or sixteen
 unique `addresses` as `IPv4:port`/`[IPv6]:port`, a structured engine `transport`,
 optional `owner_transports`, and the required `live_nvmeof` settings below.
-Set positive `max_batches_per_partition` and `max_admitted_batches`, a
+Set a positive `max_batches_per_partition`, a
 nonnegative `coordinator_cache_bytes`, an
 `owner_wal_member_read` policy (`async`, `mapped` or `positional`), and
 `polling` (`adaptive` or `busy`). The default synthetic keyshape has 16 mutexes

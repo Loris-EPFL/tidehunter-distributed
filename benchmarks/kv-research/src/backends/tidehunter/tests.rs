@@ -150,7 +150,6 @@ fn external_preparation_launches_leased_owners_and_rejects_removed_keys() {
     let config = serde_json::json!({
         "guest_root": root.join("guest"), "addresses": ["127.0.0.1:44000"],
         "transport": {"kind": "tcp"}, "max_batches_per_partition": 16384,
-        "max_admitted_batches": 16384,
         "coordinator_cache_bytes": 0,
         "owner_wal_member_read": "async", "polling": "adaptive",
         "live_nvmeof": test_live_nvmeof(1)
@@ -214,7 +213,7 @@ fn external_preparation_selects_owner_wal_geometry() {
         "guest_root": root.join("guest"),
         "addresses": ["127.0.0.1:44000", "127.0.0.1:44001"],
         "transport": {"kind": "tcp"},
-        "max_batches_per_partition": 16384, "max_admitted_batches": 16384,
+        "max_batches_per_partition": 16384,
         "coordinator_cache_bytes": 0,
         "owner_wal_member_read": "async",
         "polling": "adaptive",
@@ -316,7 +315,7 @@ fn controller_live_preparation_input() -> serde_json::Value {
             "service": 4420, "transport": "rdma",
             "polled_writes": false
         },
-        "max_admitted_batches": 1000000, "max_batches_per_partition": 16384,
+        "max_batches_per_partition": 16384,
         "owner_transports": [{
             "fabric": {"backend": "verbs", "source_address": "10.20.15.197"},
             "kind": "ofi", "security": "trusted"
@@ -409,7 +408,7 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
         "addresses": (0..5).map(|i| format!("127.0.0.1:{}", 44000 + i)).collect::<Vec<_>>(),
         "transport": {"kind": "tcp"},
         "owner_wal_geometry": "research",
-        "max_batches_per_partition": 16384, "max_admitted_batches": 16384,
+        "max_batches_per_partition": 16384,
         "coordinator_cache_bytes": 1024_u64 * 1024 * 1024,
         "owner_wal_member_read": "async",
         "polling": "adaptive",
@@ -607,8 +606,7 @@ fn rejects_authority_limit_above_engine_bound_before_emitting_launch_files() {
         "guest_root": root.join("guest"),
         "addresses": (0..5).map(|i| format!("127.0.0.1:{}", 44000 + i)).collect::<Vec<_>>(),
         "transport": {"kind":"tcp"},
-        "max_batches_per_partition": 16384,
-        "max_admitted_batches": 1_048_576,
+        "max_batches_per_partition": 1_048_576,
         "coordinator_cache_bytes": 0,
         "owner_wal_member_read": "async",
         "polling": "adaptive",
@@ -799,7 +797,6 @@ fn external_remote_options() -> serde_json::Value {
             "ca": "", "cert": "", "key": "", "server_name": "node-0"
         },
         "timeout": {"secs": 30, "nanos": 0},
-        "max_admitted_batches": 1_000,
         "max_pending_batches": 8,
         "max_pending_bytes": 67_108_864,
         "read_cache_bytes": 8_388_608,
@@ -964,7 +961,6 @@ fn external_preparation_omits_removed_contract_mode_keys() {
     let base = serde_json::json!({
         "guest_root": root.join("guest"), "addresses": ["127.0.0.1:44000"],
         "transport": {"kind": "tcp"}, "max_batches_per_partition": 16384,
-        "max_admitted_batches": 16384,
         "coordinator_cache_bytes": 0,
         "owner_wal_member_read": "async", "polling": "adaptive",
         "live_nvmeof": test_live_nvmeof(1)

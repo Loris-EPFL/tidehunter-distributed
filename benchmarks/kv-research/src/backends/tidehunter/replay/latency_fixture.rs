@@ -245,7 +245,6 @@ fn remote_config(db: u8, addresses: &[String]) -> BackendResult<RemoteDatabaseCo
         })).collect::<Vec<_>>(),
         "tls": tls(),
         "timeout": {"secs": 60, "nanos": 0},
-        "max_admitted_batches": 8192,
         "max_pending_batches": 64,
         "max_pending_bytes": 32 * 1024 * 1024,
         "owner_append_occupancy": 16,
