@@ -81,7 +81,8 @@ struct FormatProbe {
 /// Exact-era format is named as a removed mode: its checkpoint is not an index
 /// this engine can read.
 pub(super) fn read_authority_manifest(path: &Path) -> Result<AuthorityManifest, LocalDbError> {
-    let probe: FormatProbe = read_metadata(path).map_err(LocalDbError::component)?;
+    let payload = read_metadata_payload(path).map_err(LocalDbError::component)?;
+    let probe: FormatProbe = decode_metadata(&payload).map_err(LocalDbError::component)?;
     probe.mode.reject_legacy_mode(probe.format)?;
     if probe.format != AUTHORITY_FORMAT {
         if EXACT_ERA_FORMATS.contains(&probe.format) {
@@ -96,7 +97,7 @@ pub(super) fn read_authority_manifest(path: &Path) -> Result<AuthorityManifest, 
             probe.format
         )));
     }
-    read_metadata(path).map_err(LocalDbError::component)
+    decode_metadata(&payload).map_err(LocalDbError::component)
 }
 
 /// Manifest invariants: nonzero strictly ascending generations below
@@ -446,19 +447,28 @@ pub(super) fn generation_unused(
 /// generation for the next open.
 pub(super) fn trim_unused(core: &WriteCore, unused: &[Vec<u64>]) {
     let authority = core.epoch;
-    for (node, generations) in unused.iter().enumerate() {
-        for &generation in generations {
-            let trimmed = core
-                .start_owner_control(node, move |client| {
+    let mut stopped = vec![false; unused.len()];
+    // One generation per owner at a time, the owners side by side.
+    for round in 0..unused.iter().map(Vec::len).max().unwrap_or(0) {
+        let trims: Vec<_> = unused
+            .iter()
+            .enumerate()
+            .filter(|(node, _)| !stopped[*node])
+            .filter_map(|(node, generations)| {
+                let generation = *generations.get(round)?;
+                let trim = core.start_owner_control(node, move |client| {
                     client.trim_generation(authority, generation)
-                })
-                .and_then(super::receive);
-            if let Err(error) = trimmed {
+                });
+                Some((node, generation, trim))
+            })
+            .collect();
+        for (node, generation, trim) in trims {
+            if let Err(error) = trim.and_then(super::receive) {
                 eprintln!(
                     "owner {} keeps unused generation {generation}: {error}",
                     core.config.endpoints[node].partition
                 );
-                break;
+                stopped[node] = true;
             }
         }
     }

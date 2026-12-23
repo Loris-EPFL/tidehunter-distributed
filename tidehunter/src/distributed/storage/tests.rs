@@ -1048,17 +1048,12 @@ fn frame_over_the_reference_metadata_limit_publishes_nothing() {
     assert_eq!(log.receipt_count(), 0);
     assert_eq!(log.appended_frontier(), 0);
     // The frame is on the device and cannot be taken back, so the stream stops.
+    // Only the live owner applies this bound, not a reopen: the coordinator
+    // checks it before the write.
     assert!(matches!(
         append_frame(&log, authority(&config), vec![batch(&config, 0)]),
         Err(StorageError::Poisoned)
     ));
-    let path = temp.path().join("stream");
-    drop(log);
-    let recovered = PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(()));
-    assert_eq!(
-        recovered.map(|log| log.receipt_count()).map_err(|e| e.to_string()),
-        Ok(0)
-    );
 }
 
 fn authority(config: &PartitionConfig) -> RequestAuthority {

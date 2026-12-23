@@ -65,6 +65,7 @@ fn reply_follows_admission_release_on_every_completion_path() {
                 Request::Fence {
                     epoch: 2,
                     starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 true,
             ),
@@ -73,6 +74,7 @@ fn reply_follows_admission_release_on_every_completion_path() {
                 Request::Fence {
                     epoch: 1,
                     starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 false,
             ),
@@ -236,7 +238,8 @@ fn active_commands_retain_both_queue_bounds() {
                 1,
                 Request::Fence {
                     epoch: 2,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 charge,
                 &completed
@@ -280,7 +283,8 @@ fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
             2,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             },
             1,
             &completed
@@ -291,6 +295,7 @@ fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
         receive(&completions, 2).response.unwrap(),
         Response::Status(_)
     ));
+    let barriers = node.flush_barriers_sent();
     assert!(
         command(
             &node,
@@ -310,6 +315,11 @@ fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
         panic!("wrong retirement page response")
     };
     assert_eq!(files.len(), 1);
+    assert_eq!(
+        node.flush_barriers_sent(),
+        barriers,
+        "a file listing took the owner-wide flush barrier"
+    );
     let proof = |file_start| crate::distributed::storage::RetireProof {
         file_start,
         inode: None,
@@ -1596,6 +1606,7 @@ pub(super) mod live_fencing {
                 Request::Fence {
                     epoch: 2,
                     starts: Vec::new(),
+                    unsynced_bytes: 0,
                 }
             };
             assert!(command(&node, 2, barrier, 1, &completed).is_ok());
@@ -1672,7 +1683,8 @@ pub(super) mod live_fencing {
                 1,
                 Request::Fence {
                     epoch: 2,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 1,
                 &completed
@@ -1904,7 +1916,8 @@ pub(super) mod live_fencing {
                 1,
                 Request::Fence {
                     epoch,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 1,
                 &completed
@@ -2132,7 +2145,6 @@ pub(super) mod live_fencing {
         use crate::distributed::group::LiveFrame;
         let temp = tempdir::TempDir::new("packed-history-page").unwrap();
         let (config, node) = open_live(temp.path());
-        let shape = append_shape(&node);
         let mut stream = crate::distributed::storage::log_stream(&config.partition);
         stream.epoch = 1;
         let mut sequence = 0u64;
@@ -2143,9 +2155,7 @@ pub(super) mod live_fencing {
             let mut fill = 0usize;
             for _ in 0..2 {
                 let frame = LiveFrame::new(
-                    &shape,
                     vec![batch(&config, 1, sequence)],
-                    config.partition.batch_limits,
                     config.partition.group_limits,
                 )
                 .unwrap();
@@ -2422,7 +2432,8 @@ pub(super) mod live_fencing {
                 2,
                 Request::Fence {
                     epoch: 2,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 1,
                 &completed
@@ -2709,7 +2720,8 @@ pub(super) mod live_fencing {
                     2,
                     Request::Fence {
                         epoch: 2,
-                        starts: Vec::new()
+                        starts: Vec::new(),
+                        unsynced_bytes: 0,
                     },
                     1,
                     &completed
@@ -3222,7 +3234,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 55);
+    assert_eq!(PROTOCOL, 57);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -3348,7 +3360,8 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -3448,7 +3461,8 @@ fn consecutive_archive_opens_replace_previous_archive() {
                 &node,
                 Request::Fence {
                     epoch,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 }
             ),
             Response::Status(_)
@@ -3599,7 +3613,8 @@ fn seal_stages_next_archive_shard_unpublished_and_open_reuses_it() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -3654,7 +3669,8 @@ fn staged_archive_epoch_mismatch_falls_back_to_full_build() {
             &node,
             Request::Fence {
                 epoch: 3,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -3733,7 +3749,8 @@ fn staged_archive_set_mismatch_falls_back_to_full_build() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -3793,7 +3810,8 @@ fn staging_failure_does_not_quarantine_the_owner() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -3923,7 +3941,8 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -3950,7 +3969,8 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
             &node,
             Request::Fence {
                 epoch: 3,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -4020,7 +4040,8 @@ fn open_archive_waits_for_stager_and_keeps_current_shard_published() {
                 &open_node,
                 Request::Fence {
                     epoch: 2,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 }
             ),
             Response::Status(_)
@@ -4090,7 +4111,8 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
                 &node,
                 Request::Fence {
                     epoch: 2,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 }
             ),
             Response::Status(_)
@@ -4185,6 +4207,33 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     live_fencing::shutdown(&node, 2);
 }
 
+/// The status names the bytes the next fence may have to write back, which
+/// sizes its deadline: the granted extents of the active stream.
+#[test]
+fn status_reports_the_unsynced_bytes_of_the_active_stream() {
+    let temp = tempdir::TempDir::new("status-unsynced").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path());
+    assert_eq!(node.status().unwrap().unsynced_wal_bytes, 0);
+    let Response::LiveLeased(leased) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    assert_eq!(node.status().unwrap().unsynced_wal_bytes, leased.extent.end);
+    assert!(matches!(
+        live_fencing::extent_exchange(
+            &node,
+            Request::Fence {
+                epoch: 2,
+                starts: Vec::new(),
+                unsynced_bytes: leased.extent.end,
+            }
+        ),
+        Response::Status(StatusReply::Database(status)) if status.unsynced_wal_bytes == 0
+    ));
+    live_fencing::shutdown(&node, 2);
+}
+
 /// The teardown of old subsystems runs after ArchiveReady: a failure there does
 /// not fail the open, is retried, and shows in the target's error count.
 #[test]
@@ -4201,7 +4250,8 @@ fn a_failed_deferred_teardown_is_retried_and_counted() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -4269,6 +4319,7 @@ fn fence_on_a_non_live_owner_reports_zero_controllers() {
         Request::Fence {
             epoch: 1,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4300,6 +4351,7 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4346,6 +4398,7 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         Request::Fence {
             epoch: 3,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4429,6 +4482,7 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4493,6 +4547,7 @@ fn zombie_controller_cannot_write_after_fence_and_archive() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4576,6 +4631,7 @@ fn archive_open_refuses_a_marked_truncated_sealed_file() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4588,19 +4644,28 @@ fn archive_open_refuses_a_marked_truncated_sealed_file() {
         .set_len(4096)
         .unwrap();
     let geometry = LiveQueueGeometry::default();
-    let error = archive_exchange_error(
-        &node,
-        Request::OpenLiveArchive {
-            epoch: 2,
-            geometry,
-            archive_shards: 1,
-            write_geometry: geometry,
-        },
-    );
+    let refusal = || {
+        archive_exchange_error(
+            &node,
+            Request::OpenLiveArchive {
+                epoch: 2,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        )
+        .to_string()
+    };
+    // The first open takes the listing of the fence, so the export check
+    // refuses the file; a retry lists again and the listing refuses it.
+    let error = refusal();
     assert!(
-        error
-            .to_string()
-            .contains("marked sealed WAL file has invalid geometry"),
+        error.contains("WAL backing file identity, size or allocation changed"),
+        "a file truncated after the fence must be refused, not skipped: {error}"
+    );
+    let error = refusal();
+    assert!(
+        error.contains("marked sealed WAL file has invalid geometry"),
         "a marked truncated file must be refused, not skipped: {error}"
     );
 }
@@ -4636,6 +4701,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             Request::Fence {
                 epoch: 2,
                 starts: Vec::new(),
+                unsynced_bytes: 0,
             },
         ) else {
             panic!("expected fence status");
@@ -4716,6 +4782,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             Request::Fence {
                 epoch: 2,
                 starts: Vec::new(),
+                unsynced_bytes: 0,
             },
         ) else {
             panic!("expected fence status");
@@ -4776,6 +4843,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             Request::Fence {
                 epoch: 3,
                 starts: Vec::new(),
+                unsynced_bytes: 0,
             },
         ) else {
             panic!("reopened owner must fence the next epoch after step {step}");
@@ -4809,6 +4877,129 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
 }
 
 #[test]
+fn a_fence_and_its_archive_open_list_and_stat_each_retained_file_once() {
+    let temp = tempdir::TempDir::new("archive-one-listing").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path());
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    node.stop_file_preparers_for_test();
+    // Three listing pages of 256 files.
+    const FILES: u64 = 3 * 256;
+    let epoch_dir = config.root.join("epoch_0000000000000001");
+    let file_bytes = config.partition.wal_file_bytes as usize;
+    for index in 0..FILES {
+        fs::write(
+            epoch_dir.join(format!("wal_{index:016x}")),
+            vec![0u8; file_bytes],
+        )
+        .unwrap();
+    }
+    node.with_lifecycle(|inventory, slot| {
+        NodeInventory::seal_epoch(inventory, slot, 1, |_| Ok(()))
+    })
+    .unwrap();
+    let listing_counts =
+        || node.with_lifecycle(|inventory, _| inventory.sealed_log_for_test(1).listing_counts());
+    let before = listing_counts();
+    let Response::Status(_) = live_fencing::extent_exchange(
+        &node,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+    ) else {
+        panic!("expected fence status");
+    };
+    let fenced = listing_counts();
+    assert_eq!(
+        (fenced.0 - before.0, fenced.1 - before.1),
+        (1, FILES),
+        "the fence report reads the directory once and stats each file once"
+    );
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(ready.entry_count, FILES);
+    assert_eq!(
+        listing_counts(),
+        fenced,
+        "the archive open takes the listing of the fence"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn a_retirement_after_the_fence_drops_its_listing() {
+    let temp = tempdir::TempDir::new("archive-listing-retired").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path());
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    node.stop_file_preparers_for_test();
+    fs::write(
+        config
+            .root
+            .join("epoch_0000000000000001/wal_0000000000000001"),
+        vec![0u8; config.partition.wal_file_bytes as usize],
+    )
+    .unwrap();
+    let Response::Status(_) = live_fencing::extent_exchange(
+        &node,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+    ) else {
+        panic!("expected fence status");
+    };
+    let Response::Retired(_) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireWalFiles {
+            authority_epoch: 2,
+            epoch: 1,
+            files: vec![crate::distributed::storage::RetireProof {
+                file_start: 0,
+                inode: None,
+                seal_generation: None,
+            }],
+            witness: None,
+        },
+    ) else {
+        panic!("expected retirement");
+    };
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(ready.entry_count, 1, "the retired file is not exported");
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
 fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
     let temp = tempdir::TempDir::new("archive-multi-shard").unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
@@ -4838,6 +5029,7 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4900,6 +5092,7 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5076,6 +5269,7 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5137,6 +5331,7 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
         Request::Fence {
             epoch: 3,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5229,6 +5424,7 @@ fn archive_retirement_owner_restart_completes_cleanup() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5300,6 +5496,7 @@ fn archive_retirement_owner_restart_completes_cleanup() {
         Request::Fence {
             epoch: 3,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5375,6 +5572,7 @@ fn archive_retirement_fixture(
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5493,6 +5691,7 @@ fn archive_retirement_crash_after_root_install_cleans_up_on_restart() {
         Request::Fence {
             epoch: 3,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5777,6 +5976,7 @@ fn archive_retirement_tears_down_multiple_shards() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5918,6 +6118,7 @@ fn archive_retirement_ack_deduplicates_identities() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -6080,6 +6281,7 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -6147,6 +6349,7 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
         Request::Fence {
             epoch: 3,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -6377,7 +6580,8 @@ fn archive_retirement_status_wait_released_on_fence() {
             2,
             Request::Fence {
                 epoch: 3,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             },
             4096,
             &fence_completed,

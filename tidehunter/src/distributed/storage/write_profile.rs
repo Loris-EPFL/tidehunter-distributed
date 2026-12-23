@@ -170,24 +170,25 @@ impl StorageWriteProfile {
 /// A stage selector avoids borrowing individual profile fields across storage
 /// operations. Drop closes the last stage on every return and during unwinding.
 #[derive(Clone, Copy)]
+/// The stages of one persist invocation.
 pub(super) enum WriteStage {
-    PersistSerializationLock,
-    PersistStateLock,
-    PersistValidation,
-    PersistFile,
-    PersistNamespace,
-    PersistPublication,
+    SerializationLock,
+    StateLock,
+    Validation,
+    File,
+    Namespace,
+    Publication,
 }
 
 impl WriteStage {
     fn elapsed(self, profile: &mut StorageWriteProfile) -> &mut u64 {
         match self {
-            Self::PersistSerializationLock => &mut profile.persist_serialization_lock_wait_ns,
-            Self::PersistStateLock => &mut profile.persist_state_lock_wait_ns,
-            Self::PersistValidation => &mut profile.persist_validation_ns,
-            Self::PersistFile => &mut profile.persist_wal_file_ns,
-            Self::PersistNamespace => &mut profile.persist_namespace_ns,
-            Self::PersistPublication => &mut profile.persist_publication_ns,
+            Self::SerializationLock => &mut profile.persist_serialization_lock_wait_ns,
+            Self::StateLock => &mut profile.persist_state_lock_wait_ns,
+            Self::Validation => &mut profile.persist_validation_ns,
+            Self::File => &mut profile.persist_wal_file_ns,
+            Self::Namespace => &mut profile.persist_namespace_ns,
+            Self::Publication => &mut profile.persist_publication_ns,
         }
     }
 }

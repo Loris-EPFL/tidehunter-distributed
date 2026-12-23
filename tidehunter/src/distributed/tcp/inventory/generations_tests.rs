@@ -250,6 +250,7 @@ fn generation_with_accepted_data_is_blocked() {
         Request::Fence {
             epoch: 1,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
         TcpLimits::default(),
     )
@@ -267,6 +268,7 @@ fn generation_with_accepted_data_is_blocked() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
         TcpLimits::default(),
     )

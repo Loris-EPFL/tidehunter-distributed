@@ -98,6 +98,7 @@ fn fence(node: &StorageNode, epoch: u64) {
         Request::Fence {
             epoch,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
         &completed,
     );

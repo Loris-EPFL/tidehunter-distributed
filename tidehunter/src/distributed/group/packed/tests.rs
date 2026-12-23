@@ -51,14 +51,8 @@ fn batch(value_len: usize, sequence: u64) -> CompleteBatch {
 }
 
 fn frame(value_len: usize, sequence: u64) -> LiveFrame {
-    let (batch_limits, group_limits) = limits();
-    LiveFrame::new(
-        &shape(),
-        vec![batch(value_len, sequence)],
-        batch_limits,
-        group_limits,
-    )
-    .expect("frame")
+    let (_, group_limits) = limits();
+    LiveFrame::new(vec![batch(value_len, sequence)], group_limits).expect("frame")
 }
 
 /// The bytes of `frame` at log offset `offset`.
@@ -318,16 +312,10 @@ fn packed_write_amplification_at_64_bytes_to_8_kib() {
     // extra page for the final partial flush, which is the worst case of the
     // page-granular write policy.
     for value in [64usize, 256, 1024, 8 * 1024] {
-        let (batch_limits, group_limits) = limits();
+        let (_, group_limits) = limits();
         let frames: Vec<LiveFrame> = (0..32u64)
             .map(|sequence| {
-                LiveFrame::new(
-                    &shape(),
-                    vec![batch(value, sequence)],
-                    batch_limits,
-                    group_limits,
-                )
-                .expect("frame")
+                LiveFrame::new(vec![batch(value, sequence)], group_limits).expect("frame")
             })
             .collect();
         let file_bytes: u64 = frames.iter().map(|frame| frame.len() as u64).sum();

@@ -211,6 +211,7 @@ fn stale_authority_and_unknown_epoch_fail_and_a_sealed_stream_reports_its_seal()
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
         &completed,
     );
@@ -250,6 +251,7 @@ fn parked_poll_wakes_on_a_sync_and_a_fence_answers_parked_polls() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
         &completed,
     );
@@ -280,6 +282,7 @@ fn hub_answers_polls_beyond_its_waiter_bound_at_once() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
         &completed,
     );
@@ -315,6 +318,7 @@ fn status_and_fence_report_the_owner_state() {
         Request::Fence {
             epoch: 1,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
         &completed,
     );
@@ -396,6 +400,7 @@ fn failed_sync_is_unclean_until_the_owner_restarts() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
         &completed,
     );
