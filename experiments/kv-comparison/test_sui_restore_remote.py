@@ -67,6 +67,10 @@ class Mailbox:
             raise TimeoutError("mailbox wait expired")
         if self.failing.get(action) == "exit":
             return {"exit_code": 1, "stderr": "guest process died"}
+        if self.failing.get(action) == "lost":
+            # The guest runs the command; only its reply does not arrive.
+            sui.guest_operation(config, request, {})
+            raise TimeoutError("mailbox wait expired")
         if action == "sui_restore_prepare_host":
             # One machine plays both hosts: the owner host starts without the files.
             shutil.rmtree(sui._case_workspace(config, request["case_id"]) / "deploy")
@@ -255,6 +259,11 @@ class RemoteStoreUseTest(unittest.TestCase):
                 for error in errors:
                     self.assertIn("use evidence could not be read from host 0", error)
                     self.assertNotIn("declared unused", error)
+
+    def test_a_start_that_loses_its_reply_still_stops_the_owners(self):
+        receipt = self.run_cell(failing={"sui_restore_start_owners": "lost"})
+        self.assertNotEqual(receipt["status"], "completed")
+        self.assertEqual(len(receipt["teardown"]["owners"][0]["stopped"]), 4)
 
 
 if __name__ == "__main__":
