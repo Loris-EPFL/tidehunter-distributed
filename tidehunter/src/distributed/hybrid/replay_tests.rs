@@ -18,7 +18,7 @@ use super::replay::{
 use super::table::HybridTable;
 use crate::cell::CellId;
 use crate::db::WalEntry;
-use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
+use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation, ReplayBatch};
 use crate::distributed::storage::{DurableBatch, aligned_replay_start};
 use crate::distributed::tcp::{RecoveryControl, RecoveryPage, TcpError};
 use crate::distributed::types::{
@@ -91,6 +91,12 @@ fn address(partition: u32, offset: u64, batch: &CompleteBatch) -> PhysicalValueA
     }
 }
 
+/// The batch as an owner page carries it.
+fn replayed(batch: &CompleteBatch) -> ReplayBatch {
+    let len = u32::try_from(batch.encoded().len()).unwrap();
+    ReplayBatch::decode(&shape(), batch.replay_bytes(), len).unwrap()
+}
+
 /// Owner pages keyed by their `(partition, generation, from)` request. A page is
 /// consumed by the read, so an unexpected or repeated request fails the test.
 struct ScriptedPages {
@@ -122,7 +128,7 @@ impl ScriptedPages {
                     batch.version(),
                     address(partition, offset, &batch),
                 );
-                (batch, receipt)
+                (replayed(&batch), receipt)
             })
             .collect();
         self.pages.insert(

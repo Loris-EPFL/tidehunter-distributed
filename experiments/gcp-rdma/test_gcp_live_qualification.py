@@ -245,7 +245,6 @@ class QualificationTest(unittest.TestCase):
         mutations = [
             lambda p, c, o: p.update(kind='live_nvmeof_file_component_qualification'),
             lambda p, c, o: p['abrupt_recovery'].update(fences=[]),
-            lambda p, c, o: p['abrupt_recovery'].update(recovery_read_ops=0),
             lambda p, c, o: p['after_hit']['routes'][0].update(address='127.0.0.1'),
             lambda p, c, o: p['before_close'].update(unknown_writes=1),
             lambda p, c, o: p['target_shutdown'][0]['stats'].update(owned_namespace_count=1),

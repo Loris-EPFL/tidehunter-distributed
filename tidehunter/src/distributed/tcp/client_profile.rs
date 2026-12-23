@@ -21,8 +21,6 @@ pub struct LiveInlineExportStats {
     /// `ResolveLiveRecords` (kind 29): the first resolution of a file without
     /// a binding.
     pub resolve: u64,
-    /// `ReplayLiveWal`: a history page over a file without a binding.
-    pub replay: u64,
 }
 
 /// Primary setup spans exclude shared TLS parsing; fabric_open is nested.

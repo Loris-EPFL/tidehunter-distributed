@@ -32,22 +32,30 @@ const PARTITION_BARRIER: u32 = u32::MAX - 8;
 const PARTITION_COMPLETES: u32 = u32::MAX - 9;
 const PARTITION_FULL_QUEUE: u32 = u32::MAX - 10;
 const PARTITION_SHUTDOWN: u32 = u32::MAX - 11;
-const PARTITION_RETRY: u32 = u32::MAX - 12;
-const PARTITION_RECONNECT: u32 = u32::MAX - 13;
-const PARTITION_EVICT: u32 = u32::MAX - 14;
 const PARTITION_CONTROL: u32 = u32::MAX - 15;
 const PARTITION_SPILL: u32 = u32::MAX - 16;
 const PARTITION_EXPIRY: u32 = u32::MAX - 17;
 
+/// A replay page holds every batch without its values: the descriptors, keys
+/// and relocation kind the coordinator indexes from.
 #[test]
-fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
-    use crate::distributed::tcp::live_client::leased_tests::Fixture;
-    use crate::distributed::write_timeline::WriteTimeline;
+fn replay_live_wal_page_carries_every_batch_without_values() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
-    let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
+    let point = fixture.batch(1);
+    let original = fixture.batch(2);
+    let shape = KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
+    let relocated = CompleteBatch::new_relocated(
+        &shape,
+        original.id(),
+        original.version(),
+        original.mutations().to_vec(),
+        fixture.config.partition.batch_limits,
+    )
+    .unwrap();
+    let batches = [fixture.batch(0), point, relocated];
     let receipts = client
-        .submit_and_drain_leased_group(1, batches.clone(), &WriteTimeline::default(), 1)
+        .submit_and_drain_leased_group(1, batches.to_vec(), &WriteTimeline::default(), 1)
         .unwrap();
     let last = receipts.last().unwrap().appended().address();
     let through = last.offset + u64::from(last.len);
@@ -67,93 +75,17 @@ fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
     );
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
     client.fence_to(2, Vec::new()).unwrap();
-    let pool_dir = tempdir::TempDir::new("replay-pool").unwrap();
-    let registry = crate::distributed::nvmeof::live_connect::LiveConnectionRegistry::open(
-        &pool_dir.path().join("registry"),
-        crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
-    )
-    .unwrap();
-    client.set_live_pool(Arc::new(
-        crate::distributed::nvmeof::live_pool::LiveControllerPool::new(registry, 8, 4).unwrap(),
-    ));
-    open_archive(&mut client, 2);
     let page = client.replay_live_wal_page(2, 1, 0, 1, through).unwrap();
     assert_eq!(page.batches.len(), 3);
     for ((actual, receipt), (expected, expected_receipt)) in
         page.batches.iter().zip(batches.iter().zip(&receipts))
     {
-        assert_eq!(actual.encoded(), expected.encoded());
+        let len = u32::try_from(expected.encoded().len()).unwrap();
+        let expected = ReplayBatch::decode(&shape, expected.replay_bytes(), len).unwrap();
+        assert_eq!(actual, &expected);
         assert_eq!(receipt, expected_receipt);
     }
-}
-
-/// Replays a log of one point batch and one relocated batch while the read
-/// returns `read_as` as the kind and count of every batch header. `Ok` holds
-/// whether each batch is a relocation copy.
-fn replay_reading_kind(
-    read_as: impl FnOnce(&CompleteBatch, &CompleteBatch) -> Option<[u8; 4]>,
-) -> Result<Vec<bool>, TcpError> {
-    let fixture = Fixture::new(16384);
-    let mut client = fixture.writer();
-    let point = fixture.batch(1);
-    let original = fixture.batch(2);
-    let relocated = CompleteBatch::new_relocated(
-        &KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap(),
-        original.id(),
-        original.version(),
-        original.mutations().to_vec(),
-        fixture.config.partition.batch_limits,
-    )
-    .unwrap();
-    let receipts = client
-        .submit_and_drain_leased_group(
-            1,
-            vec![point.clone(), relocated.clone()],
-            &WriteTimeline::default(),
-            1,
-        )
-        .unwrap();
-    let last = receipts.last().unwrap().appended().address();
-    let through = last.offset + u64::from(last.len);
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
-    client.fence_to(2, Vec::new()).unwrap();
-    let pool_dir = tempdir::TempDir::new("replay-kind-pool").unwrap();
-    let registry = crate::distributed::nvmeof::live_connect::LiveConnectionRegistry::open(
-        &pool_dir.path().join("registry"),
-        crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
-    )
-    .unwrap();
-    client.set_live_pool(Arc::new(
-        crate::distributed::nvmeof::live_pool::LiveControllerPool::new(registry, 8, 4).unwrap(),
-    ));
-    open_archive(&mut client, 2);
-    client.recovery_read_kind_count = read_as(&point, &relocated);
-    let page = client.replay_live_wal_page(2, 1, 0, 1, through)?;
-    Ok(page
-        .batches
-        .iter()
-        .map(|(batch, _)| batch.is_relocated())
-        .collect())
-}
-
-/// No record CRC covers the kind of a batch header: a read that returns
-/// another one would skip a confirmed write as a relocation copy, or apply a
-/// copy over a newer write. The owner sends the kind it accepted.
-#[test]
-fn replay_refuses_a_batch_read_with_another_kind() {
-    assert_eq!(replay_reading_kind(|_, _| None).unwrap(), [false, true]);
-    let refused = [
-        // The point batch read as relocated, then the relocated one as point.
-        replay_reading_kind(|_, relocated| Some(relocated.kind_count())),
-        replay_reading_kind(|point, _| Some(point.kind_count())),
-    ];
-    for result in refused {
-        let error = result.expect_err("another kind must not replay");
-        assert!(
-            error.to_string().contains("kind or record count differs"),
-            "the refusal names the header: {error}"
-        );
-    }
+    assert_eq!(page.batches[2].0, ReplayBatch::Relocated);
 }
 
 /// One sealed recovery source on a real owner, plus what a page reader needs.
@@ -165,8 +97,6 @@ struct PageSource {
     /// its connection must close while the owner is still live.
     writer: Client,
     fixture: Fixture,
-    _pool_dir: tempdir::TempDir,
-    pool: Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>,
     live_config: LiveClientConfig,
     through: u64,
 }
@@ -240,19 +170,8 @@ impl PageSource {
                 .unwrap();
             (through, live_config, writer)
         };
-        let pool_dir = tempdir::TempDir::new("replay-page-source").unwrap();
-        let registry = crate::distributed::nvmeof::live_connect::LiveConnectionRegistry::open(
-            &pool_dir.path().join("registry"),
-            crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
-        )
-        .unwrap();
-        let pool = Arc::new(
-            crate::distributed::nvmeof::live_pool::LiveControllerPool::new(registry, 8, 4).unwrap(),
-        );
         Self {
             fixture,
-            _pool_dir: pool_dir,
-            pool,
             live_config,
             through,
             writer,
@@ -284,33 +203,11 @@ impl PageSource {
                 crate::distributed::remote_db::RemoteDatabaseConfig::MAX_OWNER_APPEND_OCCUPANCY,
             )
             .unwrap();
-        client.live_write_local_fixture = true;
         client
             .set_live_metrics(self.fixture.metrics.clone())
             .unwrap();
-        client.set_live_pool(self.pool.clone());
         client
     }
-}
-
-/// Open the archive snapshot for `authority` on a replay client. The owner
-/// builds the archive from owner-local state; the recovery page read resolves
-/// archived bindings through this snapshot.
-fn open_archive(client: &mut Client, authority: u64) {
-    let config = client.live_config.clone().expect("live config");
-    let plan = crate::distributed::tcp::live_archive::ArchiveOpenPlan {
-        writer_subsystems: u64::MAX,
-        geometry: crate::distributed::tcp::live_archive::archive_geometry(
-            config.queue_geometry,
-            config.archive_io_queues,
-            config.archive_queue_size,
-            config.archive_read_io_cap,
-        ),
-        archive_shards: 1,
-        write_geometry: config.queue_geometry,
-    };
-    client.set_archive_plan(plan);
-    client.open_live_archive(authority).expect("archive open");
 }
 
 /// The suspected wait, proved deterministically. A Fence owns the owner's
@@ -330,7 +227,6 @@ fn replay_page_waits_behind_a_running_exclusive_control() {
     let mut fencer = source.client();
     let mut blocked = source.client();
     let mut released = source.client();
-    open_archive(&mut blocked, 2);
     let (entered_tx, entered_rx) = sync_channel(1);
     let (resume_tx, resume_rx) = sync_channel(1);
     *source.fixture.node.control_context.before_fence.lock() = Some(Box::new(move || {
@@ -374,7 +270,6 @@ fn replay_page_waits_behind_a_running_exclusive_control() {
         .expect("the fence thread panicked")
         .expect("the fence completes after release");
     released.reactor.control_cap = Some(WAIT_CAP);
-    open_archive(&mut released, 3);
     let page = released
         .replay_live_wal_page(3, 1, 0, 1, through)
         .expect("the released page completes");
@@ -404,8 +299,6 @@ fn replay_page_barrier_names_the_flush_barrier_timeout() {
     // that waits at the held barrier.
     let mut blocked = source.client();
     let mut released = source.client();
-    open_archive(&mut blocked, 2);
-    open_archive(&mut released, 2);
     let log = source.fixture.node.log_for_test(2);
     let (_, persist_resume) = log.pause_next_persist();
     // An append after the pause is armed keeps the serving log beyond its
@@ -474,13 +367,13 @@ fn replay_page_completes_while_a_stream_request_is_active() {
     let _capture = owner_events::OWNER_EVENTS_TEST_LOCK.lock();
     owner_events::enable(65_536);
     let source = PageSource::new(PARTITION_COMPLETES);
+    let prior = tempdir::TempDir::new("replay-owner-events").unwrap();
     // Start from an empty capture: `dropped` then counts only this test.
-    owner_events::drain_json(&source._pool_dir.path().join("prior-owner-events.json")).unwrap();
+    owner_events::drain_json(&prior.path().join("prior-owner-events.json")).unwrap();
     // Both readers connect before a stream request holds its append ticket: a
     // Status handshake is an exclusive control and waits for stream work.
     let mut prover = source.client();
     let mut page_reader = source.client();
-    open_archive(&mut page_reader, 2);
     let (stream_entered, stream_resume) = source.fixture.node.control.pause_next_stream_request();
     let poll = std::thread::spawn(move || {
         prover.request(Request::DurableProgress {
@@ -719,225 +612,10 @@ fn a_shutdown_barrier_does_not_hold_the_queue_lock() {
         .expect("shutdown completes after the flusher drains");
 }
 
-/// A page whose controller is verifiably lost twice exhausts the retry budget:
-/// the client is marked broken and the replay does not restart the database.
-#[test]
-fn replay_page_stops_after_two_lost_controllers() {
-    let source = PageSource::new(PARTITION_RETRY);
-    let mut client = source.client();
-    open_archive(&mut client, 2);
-    // Reach the real connect path, as on the kernel: the local-file cache hook
-    // would install an entry and consume no connect attempt.
-    client.live_write_local_fixture = false;
-    source.pool.fail_next_connect_lost();
-    source.pool.fail_next_connect_lost();
-    let error = match client.replay_live_wal_page(2, 1, 0, 1, source.through) {
-        Ok(_) => panic!("a page with two lost controllers must fail"),
-        Err(error) => error,
-    };
-    assert_eq!(
-        client.session_present(),
-        None,
-        "a spent retry budget marks the client broken: {error}"
-    );
-    assert_eq!(
-        source.pool.connect_losses_remaining(),
-        0,
-        "both armed losses were spent by a connect"
-    );
-    assert_eq!(
-        source.pool.lost_connect_injections(),
-        2,
-        "the second page attempt must also see a lost connect"
-    );
-    assert_eq!(
-        source.pool.connect_attempts(),
-        2,
-        "RECOVERY_PAGE_ATTEMPTS is two: one connect per page attempt"
-    );
-}
-
-/// One verifiably lost page read reconnects and then reads the same page. The
-/// first connect reports the loss; the retry opens the WAL through the local
-/// fixture and returns the frames, so a lost page is not a lost database.
-#[test]
-fn replay_page_reconnects_after_one_lost_controller() {
-    use crate::distributed::nvmeof::NvmeofTransport;
-    use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
-    use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
-    use crate::distributed::nvmeof::live_storage::{archive_export_name, archive_shard_nqn};
-    let source = PageSource::new(PARTITION_RECONNECT);
-    let config = &source.fixture.config.partition;
-    let wal = source
-        .fixture
-        .config
-        .root
-        .join("epoch_0000000000000001/wal_0000000000000000");
-    assert!(
-        wal.is_file(),
-        "the epoch-1 WAL file exists: {}",
-        wal.display()
-    );
-    let archive_name = archive_export_name(
-        config.inventory.database,
-        PARTITION_RECONNECT,
-        2,
-        0,
-        0,
-        1,
-        0,
-    );
-    let target = LiveConnectTarget {
-        nqn: archive_shard_nqn(config.inventory.database, PARTITION_RECONNECT, 2, 0),
-        uuid: archive_name.uuid,
-        nsid: archive_name.nsid,
-        bytes: config.wal_file_bytes,
-        block_size: 4096,
-        address: "127.0.0.1".into(),
-        service: 4420,
-        transport: NvmeofTransport::Tcp,
-        geometry: crate::distributed::tcp::live_archive::archive_geometry(
-            source.live_config.queue_geometry,
-            source.live_config.archive_io_queues,
-            source.live_config.archive_queue_size,
-            source.live_config.archive_read_io_cap,
-        ),
-    };
-    let mut client = source.client();
-    open_archive(&mut client, 2);
-    client.live_write_local_fixture = false;
-    source
-        .pool
-        .register_local_target(&target, LiveNamespaceAccess::ReadOnly, wal)
-        .unwrap();
-    source.pool.fail_next_connect_lost();
-    let page = client
-        .replay_live_wal_page(2, 1, 0, 1, source.through)
-        .expect("the retry reads the page through a fresh connection");
-    assert_eq!(
-        page.batches.len(),
-        3,
-        "the page keeps every batch the retry read"
-    );
-    assert_eq!(
-        source.pool.connect_losses_remaining(),
-        0,
-        "the first attempt reached the connect and consumed the armed loss"
-    );
-    assert_eq!(
-        source.pool.lost_connect_injections(),
-        1,
-        "only the first attempt saw the armed loss"
-    );
-    assert_eq!(
-        source.pool.connect_attempts(),
-        2,
-        "the loss cost one connect and the retry cost one"
-    );
-    assert_eq!(
-        client.session_present(),
-        Some(true),
-        "a successful retry leaves the client usable"
-    );
-}
-
-/// A failed page read whose lease later probes live must still be retired by
-/// the retry. The fresh path reaches the connect, never the cached failed
-/// lease as `Reused`.
-#[test]
-fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
-    use crate::distributed::nvmeof::NvmeofTransport;
-    use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
-    use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
-    use crate::distributed::nvmeof::live_storage::{archive_export_name, archive_shard_nqn};
-    let source = PageSource::new(PARTITION_EVICT);
-    let config = &source.fixture.config.partition;
-    let wal = source
-        .fixture
-        .config
-        .root
-        .join("epoch_0000000000000001/wal_0000000000000000");
-    assert!(
-        wal.is_file(),
-        "the epoch-1 WAL file exists: {}",
-        wal.display()
-    );
-    let archive_name =
-        archive_export_name(config.inventory.database, PARTITION_EVICT, 2, 0, 0, 1, 0);
-    let archive_nqn = archive_shard_nqn(config.inventory.database, PARTITION_EVICT, 2, 0);
-    let page_target = LiveConnectTarget {
-        nqn: archive_nqn.clone(),
-        uuid: archive_name.uuid,
-        nsid: archive_name.nsid,
-        bytes: config.wal_file_bytes,
-        block_size: 4096,
-        address: "127.0.0.1".into(),
-        service: 4420,
-        transport: NvmeofTransport::Tcp,
-        geometry: crate::distributed::tcp::live_archive::archive_geometry(
-            source.live_config.queue_geometry,
-            source.live_config.archive_io_queues,
-            source.live_config.archive_queue_size,
-            source.live_config.archive_read_io_cap,
-        ),
-    };
-    let mut client = source.client();
-    open_archive(&mut client, 2);
-    client.live_write_local_fixture = false;
-    // The retry's fresh connection uses the real fixture file.
-    source
-        .pool
-        .register_local_target(&page_target, LiveNamespaceAccess::ReadOnly, wal.clone())
-        .unwrap();
-    // Seed a Ready lease for another namespace of the same subsystem, so the
-    // page's namespace misses its cached member and its resolver reports the
-    // controller lost.
-    let mut seed_target = page_target.clone();
-    seed_target.nsid += 1;
-    source
-        .pool
-        .cache_resolver_lease_for_test(
-            &seed_target,
-            &source.live_config.host_nqn,
-            source.live_config.host_id,
-            &wal,
-        )
-        .unwrap();
-    let seed = source
-        .pool
-        .cached_lease(&archive_nqn)
-        .expect("the seed lease is cached");
-    seed.force_controller_lost(true);
-    // The read failed; before the retry, the liveness probe reads live again.
-    seed.force_controller_lost(false);
-    assert!(
-        !seed.controller_lost(),
-        "the failed lease must read live at the retry, or the veto is not exercised"
-    );
-    let page = client
-        .replay_live_wal_page(2, 1, 0, 1, source.through)
-        .expect("the retry retires the exact failed lease and reads the page");
-    assert_eq!(page.batches.len(), 3, "the page keeps every batch");
-    let fresh = source
-        .pool
-        .cached_lease(&archive_nqn)
-        .expect("the retry caches its fresh lease");
-    assert!(
-        !Arc::ptr_eq(&fresh, &seed),
-        "the retry must not reuse the failed lease as Reused"
-    );
-    assert_eq!(
-        client.session_present(),
-        Some(true),
-        "a successful retry leaves the client usable"
-    );
-}
-
 #[test]
 fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
     let source = PageSource::new(PARTITION_CONTROL);
     let mut client = source.client();
-    open_archive(&mut client, 2);
     let control = crate::distributed::tcp::RecoveryControl::new(Duration::from_millis(100));
     let first = control.deadline();
     std::thread::sleep(Duration::from_millis(5));
@@ -1043,8 +721,7 @@ fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
         .close_leased_extent(&mut Vec::new(), None)
         .unwrap();
     source.writer.fence_to(3, Vec::new()).unwrap();
-    let mut client = source.client();
-    open_archive(&mut client, 3);
+    let client = source.client();
     let mut clients = [client];
     let partitions = [PARTITION_SPILL];
     let shape = Arc::new(KeyShape::new_single_config(
@@ -1098,8 +775,7 @@ fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
     use std::rc::Rc;
 
     let source = PageSource::new_with_separate_groups(PARTITION_SPILL, 4);
-    let mut client = source.client();
-    open_archive(&mut client, 2);
+    let client = source.client();
     let mut clients = [client];
     let partitions = [PARTITION_SPILL];
     let shape = Arc::new(KeyShape::new_single_config(
@@ -1158,7 +834,6 @@ fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
 fn stalled_owner_page_expires_with_owner_page_request_stage() {
     let source = PageSource::new(PARTITION_EXPIRY);
     let mut client = source.client();
-    open_archive(&mut client, 2);
     let control = RecoveryControl::new(Duration::from_millis(1));
     std::thread::sleep(Duration::from_millis(5));
     let error = match client.replay_live_wal_page_controlled(2, 1, 0, 1, source.through, &control) {

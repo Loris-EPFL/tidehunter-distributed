@@ -2943,7 +2943,7 @@ impl ControlContext {
                 if limit == 0 || limit > limits.recovery_page_batches || limit > 256 {
                     return Err(TcpError::new("live recovery page count exceeds bound"));
                 }
-                let (receipts, plans, next) = if let Some(log) = log {
+                let (batches, next) = if let Some(log) = log {
                     // The coordinator replays from a stored stream front (a
                     // member offset or a batch end) that can lie inside a
                     // group frame: start at the group boundary at or below it
@@ -2956,21 +2956,18 @@ impl ControlContext {
                             require_end,
                         )
                         .map_err(TcpError::component)?;
-                    let mut receipts = Vec::new();
-                    let mut plans = Vec::new();
+                    let mut batches = Vec::new();
                     for decoded in page.groups {
                         for (batch, receipt) in decoded.group.batches().iter().zip(decoded.receipts)
                         {
-                            plans.push(
-                                log.lease_replayed_batch(receipt, decoded.frame_end)
-                                    .map_err(TcpError::component)?,
-                            );
-                            let receipt = Receipt {
-                                id: receipt.id(),
-                                version: receipt.version(),
-                                address: receipt.address(),
-                            };
-                            receipts.push((receipt, batch.kind_count()));
+                            batches.push(live_wire::LiveRecoveryEntryWire {
+                                receipt: Receipt {
+                                    id: receipt.id(),
+                                    version: receipt.version(),
+                                    address: receipt.address(),
+                                },
+                                members: batch.replay_bytes(),
+                            });
                         }
                     }
                     let next = page
@@ -2978,43 +2975,17 @@ impl ControlContext {
                         .map(usize::try_from)
                         .transpose()
                         .map_err(|_| TcpError::new("replay offset exceeds address space"))?;
-                    (receipts, plans, next)
+                    (batches, next)
                 } else {
                     if from != 0 {
                         return Err(TcpError::new("invalid abandoned epoch cursor"));
                     }
-                    (Vec::new(), Vec::new(), None)
+                    (Vec::new(), None)
                 };
-                let (token, locations) = self.publish_live_leases(
-                    authority_epoch,
-                    session,
-                    plans,
-                    super::inventory::InlineExport::Replay,
-                )?;
-                let entries = receipts
-                    .into_iter()
-                    .zip(locations)
-                    .map(|((receipt, kind_count), (segment, binding, offset, len))| {
-                        live_wire::LiveRecoveryEntryWire {
-                            receipt,
-                            kind_count,
-                            segment,
-                            binding,
-                            offset,
-                            len,
-                        }
-                    })
-                    .collect();
-                self.bounded_live_response(
-                    authority_epoch,
-                    token,
-                    Response::LiveRecovery(live_wire::LiveRecoveryWire {
-                        entries,
-                        next,
-                        epoch_pin_token: token,
-                    }),
-                    limits.max_frame_bytes,
-                )
+                Ok(Response::LiveRecovery(live_wire::LiveRecoveryWire {
+                    batches,
+                    next,
+                }))
             }
             Request::LiveTargetStats => {
                 // Stats verify configfs objects: file I/O, gate only.

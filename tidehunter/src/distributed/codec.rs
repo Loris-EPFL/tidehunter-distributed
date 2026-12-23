@@ -19,8 +19,10 @@
 
 mod drop_cells;
 mod relocated;
+mod replay;
 
 pub use super::frame::Stream;
+pub use replay::ReplayBatch;
 use super::frame::{self, Kind, RecordHeader};
 pub(crate) use super::types::{
     BatchId, BatchVersion, MutationVersion, PhysicalValueAddress, RecordDescriptor, RecordKind,
@@ -416,13 +418,6 @@ impl CompleteBatch {
         self.headers
             .get(descriptor.operation_index as usize)
             .map(|header| header.crc)
-    }
-
-    /// The kind and record count word of the batch header.
-    pub(crate) fn kind_count(&self) -> [u8; 4] {
-        let mut word = [0; 4];
-        word.copy_from_slice(&self.encoded()[8..super::frame::BATCH_HEADER_LEN]);
-        word
     }
 
     /// The batch kind its header carries.

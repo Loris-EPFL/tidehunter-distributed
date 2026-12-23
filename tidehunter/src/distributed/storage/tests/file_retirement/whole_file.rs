@@ -740,7 +740,7 @@ fn a_pinned_pending_file_keeps_every_victim_open_until_the_lease_drops() {
     );
     // A replay page decoded before the retirement names a retired file.
     assert!(
-        log.lease_replayed_batch(receipt, log.appended_frontier())
+        log.lease_batch_span(receipt, log.appended_frontier())
             .is_err(),
         "a retired file must refuse a replay lease"
     );

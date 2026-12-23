@@ -109,36 +109,6 @@ pub struct LiveConnectTarget {
     pub geometry: LiveQueueGeometry,
 }
 
-/// How a connect treats a controller a durable intent records.
-///
-/// The write path adopts: after an abrupt coordinator exit a healthy controller
-/// must not be torn down and recreated. A recovery read adopts only when the
-/// intent records the same owner incarnation it now sees. A different or
-/// unknown incarnation may name a target a new owner process replaced, so the
-/// recovery retires the leftover and connects fresh.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ControllerAdoption {
-    /// Reuse a matching live controller (write and read path).
-    Adopt { owner_incarnation: Option<[u8; 16]> },
-    /// Reuse a matching live controller only when its intent records the same
-    /// `owner_incarnation`; otherwise retire the identity and connect fresh.
-    Recovery { owner_incarnation: Option<[u8; 16]> },
-    /// Retire any matching intent and controller, then connect a new one.
-    Fresh { owner_incarnation: Option<[u8; 16]> },
-}
-
-impl ControllerAdoption {
-    /// The owner incarnation this connect is made against, recorded in the
-    /// durable intent. `None` means unknown (fixtures and admin-only users).
-    pub(crate) fn owner_incarnation(self) -> Option<[u8; 16]> {
-        match self {
-            Self::Adopt { owner_incarnation }
-            | Self::Recovery { owner_incarnation }
-            | Self::Fresh { owner_incarnation } => owner_incarnation,
-        }
-    }
-}
-
 /// The controller keep-alive timeout this engine requests, in seconds.
 ///
 /// The kernel default is also 5 s, but a resume reconnects with the same host
@@ -696,59 +666,53 @@ impl LiveController {
     /// Creates a distinct controller with explicit host identity. The kernel's
     /// control response, not a sysfs inventory difference, establishes ownership.
     ///
-    /// A write connect (`Adopt`) reuses a durable intent's live controller
-    /// instead of deleting and recreating it; a declined adoption is retired
-    /// with its intent before the fresh connect, so a live blocker is never
-    /// left behind. A recovery connect (`Recovery`) adopts only when the
-    /// intent records the owner incarnation this reopen sees; a different or
-    /// unknown incarnation retires the identity and connects fresh. `Fresh`
-    /// never adopts: it retires the identity's intent and controller first.
+    /// A durable intent's live controller is reused, so an abrupt coordinator
+    /// exit does not tear down a healthy one, but only when the intent records
+    /// the `owner_incarnation` this connect is made against: another owner
+    /// process may have replaced the target it names. A different or unknown
+    /// incarnation is retired with its intent before the fresh connect, and so
+    /// is a declined adoption. `None` (fixtures, admin users) adopts any.
     fn connect(
         registry: &LiveConnectionRegistry,
         target: &LiveConnectTarget,
         host_nqn: &str,
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
-        adoption: ControllerAdoption,
+        owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<(Self, LiveNamespaceBinding)> {
         // Reject an invalid request before it can be compared against a durable
         // intent: a bad request must not retire a healthy controller.
         validate_connect_target(target, host_nqn, host_id)?;
-        let adopt = match adoption {
-            ControllerAdoption::Adopt { .. } => registry.adopts(),
-            ControllerAdoption::Recovery { owner_incarnation } => {
-                registry.adopts()
-                    && registry.recovery_may_adopt(target, host_nqn, host_id, owner_incarnation)?
-            }
-            ControllerAdoption::Fresh { .. } => false,
-        };
-        if adopt {
-            match registry.try_adopt_controller(target, host_nqn, host_id, deadline) {
-                Ok(Some(mut controller)) => match controller.resolve_verified(access, deadline) {
-                    Ok(binding) => return Ok((controller, binding)),
-                    Err(error) => {
-                        let cleanup = controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT);
-                        if cleanup.is_err() {
-                            return Err(connect_error_after_cleanup(error, cleanup));
+        if registry.adopts() {
+            if owner_incarnation.is_none()
+                || registry.intent_matches_owner(target, host_nqn, host_id, owner_incarnation)?
+            {
+                match registry.try_adopt_controller(target, host_nqn, host_id, deadline) {
+                    Ok(Some(mut controller)) => match controller.resolve_verified(access, deadline) {
+                        Ok(binding) => return Ok((controller, binding)),
+                        Err(error) => {
+                            let cleanup = controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT);
+                            if cleanup.is_err() {
+                                return Err(connect_error_after_cleanup(error, cleanup));
+                            }
                         }
-                    }
-                },
-                Ok(None) => {}
-                Err(error) => return Err(error),
+                    },
+                    Ok(None) => {}
+                    Err(error) => return Err(error),
+                }
+            } else {
+                // Another or unknown owner: retire the identity (counting what
+                // an adoption would have kept) before the fresh connect.
+                registry.retire_identity(target, host_nqn, host_id, deadline)?;
             }
-        } else if !matches!(adoption, ControllerAdoption::Adopt { .. }) {
-            // A recovery with a different or unknown owner, or a retry after a
-            // verified loss: retire the identity (counting what Adopt would
-            // have kept) before the fresh connect.
-            registry.retire_identity(target, host_nqn, host_id, deadline)?;
         }
         let mut controller = Self::connect_controller(
             registry,
             target,
             host_nqn,
             host_id,
-            adoption.owner_incarnation(),
+            owner_incarnation,
             deadline,
         )?;
         match controller.resolve_verified(access, deadline) {

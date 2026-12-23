@@ -1,27 +1,12 @@
 //! Authenticated, metadata-only control for direct live WAL access.
 
 use super::*;
+use crate::distributed::codec::ReplayBatch;
 use crate::distributed::nvmeof::live_storage::{
     LiveTargetBinding, LiveWalSegment, archive_export_name, archive_shard_nqn,
 };
 use crate::distributed::tcp::live_wire::{ArchiveShardState, LiveArchiveEntry, LiveArchiveShard};
 use std::collections::BTreeMap;
-
-pub struct LiveRecoveryEntry {
-    pub receipt: DurableBatch,
-    /// The batch header's kind and record count word, as the owner accepted it.
-    pub kind_count: [u8; 4],
-    pub segment: LiveWalSegment,
-    pub binding: LiveTargetBinding,
-    pub offset: u64,
-    pub len: u64,
-}
-
-pub struct LiveRecoveryPage {
-    pub entries: Vec<LiveRecoveryEntry>,
-    pub next: Option<usize>,
-    pub epoch_pin_token: [u8; 16],
-}
 
 /// One archive namespace resolved from the immutable open snapshot.
 #[derive(Clone, Debug)]
@@ -668,7 +653,6 @@ impl Client {
     fn invalid_live_response<T>(&mut self, epoch: u64, response: Response) -> Result<T, TcpError> {
         let token = match response {
             Response::LiveRecords(locations) => Some(locations.epoch_pin_token),
-            Response::LiveRecovery(page) => Some(page.epoch_pin_token),
             _ => None,
         };
         self.invalid_live_metadata(epoch, token)
@@ -776,53 +760,36 @@ impl Client {
         source_epoch: u64,
         from: usize,
         limit: usize,
-    ) -> Result<LiveRecoveryPage, TcpError> {
+    ) -> Result<RecoveryPage, TcpError> {
         match response {
             Response::LiveRecovery(page) => {
-                if page.epoch_pin_token == [0; 16]
-                    || page.entries.len()
-                        > limit.max(self.expected.group_limits.max_batches as usize)
+                if page.batches.len() > limit.max(self.expected.group_limits.max_batches as usize)
                     || !page
                         .next
-                        .is_none_or(|next| !page.entries.is_empty() && next > from)
+                        .is_none_or(|next| !page.batches.is_empty() && next > from)
                 {
-                    return self.invalid_live_metadata(authority_epoch, Some(page.epoch_pin_token));
+                    return self.invalid_live_metadata(authority_epoch, None);
                 }
-                let mut entries = Vec::with_capacity(page.entries.len());
-                for entry in page.entries {
-                    if entry.receipt.version.epoch != source_epoch
-                        || entry.receipt.id.database != self.expected.inventory.database
-                        || entry.receipt.address.partition != self.expected.partition
-                        || entry.receipt.address.segment_generation != source_epoch
-                        || !self.valid_live_segment(
-                            &entry.segment,
-                            &entry.binding,
-                            source_epoch,
-                            entry.receipt.address.offset,
-                        )
-                        || entry.offset != entry.receipt.address.offset % entry.segment.bytes
-                        || entry.len != u64::from(entry.receipt.address.len)
-                        || entry
-                            .offset
-                            .checked_add(entry.len)
-                            .is_none_or(|end| end > entry.segment.bytes)
+                let mut batches = Vec::with_capacity(page.batches.len());
+                for entry in page.batches {
+                    let receipt = entry.receipt;
+                    if receipt.version.epoch != source_epoch
+                        || receipt.id.database != self.expected.inventory.database
+                        || receipt.address.partition != self.expected.partition
+                        || receipt.address.segment_generation != source_epoch
                     {
-                        return self
-                            .invalid_live_metadata(authority_epoch, Some(page.epoch_pin_token));
+                        return self.invalid_live_metadata(authority_epoch, None);
                     }
-                    entries.push(LiveRecoveryEntry {
-                        receipt: entry.receipt.durable(),
-                        kind_count: entry.kind_count,
-                        segment: entry.segment,
-                        binding: entry.binding,
-                        offset: entry.offset,
-                        len: entry.len,
-                    });
+                    let Ok(batch) =
+                        ReplayBatch::decode(&self.shape, entry.members, receipt.address.len)
+                    else {
+                        return self.invalid_live_metadata(authority_epoch, None);
+                    };
+                    batches.push((batch, receipt.durable()));
                 }
-                Ok(LiveRecoveryPage {
-                    entries,
+                Ok(RecoveryPage {
+                    batches,
                     next: page.next,
-                    epoch_pin_token: page.epoch_pin_token,
                 })
             }
             response => self.invalid_live_response(authority_epoch, response),
@@ -834,7 +801,7 @@ impl Client {
     ) -> Result<crate::distributed::nvmeof::LiveTargetStats, TcpError> {
         match self.request(Request::LiveTargetStats)? {
             Response::LiveTargetStats(stats) => Ok(stats),
-            Response::LiveRecords(_) | Response::LiveRecovery(_) => {
+            Response::LiveRecords(_) => {
                 self.broken = true;
                 Err(TcpError::new(
                     "unexpected live grant without authority epoch; owner pin may be quarantined",

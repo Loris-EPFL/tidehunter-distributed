@@ -2283,7 +2283,7 @@ impl super::Client {
     /// open the namespace itself.
     fn attach_next_file(&mut self) {
         use crate::distributed::nvmeof::{
-            live_connect::ControllerAdoption, live_namespace::LiveNamespaceAccess,
+            live_namespace::LiveNamespaceAccess,
         };
         let Some(next) = &self.live_leased.next else {
             return;
@@ -2311,7 +2311,7 @@ impl super::Client {
                 &host_nqn,
                 host_id,
                 LiveNamespaceAccess::ReadWrite,
-                ControllerAdoption::Adopt { owner_incarnation },
+                owner_incarnation,
                 deadline,
             ) else {
                 return;
@@ -2932,9 +2932,7 @@ impl super::Client {
             &config.host_nqn,
             config.host_id,
             LiveNamespaceAccess::ReadWrite,
-            crate::distributed::nvmeof::live_connect::ControllerAdoption::Adopt {
-                owner_incarnation: Some(self.connected_status().incarnation),
-            },
+            Some(self.connected_status().incarnation),
             deadline,
         );
         let (lease, acquisition, _) = match acquired {
