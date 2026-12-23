@@ -1674,9 +1674,6 @@ impl NodeInventory {
         epoch: u64,
     ) -> Result<super::super::nvmeof::LiveTargetStats, TcpError> {
         inventory.ensure_healthy()?;
-        // Shutdown ends every read route: no later retirement depends on these
-        // counters, so a zombie coordinator's pins must not block it.
-        inventory.release_all_pins("shutdown");
         if !inventory
             .manifest
             .epochs
@@ -1687,6 +1684,9 @@ impl NodeInventory {
                 "live target shutdown requires latest sealed authority",
             ));
         }
+        // Shutdown ends every read route: no later retirement depends on these
+        // counters, so a zombie coordinator's pins must not block it.
+        inventory.release_all_pins("shutdown");
         Self::finish_target_shutdown(inventory, target)
     }
 

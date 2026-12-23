@@ -3080,6 +3080,28 @@ pub(super) mod live_fencing {
     }
 
     #[test]
+    fn a_refused_stale_shutdown_releases_no_pin() {
+        let temp = tempdir::TempDir::new("live-stale-shutdown").unwrap();
+        let (_config, node) = open_live(temp.path());
+        let Response::LiveLeased(_) =
+            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        else {
+            panic!("expected the first extent")
+        };
+        fence(&node, 2).unwrap();
+        assert!(node.inventory.lock().pin_file_for_test([7; 16], 1, 1, 0));
+        node.with_lifecycle(|inventory, slot| {
+            let target = slot.as_mut().expect("live target installed");
+            assert!(NodeInventory::shutdown_live_target(inventory, target, 1).is_err());
+        });
+        assert!(
+            node.inventory.lock().live_pins.contains_key(&[7; 16]),
+            "a fenced authority released the pins of the current one"
+        );
+        shutdown(&node, 2);
+    }
+
+    #[test]
     fn a_fence_drains_only_the_files_still_in_use() {
         // Files the allocator passed hold no unfinished write: the drain must
         // not grow with them, also after a lease lapse protected every file
