@@ -228,11 +228,8 @@ impl Fixture {
 /// oracle that replaced the removed owner-RPC `Client::read_records` (now a
 /// live NVMe-oF read).
 ///
-/// A leased receipt can name bytes the owner adopted whose frontier
-/// publication still lags the acknowledgement, so the production read
-/// boundary persists them before it serves the record
-/// (`load_serving_record_authority` → `persist_for_read`). This oracle takes
-/// the same step instead of asserting the read-side frontier directly.
+/// A leased receipt can name bytes the owner has not published yet. This
+/// oracle then adopts and persists them before it reads the record.
 ///
 /// A frame in a grant's preleased successor is acknowledged before the owner
 /// promotes that successor: with lease-ahead the closing extent's close runs

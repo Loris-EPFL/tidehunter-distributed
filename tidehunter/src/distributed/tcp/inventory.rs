@@ -350,7 +350,7 @@ pub struct NodeInventory {
     // Changed only under this inventory's lock, when an export's binding is
     // installed.
     pub(super) inline_exports: LiveInlineExportStats,
-    live_bindings: BTreeMap<
+    pub(super) live_bindings: BTreeMap<
         (u64, u64),
         (
             super::super::nvmeof::live_storage::LiveWalSegment,
