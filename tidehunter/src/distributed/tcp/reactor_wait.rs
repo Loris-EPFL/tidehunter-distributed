@@ -385,7 +385,13 @@ impl Client {
         }
         set.wake_fd(wake_fd).map_err(TcpError::wait_unavailable)?;
         match set.wait().map_err(TcpError::wait_unavailable)? {
-            Woke::Transport => self.stream.check_control_peer(true)?,
+            Woke::Transport => {
+                // A lost peer must resume here as it does in
+                // `progress_session`, not end the database.
+                if let Err(error) = self.stream.check_control_peer(true) {
+                    self.session_failed("session_wait", error)?;
+                }
+            }
             Woke::Completion => {
                 crate::distributed::sys::consume_eventfd(wake_fd).map_err(TcpError::component)?;
             }

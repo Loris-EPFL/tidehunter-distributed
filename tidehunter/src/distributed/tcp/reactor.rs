@@ -1167,25 +1167,27 @@ impl Client {
     /// Progress the session's control exchanges (the leased writer's adoption
     /// and lease replies). A failure fails the connection.
     pub(crate) fn progress_session(&mut self) -> Result<(), TcpError> {
-        if let Err(error) = self.progress_correlated() {
-            self.fail_connection();
-            // A write worker's client resumes the leased write path instead of
-            // failing the database for a transport break (W1). Every other
-            // client keeps the fail-stop contract.
-            if self.break_kind(&error).is_some() {
-                // The control session is what failed, so the queue is kept and
-                // its outstanding CQEs are harvested as usual.
-                self.record_original_break(
-                    super::live_client::BreakKind::Session,
-                    "progress_session",
-                    &error,
-                );
-                self.resume_after_break(super::live_client::BreakKind::Session)?;
-                return Ok(());
-            }
-            return Err(error);
+        match self.progress_correlated() {
+            Ok(()) => Ok(()),
+            Err(error) => self.session_failed("progress_session", error),
         }
-        Ok(())
+    }
+
+    /// Fails the connection after `error` on the control session. `Ok` when a
+    /// write worker's client resumed a transport break.
+    fn session_failed(&mut self, stage: &'static str, error: TcpError) -> Result<(), TcpError> {
+        self.fail_connection();
+        // A write worker's client resumes the leased write path instead of
+        // failing the database for a transport break (W1). Every other client
+        // keeps the fail-stop contract.
+        if self.break_kind(&error).is_some() {
+            // The control session is what failed, so the queue is kept and its
+            // outstanding CQEs are harvested as usual.
+            self.record_original_break(super::live_client::BreakKind::Session, stage, &error);
+            self.resume_after_break(super::live_client::BreakKind::Session)?;
+            return Ok(());
+        }
+        Err(error)
     }
     pub(super) fn pause_session_poll(&mut self, polling: &mut ActivePoll) {
         polling.pause(

@@ -756,17 +756,27 @@ impl ClientWorker {
                             // reads the eventfd.
                             let waited = client.wait_session_reply_or_wake(worker_wake_fd);
                             worker_queue.unpark();
-                            if let Err(error) = waited {
-                                client.record_live_write_error();
-                                record_first_failure(
-                                    &first_failure,
-                                    Some(partition),
-                                    first_unresolved_leased(&client, None),
-                                    "leased_adoption_wait",
-                                    &error,
-                                );
-                                failure.store(true, std::sync::atomic::Ordering::Release);
-                                break;
+                            match waited {
+                                // Nothing was waited for and no frame needs the
+                                // reply now: a transport without a wait
+                                // descriptor must not spin here.
+                                Ok(false) if deferred.is_none() => {
+                                    drop(client);
+                                    thread::park_timeout(Duration::from_millis(1));
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    client.record_live_write_error();
+                                    record_first_failure(
+                                        &first_failure,
+                                        Some(partition),
+                                        first_unresolved_leased(&client, None),
+                                        "leased_adoption_wait",
+                                        &error,
+                                    );
+                                    failure.store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
                             }
                             continue;
                         }
