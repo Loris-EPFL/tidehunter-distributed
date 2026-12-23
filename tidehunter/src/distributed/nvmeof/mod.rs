@@ -69,7 +69,6 @@ pub enum NvmeofTransport {
 pub struct LiveQueueGeometry {
     pub io_queues: u32,
     pub queue_size: u32,
-    pub poll_queues: u32,
 }
 
 impl Default for LiveQueueGeometry {
@@ -77,17 +76,13 @@ impl Default for LiveQueueGeometry {
         Self {
             io_queues: 4,
             queue_size: 128,
-            poll_queues: 0,
         }
     }
 }
 
 impl LiveQueueGeometry {
     pub fn validate(self) -> Result<(), &'static str> {
-        if !(1..=16).contains(&self.io_queues)
-            || !(2..=128).contains(&self.queue_size)
-            || self.poll_queues > 4
-        {
+        if !(1..=16).contains(&self.io_queues) || !(2..=128).contains(&self.queue_size) {
             return Err("invalid live queue geometry");
         }
         Ok(())

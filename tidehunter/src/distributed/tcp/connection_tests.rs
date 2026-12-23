@@ -48,7 +48,6 @@ fn a_read_archive_snapshot_survives_session_replacement() {
     let geometry = crate::distributed::nvmeof::LiveQueueGeometry {
         io_queues: 1,
         queue_size: 128,
-        poll_queues: 0,
     };
     client.set_archive_plan(crate::distributed::tcp::live_archive::ArchiveOpenPlan {
         writer_subsystems: u64::MAX,

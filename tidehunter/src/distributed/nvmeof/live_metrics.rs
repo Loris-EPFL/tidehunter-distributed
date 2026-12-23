@@ -320,9 +320,9 @@ counter_fields!(
     leased_frame_batches,
     /// io_uring submit system calls of the write queue (frames per submission).
     write_submit_calls,
-    /// io_uring enter calls on the read path: submit, wait, or a polled reap
-    /// with nothing queued. The inline read merges its submit and its wait into
-    /// one enter, so enters per completed read falls from two to one.
+    /// io_uring enter calls on the read path: submit or wait. The inline read
+    /// merges its submit and its wait into one enter, so enters per completed
+    /// read falls from two to one.
     read_enters,
     /// Owner-worker group drains that took a batch or stopped at a nonempty
     /// head (empty polls excluded), and the batches they took.

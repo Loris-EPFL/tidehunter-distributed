@@ -429,9 +429,8 @@ class PathProbeGuestTests(unittest.TestCase):
             config["fleet"]["data_root"] = str(root)
             job = {"case_kind": "nvmeof_floor", "case_id": "floor-w",
                    "backend": "tidehunter_nvmeof", "transport": "rdma",
-                   "owner_index": 0, "io_mode": "interrupt",
-                   "queue_geometry": {"io_queues": 4, "queue_size": 128,
-                                      "poll_queues": 0},
+                   "owner_index": 0,
+                   "queue_geometry": {"io_queues": 4, "queue_size": 128},
                    "workload": {"rw": "write", "bs": 4096, "iodepth": [1],
                                 "numjobs": 1, "direct": True,
                                 "runtime_s": 10, "ramp_s": 2},
@@ -459,7 +458,7 @@ class PathProbeGuestTests(unittest.TestCase):
     def test_diag1_kernel_cells_pass_the_real_guest_export_guard(self):
         path = HERE.parent / "gcp-rdma" / "fixtures" / "diag1-kernel-cells.json"
         jobs = json.loads(path.read_text())["jobs"]
-        self.assertEqual(len(jobs), 6)
+        self.assertEqual(len(jobs), 3)
         self.assertEqual({job["case_kind"] for job in jobs},
                          {"nvmeof_floor", "nvmeof_stage_trace"})
         for job in jobs:
@@ -575,8 +574,7 @@ class PathProbeRouteTests(unittest.TestCase):
     def test_read_floor_route_exports_and_cleans_on_the_owner(self):
         job = {"case_kind": "nvmeof_floor", "case_id": "floor-1",
                "backend": "tidehunter_nvmeof", "transport": "rdma", "owner_index": 2,
-               "io_mode": "interrupt",
-               "queue_geometry": {"io_queues": 4, "queue_size": 128, "poll_queues": 0},
+               "queue_geometry": {"io_queues": 4, "queue_size": 128},
                "workload": {"rw": "read", "bs": 4096, "iodepth": [1, 4], "numjobs": 1,
                             "direct": True, "runtime_s": 10, "ramp_s": 2},
                "warm": {"namespace_bytes": 4096}, "timeout_s": 120}
@@ -604,8 +602,7 @@ class PathProbeRouteTests(unittest.TestCase):
             if "host-connect" in value:
                 return json.dumps({"phase": "connected", "transport": "rdma",
                                    "queue_geometry_requested": {
-                                       "nr_io_queues": 4, "queue_size": 128,
-                                       "nr_poll_queues": 0},
+                                       "nr_io_queues": 4, "queue_size": 128},
                                    "bindings": [{"namespace_path": "/dev/nvme9n1",
                                                  "transport": "rdma", "target": "kernel",
                                                  "export_uuid": [0] * 16}]})
@@ -651,14 +648,13 @@ class PathProbeRouteTests(unittest.TestCase):
         connect = next(value for value in argv if "host-connect" in value)
         self.assertIn("--nr-io-queues", connect)
         self.assertEqual(connect[connect.index("--nr-io-queues") + 1], "4")
-        self.assertNotIn("--nr-poll-queues", connect)
         self.assertNotIn("--writable", connect)
         self.assertIn("--queue-size", connect)
 
     def test_write_floor_route_connects_writable_and_pretouches(self):
         job = {"case_kind": "nvmeof_floor", "case_id": "floor-w", "backend": "tidehunter_nvmeof",
-               "transport": "rdma", "owner_index": 2, "io_mode": "polled",
-               "queue_geometry": {"io_queues": 4, "queue_size": 128, "poll_queues": 4},
+               "transport": "rdma", "owner_index": 2,
+               "queue_geometry": {"io_queues": 4, "queue_size": 128},
                "workload": {"rw": "write", "bs": 4096, "iodepth": [1, 4, 16], "numjobs": 1,
                             "direct": True, "runtime_s": 10, "ramp_s": 2},
                "warm": {"namespace_bytes": 8192}, "timeout_s": 120}
@@ -689,8 +685,7 @@ class PathProbeRouteTests(unittest.TestCase):
                 (state / "state.json").write_text(json.dumps({"write_protected": False}))
                 return json.dumps({"phase": "connected", "transport": "rdma",
                                    "queue_geometry_requested": {
-                                       "nr_io_queues": 4, "queue_size": 128,
-                                       "nr_poll_queues": 4},
+                                       "nr_io_queues": 4, "queue_size": 128},
                                    "bindings": [{"namespace_path": "/dev/nvme9n1",
                                                  "transport": "rdma", "target": "kernel",
                                                  "export_uuid": [0] * 16}]})
@@ -735,7 +730,6 @@ class PathProbeRouteTests(unittest.TestCase):
         readonly.assert_not_called()
         connect = next(value for value in argv if "host-connect" in value)
         self.assertIn("--writable", connect)
-        self.assertEqual(connect[connect.index("--nr-poll-queues") + 1], "4")
         self.assertEqual([body["action"] for _, body in requests],
                          ["nvmeof_floor_export", "nvmeof_floor_cleanup"])
 
@@ -743,9 +737,8 @@ class PathProbeRouteTests(unittest.TestCase):
         def open_route(job_transport, receipt_transport):
             job = {"case_kind": "nvmeof_floor", "case_id": "floor-t",
                    "backend": "tidehunter_nvmeof", "transport": job_transport,
-                   "owner_index": 0, "io_mode": "interrupt",
-                   "queue_geometry": {"io_queues": 4, "queue_size": 128,
-                                      "poll_queues": 0},
+                   "owner_index": 0,
+                   "queue_geometry": {"io_queues": 4, "queue_size": 128},
                    "workload": {"rw": "read", "bs": 4096, "iodepth": [1],
                                 "numjobs": 1, "direct": True,
                                 "runtime_s": 10, "ramp_s": 2},
@@ -773,8 +766,7 @@ class PathProbeRouteTests(unittest.TestCase):
                     return json.dumps({"phase": "connected",
                                        "transport": receipt_transport,
                                        "queue_geometry_requested": {
-                                           "nr_io_queues": 4, "queue_size": 128,
-                                           "nr_poll_queues": 0},
+                                           "nr_io_queues": 4, "queue_size": 128},
                                        "bindings": [{"namespace_path": "/dev/nvme9n1",
                                                      "transport": receipt_transport,
                                                      "target": "kernel",
@@ -994,8 +986,7 @@ class RealProbeHandshakeTests(unittest.TestCase):
         job = {"case_kind": probe.TRACE_CASE_KIND, "case_id": "trace-1",
                "backend": "tidehunter_nvmeof", "transport": "rdma",
                "roles": ["coordinator", "owner"], "owner_index": 0,
-               "io_mode": "polled",
-               "queue_geometry": {"io_queues": 4, "queue_size": 128, "poll_queues": 4},
+               "queue_geometry": {"io_queues": 4, "queue_size": 128},
                "workload": {"rw": "read", "bs": 4096, "iodepth": 4,
                             "numjobs": 1, "operations": 100},
                "trace": {"buffer_kb": 1024, "clock": "mono", "window_s": 10,
@@ -1033,8 +1024,7 @@ class RealProbeHandshakeTests(unittest.TestCase):
                     json.dumps({"controller": "nvme5", "write_protected": True}))
                 return json.dumps({"phase": "connected", "transport": "rdma",
                                    "queue_geometry_requested": {
-                                       "nr_io_queues": 4, "queue_size": 128,
-                                       "nr_poll_queues": 4},
+                                       "nr_io_queues": 4, "queue_size": 128},
                                    "bindings": [{"namespace_path": "/dev/nvme9n1",
                                                  "transport": "rdma", "target": "kernel",
                                                  "export_uuid": [0] * 16}]})

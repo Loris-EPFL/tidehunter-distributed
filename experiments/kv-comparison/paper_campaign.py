@@ -2600,36 +2600,21 @@ def _workload_config_document(directory, base_document, options, workload, api,
     window = workload.get("leased_write_window")
     if window is not None and (type(window) is not int or window <= 0):
         raise api.SafetyError("leased_write_window must be a positive integer")
-    poll = workload.get("live_poll_queues")
-    if poll is not None and (type(poll) is not int or poll < 0 or poll > 4):
-        raise api.SafetyError("live_poll_queues must be an integer from 0 to 4")
-    polled_writes = workload.get("live_polled_writes")
-    if polled_writes is not None and type(polled_writes) is not bool:
-        raise api.SafetyError("live_polled_writes must be a boolean")
-    if (not cache_off and window is None and poll is None
-            and polled_writes is None):
+    if not cache_off and window is None:
         return base_document
     if options is None:
         raise api.SafetyError("a workload document requires the prepared distributed options")
     document = dict(options)
     if cache_off:
         document["coordinator_read_cache_bytes"] = 0
-    if window is not None or poll is not None or polled_writes is not None:
+    if window is not None:
         remote = document.get("external_remote_config")
         if not isinstance(remote, dict) or not isinstance(remote.get("live_nvme"), dict):
             raise api.SafetyError(
                 "a workload live override requires a prepared external remote live NVMe config")
         remote = dict(remote)
         live = dict(remote["live_nvme"])
-        if window is not None:
-            live["leased_write_window"] = window
-        if poll is not None or polled_writes is not None:
-            geometry = dict(live.get("queue_geometry") or {})
-            if poll is not None:
-                geometry["poll_queues"] = poll
-            live["queue_geometry"] = geometry
-            if polled_writes is not None:
-                live["polled_writes"] = polled_writes
+        live["leased_write_window"] = window
         remote["live_nvme"] = live
         document["external_remote_config"] = remote
     if cache_off:
@@ -2638,8 +2623,6 @@ def _workload_config_document(directory, base_document, options, workload, api,
         name = "paper-config"
     if window is not None:
         name += "-window-" + workload["name"]
-    if poll is not None or polled_writes is not None:
-        name += "-row-" + workload["name"]
     path = directory / (name + ".json")
     api.dump(path, document)
     return path

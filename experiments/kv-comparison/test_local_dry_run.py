@@ -146,7 +146,7 @@ class OperationScalingTests(unittest.TestCase):
         jobs = manual_campaign._reviewed_jobs(spec)
         order = risk_order.generate_order(jobs)
         ordered = local_dry_run.ordered_jobs(spec, order)
-        self.assertEqual(len(ordered), 53)
+        self.assertEqual(len(ordered), 50)
         self.assertTrue(all(local_dry_run.scale_operations(job, 1.0) == job for job in ordered))
         spec["keys"] += 1
         with self.assertRaises(ValueError):

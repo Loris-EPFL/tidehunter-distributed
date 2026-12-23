@@ -81,7 +81,7 @@ fn external_live_options_default_and_reject_unknown_fields() {
     assert!(serde_json::from_value::<ExternalLiveNvmeof>(removed).is_err());
     assert_eq!(
         serde_json::to_value(parsed.queue_geometry).unwrap(),
-        serde_json::json!({"io_queues": 4, "queue_size": 128, "poll_queues": 0})
+        serde_json::json!({"io_queues": 4, "queue_size": 128})
     );
     let mut native = input.clone();
     native["leased_durability"] = serde_json::json!("native");
@@ -311,9 +311,8 @@ fn controller_live_preparation_input() -> serde_json::Value {
             "io_timeout_ms": 30000,
             "max_inflight_bytes": 16777216, "max_inflight_requests": 32,
             "port_id": 1000,
-            "queue_geometry": {"io_queues": 1, "poll_queues": 0, "queue_size": 32},
-            "service": 4420, "transport": "rdma",
-            "polled_writes": false
+            "queue_geometry": {"io_queues": 1, "queue_size": 32},
+            "service": 4420, "transport": "rdma"
         },
         "max_batches_per_partition": 16384,
         "owner_transports": [{"kind": "tcp-trusted"}],
@@ -340,23 +339,16 @@ fn external_preparation_rejects_synchronous_tier_with_a_named_error() {
 #[test]
 fn external_live_input_accepts_explicit_write_settings() {
     let mut value = controller_live_preparation_input();
-    value["live_nvmeof"]["polled_writes"] = serde_json::json!(true);
     value["live_nvmeof"]["leased_write_window"] = serde_json::json!(8);
     let input: ExternalPreparationInput = serde_json::from_value(value).unwrap();
-    let live = input.live_nvmeof;
-    assert!(live.polled_writes);
-    assert_eq!(live.leased_write_window, Some(8));
+    assert_eq!(input.live_nvmeof.leased_write_window, Some(8));
 }
 
 #[test]
 fn external_live_input_defaults_write_settings_when_absent() {
-    let mut value = controller_live_preparation_input();
-    let live = value["live_nvmeof"].as_object_mut().unwrap();
-    live.remove("polled_writes");
+    let value = controller_live_preparation_input();
     let input: ExternalPreparationInput = serde_json::from_value(value).unwrap();
-    let live = input.live_nvmeof;
-    assert!(!live.polled_writes);
-    assert_eq!(live.leased_write_window, None);
+    assert_eq!(input.live_nvmeof.leased_write_window, None);
 }
 
 #[test]
@@ -364,31 +356,28 @@ fn controller_live_input_preserves_write_settings_and_owner_documents() {
     let guard = tempfile::TempDir::with_prefix("kv-controller-live-settings-").expect("test tree");
     let root = guard.path().to_path_buf();
     let input = root.join("input.json");
-    for (name, polled) in [("controller", false), ("polled", true)] {
-        let mut value = controller_live_preparation_input();
-        value["live_nvmeof"]["polled_writes"] = serde_json::json!(polled);
-        value["live_nvmeof"]["queue_geometry"]["poll_queues"] = serde_json::json!(u8::from(polled));
-        fs::write(&input, serde_json::to_vec(&value).unwrap()).unwrap();
-        let output = root.join(name);
-        prepare_external_case_file(&input, &output).unwrap();
-        let remote: serde_json::Value =
-            serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-        assert!(remote.get("history_persistence").is_none());
-        assert_eq!(remote["live_nvme"]["polled_writes"], polled);
-        assert_eq!(
-            remote["live_nvme"]["queue_geometry"],
-            value["live_nvmeof"]["queue_geometry"]
-        );
-        let launch: serde_yaml::Value =
-            serde_yaml::from_slice(&fs::read(output.join("node-0/launch.yaml")).unwrap()).unwrap();
-        assert!(launch.get("history_persistence").is_none());
-        assert!(launch.get("node").is_none());
-        let pool = &launch["host"]["live_target_pool"];
-        assert!(pool.is_mapping());
-        assert!(pool.get("export_mode").is_none());
-        assert!(pool.get("host_nqn").is_none());
-        assert_eq!(remote["storage"]["fragment_bytes"], 134217728);
-    }
+    let mut value = controller_live_preparation_input();
+    value["live_nvmeof"]["leased_write_window"] = serde_json::json!(8);
+    fs::write(&input, serde_json::to_vec(&value).unwrap()).unwrap();
+    let output = root.join("controller");
+    prepare_external_case_file(&input, &output).unwrap();
+    let remote: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
+    assert!(remote.get("history_persistence").is_none());
+    assert_eq!(remote["live_nvme"]["leased_write_window"], 8);
+    assert_eq!(
+        remote["live_nvme"]["queue_geometry"],
+        value["live_nvmeof"]["queue_geometry"]
+    );
+    let launch: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(output.join("node-0/launch.yaml")).unwrap()).unwrap();
+    assert!(launch.get("history_persistence").is_none());
+    assert!(launch.get("node").is_none());
+    let pool = &launch["host"]["live_target_pool"];
+    assert!(pool.is_mapping());
+    assert!(pool.get("export_mode").is_none());
+    assert!(pool.get("host_nqn").is_none());
+    assert_eq!(remote["storage"]["fragment_bytes"], 134217728);
 }
 
 #[test]
@@ -461,10 +450,9 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
         assert_eq!(remote["read_grants_per_owner"], 32);
         assert!(remote.get("read_lanes").is_none());
         assert!(remote["live_nvme"].get("inline_reads").is_none());
-        assert_eq!(remote["live_nvme"]["polled_writes"], false);
         assert_eq!(
             remote["live_nvme"]["queue_geometry"],
-            serde_json::json!({"io_queues": 4, "queue_size": 128, "poll_queues": 0})
+            serde_json::json!({"io_queues": 4, "queue_size": 128})
         );
         let host_nqn = remote["live_nvme"]["host_nqn"].as_str().unwrap();
         assert!(host_nqn.starts_with("nqn.2014-08.org.nvmexpress:uuid:"));
@@ -535,7 +523,7 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
         config["live_nvmeof"]["addresses"] =
             serde_json::json!(["10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4", "10.1.0.5"]);
         config["live_nvmeof"]["queue_geometry"] =
-            serde_json::json!({"io_queues": 4, "queue_size": 32, "poll_queues": 0});
+            serde_json::json!({"io_queues": 4, "queue_size": 32});
         {
             write_input(&config);
             let output = root.join("live-native");
@@ -551,7 +539,6 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
                 serde_json::from_value(remote["live_nvme"].clone()).unwrap();
             assert_eq!(client.queue_geometry.io_queues, 4);
             assert_eq!(client.queue_geometry.queue_size, 32);
-            assert_eq!(client.queue_geometry.poll_queues, 0);
         }
         config["addresses"][1] = config["addresses"][0].clone();
         write_input(&config);

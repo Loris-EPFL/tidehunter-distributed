@@ -637,10 +637,10 @@ class LaunchPlanTests(unittest.TestCase):
         # 860.00 recorded spend plus the two-and-a-half-hour fleet ceiling
         # 60.42 fits the 1120.00 watch stop, so the plan is exercised against the repository budget.
         document = rehearse_launch.plan(args, 'f' * 40)
-        self.assertEqual(document['spec']['cells'], 110)
+        self.assertEqual(document['spec']['cells'], 108)
         self.assertEqual(document['spec']['matrix_sha256'],
-                         '901970a0e921694d10adcf8e2cf72be37d4206d2e47bf6cec27b4114ecb42e15')
-        self.assertEqual(document['spec']['modeled_minutes'], 122.0)
+                         'd0f1185155fa43b7fa16c7bbeb33d853440487cb0332b732d2a28c816cd419ec')
+        self.assertEqual(document['spec']['modeled_minutes'], 120.6)
         self.assertEqual(document['fleet'], 6)
         self.assertTrue(document['root_steps'])
 

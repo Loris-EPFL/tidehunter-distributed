@@ -111,8 +111,7 @@ fn external_document() -> serde_json::Value {
             "max_inflight_bytes": 4_194_304,
             "connect_timeout_ms": 10_000,
             "io_timeout_ms": 30_000,
-            "leased_write_window": 1,
-            "polled_writes": false
+            "leased_write_window": 1
         }
     })
 }
@@ -186,7 +185,7 @@ fn perf_cell_knobs_reach_the_engine_configuration() {
     document["read_grants_per_owner"] = serde_json::json!(16);
     document["read_memory_allowance_bytes"] = serde_json::json!(4_362_076_160_usize);
     document["live_nvme"]["queue_geometry"] =
-        serde_json::json!({"io_queues": 16, "queue_size": 128, "poll_queues": 2});
+        serde_json::json!({"io_queues": 16, "queue_size": 128});
     let value = fixture_options(serde_json::json!({
         "coordinator_read_cache_bytes": 4_294_967_296_usize,
         "value_cache_size": 1000,
@@ -213,12 +212,8 @@ fn perf_cell_knobs_reach_the_engine_configuration() {
     );
     let geometry = remote.live_nvme.queue_geometry;
     assert_eq!(
-        (
-            geometry.io_queues,
-            geometry.queue_size,
-            geometry.poll_queues
-        ),
-        (16, 128, 2),
+        (geometry.io_queues, geometry.queue_size),
+        (16, 128),
         "queue geometry"
     );
 }

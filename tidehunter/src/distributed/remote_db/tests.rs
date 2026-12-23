@@ -737,7 +737,6 @@ fn live_frame_can_fill_one_fragment() {
     config.storage.wal_file_bytes = 8192;
     config.storage.group_limits.max_encoded_bytes = 4088;
     config.live_nvme = super::super::tcp::LiveClientConfig {
-        polled_writes: false,
         host_nqn: "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
         host_id: [1; 16],
         owner_identities: Default::default(),

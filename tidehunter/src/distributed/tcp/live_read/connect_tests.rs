@@ -123,7 +123,6 @@ fn a_pool_resource_bound_is_a_distinct_connect_class() {
     let geometry = crate::distributed::nvmeof::LiveQueueGeometry {
         io_queues: 1,
         queue_size: 32,
-        poll_queues: 0,
     };
     let error = std::io::Error::new(
         std::io::ErrorKind::OutOfMemory,

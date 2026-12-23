@@ -206,7 +206,7 @@ fn connect_options(
     keep_alive_tmo: u32,
 ) -> String {
     let geometry = target.geometry;
-    let mut options = format!(
+    format!(
         "nqn={},transport={},traddr={},trsvcid={},hostnqn={},hostid={},ctrl_loss_tmo=0,keep_alive_tmo={},nr_io_queues={},queue_size={}",
         target.nqn,
         transport(target.transport),
@@ -217,11 +217,7 @@ fn connect_options(
         keep_alive_tmo,
         geometry.io_queues,
         geometry.queue_size
-    );
-    if geometry.poll_queues > 0 {
-        options.push_str(&format!(",nr_poll_queues={}", geometry.poll_queues));
-    }
-    options
+    )
 }
 
 fn invalid(s: &'static str) -> io::Error {

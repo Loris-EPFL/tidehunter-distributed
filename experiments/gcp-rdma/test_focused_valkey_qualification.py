@@ -57,8 +57,7 @@ class FocusedValkeyQualificationTests(unittest.TestCase):
         for job in jobs:
             config = dict(live_export_mode=job['live_export_mode'],
                           live_queue_geometry=dict(io_queues=job['live_io_queues'],
-                              queue_size=job['live_io_queue_size'], poll_queues=job['live_poll_queues']),
-                          live_polled_writes=job['live_polled_writes'],
+                              queue_size=job['live_io_queue_size']),
                           live_leased_write_window=None, live_leased_write_window_bound=128,
                           live_write=dict(write_mode=job['live_write_mode'],
                               acknowledgement_contract=contracts[job['live_write_mode']]))

@@ -541,7 +541,7 @@ PERF_VARIANT = "perf-v1"
 PERF_BASE = {
     "profile": "point-read", "value_size": 8192, "keys": 65536, "concurrency": 16,
     "warmup_operations": 65536, "measurement_operations": 131072,
-    "read_cache_bytes": 0, "value_cache_size": 0, "io_queues": 4, "poll_queues": 0, "queue_capacity": 128,
+    "read_cache_bytes": 0, "value_cache_size": 0, "io_queues": 4, "queue_capacity": 128,
 }
 PERF_PROFILE_MIX = {
     "point-read": mix(read=100), "point-write": mix(put=100),
@@ -708,8 +708,6 @@ PERF_CELLS_V1 = (
     _perf_cell("closed-read-c32", "offered", concurrency=32),
     _perf_cell("io-queues-8", "io", io_queues=8),
     _perf_cell("io-queues-16", "io", io_queues=16),
-    _perf_cell("poll-1", "io", poll_queues=1),
-    _perf_cell("poll-2", "io", poll_queues=2),
 )
 PERF_CELL_COUNT = len(PERF_CELLS_V1)
 
@@ -722,8 +720,7 @@ def _perf_knobs(cell):
     return {
         "read_cache_bytes": cell["read_cache_bytes"],
         "value_cache_size": cell["value_cache_size"],
-        "queue_geometry": {"io_queues": cell["io_queues"], "queue_size": 128,
-                           "poll_queues": cell["poll_queues"]},
+        "queue_geometry": {"io_queues": cell["io_queues"], "queue_size": 128},
         "read_memory_allowance_bytes": coordinator_read_allowance_bytes(
             owners=PERF_OWNER_COUNT, cache_bytes=cell["read_cache_bytes"]),
     }
@@ -766,7 +763,7 @@ def _validate_perf_variant(spec, cells):
             raise ValueError("perf read cells use 4, 16, 32 or 128 callers")
         # A zero cache and value LRU are fixed.
         if (cell["read_cache_bytes"] != 0 or cell["value_cache_size"] != 0
-                or cell["io_queues"] not in (4, 8, 16) or cell["poll_queues"] not in (0, 1, 2)):
+                or cell["io_queues"] not in (4, 8, 16)):
             raise ValueError("perf cell geometry outside the reviewed bounds")
         if cell["offered_ops_per_second"] is not None and (
                 cell["offered_ops_per_second"] not in (50_000, 100_000, 200_000, 400_000, 800_000)
@@ -803,7 +800,6 @@ def perf_matrix(spec):
             "drop_os_caches": False,
             "nvmeof_route": "live", "durability_tier": "native",
             "live_io_queues": cell["io_queues"], "live_io_queue_size": 128,
-            "live_poll_queues": cell["poll_queues"],
             "value_cache_size": cell["value_cache_size"],
             "execution": {"queue_capacity": cell["queue_capacity"]},
             "perf_family": cell["family"], "perf_cell": cell["id"],
@@ -831,8 +827,7 @@ def perf_planned_knobs(job):
     return {
         "read_cache_bytes": job["coordinator_cache_bytes"],
         "value_cache_size": job["value_cache_size"],
-        "queue_geometry": {"io_queues": job["live_io_queues"], "queue_size": job["live_io_queue_size"],
-                           "poll_queues": job["live_poll_queues"]},
+        "queue_geometry": {"io_queues": job["live_io_queues"], "queue_size": job["live_io_queue_size"]},
         "read_memory_allowance_bytes": job["coordinator_read_memory_allowance_bytes"],
     }
 
@@ -1454,13 +1449,12 @@ def native_twin_jobs(source_jobs, twin):
     jobs = []
     for job in source_jobs:
         if (job.get("live_io_queues") is not None
-                or job.get("live_poll_queues")
                 or job.get("cpu_dma_latency")
                 or ("diagnostics" in job
                     and not job["diagnostics"].get("write_profile_limit"))
                 or job.get("read_profile") not in (None, "off")
                 or job.get("case_kind") in FLOOR_CASE_KINDS):
-            # Initiator probes (queue width, polled queues), the PM QoS arm and the
+            # Initiator probes (queue width), the PM QoS arm and the
             # read-profile cells need the distributed fleet; the one-host native
             # twin has no initiator, no owner, and no remote profile, so it never
             # mirrors them.
@@ -1590,10 +1584,10 @@ def _contract_core_matrix(spec, sources):
 FOCUSED_SELECTIONS = ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS,
                       "campaign_b_w1", "campaign_b_w2", "campaign_b_w4_k",
                       "campaign_b_w4_k_rehearsal")
-FOCUSED_COUNTS = {"nvmeof_path_compact": 123, "nvmeof_path_core": 53, "nvmeof_path_fix": 27,
+FOCUSED_COUNTS = {"nvmeof_path_compact": 115, "nvmeof_path_core": 50, "nvmeof_path_fix": 24,
                   "nvmeof_first_put": 12, "nvmeof_contracts": 30, "nvmeof_contracts_crossing": 31,
                   "nvmeof_contracts_crossing2": 32, "nvmeof_parallel_writes": 44, "nvmeof_single_caller": 20, "valkey_rdma_reads": 22,
-                  "nvmeof_reads_geometry": 74, "nvmeof_reads_geometry_rest": 20, "nvmeof_reads_geometry_rest2": 18}
+                  "nvmeof_reads_geometry": 72, "nvmeof_reads_geometry_rest": 20, "nvmeof_reads_geometry_rest2": 18}
 FOCUSED_COUNTS["nvmeof_f6"] = 42
 FOCUSED_COUNTS["nvmeof_f6b"] = 58
 FOCUSED_COUNTS["nvmeof_f8"] = 36
@@ -1603,10 +1597,10 @@ FOCUSED_COUNTS["nvmeof_p9_write_engine"] = 18
 FOCUSED_COUNTS["nvmeof_p13_write_engine"] = 50
 FOCUSED_COUNTS[REDRAIN_AB_SELECTION] = 20
 FOCUSED_COUNTS[Q0_SELECTION] = 60
-FOCUSED_COUNTS["campaign_b_w1"] = 37
+FOCUSED_COUNTS["campaign_b_w1"] = 36
 FOCUSED_COUNTS["campaign_b_w2"] = 6
 FOCUSED_COUNTS["campaign_b_twin"] = 4
-FOCUSED_COUNTS["campaign_b_w3"] = 103
+FOCUSED_COUNTS["campaign_b_w3"] = 101
 FOCUSED_COUNTS["campaign_b_w3_rehearsal"] = 33
 FOCUSED_COUNTS["campaign_b_w4_k"] = 24
 FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"] = 20
@@ -1630,9 +1624,9 @@ NVMEOF_PATH_SETTING_KEYS = {
     "tidehunter_nvme_rdma": NVMEOF_PATH_LIVE_SETTING_KEYS[:-2],
 }
 _FOCUSED_GROUP_COUNTS = {
-    "nvmeof_path_compact": {"G18N": 32, "G18W": 19, "G18R": 24, "G18M": 18, "G18B": 22, "G18X": 8},
-    "nvmeof_path_core": {"G18N": 17, "G18W": 11, "G18R": 12, "G18M": 7, "G18B": 4, "G18X": 2},
-    "nvmeof_path_fix": {"G19W": 13, "G19R": 5, "G19N": 8, "G19X": 1},
+    "nvmeof_path_compact": {"G18N": 32, "G18W": 19, "G18R": 20, "G18M": 14, "G18B": 22, "G18X": 8},
+    "nvmeof_path_core": {"G18N": 17, "G18W": 11, "G18R": 11, "G18M": 5, "G18B": 4, "G18X": 2},
+    "nvmeof_path_fix": {"G19W": 11, "G19R": 4, "G19N": 8, "G19X": 1},
     "nvmeof_first_put": {"G20W": 9, "G20R": 1, "G20N": 2},
     "nvmeof_contracts": {"G21W": 12, "G21R": 8, "G21N": 10},
     "nvmeof_contracts_crossing": {"G21W": 12, "G21R": 8, "G21N": 10, "G22W": 1},
@@ -1651,13 +1645,13 @@ _FOCUSED_GROUP_COUNTS = {
     REDRAIN_AB_SELECTION: {"G36W": 16, "G36T": 4},
     Q0_SELECTION: {"G37W": 48, "G37S": 12},
     "nvmeof_f7_highmem32": {"G30R": 4, "G30S": 2, "G30W": 2},
-    "nvmeof_reads_geometry": {"G24R": 24, "G24Q": 24, "G24L": 2, "G24P": 2,
+    "nvmeof_reads_geometry": {"G24R": 24, "G24Q": 24, "G24L": 2,
                               "G24S": 2, "G24M": 2, "G24C": 6, "G24W": 8, "G24N": 4},
     "nvmeof_reads_geometry_rest": {"G24M": 2, "G24C": 6, "G24W": 8, "G24N": 4},
     "nvmeof_reads_geometry_rest2": {"G24C": 6, "G24W": 8, "G24N": 4},
     "valkey_rdma_reads": {"G25R": 12, "G25M": 2, "G25A": 8},
     "nvmeof_f9_tools": {"G33F": 8, "G33A": 26},
-    "campaign_b_w1": {"CB1": 30},
+    "campaign_b_w1": {"CB1": 29},
     "campaign_b_w2": {"CB2": 6},
     "campaign_b_twin": {"CBT": 4},
 }
@@ -1824,15 +1818,14 @@ def _focused_jobs():
                     read("G18N", "native", repeat, size, concurrency, cold)
                 for tier in ("native", "synchronous"):
                     put("G18W", "tidehunter_nvme_rdma", repeat, size, concurrency, tier)
-            for inline, polls in ((True, 0), (False, 0), (True, 1)):
-                flags = {"require_media_qualified": True} if repeat == 0 and size == 65536 and inline and polls == 0 else {}
+            for inline in (True, False):
+                flags = {"require_media_qualified": True} if repeat == 0 and size == 65536 and inline else {}
                 read("G18R", "tidehunter_nvme_rdma", repeat, size, 1, True,
-                     live_inline_reads=inline, live_poll_queues=polls, **flags)
+                     live_inline_reads=inline, **flags)
             for lanes, queues, depth in ((4, 1, 32), (4, 4, 128), (8, 4, 128)):
                 read("G18R", "tidehunter_nvme_rdma", repeat, size, 16, True,
                      read_lanes=lanes, live_io_queues=queues, live_io_queue_size=depth)
-            for polls in (0, 1):
-                read("G18M", "tidehunter_nvme_rdma", repeat, size, 1, live_poll_queues=polls)
+            read("G18M", "tidehunter_nvme_rdma", repeat, size, 1)
             for queues, depth in ((1, 32), (4, 128)):
                 read("G18M", "tidehunter_nvme_rdma", repeat, size, 16,
                      read_lanes=4, live_io_queues=queues, live_io_queue_size=depth)
@@ -1872,7 +1865,6 @@ def _focused_jobs():
                 pick("G18M", "tidehunter_nvme_rdma", live_poll_queues=0, coordinator_cache_bytes=0),
                 pick("G18R", "tidehunter_nvme_rdma", live_inline_reads=True, live_poll_queues=0),
                 pick("G18R", "tidehunter_nvme_rdma", size=65536, require_media_qualified=True),
-                pick("G18R", "tidehunter_nvme_rdma", live_poll_queues=1),
                 pick("G18R", "tidehunter_nvme_rdma", concurrency=16, read_lanes=4, live_io_queues=4),
                 pick("G18B", "tidehunter_nvme_rdma", "put_batch", durability_tier="native"),
                 pick("G18X", "tidehunter_nvme_rdma", size=65536, live_io_queues=1)]
@@ -1934,18 +1926,14 @@ def _nvmeof_path_fix(path):
     _clone_job(result, "nvmeof_path_fix", put(size=65536, concurrency=16), "G19W",
           diagnostics=copy.deepcopy(timeline["diagnostics"]),
           owner_history_diagnostics=timeline["owner_history_diagnostics"])
-    polled = _clone_job(result, "nvmeof_path_fix", put(), "G19W", live_poll_queues=1, live_polled_writes=True)
-    _clone_job(result, "nvmeof_path_fix", put(size=65536, concurrency=16), "G19W", live_poll_queues=1, live_polled_writes=True)
     cold = []
     for size, concurrency in ((1024, 1), (65536, 1), (1024, 16)):
         cold.append(_clone_job(result, "nvmeof_path_fix", _clone_source(path, "G18R", "tidehunter_nvme_rdma", size, concurrency,
                                  operation="read", live_inline_reads=True, live_poll_queues=0,
                                  live_io_queues=1, live_io_queue_size=32,
                                  read_lanes=4 if concurrency == 16 else 1), "G19R"))
-    warm = []
-    for polls in (0, 1):
-        warm.append(_clone_job(result, "nvmeof_path_fix", _clone_source(path, "G18M", "tidehunter_nvme_rdma", operation="read",
-                                 live_poll_queues=polls, coordinator_cache_bytes=0), "G19R"))
+    warm = _clone_job(result, "nvmeof_path_fix", _clone_source(path, "G18M", "tidehunter_nvme_rdma", operation="read",
+                             live_poll_queues=0, coordinator_cache_bytes=0), "G19R")
     native = []
     for size, concurrency, repeats in ((1024, 1, (0, 1)), (1024, 16, (0,)),
                                        (65536, 16, (0, 1)), (65536, 1, (0,))):
@@ -1958,7 +1946,7 @@ def _nvmeof_path_fix(path):
                             "wal_eviction": "selective" if expected == "cold" else "none"}), "G19N")
     _clone_job(result, "nvmeof_path_fix", _clone_source(path, "G18X", "tidehunter_nvme_rdma", 65536, operation="read",
                  live_io_queues=1, live_io_queue_size=32), "G19X")
-    priority = [native[0], leased64[0], cold[1], warm[0], polled, sustained_job]
+    priority = [native[0], leased64[0], cold[1], warm, sustained_job]
     ids = {job["case_id"] for job in priority}
     result = priority + [job for job in result if job["case_id"] not in ids]
     if (len(result) != FOCUSED_COUNTS["nvmeof_path_fix"] or len({job["case_id"] for job in result}) != len(result)
@@ -2069,9 +2057,6 @@ def _nvmeof_reads_geometry(path):
                          live_io_queues=queues, live_io_queue_size=128)
     for lanes in (1, 8):
         read("G24L", concurrency=64, lanes=lanes, live_io_queues=4, live_io_queue_size=128)
-    for concurrency in (16, 64):
-        read("G24P", concurrency=concurrency, live_io_queues=4,
-             live_io_queue_size=128, live_poll_queues=1)
     for queues, depth in ((1, 32), (4, 128)):
         read("G24S", live_io_queues=queues, live_io_queue_size=depth,
              diagnostics={"read_profile_limit": 4096})
@@ -2881,9 +2866,7 @@ def _campaign_b_w1():
             ("read-64k-c8", {"mix": mix(read=100), "value_size": 65_536, "concurrency": 8,
                              "keys": 16_384}),
             ("read-many64-4k-c8", {"mix": mix(get_many=100), "value_size": 4096, "concurrency": 8,
-                                   "keys": 262_144, "batch_size": 64}),
-            ("read-1k-c8-poll2", {"mix": mix(read=100), "value_size": 1024, "concurrency": 8,
-                                  "keys": 1_048_576, "live_poll_queues": 2})):
+                                   "keys": 262_144, "batch_size": 64})):
         _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", label, "D",
                          measurement_seconds=20, case_kind="live_read", **shape)
     _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", "stall-64k", "P",
@@ -2964,8 +2947,7 @@ CAMPAIGN_B_W3_REHEARSAL_WARMUP = 512
 # representative: the synchronous tier when the family has one, else native;
 # the lowest concurrency; the first in source order on a tie. Merges and cuts:
 # sui-read-8k merges into sui-read (same profile, tier and size class), the
-# -poll1 probes merge into sui-read (W1 rehearsed the live poll queues on
-# fi15), sui-checkpoint-batch256-catchup merges into sui-checkpoint-batch256
+# sui-checkpoint-batch256-catchup merges into sui-checkpoint-batch256
 # (one batch-limit family), and dispatch-write is cut (dispatch-read carries
 # the caller_dispatch mechanism; the write side runs in the plane cells and
 # sui-put).
@@ -2973,7 +2955,7 @@ CAMPAIGN_B_W3_REHEARSAL_FAMILIES = ("sui-read", "sui-getmany8", "sui-exists-prox
                                     "sui-checkpoint-batch256", "sui-checkpoint-64k",
                                     "sui-put", "write-diag", "dispatch-read", "sui-diag")
 _CAMPAIGN_B_W3_REPEAT_TOKEN = re.compile(r"-r[0-9]+(?=-|$)")
-_CAMPAIGN_B_W3_CONCURRENCY_TOKEN = re.compile(r"-c[0-9]+(?:-poll1)?$")
+_CAMPAIGN_B_W3_CONCURRENCY_TOKEN = re.compile(r"-c[0-9]+$")
 
 
 def _campaign_b_w3_source_jobs():
@@ -3306,8 +3288,7 @@ def _make_focused_matrix(selection, drops=()):
                         or source["measurement_operations"] == 200000
                         or (page or c1) and (r0 or (page and c1)))
             elif group == "G18R":
-                keep = ((source["live_inline_reads"] and source["live_poll_queues"] == 0)
-                        or (small and r0)) if c1 else r0
+                keep = (source["live_inline_reads"] or (small and r0)) if c1 else r0
             elif group == "G18M":
                 keep = r0 and (source["coordinator_cache_bytes"] or c1 or small)
             elif group == "G18B":
@@ -4176,12 +4157,12 @@ def admit_live_write_contract(job, backend_info):
         return
     if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS):
         configuration = backend_info.get("configuration", {})
-        geometry = {"io_queues": job["live_io_queues"], "queue_size": job["live_io_queue_size"],
-                    "poll_queues": job["live_poll_queues"]}
+        geometry = {"io_queues": job["live_io_queues"], "queue_size": job["live_io_queue_size"]}
+        # Evidence of a binary with NVMe-oF polling also reports the poll queues.
+        if "poll_queues" in (configuration.get("live_queue_geometry") or {}):
+            geometry["poll_queues"] = job["live_poll_queues"]
         if (configuration.get("live_export_mode", "per_owner") != "per_owner"
-                or configuration.get("live_queue_geometry") != geometry
-                or configuration.get("live_polled_writes", None if "live_polled_writes" in job else False)
-                != job.get("live_polled_writes", False)):
+                or configuration.get("live_queue_geometry") != geometry):
             raise ValueError("live export mode or queue geometry differs")
     if job.get("selection") in ("nvmeof_parallel_writes", "nvmeof_single_caller", "nvmeof_f6", "nvmeof_f6b", "nvmeof_f8", "nvmeof_f7_highmem32", "nvmeof_reads_geometry", "nvmeof_reads_geometry_rest", "nvmeof_reads_geometry_rest2", "valkey_rdma_reads") and job["live_write_mode"] == "leased":
         configuration = backend_info.get("configuration", {})

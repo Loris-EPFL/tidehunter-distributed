@@ -52,7 +52,7 @@ fn local_file_reuses_write_queue_with_per_group_stats() {
     drop(file);
     let namespace =
         LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadWrite).unwrap();
-    let mut io = LiveIo::new(namespace, 1, 8191, false).unwrap();
+    let mut io = LiveIo::new(namespace, 1, 8191).unwrap();
     let metrics = LiveNvmeMetrics::new();
     let counters = metrics.register().unwrap();
     for index in 0..2 {
@@ -91,7 +91,6 @@ fn local_file_reuses_write_queue_with_per_group_stats() {
 #[test]
 fn rejects_invalid_initiator_identity_and_queue_limits() {
     let mut config = LiveClientConfig {
-        polled_writes: false,
         host_nqn: "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
         host_id: [1; 16],
         owner_identities: Default::default(),
@@ -141,11 +140,6 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
     config.leased_write_window = Some(config.max_inflight_requests);
     assert!(config.validate().is_ok());
     config.leased_write_window = Some(4);
-    config.queue_geometry.poll_queues = 1;
-    assert!(config.validate().is_ok());
-    let mut polled = config.clone();
-    polled.polled_writes = true;
-    assert!(polled.validate().is_ok());
     config.queue_geometry.io_queues = 0;
     assert_eq!(config.validate(), Err("invalid live queue geometry"));
     config.queue_geometry = LiveQueueGeometry::default();
@@ -187,7 +181,6 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
 #[test]
 fn archive_geometry_knobs_parse_default_and_validate() {
     let mut config = LiveClientConfig {
-        polled_writes: false,
         host_nqn: "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
         host_id: [1; 16],
         owner_identities: Default::default(),

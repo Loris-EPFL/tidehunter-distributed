@@ -26,7 +26,6 @@ def main():
                         help='NVMe-oF transport of the owner targets; tcp by default')
     parser.add_argument('--live-io-queues',type=int,default=deployment.DEFAULT_QUEUE_GEOMETRY['io_queues'])
     parser.add_argument('--live-queue-size',type=int,default=deployment.DEFAULT_QUEUE_GEOMETRY['queue_size'])
-    parser.add_argument('--live-poll-queues',type=int,default=deployment.DEFAULT_QUEUE_GEOMETRY['poll_queues'])
     parser.add_argument('--owner-wal',choices=('harness','engine_default'),default='harness')
     parser.add_argument('--coordinator-cache-mib',type=int,default=8)
     parser.add_argument('--shard-cache-mib',type=int,default=0)
@@ -50,8 +49,7 @@ def main():
         raise ValueError('storage binary/source binding differs')
     transport = deployment.canonical_transport(args.transport)
     trusted = deployment.is_trusted(transport)
-    geometry = dict(io_queues=args.live_io_queues, queue_size=args.live_queue_size,
-                    poll_queues=args.live_poll_queues)
+    geometry = dict(io_queues=args.live_io_queues, queue_size=args.live_queue_size)
     output=args.output.resolve()
     schema=deployment.schemas(args.schema, 'native')
     config,nodes=deployment.prepare(output,schema,args.db_root,

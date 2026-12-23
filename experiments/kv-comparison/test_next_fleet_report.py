@@ -194,6 +194,38 @@ class ReportTest(unittest.TestCase):
             self.assertIn("suspicious:", self.line(text, title, "4 KiB", "read-c1"))
         self.assertIn("B read over the fabric per operation", text)
 
+    def test_an_archived_cell_with_the_removed_polled_row_is_reported(self):
+        rounds = self.round("r1")
+        cell = self.cell(rounds, READ_CELL)
+        row = "sweep-read-c1-polled"
+        geometry = {"requested": None, "reduced": [],
+                    "archive": [{"io_queues": 1, "queue_size": 64, "poll_queues": 0}]}
+
+        def add_to_job(receipt):
+            workloads = receipt["job"]["paper"]["workloads"]
+            first = next(w for w in workloads if w["name"] == "read-c1")
+            workloads.insert(1, {**first, "name": row, "live_poll_queues": 1,
+                                 "live_polled_writes": False})
+
+        def add_to_result(result):
+            for phase in result["phases"]:
+                phase["queue_geometry"] = geometry
+            first = next(p for p in result["phases"] if p["workload"]["name"] == "read-c1")
+            polled = json.loads(json.dumps(first))
+            polled["workload"]["name"] = row
+            result["phases"].insert(1, polled)
+
+        self.edit(cell / "receipt.json", add_to_job)
+        self.edit(cell / "paper_result.json", add_to_result)
+        shutil.copytree(cell / "workloads/read-c1", cell / "workloads" / row)
+        _, values = self.build({"r1": rounds})
+        found = values[("throughput", "4 KiB", row)]
+        self.assertEqual(found["distributed"],
+                         values[("throughput", "4 KiB", "read-c1")]["distributed"])
+        self.assertNotIn("single node", found)
+        # The next build expects the current rows again.
+        self.build({"r2": self.round("r2")})
+
     def test_cells_must_be_exactly_the_campaigns(self):
         missing = self.round("r1")
         shutil.rmtree(self.cell(missing, "REH-SUIRN"))

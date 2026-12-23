@@ -15,7 +15,6 @@ no read threads. Paths are under `tidehunter/src/distributed/`.
 | `read_cache_bytes` | 8 MiB | Coordinator value cache |
 | `live_nvme.queue_geometry.io_queues` | 4 | I/O queues of the current controller, 1 to 16 |
 | `live_nvme.queue_geometry.queue_size` | 128 | Queue size, 2 to 128 |
-| `live_nvme.queue_geometry.poll_queues` | 0 | IOPOLL queues, up to 4 |
 | `live_nvme.archive_io_queues` | `io_queues` | I/O queues of the archive controller |
 | `live_nvme.archive_queue_size` | 128 | Archive queue size |
 | `live_nvme.archive_read_io_cap` | none | Cap on the archive I/O queues |

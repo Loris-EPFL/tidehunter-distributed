@@ -25,7 +25,6 @@ fn metrics() -> Arc<Metrics> {
 }
 fn live_config() -> LiveClientConfig {
     LiveClientConfig {
-        polled_writes: false,
         host_nqn: "nqn.2026-01.test:p11-bench".into(),
         host_id: [1; 16],
         owner_identities: Default::default(),

@@ -378,14 +378,12 @@ impl ReadService {
                 owner_pins,
             });
         }
-        let polled = config.live_nvme.queue_geometry.poll_queues > 0;
         let direct = direct::DirectReads::new(
             Arc::clone(&state),
             epoch,
             config.storage.wal_file_bytes,
             config.max_pending_reads,
             config.max_pending_read_bytes,
-            polled,
             config.read_grants_per_owner,
             config.timeout,
             startups,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the six diag1 kernel cells on one host through the production paths.
+"""Run the three diag1 kernel cells on one host through the production paths.
 
 The driver builds the fleet config the fair campaign would build, then calls
 `cloud_controller.Controller.run_case` for each cell. Every request follows the
@@ -10,16 +10,15 @@ fleet route:
     -> Controller.request -> guest_operation
     -> nvmeof_floor_export: write the floor image, campaign_targets
        target-setup publishes a kernel nvmet port, subsystem and namespace
-    -> campaign_targets host-connect with the cell's io_queues, queue_size and
-       poll_queues
+    -> campaign_targets host-connect with the cell's io_queues and queue_size
     -> fio floor sweep or trace arm/workload/collect
     -> campaign_targets host-disconnect, then nvmeof_floor_cleanup runs
        campaign_targets target-cleanup
 
 Substitutions, recorded in the report:
 
-* nvmet over TCP instead of nvmet over RDMA. The cell's queue geometry, I/O
-  mode (interrupt or polled) and workload are unchanged.
+* nvmet over TCP instead of nvmet over RDMA. The cell's queue geometry and
+  workload are unchanged.
 * One kernel stands in for the coordinator and the owner host. Both trace
   roles arm the same tracefs, and the one collected buffer is returned to both
   roles; the parser keeps host and target events apart by event name.
@@ -458,7 +457,7 @@ def main(argv=None):
             cell = copy.deepcopy(job)
             cell["transport"] = "tcp"
             item = {"case_id": cell["case_id"], "fair_label": cell["fair_label"],
-                    "case_kind": cell["case_kind"], "io_mode": cell["io_mode"],
+                    "case_kind": cell["case_kind"],
                     "queue_geometry": cell["queue_geometry"], "status": "failed"}
             started = time.monotonic()
             try:

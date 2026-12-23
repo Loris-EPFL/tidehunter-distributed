@@ -4,9 +4,8 @@
 Two hosts, no engine on the data path:
 
 * ``nvmeof_floor`` runs reviewed fio against one owner-connected namespace
-  whose kernel target file is page-cache hot.  It sweeps QD, records the
-  completion-latency distribution, and compares an interrupt queue with a
-  polled queue (``--hipri=1`` plus ``nr_poll_queues``).
+  whose kernel target file is page-cache hot.  It sweeps QD and records the
+  completion-latency distribution.
 * ``nvmeof_stage_trace`` arms the host ``nvme`` and target ``nvmet``
   tracepoints for one bounded workload and parses per-host intervals.  Host and
   target clocks are never subtracted: each host reports its own span.
@@ -29,7 +28,6 @@ FLOOR_CASE_KIND = "nvmeof_floor"
 TRACE_CASE_KIND = "nvmeof_stage_trace"
 FLOOR_BLOCK_BYTES = 4096
 FLOOR_QDS = (1, 4, 16)
-POLL_QUEUES = (0, 1, 2, 4)
 HOST_EVENTS = ("nvme_setup_cmd", "nvme_complete_rq")
 TARGET_EVENTS = ("nvmet_req_init", "nvmet_req_complete")
 TRACE_ROOTS = ("/sys/kernel/tracing", "/sys/kernel/debug/tracing")
@@ -40,17 +38,14 @@ def _uint(value, minimum=0, maximum=2**63 - 1):
 
 
 def validate_geometry(geometry):
-    if not isinstance(geometry, dict) or set(geometry) != {"io_queues", "queue_size", "poll_queues"}:
-        raise ValueError("queue_geometry requires io_queues, queue_size and poll_queues")
+    if not isinstance(geometry, dict) or set(geometry) != {"io_queues", "queue_size"}:
+        raise ValueError("queue_geometry requires io_queues and queue_size")
     io_queues = geometry["io_queues"]
     queue_size = geometry["queue_size"]
-    poll_queues = geometry["poll_queues"]
     if not 1 <= io_queues <= 16:
         raise ValueError("io_queues must be 1..16")
     if not 16 <= queue_size <= 128:
         raise ValueError("queue_size must be 16..128")
-    if poll_queues not in POLL_QUEUES:
-        raise ValueError("poll_queues must be 0, 1, 2 or 4")
     return geometry
 
 
@@ -65,11 +60,7 @@ def validate_floor_job(job):
         raise ValueError("floor transport must be rdma or tcp")
     if not _uint(job.get("owner_index"), maximum=4):
         raise ValueError("owner_index must be 0..4")
-    if job.get("io_mode") not in ("interrupt", "polled"):
-        raise ValueError("io_mode must be interrupt or polled")
-    geometry = validate_geometry(job.get("queue_geometry"))
-    if (job["io_mode"] == "interrupt") != (geometry["poll_queues"] == 0):
-        raise ValueError("interrupt mode needs poll_queues 0 and polled mode needs a poll queue")
+    validate_geometry(job.get("queue_geometry"))
     workload = job.get("workload")
     if not isinstance(workload, dict) or set(workload) != {
             "rw", "bs", "iodepth", "numjobs", "direct", "runtime_s", "ramp_s"}:
@@ -105,11 +96,7 @@ def validate_trace_job(job):
         raise ValueError("trace roles or transport differ")
     if not _uint(job.get("owner_index"), maximum=4):
         raise ValueError("owner_index must be 0..4")
-    if job.get("io_mode") not in ("interrupt", "polled"):
-        raise ValueError("io_mode must be interrupt or polled")
-    geometry = validate_geometry(job.get("queue_geometry"))
-    if (job["io_mode"] == "interrupt") != (geometry["poll_queues"] == 0):
-        raise ValueError("interrupt mode needs poll_queues 0 and polled mode needs a poll queue")
+    validate_geometry(job.get("queue_geometry"))
     workload = job.get("workload")
     if not isinstance(workload, dict) or set(workload) != {
             "rw", "bs", "iodepth", "numjobs", "operations"}:
@@ -131,7 +118,7 @@ def validate_trace_job(job):
     return job
 
 
-def fio_argv(binary, target, workload, region_bytes, qd, hipri, runtime_s=None):
+def fio_argv(binary, target, workload, region_bytes, qd, runtime_s=None):
     """One reviewed 4 KiB fio point; no arbitrary fio options."""
     pattern = workload["rw"]
     if pattern not in ("read", "write") or target is None or not str(target).startswith("/dev/"):
@@ -145,8 +132,6 @@ def fio_argv(binary, target, workload, region_bytes, qd, hipri, runtime_s=None):
             "--iodepth=" + str(qd), "--time_based=1", "--runtime=" + str(seconds),
             "--size=" + str(region_bytes), "--thread=1",
             "--percentile_list=50:90:99:99.9"]
-    if hipri:
-        argv.append("--hipri=1")
     if workload["ramp_s"]:
         argv.append("--ramp_time=" + str(workload["ramp_s"]))
     if pattern == "read":
@@ -216,8 +201,7 @@ def run_floor_case(job, ctx):
     target = ctx.namespace_path(job["owner_index"])
     points = []
     for qd in workload["iodepth"]:
-        hipri = job["io_mode"] == "polled"
-        argv = fio_argv(binary, target, workload, job["warm"]["namespace_bytes"], qd, hipri)
+        argv = fio_argv(binary, target, workload, job["warm"]["namespace_bytes"], qd)
         remaining = job["timeout_s"] - 15
         if remaining < workload["runtime_s"] + workload["ramp_s"] + 2:
             raise ValueError("floor cell has no runtime left")
@@ -231,7 +215,6 @@ def run_floor_case(job, ctx):
         "case_id": job["case_id"],
         "kind": FLOOR_CASE_KIND,
         "owner_index": job["owner_index"],
-        "io_mode": job["io_mode"],
         "queue_geometry": job["queue_geometry"],
         "workload": workload,
         "points": points,
@@ -445,7 +428,7 @@ def parse_trace(text):
             "count": len(intervals),
             "by_qid": dict(sorted(by_qid.items())),
             # Task context means the trace flags carry neither hardirq nor
-            # softirq; a polled CQ can only complete in the task that polls.
+            # softirq.
             "task_context": sum(1 for row in intervals
                                 if row["flags_complete"] == "....."),
         }
@@ -484,7 +467,6 @@ def run_trace_case(job, ctx):
         "case_id": job["case_id"],
         "kind": TRACE_CASE_KIND,
         "owner_index": job["owner_index"],
-        "io_mode": job["io_mode"],
         "queue_geometry": job["queue_geometry"],
         "workload": job["workload"],
         "parsed": parsed,

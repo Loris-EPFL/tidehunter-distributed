@@ -896,61 +896,21 @@ class FairMatrix(unittest.TestCase):
 
     def test_diag1_measures_each_fix_once(self):
         jobs = fair_campaign.matrix("diag1")
-        self.assertEqual(len(jobs), 34)
+        self.assertEqual(len(jobs), 13)
         self.assertEqual({job["repeat"] for job in jobs}, {0})
         self.assertEqual({job["fair_question"] for job in jobs},
                          {"q1", "q2", "q6"})
         kernel = [job for job in jobs
                   if job.get("case_kind") in fair_campaign.DIAG_KERNEL_CASE_KINDS]
-        self.assertEqual(len(kernel), 6)
+        self.assertEqual(len(kernel), 3)
         floors = [job for job in kernel if job["case_kind"] == "nvmeof_floor"]
-        self.assertEqual(len(floors), 4)
-        self.assertEqual({job["queue_geometry"]["poll_queues"] for job in floors},
-                         {0, 4})
-        self.assertEqual({job["io_mode"] for job in floors},
-                         {"interrupt", "polled"})
-        poll_arms = [job for job in jobs if job.get("fair_role") == "poll_arm"]
-        self.assertEqual(len(poll_arms), 6)
-        for job in poll_arms:
-            self.assertEqual(job["live_poll_queues"], 4)
-            self.assertTrue(job["live_polled_writes"])
-        self.assertFalse([job for job in jobs
-                          if job.get("fair_role") == "spin_arm"])
-        # The hand-off spin cells are prepared behind the profile flag.
-        enabled = dict(fair_campaign.PROFILES["diag1"])
-        enabled["spin_arm"] = True
-        spin = [job for job in fair_campaign.diag_poll_jobs(enabled)
-                if job.get("fair_role") == "spin_arm"]
-        self.assertEqual(len(spin), 3)
-        for job in spin:
-            self.assertEqual(job["remote_config_overrides"],
-                             fair_campaign.SPIN_ARM_OVERRIDES)
-            self.assertEqual(job.get("live_poll_queues", 0), 0)
-
-    def test_poll_arm_copies_the_control_geometry(self):
-        for profile in ("next", "diag1"):
-            jobs = fair_campaign.matrix(profile)
-            arms = [job for job in jobs if job.get("fair_role") == "poll_arm"]
-            self.assertTrue(arms)
-            for arm in arms:
-                control = next(job for job in jobs
-                               if job["case_id"] == arm["fair_control_case"])
-                for name in ("read_lanes", "live_io_queues",
-                             "live_inline_reads"):
-                    self.assertEqual(arm.get(name), control.get(name))
-                self.assertEqual(control.get("live_io_queues"), 4)
-                self.assertTrue(control.get("live_inline_reads"))
-            diag = [job for job in fair_campaign.matrix("diag1")
-                    if job.get("fair_role") == "poll_arm"]
-            for arm in diag:
-                self.assertEqual(arm["live_poll_queues"],
-                                 fair_campaign.DIAG_POLL_QUEUES)
-                self.assertTrue(arm["live_polled_writes"])
+        self.assertEqual({job["workload"]["rw"] for job in floors},
+                         {"read", "write"})
 
     def test_kernel_cells_match_the_probe_schema(self):
         jobs = [job for job in fair_campaign.matrix("diag1")
                 if job.get("case_kind") in fair_campaign.DIAG_KERNEL_CASE_KINDS]
-        self.assertEqual(len(jobs), 6)
+        self.assertEqual(len(jobs), 3)
         for job in jobs:
             self.assertEqual(job["nvmeof_route"], "live")
             self.assertEqual(job["nvmeof_target"], "kernel")
@@ -963,11 +923,11 @@ class FairMatrix(unittest.TestCase):
                 self.assertEqual(job["workload"]["iodepth"], 1)
                 self.assertEqual(set(job["roles"]), {"coordinator", "owner"})
 
-    def test_the_diag1_window_runs_all_25_cells(self):
+    def test_the_diag1_window_runs_every_distributed_cell(self):
         document = fair_campaign.plan("diag1")
         window = next(row for row in document["windows"]
                       if row["fleet"] == "fair_diag1_mem_1")
-        self.assertEqual(window["case_count"], 23)
+        self.assertEqual(window["case_count"], 8)
         self.assertEqual(window["skip_case_ids"], [])
         self.assertFalse(window.get("reviewed_remainder", False))
         self.assertEqual(window["spec"]["matrix_sha256"],
@@ -1064,22 +1024,22 @@ class FairMatrix(unittest.TestCase):
 
     def test_the_reduced_next_window_prices_to_the_approved_set(self):
         document = fair_campaign.plan("next-reduced", spent_cents=16297)
-        self.assertEqual(document["cells"], 99)
+        self.assertEqual(document["cells"], 75)
         self.assertEqual(len(document["windows"]), 4)
         self.assertTrue(document["budget"]["fits"])
         # The native window is a replay remainder too, so it carries the same
         # six cells instead of the whole 33-cell fleet.
-        self.assertEqual(round(document["estimated_usd"], 2), 83.42)
-        self.assertEqual(round(document["total_ceiling_usd"], 2), 96.71)
+        self.assertEqual(round(document["estimated_usd"], 2), 77.91)
+        self.assertEqual(round(document["total_ceiling_usd"], 2), 88.65)
         counts = [window["case_count"] for window in document["windows"]]
-        self.assertEqual(counts, [12, 6, 12, 6])
+        self.assertEqual(counts, [12, 6, 6, 6])
         kernel = document["windows"][2]
         self.assertEqual(kernel["fleet"], "fair_nextreduced_kernel")
         self.assertEqual(kernel["skip_case_ids"], [])
-        self.assertEqual(kernel["spec"]["job_count"], 12)
+        self.assertEqual(kernel["spec"]["job_count"], 6)
 
     def test_the_reduced_window_remainder_runs_the_stopped_tail(self):
-        """Both depth-4 arms repeat at the raised count; the other 30 cells skip."""
+        """Both depth-4 arms repeat at the raised count; the other 18 cells skip."""
         document = fair_campaign.plan("next-reduced", spent_cents=16297)
         remainders = [window for window in document["windows"]
                       if window.get("reviewed_remainder")]
@@ -1090,7 +1050,7 @@ class FairMatrix(unittest.TestCase):
         self.assertEqual(window["fleet"], "fair_nextreduced_mem_1")
         self.assertEqual(window["hosts"], 2)
         self.assertEqual(window["case_count"], 6)
-        self.assertEqual(len(window["skip_case_ids"]), 30)
+        self.assertEqual(len(window["skip_case_ids"]), 18)
         self.assertFalse(set(window["cases"]) & set(window["skip_case_ids"]))
         jobs = {job["case_id"]: job for job in
                 fair_campaign.matrix("next-reduced")}
@@ -1128,7 +1088,7 @@ class FairMatrix(unittest.TestCase):
         self.assertEqual(native["hosts"], 1)
         self.assertEqual({jobs[case_id]["fair_label"] for case_id in native["cases"]},
                          {"replay-k4-c1-o1", "replay-k4-c8-o1"})
-        self.assertEqual(len(native["skip_case_ids"]), 33)
+        self.assertEqual(len(native["skip_case_ids"]), 27)
         self.assertFalse(set(native["cases"]) & set(native["skip_case_ids"]))
         for case_id in native["cases"]:
             self.assertEqual(jobs[case_id]["backend"], "native")
@@ -1142,8 +1102,6 @@ class FairMatrix(unittest.TestCase):
 
     def test_the_reduced_window_keeps_the_fix_groups(self):
         labels = {job.get("fair_label") for job in fair_campaign.matrix("next-reduced")}
-        self.assertIn("poll-read-uniform-s1024-c1-o1", labels)
-        self.assertIn("poll-read-uniform-s1024-c1-o1-poll2", labels)
         self.assertIn("spin-put-new-s1024-c16-o1", labels)
         self.assertIn("spin-put-new-s1024-c16-o1-inbox20", labels)
         self.assertIn("put-batch32-c1-o1", labels)
@@ -1157,7 +1115,7 @@ class FairMatrix(unittest.TestCase):
         kernel = [job for job in fair_campaign.matrix("next-reduced")
                   if job.get("case_kind") in ("nvmeof_floor",
                                               "nvmeof_stage_trace")]
-        self.assertEqual(len(kernel), 12)
+        self.assertEqual(len(kernel), 6)
         self.assertTrue(all(job["case_id"].startswith("fair_nextreduced_kernel-")
                             for job in kernel))
         self.assertEqual({job["repeat"] for job in kernel}, {1, 2})
@@ -1183,7 +1141,6 @@ class FairMatrix(unittest.TestCase):
             self.assertEqual(arm["remote_config_overrides"],
                              {"inbox_spin_us": 20, "ack_spin_us": 0})
             self.assertIn(arm["fair_control_case"], controls)
-            self.assertIn(arm.get("live_poll_queues"), (None, 0))
         profile = dict(fair_campaign.PROFILES["next"])
         profile["spin_ab"] = False
         fair_campaign.PROFILES["tmp-no-spin"] = profile
