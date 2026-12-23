@@ -902,7 +902,6 @@ pub(super) mod live_fencing {
                     token: extent.token,
                     through: extent.start,
                     close: true,
-                    lease_next: false,
                 },
             );
         }
@@ -1230,7 +1229,6 @@ pub(super) mod live_fencing {
                 token: leased.extent.token,
                 through: leased.extent.start + frame.len() as u64,
                 close: true,
-                lease_next: false,
             },
         );
         let receipt = log.receipt_page(0, 1).unwrap()[0];
@@ -1298,19 +1296,23 @@ pub(super) mod live_fencing {
                         .unwrap()
                         .write_all_at(&skip, current.extent.start % current.extent.segment.bytes)
                         .unwrap();
-                    let Response::LiveAdopted(adopted) = extent_exchange(
+                    let Response::LiveAdopted(_) = extent_exchange(
                         &node,
                         Request::AdoptLiveExtent {
                             epoch: 1,
                             token: current.extent.token,
                             through: current.extent.start,
                             close: true,
-                            lease_next: true,
                         },
                     ) else {
+                        panic!("expected close")
+                    };
+                    let Response::LiveLeased(next) =
+                        extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+                    else {
                         panic!("expected next lease")
                     };
-                    current = adopted.next.unwrap();
+                    current = next;
                 }
                 assert_eq!(current.extent.segment.file_index, 1);
             }
@@ -1477,7 +1479,6 @@ pub(super) mod live_fencing {
                             token,
                             through,
                             close: false,
-                            lease_next: false,
                         },
                     );
                     adopted.send(response).expect("test receiver dropped");
@@ -1813,7 +1814,6 @@ pub(super) mod live_fencing {
                 token: leased.extent.token,
                 through: offset + frame.len() as u64,
                 close: false,
-                lease_next: false,
             },
         ) else {
             panic!("expected adoption")
@@ -1892,19 +1892,23 @@ pub(super) mod live_fencing {
             skip[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
             file.write_all_at(&skip, offset + frame.len() as u64)
                 .unwrap();
-            let Response::LiveAdopted(adopted) = extent_exchange(
+            let Response::LiveAdopted(_) = extent_exchange(
                 node,
                 Request::AdoptLiveExtent {
                     epoch: 1,
                     token: leased.extent.token,
                     through: leased.extent.start + frame.len() as u64,
                     close: true,
-                    lease_next: sequence + 1 < extents,
                 },
             ) else {
                 panic!("expected adopted history")
             };
-            if let Some(next) = adopted.next {
+            if sequence + 1 < extents {
+                let Response::LiveLeased(next) =
+                    extent_exchange(node, Request::LeaseLiveExtent { epoch: 1 })
+                else {
+                    panic!("expected next lease")
+                };
                 leased = next;
             }
         }
@@ -2173,19 +2177,23 @@ pub(super) mod live_fencing {
                     .unwrap();
             }
             let token = extent.token;
-            let Response::LiveAdopted(adopted) = extent_exchange(
+            let Response::LiveAdopted(_) = extent_exchange(
                 &node,
                 Request::AdoptLiveExtent {
                     epoch: 1,
                     token,
                     through: end,
                     close: true,
-                    lease_next: extent_index == 0,
                 },
             ) else {
                 panic!("expected adopted history")
             };
-            if let Some(next) = adopted.next {
+            if extent_index == 0 {
+                let Response::LiveLeased(next) =
+                    extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+                else {
+                    panic!("expected next lease")
+                };
                 leased = next;
             }
         }
@@ -2399,7 +2407,6 @@ pub(super) mod live_fencing {
                     token: leased.extent.token,
                     through: leased.extent.start + 2 * 4096,
                     close: true,
-                    lease_next: false,
                 },
                 4096,
                 &completed,
@@ -2505,7 +2512,6 @@ pub(super) mod live_fencing {
                 token: leased.extent.token,
                 through: leased.extent.start + frame.len() as u64,
                 close: false,
-                lease_next: false,
             };
             assert!(is_stream_request(&request));
             let encoded = wire_codec(HARD_FRAME_LIMIT).serialize(&request).unwrap();
@@ -2521,7 +2527,6 @@ pub(super) mod live_fencing {
             };
             assert_eq!(reply.adoption.receipt_count, 1);
             assert_eq!(reply.adoption.token, leased.extent.token);
-            assert!(reply.next.is_none());
             // Neither tier requests a sync per adoption: synchronous frames are
             // FUA- or flush-covered before acknowledgement.
             assert_eq!(log.frontier().unwrap().stats().flush_requests, 0);
@@ -2539,16 +2544,13 @@ pub(super) mod live_fencing {
                 token: leased.extent.token,
                 through: frame.len() as u64,
                 close: true,
-                lease_next: true,
             };
             assert!(command(&node, 3, request, 4096, &completed).is_ok());
             let Response::LiveAdopted(closed) = receive(&completions, 3).response.unwrap() else {
-                panic!("expected close and next extent")
+                panic!("expected close")
             };
             assert!(closed.adoption.closed);
             assert_eq!(closed.adoption.adopted_end, frame.len() as u64);
-            let next = closed.next.unwrap();
-            assert_eq!(next.extent.start, leased.extent.end);
             // Extent close requests the fragment-boundary sync.
             entered.recv_timeout(PROGRESS_CAP).unwrap();
             assert_eq!(log.frontier().unwrap().stats().flush_requests, 1);
@@ -2590,7 +2592,6 @@ pub(super) mod live_fencing {
                     token: leased.extent.token,
                     through: (sequence + 1) * 4096,
                     close: false,
-                    lease_next: false,
                 },
             ) else {
                 panic!("expected native adoption")
@@ -2612,7 +2613,6 @@ pub(super) mod live_fencing {
                 token: leased.extent.token,
                 through: 3 * 4096,
                 close: true,
-                lease_next: false,
             },
         ) else {
             panic!("expected native close")
@@ -2703,7 +2703,6 @@ pub(super) mod live_fencing {
                         token: leased.extent.token,
                         through: frame.len() as u64,
                         close: false,
-                        lease_next: false,
                     },
                     4096,
                     &completed
@@ -2754,7 +2753,6 @@ pub(super) mod live_fencing {
                         token: leased.extent.token,
                         through: frame.len() as u64,
                         close: false,
-                        lease_next: false,
                     },
                     4096,
                     &completed
@@ -2930,19 +2928,22 @@ pub(super) mod live_fencing {
             (first.extent.start + 4096) % first.extent.segment.bytes,
         )
         .unwrap();
-        let Response::LiveAdopted(closed) = extent_exchange(
+        let Response::LiveAdopted(_) = extent_exchange(
             &node,
             Request::AdoptLiveExtent {
                 epoch: 1,
                 token: first.extent.token,
                 through: first.extent.start + 4096,
                 close: true,
-                lease_next: true,
             },
         ) else {
+            panic!("expected close")
+        };
+        let Response::LiveLeased(next) =
+            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        else {
             panic!("expected current writer's next extent")
         };
-        let next = closed.next.unwrap();
         assert_eq!(next.extent.start, first.extent.end);
         // Acquire observes any terminal failure published by either worker.
         assert!(!node.control_context.poison_pending.load(Ordering::Acquire));
@@ -2968,7 +2969,6 @@ pub(super) mod live_fencing {
                 token: next.extent.token,
                 through: next.extent.start + 4096,
                 close: false,
-                lease_next: false,
             },
         ) else {
             panic!("current writer must remain valid")
@@ -3242,7 +3242,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 47);
+    assert_eq!(PROTOCOL, 48);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -3314,8 +3314,6 @@ fn max_reads_and_live_resolution_follow_the_negotiated_limit() {
     }
 }
 
-#[path = "control_tests/current_file_cap_tests.rs"]
-mod current_file_cap_tests;
 #[path = "control_tests/lifetime_export_tests.rs"]
 mod lifetime_export_tests;
 

@@ -545,7 +545,7 @@ PERF_MATRIX_SHA256 = 'e0efe6d215dde78e5e128ac1d6d21eaaac9b48b664ad2f2b7b8cf36f4a
 FOCUSED_MATRIX_SHA256 = {
     'nvmeof_path_compact': 'd830e7c32fd715a794328445a26c2d9e62a76188d5dbd12a9471712a90212772',
     'nvmeof_path_core': 'f59942def5dc313b09c41dffa0df4d604f57e110f359dd12b2af75f5deea121c',
-    'nvmeof_path_fix': 'a6c9f07e1d9b60c3145e261014250fb61e655517268c6755585100078303f9ae',
+    'nvmeof_path_fix': '0945ea33732adc6b701b2e437ac379111afbcd8bed423662fe0047091335f2c3',
     'nvmeof_first_put': 'bc17406e8712b9ad7f49662554bcca316cff7c87774216c39c5cc42aebe1efdc',
     'nvmeof_contracts': 'cb960b1bcddd75fe950d5648b79644b217f3243e1fa6e45b3b427c5964ea699a',
     'nvmeof_contracts_crossing': 'df39156bd7680bb8702a4270f87ea98a68af9321564e2634f54a7d09170db150',

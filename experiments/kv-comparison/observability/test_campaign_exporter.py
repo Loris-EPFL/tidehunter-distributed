@@ -459,19 +459,19 @@ class CaseIdentityTests(unittest.TestCase):
         for stage in ("queue", "submit", "cq", "control", "validation", "publication",
                       "namespace_setup", "read_io", "read_io_inline"):
             counters.update({stage + "_ns": 0, stage + "_samples": 0})
-        counters.update(lane_inflight_samples=2, lane_inflight_request_sum=3, grant_hits=4,
-                        copy_bytes_avoided=4096, delivery_ns=200, delivery_samples=2)
+        counters.update(grant_misses=4, copy_bytes_avoided=4096, delivery_ns=200,
+                        delivery_samples=2)
         evidence = {"scope": "measurement_boundary", "deltas": {"available": False},
                     "live_nvmeof": {"available": True, "counters": counters},
-                    "live_nvmeof_peaks": {"lane_inflight_request_max": {"at_start": 2, "at_end": 5},
-                                           "lane_inflight_op_max": {"at_start": None, "at_end": None}},
+                    "live_nvmeof_peaks": {"max_leased_in_flight": {"at_start": 2, "at_end": 5},
+                                           "max_leased_seal_members": {"at_start": None, "at_end": None}},
                     "client_pool": {"available": True, "counters": {"connections_replaced": 1}}}
         text = campaign.measurement_read_metrics(evidence, {})
-        self.assertIn('counter="grant_hits"} 4', text)
+        self.assertIn('counter="grant_misses"} 4', text)
         self.assertIn('kv_live_nvmeof_bytes{scope="measurement_boundary",counter="copy_bytes_avoided"} 4096', text)
         self.assertIn('stage="delivery",statistic="sum"} 2e-07', text)
-        self.assertIn('scope="node_lifetime",boundary="end",peak="lane_inflight_request_max"} 5', text)
-        self.assertNotIn('peak="lane_inflight_op_max"', text)
+        self.assertIn('scope="node_lifetime",boundary="end",peak="max_leased_in_flight"} 5', text)
+        self.assertNotIn('peak="max_leased_seal_members"', text)
         self.assertIn('counter="connections_replaced"} 1', text)
         counters.update(lease_exchanges=2, adoption_history_full_settles=1,
                         adoption_async_ns=0, adoption_async_samples=0,
@@ -651,10 +651,10 @@ class CaseIdentityTests(unittest.TestCase):
     def test_live_write_new_counters_are_exported_without_inventing_clocks(self):
         evidence = live_write_diagnostics()
         counters = evidence["profile"]["stages"]["live_nvmeof"]
-        counters.update(grant_hits=2, copy_bytes_avoided=128, controller_connect_ns=0,
+        counters.update(grant_misses=2, copy_bytes_avoided=128, controller_connect_ns=0,
                         controller_connect_samples=0, delivery_ns=9, delivery_samples=1)
         text = campaign.write_diagnostic_metrics(evidence, {})
-        self.assertIn('counter="grant_hits"} 2', text)
+        self.assertIn('counter="grant_misses"} 2', text)
         self.assertIn('counter="copy_bytes_avoided"} 128', text)
         self.assertIn('stage="delivery_ns"} 9e-09', text)
         self.assertNotIn('stage="controller_connect_ns"', text)
