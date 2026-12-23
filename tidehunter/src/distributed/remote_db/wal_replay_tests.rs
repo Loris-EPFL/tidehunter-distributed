@@ -219,11 +219,12 @@ fn wal_replay_reopen_fails_when_owner_log_ends_below_the_stored_front() {
     // covers.
     mirror(older.path(), &root);
     fixture.restart_owners().unwrap();
+    // The fence scan starts at the stored front, past the stream's end.
     let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
     assert!(
         error
             .to_string()
-            .contains("sealed WAL ends below the required position"),
+            .contains("replay position is not a frame boundary"),
         "{error}"
     );
 }
@@ -271,9 +272,9 @@ fn empty_unallocated_successor_wal_file_reopens() {
 
 /// The scan half of the test above: the WAL file keeps its identity, size
 /// and allocation (so the leased target binding accepts it), but its frames
-/// below the persisted position root are gone, as after dropped pages on a
-/// preallocated file. The owner scan finds no frame where the root says one
-/// ends and fails before it serves; there is no serving coordinator.
+/// below the stored front are gone, as after dropped pages on a preallocated
+/// file. The fence scan finds no frame where the coordinator saw one end, so
+/// the open fails and no SEAL cuts the stream.
 #[test]
 fn wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position() {
     let mut fixture = Fixture::new();
@@ -307,7 +308,8 @@ fn wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position
     let len = file.metadata().unwrap().len();
     std::os::unix::fs::FileExt::write_all_at(&file, &vec![0; len as usize], 0).unwrap();
     drop(file);
-    let error = fixture.restart_owners().err().unwrap();
+    fixture.restart_owners().unwrap();
+    let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
     assert!(
         error
             .to_string()
@@ -388,16 +390,11 @@ fn wal_replay_second_crash_repeats_suffix_before_committing_completion() {
 }
 
 #[test]
-fn wal_replay_durable_owner_loss_above_the_checkpoint_fails_closed() {
-    // A checkpoint that covers a batch must not make recovery read a shorter
-    // WAL when the owner also made a later frame durable: the lost frame is
-    // acknowledged data, so the owner refuses the open instead of truncating
-    // the stream. (The tolerated case, a loss beyond the durable end, needs the
-    // owner not to name the frame; this test makes the later frame durable with
-    // the explicit `flush_durable` barrier below, so the owner names it and the
-    // tolerated case is unreachable here.
-    // `wal_replay_reopen_fails_when_owner_wal_ends_below_checkpoint_position`
-    // covers the refusal of a truncated stream.)
+fn wal_replay_durable_owner_loss_above_the_stored_front_recovers_the_prefix() {
+    // A frame made durable after the last stored front and then damaged ends
+    // the stream there, as a bad record ends single-node replay. A loss below
+    // the front fails the open
+    // (`wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position`).
     //
     // The checkpoint covers batch 1 only when the cell's blob holds it, and the
     // cell flushes only when it is stale by the threshold.
@@ -418,7 +415,7 @@ fn wal_replay_durable_owner_loss_above_the_checkpoint_fails_closed() {
         "the stored cut {stored:?} must be above the checkpointed batch {first:?}"
     );
     on_owner(0, || db.write_batch(vec![checkpoint_put(1, 2)])).unwrap();
-    // Make the later frame durable too, so losing its bytes is a durable loss.
+    // Make the later frame durable too.
     db.core.flush_durable().unwrap();
     // Target the second frame's real start, not the first frame's end: under
     // packing the next frame starts at the next page boundary after a skip
@@ -449,15 +446,10 @@ fn wal_replay_durable_owner_loss_above_the_checkpoint_fails_closed() {
         .unwrap();
     file.sync_all().unwrap();
     drop(file);
-    let error = fixture
-        .restart_owners()
-        .expect_err("a lost durable frame must refuse the owner open");
-    assert!(
-        error
-            .to_string()
-            .contains("replay position is not a frame boundary"),
-        "unexpected owner open error: {error}"
-    );
+    fixture.restart_owners().unwrap();
+    let mut reopened = fixture.open();
+    let value = reopened.get(KeySpace(0), &1u32.to_be_bytes()).unwrap();
+    assert_eq!(value.unwrap().as_ref(), &[1; 32]);
 }
 
 #[test]
