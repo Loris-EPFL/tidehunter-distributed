@@ -1134,7 +1134,8 @@ impl Client {
             // written prefix, so a slot still in flight (submitted above
             // `written_end`) keeps the grant open; the worker closes it once
             // its last slot is released.
-            let close = target == PendingTarget::Closing && !self.live_leased.slots.has_token(token);
+            let close =
+                target == PendingTarget::Closing && !self.live_leased.slots.has_token(token);
             let Some(extent) = self.extent_mut(target) else {
                 continue;
             };
