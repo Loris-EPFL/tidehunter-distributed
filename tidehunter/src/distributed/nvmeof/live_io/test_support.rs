@@ -86,6 +86,32 @@ impl LiveIo {
         self.next_enter_result = Some(errno);
     }
 
+    /// Fail every later enter of this queue with `errno`; no entry is taken.
+    pub(crate) fn refuse_enters(&mut self, errno: i32) {
+        self.refused_enters = Some(errno);
+    }
+
+    /// Let the next waiting enter take the first `count` entries, then fail it
+    /// with `errno`.
+    pub(crate) fn take_then_fail_enter(&mut self, count: u32, errno: i32) {
+        self.partial_enter = Some((count, errno));
+    }
+
+    /// The result the armed hooks give the next waiting enter, if any.
+    pub(super) fn injected_enter(&mut self) -> Option<io::Result<usize>> {
+        let errno = match (self.partial_enter.take(), self.refused_enters) {
+            (Some((count, errno)), _) => {
+                if let Err(error) = self.ring.submit_first(count) {
+                    return Some(Err(error));
+                }
+                errno
+            }
+            (None, Some(errno)) => errno,
+            (None, None) => self.next_enter_result.take()?,
+        };
+        Some(Err(io::Error::from_raw_os_error(errno)))
+    }
+
     /// `(offset, len)` of every accepted write, in order.
     pub(crate) fn submitted_writes(&self) -> &[(u64, usize)] {
         &self.submitted_writes

@@ -8,6 +8,7 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 
 mod leased_declared_invalid_frames_cases;
 mod leased_prefix_round_cases;
+mod leased_round_read_cases;
 mod leased_split_block_cases;
 mod leased_validation_and_cold_grant_cases;
 mod live_witness;
@@ -38,6 +39,79 @@ fn encoded(config: &PartitionConfig, items: Vec<CompleteBatch>) -> (CompleteGrou
         CompleteGroup::new_live(&shape(), items, config.batch_limits, config.group_limits).unwrap();
     let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
     (group, frame)
+}
+
+/// The adoption chain after `group`'s receipts, from the chain before them.
+fn chain(previous: u32, group: &CompleteGroup, receipts: &[AppendedBatch]) -> u32 {
+    receipts
+        .iter()
+        .zip(group.batch_offsets())
+        .fold(previous, |chain, (receipt, offset)| {
+            extend_live_receipt_digest(chain, *receipt, group.batch_crc(*offset))
+        })
+}
+
+#[test]
+fn the_adoption_chain_notices_order_changed_fields_and_a_missing_batch() {
+    let (_temp, config, _log) = fixture();
+    let [a, b] = [0, 1].map(|n| {
+        let (group, frame) = encoded(&config, vec![batch(&config, n)]);
+        let receipt = expected(&config, &group, n * 4096, frame.len())[0];
+        (receipt, group.batch_crc(group.batch_offsets()[0]))
+    });
+    let chain_of = |batches: &[(AppendedBatch, u32)]| {
+        batches.iter().fold(0, |chain, &(receipt, crc)| {
+            extend_live_receipt_digest(chain, receipt, crc)
+        })
+    };
+    let proof = chain_of(&[a, b]);
+    let (receipt, crc) = b;
+    let mut version = receipt.version();
+    version.sequence += 1;
+    let mut address = receipt.address();
+    address.offset += 8;
+    let changed = [
+        ("swapped", vec![b, a]),
+        ("missing", vec![a]),
+        (
+            "version",
+            vec![
+                a,
+                (
+                    AppendedBatch::from_parts(
+                        receipt.id(),
+                        version,
+                        receipt.digest(),
+                        receipt.address(),
+                    ),
+                    crc,
+                ),
+            ],
+        ),
+        (
+            "address",
+            vec![
+                a,
+                (
+                    AppendedBatch::from_parts(
+                        receipt.id(),
+                        receipt.version(),
+                        receipt.digest(),
+                        address,
+                    ),
+                    crc,
+                ),
+            ],
+        ),
+        ("crc", vec![a, (receipt, crc ^ 1)]),
+    ];
+    for (name, batches) in changed {
+        assert_ne!(
+            chain_of(&batches),
+            proof,
+            "{name} batch list kept the chain"
+        );
+    }
 }
 
 fn write(extent: &LiveWriteExtent, offset: u64, bytes: &[u8]) {
@@ -1070,6 +1144,7 @@ fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
     )
     .unwrap();
     let mut receipts = Vec::new();
+    let mut crcs = Vec::new();
     for n in 0..3 {
         let (group, frame) = encoded(&config, vec![batch(&config, n)]);
         write(&extent, extent.start + n * 4096, &frame);
@@ -1079,6 +1154,7 @@ fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
             vec![actual]
         );
         receipts.push(actual);
+        crcs.push(group.batch_crc(group.batch_offsets()[0]));
     }
     let (first, profile) = log
         .adopt_live_extent(authority(&config), extent.token, 4096, false)
@@ -1089,15 +1165,18 @@ fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
     assert_eq!(first.receipt_count, 1);
     assert_eq!(
         first.receipt_digest,
-        extend_live_receipt_digest([0; 32], receipts[0])
+        extend_live_receipt_digest(0, receipts[0], crcs[0])
     );
     let (second, profile) = log
         .adopt_live_extent(authority(&config), extent.token, 12288, false)
         .unwrap();
     assert_eq!(profile.frames, 2);
-    let digest = receipts.iter().fold([0; 32], |digest, receipt| {
-        extend_live_receipt_digest(digest, *receipt)
-    });
+    let digest = receipts
+        .iter()
+        .zip(&crcs)
+        .fold(0, |digest, (receipt, &crc)| {
+            extend_live_receipt_digest(digest, *receipt, crc)
+        });
     assert_eq!(second.receipt_count, 3);
     assert_eq!(second.receipt_digest, digest);
     assert_eq!(log.receipt_page(0, 3).unwrap(), receipts);
