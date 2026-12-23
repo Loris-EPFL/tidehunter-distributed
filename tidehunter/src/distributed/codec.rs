@@ -6,7 +6,8 @@
 //! that frame can exist. CORFU's multi-object entry motivates the authority
 //! boundary, but does not supply Tidehunter's index or relocation semantics.
 //!
-//! Version 3 frames each native member with its length and canonical IEEE CRC-32.
+//! Version 3 frames each native member as the native WAL record: its length and
+//! the IEEE CRC-32 of its entry, which is the CRC the index keeps.
 //! Whole-container validation still establishes completeness at append/replay;
 //! point reads use trusted membership metadata and verify only the selected
 //! member. This keeps the paper's direct index-to-Value-WAL read path (§3)
@@ -20,8 +21,8 @@ mod drop_cells;
 mod relocated;
 
 pub(crate) use super::types::{
-    BatchId, BatchVersion, MemberChecksum, MutationVersion, PayloadDigest, PhysicalValueAddress,
-    RecordDescriptor, RecordKind, ValueRecordReference,
+    BatchId, BatchVersion, MutationVersion, PayloadDigest, PhysicalValueAddress, RecordDescriptor,
+    RecordKind, ValueRecordReference,
 };
 use crate::cell::CellId;
 use crate::crc::IntoBytesFixed;
@@ -45,7 +46,6 @@ const MIN_MEMBER_LEN: usize = MEMBER_HEADER_LEN + 2;
 const NATIVE_FRAME_MAX_EXCLUSIVE: usize = 1 << 30;
 const NATIVE_CRC_HEADER_LEN: usize = 8;
 const NATIVE_BATCH_MAX_EXCLUSIVE: u32 = 1_000_000;
-const MEMBER_CHECKSUM_DOMAIN: &[u8] = b"tidehunter-batch-member-v3\0";
 /// Explicit admission bounds for the experimental record API only.
 /// Native `Db` and its accepted batch sizes are unaffected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -123,12 +123,11 @@ impl Mutation {
 }
 
 /// Framing of the one `DropCells` member: offset and length inside the
-/// payload and its domain-separated CRC. Not a value record reference.
+/// payload. Not a value record reference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RangeMemberDescriptor {
     pub offset: u32,
     pub len: u32,
-    pub checksum: MemberChecksum,
 }
 
 /// Point batches carry one record descriptor per member; a `DropCells`
@@ -180,8 +179,8 @@ pub struct CompleteBatch {
     mutations: PointMutations,
     descriptors: BatchDescriptors,
     encoded: Bytes,
-    /// CRC-32 of each point member's native entry, as construction hashed it.
-    /// Empty for a decoded or `DropCells` batch.
+    /// CRC-32 of each point member's native entry, as its record header
+    /// carries it. Empty for a `DropCells` batch.
     member_crcs: MemberCrcs,
     /// CRC-32 of `encoded`, so that sealing a frame does not hash it again.
     /// `None` for a decoded or `DropCells` batch.
@@ -383,14 +382,8 @@ impl CompleteBatch {
         encoded.put_u32(mutations.len() as u32);
         encoded.put_slice(&[0; 32]);
         if let Some((keyspace, first_cell, last_cell)) = range {
-            let descriptor = drop_cells::encode_member(
-                id,
-                version,
-                keyspace,
-                first_cell,
-                last_cell,
-                &mut encoded,
-            )?;
+            let descriptor =
+                drop_cells::encode_member(keyspace, first_cell, last_cell, &mut encoded)?;
             let digest = record_digest(&encoded);
             encoded[DIGEST_OFFSET..HEADER_LEN].copy_from_slice(&digest.0);
             return Ok(Self {
@@ -417,24 +410,16 @@ impl CompleteBatch {
                     .ok_or(CodecError::DropCellsNotSingleton)?,
             );
         }
-        // Each entry is hashed here once. The member checksum, the batch digest
+        // Each entry is hashed here once. The record header, the batch digest
         // and the index payload CRC reuse that value.
         let member_crcs: MemberCrcs = descriptors
             .iter()
             .map(|descriptor| crc32fast::hash(native_member(&encoded, descriptor)))
             .collect();
-        for (descriptor, &native_crc) in descriptors.iter_mut().zip(&member_crcs) {
-            let checksum = member_checksum(
-                id,
-                version,
-                descriptor,
-                native_member(&encoded, descriptor),
-                Some(native_crc),
-            );
-            descriptor.checksum = checksum;
+        for (descriptor, &native_crc) in descriptors.iter().zip(&member_crcs) {
             let offset = descriptor.offset as usize;
             encoded[offset + 4..offset + MEMBER_HEADER_LEN]
-                .copy_from_slice(&checksum.0.to_be_bytes());
+                .copy_from_slice(&native_crc.to_be_bytes());
         }
         // The body after the batch header is each member header and its entry.
         let body = &encoded[HEADER_LEN..];
@@ -481,16 +466,11 @@ impl CompleteBatch {
     }
 
     /// CRC-32 of the native entry of the member `descriptor` names, which a
-    /// read checks the entry against: the one hashed at construction, or
-    /// hashed here for a decoded batch. `None` if the descriptor is outside the
-    /// payload.
+    /// read checks the entry against. `None` if the batch has no such member.
     pub(crate) fn member_payload_crc(&self, descriptor: &RecordDescriptor) -> Option<u32> {
-        if let Some(&crc) = self.member_crcs.get(descriptor.operation_index as usize) {
-            return Some(crc);
-        }
-        let start = descriptor.offset as usize + MEMBER_HEADER_LEN;
-        let end = (descriptor.offset as usize).checked_add(descriptor.len as usize)?;
-        self.encoded.get(start..end).map(crc32fast::hash)
+        self.member_crcs
+            .get(descriptor.operation_index as usize)
+            .copied()
     }
 
     /// Fallible, bounded parser for arbitrary disk/network backing. Detaches
@@ -579,29 +559,20 @@ impl CompleteBatch {
             }
             let offset = u32::try_from(cursor.position).map_err(|_| CodecError::TooLarge)?;
             let len = cursor.u32()? as usize;
-            let checksum = MemberChecksum(cursor.u32()?);
+            let crc = cursor.u32()?;
             let native = cursor.take(len)?;
             if cursor.position != encoded.len() {
                 return Err(CodecError::TrailingBytes);
+            }
+            if crc32fast::hash(native) != crc {
+                return Err(CodecError::ChecksumMismatch);
             }
             // Version 4 accepts only tag 6; version 3 rejects it below.
             let mutation = drop_cells::decode_native(shape, native)?;
             let descriptor = RangeMemberDescriptor {
                 offset,
                 len: u32::try_from(MEMBER_HEADER_LEN + len).map_err(|_| CodecError::TooLarge)?,
-                checksum,
             };
-            if checksum
-                != drop_cells::member_checksum(
-                    id,
-                    version,
-                    &descriptor,
-                    mutation.keyspace(),
-                    native,
-                )
-            {
-                return Err(CodecError::ChecksumMismatch);
-            }
             return Ok(Self {
                 id,
                 version,
@@ -615,28 +586,25 @@ impl CompleteBatch {
         }
         let mut mutations = PointMutations::with_capacity(count);
         let mut descriptors = Descriptors::with_capacity(count);
+        let mut member_crcs = MemberCrcs::with_capacity(count);
         for operation_index in 0..count {
             let offset = cursor.position;
             let len = cursor.u32()? as usize;
-            let checksum = MemberChecksum(cursor.u32()?);
+            let crc = cursor.u32()?;
             let start = cursor.position;
-            cursor.take(len)?;
+            if crc32fast::hash(cursor.take(len)?) != crc {
+                return Err(CodecError::ChecksumMismatch);
+            }
             let mutation = decode_native(shape, &encoded.slice(start..start + len))?;
-            let mut descriptor = describe_mutation(operation_index as u32, offset, &mutation)
+            let descriptor = describe_mutation(operation_index as u32, offset, &mutation)
                 .ok_or(CodecError::InvalidMutation)?;
-            descriptor.checksum = checksum;
             mutations.push(mutation);
             descriptors.push(descriptor);
+            member_crcs.push(crc);
         }
         relocated::check_members(format, &mutations)?;
         if cursor.position != encoded.len() {
             return Err(CodecError::TrailingBytes);
-        }
-        for descriptor in &descriptors {
-            let native = native_member(&encoded, descriptor);
-            if descriptor.checksum != member_checksum(id, version, descriptor, native, None) {
-                return Err(CodecError::ChecksumMismatch);
-            }
         }
         Ok(Self {
             id,
@@ -645,7 +613,7 @@ impl CompleteBatch {
             mutations,
             descriptors: BatchDescriptors::Points(descriptors),
             encoded,
-            member_crcs: MemberCrcs::new(),
+            member_crcs,
             encoded_crc: None,
         })
     }
@@ -795,7 +763,6 @@ fn describe_mutation(
         key_len: key.len() as u32,
         value_offset: value_offset as u32,
         value_len: value_len as u32,
-        checksum: MemberChecksum(0),
     })
 }
 
@@ -875,12 +842,12 @@ fn checked_record_native<'a>(
     }
     let mut cursor = Cursor::new(encoded_member);
     let native_len = cursor.u32()? as usize;
-    let checksum = MemberChecksum(cursor.u32()?);
+    let crc = cursor.u32()?;
     let native = cursor.take(native_len)?;
     if cursor.position != encoded_member.len() {
         return Err(CodecError::TrailingBytes);
     }
-    if checksum != reference.descriptor.checksum {
+    if crc32fast::hash(native) != crc {
         return Err(CodecError::ChecksumMismatch);
     }
     Ok(native)
@@ -891,27 +858,15 @@ fn decode_record_mutation(
     reference: &ValueRecordReference,
     encoded_member: &Bytes,
 ) -> Result<Mutation, CodecError> {
-    let native = checked_record_native(reference, encoded_member)?;
-    if reference.descriptor.checksum
-        != member_checksum(
-            reference.batch_id,
-            reference.batch_version,
-            &reference.descriptor,
-            native,
-            None,
-        )
-    {
-        return Err(CodecError::ChecksumMismatch);
-    }
+    checked_record_native(reference, encoded_member)?;
     let descriptor = &reference.descriptor;
     let mutation = decode_native(shape, &encoded_member.slice(MEMBER_HEADER_LEN..))?;
-    let mut expected = describe_mutation(
+    let expected = describe_mutation(
         descriptor.operation_index,
         descriptor.offset as usize,
         &mutation,
     )
     .ok_or(CodecError::DropCellsReference)?;
-    expected.checksum = descriptor.checksum;
     if *descriptor != expected {
         return Err(CodecError::InvalidReference);
     }
@@ -923,34 +878,6 @@ fn decode_record_mutation(
 fn native_member<'a>(encoded: &'a [u8], descriptor: &RecordDescriptor) -> &'a [u8] {
     &encoded[descriptor.offset as usize + MEMBER_HEADER_LEN
         ..descriptor.offset as usize + descriptor.len as usize]
-}
-
-fn member_checksum(
-    id: BatchId,
-    version: BatchVersion,
-    descriptor: &RecordDescriptor,
-    native: &[u8],
-    native_crc: Option<u32>,
-) -> MemberChecksum {
-    let mut crc = Hasher::new();
-    crc.update(MEMBER_CHECKSUM_DOMAIN);
-    crc.update(&id.database);
-    crc.update(&id.operation);
-    crc.update(&version.epoch.to_be_bytes());
-    crc.update(&version.sequence.to_be_bytes());
-    crc.update(&descriptor.operation_index.to_be_bytes());
-    crc.update(&descriptor.offset.to_be_bytes());
-    crc.update(&descriptor.len.to_be_bytes());
-    crc.update(&[descriptor.keyspace]);
-    crc.update(&[match descriptor.kind {
-        RecordKind::Put => 1,
-        RecordKind::Delete => 3,
-    }]);
-    crc.update(&descriptor.key_len.to_be_bytes());
-    crc.update(&descriptor.value_offset.to_be_bytes());
-    crc.update(&descriptor.value_len.to_be_bytes());
-    append_bytes(&mut crc, native, native_crc);
-    MemberChecksum(crc.finalize())
 }
 
 /// Complete-batch IEEE CRC-32, the same accidental-corruption check native

@@ -96,7 +96,7 @@ fn redigest(bytes: &mut [u8]) {
 fn forge_native(batch: &CompleteBatch, native: &[u8]) -> Vec<u8> {
     let mut bytes = batch.encoded()[..HEADER_LEN].to_vec();
     bytes.extend_from_slice(&(native.len() as u32).to_be_bytes());
-    bytes.extend_from_slice(&batch.encoded()[HEADER_LEN + 4..HEADER_LEN + MEMBER_HEADER_LEN]);
+    bytes.extend_from_slice(&crc32fast::hash(native).to_be_bytes());
     bytes.extend_from_slice(native);
     redigest(&mut bytes);
     bytes
@@ -294,11 +294,6 @@ fn checksum_digest_and_version_mismatches_are_rejected() {
     let mut digest = batch.encoded().to_vec();
     digest[DIGEST_OFFSET] ^= 1;
     assert!(matches!(decode(digest), Err(CodecError::DigestMismatch)));
-    // The member CRC binds the batch version: a resealed relabel fails.
-    let mut relabel = batch.encoded().to_vec();
-    relabel[DIGEST_OFFSET - 5] ^= 1;
-    redigest(&mut relabel);
-    assert!(matches!(decode(relabel), Err(CodecError::ChecksumMismatch)));
     // Point format 3 never accepts tag 6; range format 4 never a point.
     let mut as_point = batch.encoded().to_vec();
     as_point[8..10].copy_from_slice(&FORMAT_VERSION.to_be_bytes());

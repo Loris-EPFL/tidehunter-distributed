@@ -86,8 +86,7 @@ pub(crate) fn publish(
 /// The index rows one complete batch inserts, in batch order. Every position
 /// is derived from the trusted durable receipt: the member frame the read path
 /// fetches (`batch offset + batch CRC header + descriptor offset`) and the
-/// CRC-32 of its payload computed at encode time, which a reader verifies
-/// without the `BatchId` that the member's identity checksum needs.
+/// CRC-32 of its entry, as its record header carries it.
 fn published_members<'a, E>(
     members: &mut SmallVec<[PublishedMutation<'a>; 16]>,
     batch: &'a CompleteBatch,

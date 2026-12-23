@@ -3,7 +3,7 @@
 use super::{TaggedVersionPosition, VersionPosition};
 use crate::distributed::hybrid::location::{LocationTable, StreamLocation};
 use crate::distributed::types::{
-    BatchVersion, MemberChecksum, OwnerPosition, PhysicalValueAddress, RecordDescriptor, RecordKind,
+    BatchVersion, OwnerPosition, PhysicalValueAddress, RecordDescriptor, RecordKind,
 };
 use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition};
 use bytes::BytesMut;
@@ -24,7 +24,6 @@ fn descriptor(offset: u32, len: u32) -> RecordDescriptor {
         key_len: 8,
         value_offset: 0,
         value_len: len.saturating_sub(8),
-        checksum: MemberChecksum(0),
     }
 }
 

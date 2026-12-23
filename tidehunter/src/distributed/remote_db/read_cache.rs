@@ -10,8 +10,8 @@
 //!
 //! Membership and integrity are settled before insertion: the read path verified
 //! the coordinator's per-member CRC-32 and decoded the native entry with the
-//! native helper. Reference digests and per-member identity checksums are not
-//! part of the hybrid design (owner-accepted parity weakening).
+//! native helper. Reference digests are not part of the hybrid design
+//! (owner-accepted parity weakening).
 //!
 //! This cache is private to one open authority and starts empty after replay.
 //! The native checkpoint latch and the index cut decide which position a read

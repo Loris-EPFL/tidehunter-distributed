@@ -23,7 +23,7 @@ use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::storage::{DurableBatch, aligned_replay_start};
 use crate::distributed::tcp::{RecoveryControl, RecoveryPage, TcpError};
 use crate::distributed::types::{
-    BatchId, BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor, RecordKind,
+    BatchId, BatchVersion, PhysicalValueAddress, RecordDescriptor, RecordKind,
 };
 use crate::key_shape::{KeyShape, KeyType};
 use crate::wal_replay::{ReplayFrame, ReplaySource};
@@ -715,7 +715,6 @@ fn batch_anchor_drops_the_whole_batch_at_the_cutoff() {
         key_len: 4,
         value_offset: 14,
         value_len: 2,
-        checksum: MemberChecksum(0),
     };
     let earlier = VersionPosition::member(version(1), 0, address, 0, descriptor, 7)
         .expect("valid earlier position");
@@ -1118,7 +1117,6 @@ fn published_delete(
             key_len: 4,
             value_offset: 14,
             value_len: 0,
-            checksum: MemberChecksum(0),
         },
         crc32fast::hash(b"value"),
     )
@@ -1167,7 +1165,6 @@ fn published_put(
             key_len: 4,
             value_offset: 14,
             value_len: 2,
-            checksum: MemberChecksum(0),
         },
         crc32fast::hash(b"value"),
     )

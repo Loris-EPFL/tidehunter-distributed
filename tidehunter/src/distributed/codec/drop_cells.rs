@@ -6,20 +6,17 @@
 //! Decoding is checked over a bounded cursor: native `WalEntry::from_bytes` and
 //! `CellId::from_bytes` panic on malformed input and never see these bytes.
 //!
-//! The member has no value and no record descriptor. Its CRC uses a dedicated
-//! domain and binds the batch database, identity, version, ordinal 0, member
-//! offset and length, keyspace and native bytes.
+//! The member has no value and no record descriptor. Its record header carries
+//! the CRC of its entry, as every member does.
 
 use super::{CodecError, Cursor, MEMBER_HEADER_LEN, Mutation, RangeMemberDescriptor};
 use crate::cell::CellId;
 use crate::crc::IntoBytesFixed;
 use crate::db::WalEntry;
-use crate::distributed::types::{BatchId, BatchVersion, MemberChecksum};
 use crate::key_shape::{CELL_PREFIX_LENGTH, KeyShape, KeySpace, KeyType};
 use bytes::{BufMut, BytesMut};
 
 const TAG: u8 = 6;
-const CHECKSUM_DOMAIN: &[u8] = b"tidehunter-drop-cells-member-v1\0";
 
 /// Validate an inclusive cell range against the storage shape: known live
 /// keyspace with fixed-length index keys, cells of that keyspace's cell type
@@ -85,10 +82,8 @@ pub(super) fn spilled_bytes(first: &CellId, last: &CellId) -> usize {
         .sum()
 }
 
-/// Append the framed member and return its descriptor with the final CRC.
+/// Append the framed member and return its descriptor.
 pub(super) fn encode_member(
-    id: BatchId,
-    version: BatchVersion,
     keyspace: KeySpace,
     first: &CellId,
     last: &CellId,
@@ -100,23 +95,13 @@ pub(super) fn encode_member(
     let descriptor = RangeMemberDescriptor {
         offset: u32::try_from(offset).map_err(|_| CodecError::TooLarge)?,
         len: u32::try_from(MEMBER_HEADER_LEN + native_len).map_err(|_| CodecError::TooLarge)?,
-        checksum: MemberChecksum(0),
     };
     encoded.put_u32(native_len as u32);
     encoded.put_u32(0);
     entry.write_into_bytes(encoded);
-    let checksum = member_checksum(
-        id,
-        version,
-        &descriptor,
-        keyspace,
-        &encoded[offset + MEMBER_HEADER_LEN..],
-    );
-    encoded[offset + 4..offset + MEMBER_HEADER_LEN].copy_from_slice(&checksum.0.to_be_bytes());
-    Ok(RangeMemberDescriptor {
-        checksum,
-        ..descriptor
-    })
+    let crc = crc32fast::hash(&encoded[offset + MEMBER_HEADER_LEN..]);
+    encoded[offset + 4..offset + MEMBER_HEADER_LEN].copy_from_slice(&crc.to_be_bytes());
+    Ok(descriptor)
 }
 
 /// Checked decode of native member bytes; validates against the shape.
@@ -154,27 +139,6 @@ fn decode_cell(cursor: &mut Cursor<'_>, keyspace: KeySpace) -> Result<CellId, Co
             keyspace: keyspace.0,
         }),
     }
-}
-
-pub(super) fn member_checksum(
-    id: BatchId,
-    version: BatchVersion,
-    descriptor: &RangeMemberDescriptor,
-    keyspace: KeySpace,
-    native: &[u8],
-) -> MemberChecksum {
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(CHECKSUM_DOMAIN);
-    crc.update(&id.database);
-    crc.update(&id.operation);
-    crc.update(&version.epoch.to_be_bytes());
-    crc.update(&version.sequence.to_be_bytes());
-    crc.update(&0u32.to_be_bytes());
-    crc.update(&descriptor.offset.to_be_bytes());
-    crc.update(&descriptor.len.to_be_bytes());
-    crc.update(&[keyspace.0]);
-    crc.update(native);
-    MemberChecksum(crc.finalize())
 }
 
 #[cfg(test)]

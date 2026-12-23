@@ -96,8 +96,7 @@ fn the_flag_survives_encode_decode_and_canonical_ownership() {
 #[test]
 fn a_copy_member_payload_is_byte_identical_to_its_source_member() {
     // The source member lives in an ordinary batch at one version, its copy in a
-    // relocated batch at a later one: the identity checksum in the member header
-    // differs (it binds the batch version), the payload the index CRC covers does not.
+    // relocated batch at a later one: the record the index CRC covers is the same.
     let source = CompleteBatch::new(
         &shape(),
         id(),
@@ -127,10 +126,6 @@ fn a_copy_member_payload_is_byte_identical_to_its_source_member() {
     assert_eq!(
         crc32fast::hash(&payload(&source, 1)),
         crc32fast::hash(&payload(&copy, 0))
-    );
-    assert_ne!(
-        source.record_descriptors()[1].checksum,
-        copy.record_descriptors()[0].checksum
     );
 }
 

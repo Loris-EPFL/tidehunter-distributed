@@ -52,7 +52,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// `[len u32][checksum u32]` in front of every member frame of a batch payload.
+/// `[len u32][entry CRC u32]` in front of every member frame of a batch payload.
 /// `RecordDescriptor::offset` points at it, so the member's own bytes start
 /// `MEMBER_HEADER_LEN` later. Mirrors the codec's private constant of the same
 /// name; the two must change together.

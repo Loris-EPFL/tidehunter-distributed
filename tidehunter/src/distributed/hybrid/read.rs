@@ -35,8 +35,8 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Bytes of the per-member frame header: entry length and identity checksum.
-/// The hybrid read does not use the checksum; it verifies the position's CRC.
+/// Bytes of the per-member frame header: entry length and entry CRC. The
+/// hybrid read verifies the position's CRC.
 const MEMBER_HEADER_LEN: usize = 8;
 
 /// True when `position` names a native put record whose value is empty: the
@@ -825,8 +825,7 @@ impl MemberKey<Bytes> {
 
 /// Verify and decode one member frame for a read of `key`.
 ///
-/// The frame is `[entry length u32][identity checksum u32][native entry]`. The
-/// identity checksum is a write-side binding the hybrid does not keep; the
+/// The frame is `[entry length u32][entry CRC u32][native entry]`. The
 /// coordinator's CRC over the entry is the integrity check (I5). Any different
 /// bytes at the address — corruption or a substituted member — change that CRC,
 /// so the check is what makes a position trustworthy.

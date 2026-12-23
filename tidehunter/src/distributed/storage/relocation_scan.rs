@@ -13,7 +13,7 @@
 //! owner has no location table, so it carries `(partition, generation)`
 //! directly and the coordinator translates it at the boundary. Its
 //! `payload_crc` here is the CRC-32 of the member payload the owner just read
-//! (after the member's `[len u32][checksum u32]` header): it only verifies
+//! (after the member's `[len u32][entry CRC u32]` header): it only verifies
 //! that transfer. It is never stored. The copy ladder re-points positions
 //! taken from the index view and reuses their `payload_crc`, so a corrupt
 //! survivor can never launder a matching CRC into the index.

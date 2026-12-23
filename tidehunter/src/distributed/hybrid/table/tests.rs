@@ -10,9 +10,7 @@ use crate::distributed::codec::RecordKind;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::types::{
-    BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor,
-};
+use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
 use crate::index::index_format::{HEADER_SIZE, IndexFormat};
 use crate::index::index_table::IndexTable;
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
@@ -81,7 +79,6 @@ fn position(sequence: u64, offset: u64) -> VersionPosition {
             key_len: 4,
             value_offset: 14,
             value_len: 2,
-            checksum: MemberChecksum(0),
         },
         crc32fast::hash(b"value"),
     )
@@ -1037,7 +1034,6 @@ fn varied(sequence: u64, offset: u64, operation_index: u32, payload_crc: u32) ->
             key_len: 4,
             value_offset: 14,
             value_len: 2,
-            checksum: MemberChecksum(0),
         },
         payload_crc,
     )

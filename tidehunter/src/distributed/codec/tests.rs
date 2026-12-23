@@ -70,7 +70,7 @@ fn combined_checksums_pass_a_full_rehash_at_every_length() {
             let entry = descriptor.offset as usize + 8
                 ..descriptor.offset as usize + descriptor.len as usize;
             let crc = Some(crc32fast::hash(&built.encoded()[entry]));
-            // Carried by construction, hashed for a decoded batch.
+            // Carried by construction and read back from the record by a decode.
             assert_eq!(
                 built.member_payload_crc(descriptor),
                 crc,
@@ -117,7 +117,22 @@ fn validated_borrowed_layout_preserves_canonical_identity_and_untrusted_checks()
     assert!(CompleteBatch::validated_mutations(&shape(), &invalid, limits()).is_err());
 }
 
+/// Reseal the record CRCs that still fit and the digest, so that only the
+/// changed structure is left to reject.
 fn with_valid_digest(mut bytes: Vec<u8>) -> Bytes {
+    let mut at = HEADER_LEN;
+    while let Some(len) = bytes
+        .get(at..at + 4)
+        .map(|len| u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize)
+    {
+        let entry =
+            at + MEMBER_HEADER_LEN..at.saturating_add(MEMBER_HEADER_LEN).saturating_add(len);
+        let Some(crc) = bytes.get(entry.clone()).map(crc32fast::hash) else {
+            break;
+        };
+        bytes[at + 4..entry.start].copy_from_slice(&crc.to_be_bytes());
+        at = entry.end;
+    }
     let digest = record_digest(&bytes);
     bytes[DIGEST_OFFSET..HEADER_LEN].copy_from_slice(&digest.0);
     bytes.into()
@@ -797,9 +812,6 @@ fn grouped_record_verification_preserves_order_ownership_and_every_member_check(
         input[bad].1 = bytes.into();
         assert!(CompleteBatch::decode_records(&shape(), &input).is_err());
         input[bad] = records[bad].clone();
-        input[bad].0.batch_version.sequence += 1;
-        assert!(CompleteBatch::decode_records(&shape(), &input).is_err());
-        input[bad] = records[bad].clone();
         input[bad].1 = input[bad].1.slice(..input[bad].1.len() - 1);
         assert!(CompleteBatch::decode_records(&shape(), &input).is_err());
     }
@@ -826,32 +838,7 @@ fn scalar_reference_rejects_corruption_truncation_wrong_member_and_forged_metada
         corrupt[byte] ^= 1;
         assert!(CompleteBatch::decode_record(&shape(), &reference, corrupt.into()).is_err());
     }
-    // Same-key, same-value records are still distinct logical operations.
-    assert_ne!(
-        original.record_descriptors()[0].checksum,
-        original.record_descriptors()[1].checksum
-    );
-    assert!(
-        CompleteBatch::decode_record(
-            &shape(),
-            &reference,
-            member_bytes(&original, original.record_descriptors()[1])
-        )
-        .is_err()
-    );
     let mut forgeries = Vec::new();
-    let mut forged = reference;
-    forged.batch_id.operation[0] ^= 1;
-    forgeries.push(forged);
-    let mut forged = reference;
-    forged.batch_version.sequence += 1;
-    forgeries.push(forged);
-    let mut forged = reference;
-    forged.descriptor.operation_index += 1;
-    forgeries.push(forged);
-    let mut forged = reference;
-    forged.descriptor.offset += 1;
-    forgeries.push(forged);
     let mut forged = reference;
     forged.descriptor.offset = u32::MAX;
     forgeries.push(forged);
@@ -885,8 +872,9 @@ fn scalar_reference_rejects_corruption_truncation_wrong_member_and_forged_metada
             "accepted {forged:?}"
         );
     }
-    // Physical partition/generation and complete-batch digest are checked by
-    // storage membership lookup, not this content-integrity-only parser.
+    // The batch identity and version, the member's place, partition, generation
+    // and batch digest are checked by storage membership lookup, not by this
+    // content parser.
     let mut moved = reference;
     moved.batch_address.partition += 1;
     moved.batch_address.segment_generation += 1;

@@ -169,7 +169,6 @@ impl Fixture {
                 key_len: 4,
                 value_offset: 14,
                 value_len: 2,
-                checksum: crate::distributed::types::MemberChecksum(0),
             },
             crc32fast::hash(b"value"),
         )
