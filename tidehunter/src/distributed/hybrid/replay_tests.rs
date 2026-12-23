@@ -873,10 +873,7 @@ fn relocated_batch(sequence: u64, keys: &[([u8; 4], &[u8])]) -> CompleteBatch {
         .collect();
     CompleteBatch::new_relocated(
         &shape,
-        BatchId {
-            database: [7; 16],
-            operation: [sequence as u8; 16],
-        },
+        BatchId::of_version([7; 16], version(sequence)),
         version(sequence),
         mutations,
         limits(),
@@ -940,10 +937,7 @@ fn replay_counts_relocated_copies_and_excludes_range_clears() {
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     let clear = CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [7; 16],
-            operation: [3; 16],
-        },
+        BatchId::of_version([7; 16], version(3)),
         version(3),
         vec![Mutation::DropCells {
             keyspace,
@@ -1092,10 +1086,7 @@ fn delete_batch(sequence: u64, key: [u8; 4]) -> CompleteBatch {
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [7; 16],
-            operation: [sequence as u8; 16],
-        },
+        BatchId::of_version([7; 16], version(sequence)),
         version(sequence),
         vec![Mutation::Delete {
             keyspace,

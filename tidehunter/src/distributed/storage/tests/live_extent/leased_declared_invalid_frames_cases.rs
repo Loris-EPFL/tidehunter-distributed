@@ -214,7 +214,7 @@ fn leased_close_validates_skip_and_suffix_and_releases_tracker() {
     for full in [false, true] {
         let temp = tempdir::TempDir::new("live-close-full").unwrap();
         let mut config = live_config();
-        config.batch_limits.max_encoded_bytes = 16 * 1024;
+        config.batch_limits.max_encoded_bytes = 16 * 1024 - 8;
         config.group_limits.max_encoded_bytes = 16 * 1024 - 8;
         config.fragment_bytes = 16 * 1024;
         config.wal_file_bytes = 32 * 1024;

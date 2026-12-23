@@ -85,12 +85,14 @@ fn write(extent: &LiveWriteExtent, offset: u64, bytes: &[u8]) {
         .unwrap();
 }
 
-/// The extent close marker after the frames ending at `offset`: at the next
-/// page boundary, zeros below it.
+/// The extent close marker after the frames ending at `offset`, where the
+/// coordinator writes it.
 fn skip(extent: &LiveWriteExtent, offset: u64) {
-    let mut block = [0; 4096];
-    block[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());
-    write(extent, crate::distributed::group::packed::page_ceil(offset), &block);
+    write(
+        extent,
+        tail_marker_offset(offset, extent.end),
+        CrcFrame::skip_marker().as_ref(),
+    );
 }
 
 fn expected(

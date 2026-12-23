@@ -553,6 +553,9 @@ struct Slot {
     /// The ring keeps the slot until the contiguous front passes it.
     released: bool,
     sample: Option<crate::distributed::write_timeline::LiveGroupSample>,
+    /// When the page write that covered a sampled frame's last byte was
+    /// submitted. Emitted with its completion, which has the timeline.
+    io_submitted: Option<Instant>,
     /// The frame carries a sampled put, so its completion is that put's stage.
     sampled: bool,
     frame_len: usize,
@@ -563,6 +566,15 @@ struct Slot {
     payload_bytes: u64,
     /// Mutations the frame carries.
     frame_members: u64,
+}
+
+/// Record the page write of a sampled frame: its submission and completion.
+fn complete_live_io(timeline: &crate::distributed::write_timeline::WriteTimeline, slot: &Slot) {
+    use crate::distributed::write_timeline::WriteTimelineStage as Stage;
+    if let Some(at) = slot.io_submitted {
+        timeline.live_group_event_at(slot.sample, Stage::LiveIoSubmitted, at);
+    }
+    timeline.live_group_event(slot.sample, Stage::LiveIoCompleted);
 }
 
 /// The §5.5 seal predicate over the facts an owner observes. `k_target` is the
@@ -3809,6 +3821,14 @@ impl super::Client {
                     // rewrites the retained page at the same offset, and a
                     // page-write retry holds this id until its last page
                     // finishes, so a failed CQE never frees the page early.
+                    if let Some(timeline) = timeline {
+                        // The write of each sampled frame in flight ended.
+                        for slot in self.live_leased.slots.iter_mut() {
+                            if !slot.completed && slot.io_submitted.is_some() {
+                                complete_live_io(timeline, slot);
+                            }
+                        }
+                    }
                     self.live_leased.packed.abort(completion.id);
                     let errno = completion.errno;
                     let lost = writer.completion_controller_lost(errno);
@@ -3859,7 +3879,7 @@ impl super::Client {
                             counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
                         }
                         if let Some(timeline) = timeline {
-                            timeline.live_group_event(slot.sample, Stage::LiveIoCompleted);
+                            complete_live_io(timeline, slot);
                         }
                     }
                 }
@@ -3899,7 +3919,7 @@ impl super::Client {
                 ));
             };
             if let Some(timeline) = timeline {
-                timeline.live_group_event(slot.sample, Stage::LiveIoCompleted);
+                complete_live_io(timeline, slot);
             }
             if !matches!(completion.result, Ok(LiveIoResult::Written)) {
                 if let Some(counters) = &self.live_counters {
@@ -4395,6 +4415,7 @@ impl super::Client {
             completed: false,
             released: false,
             sample: None,
+            io_submitted: None,
             sampled: false,
             frame_len: 0,
             encoded_len: 0,
@@ -4495,13 +4516,18 @@ impl super::Client {
             submitted_at,
         });
         self.live_leased.packed.flushed_through = self.live_leased.packed.submitted_frontier();
+        let frontier = self.live_leased.packed.flushed_through;
+        for slot in self.live_leased.slots.iter_mut() {
+            if slot.sample.is_some() && slot.io_submitted.is_none() && slot.end <= frontier {
+                slot.io_submitted = Some(submitted_at);
+            }
+        }
         let mut deferrals = 0u64;
         let mut deferral_ns = 0u64;
         let mut overlaps = 0u64;
         let mut overlap_ns = 0u64;
         if !self.live_leased.packed_waits.is_empty() {
             let resolved_at = Instant::now();
-            let frontier = self.live_leased.packed.flushed_through;
             self.live_leased.packed_waits.retain(|wait| {
                 if wait.end > frontier {
                     return true;
@@ -4878,6 +4904,7 @@ impl super::Client {
             .checked_add(1)
             .ok_or_else(|| super::TcpError::new("leased flight ID exhausted"))?;
         self.live_leased.next_flight_id = id;
+        timeline.live_group_event(sample, Stage::LiveIoStarted);
         self.live_leased.packed.append(
             cursor,
             &group,
@@ -4885,6 +4912,7 @@ impl super::Client {
             &mut assembly,
             &stream,
         )?;
+        timeline.live_group_event(sample, Stage::LiveFrameEncoded);
         // The frame's bytes are in the packed page buffer, so the lane
         // blocks are free here.
         self.live_leased.lanes.release(&mut assembly);
@@ -4928,6 +4956,7 @@ impl super::Client {
             completed: false,
             released: false,
             sample,
+            io_submitted: None,
             sampled,
             frame_len,
             encoded_len: frame_encoded_len,

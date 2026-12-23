@@ -2540,7 +2540,10 @@ pub(super) mod live_fencing {
                 .write(true)
                 .open(&leased.extent.segment.path)
                 .unwrap()
-                .write_all_at(&skip, frame.len() as u64)
+                .write_all_at(
+                    &skip,
+                    crate::distributed::group::packed::page_ceil(frame.len() as u64),
+                )
                 .unwrap();
             let request = Request::AdoptLiveExtent {
                 epoch: 1,

@@ -527,7 +527,11 @@ fn wal_replay_persists_synced_end_without_advancing_scan_fragment() {
 #[test]
 fn wal_replay_live_scan_stops_before_a_later_valid_fragment() {
     let temp = tempdir::TempDir::new("wal-live-stop").unwrap();
-    let config = live_config();
+    // Two pages per fragment, so each extent's tail marker lets the scan cross
+    // into the next one.
+    let mut config = live_config();
+    config.fragment_bytes = 8192;
+    config.wal_file_bytes = 32 * 1024;
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
     let receipts = (0..3)
@@ -542,7 +546,8 @@ fn wal_replay_live_scan_stops_before_a_later_valid_fragment() {
         .write(true)
         .open(path.join("wal_0000000000000000"))
         .unwrap();
-    file.write_all_at(&[0; 4096], 4096).unwrap();
+    // The whole second fragment: the second frame is lost, the third is not.
+    file.write_all_at(&[0; 8192], 8192).unwrap();
     file.sync_all().unwrap();
     drop(file);
     drop(log);

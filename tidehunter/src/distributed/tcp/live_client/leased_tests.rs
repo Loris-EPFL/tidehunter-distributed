@@ -1870,6 +1870,15 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
     }
 }
 
+/// The flight id of a frame that was sealed at once. Page writes and tail
+/// markers take ids from the same counter.
+pub(super) fn submitted_id(submit: LeasedSubmit) -> u64 {
+    match submit {
+        LeasedSubmit::Submitted(id) => id,
+        LeasedSubmit::Deferred(_) => panic!("the frame was deferred"),
+    }
+}
+
 /// Released frame ids in id order: each frame releases when its own write
 /// completes, so their release order is not fixed.
 fn sorted_ids(released: &[(u64, crate::distributed::tcp::Receipts)]) -> Vec<u64> {
@@ -1895,15 +1904,17 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     let timeline = WriteTimeline::default();
     timeline.arm(4, 1).unwrap();
     let mut calls = Vec::new();
+    let mut ids = Vec::new();
     for sequence in 0..4 {
         let batch = fixture.page_batch(sequence, 1);
         let call = timeline.begin(sequence).unwrap();
         timeline.batch(call, batch.id().operation, batch.version());
         calls.push(call);
-        assert!(
-            matches!(client.submit_leased_group(1, vec![batch], &timeline, 2, true, false).unwrap(),
-            LeasedSubmit::Submitted(id) if id == sequence + 1)
-        );
+        ids.push(submitted_id(
+            client
+                .submit_leased_group(1, vec![batch], &timeline, 2, true, false)
+                .unwrap(),
+        ));
     }
     let mut released = Vec::new();
     progress_until(&mut client, &mut released, &timeline, |client| {
@@ -1916,7 +1927,7 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     });
     assert_eq!(
         sorted_ids(&released),
-        vec![2, 3, 4],
+        ids[1..],
         "later completions release before the held front"
     );
     let current = client.live_leased.current.as_ref().unwrap();
@@ -1929,9 +1940,7 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     client
         .drain_leased_flights(&mut released, Some(&timeline))
         .unwrap();
-    let mut ids: Vec<u64> = released.iter().map(|entry| entry.0).collect();
-    ids.sort_unstable();
-    assert_eq!(ids, vec![1, 2, 3, 4]);
+    assert_eq!(sorted_ids(&released), ids);
     assert_eq!(
         client.live_leased.current.as_ref().unwrap().written_end,
         16384
@@ -1970,7 +1979,6 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
         let mut client = fixture.writer();
         let timeline = WriteTimeline::default();
         let _hold = client.leased_test_hold(HeldWrite::Frame(1));
-        client.leased_test_fail_flight(2, -libc::EIO);
         for sequence in 0..4 {
             assert!(matches!(
                 client
@@ -1986,6 +1994,9 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
                 LeasedSubmit::Submitted(_)
             ));
         }
+        // Frame 1's page write fails, and its completion is the held one.
+        let failed = client.leased_test_submitted_ids()[1];
+        client.leased_test_fail_flight(failed, -libc::EIO);
         let mut released = Vec::new();
         progress_until(&mut client, &mut released, &timeline, |client| {
             client
@@ -2270,26 +2281,26 @@ fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
     let fixture = Fixture::new(32768);
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
+    // Two page writes are held and the frames behind them still need theirs.
+    client.set_packed_page_inflight(4);
     let _holds = [0, 2].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let timeline = WriteTimeline::default();
+    let mut ids = Vec::new();
     for sequence in 0..4 {
-        assert!(
-            matches!(
-                client
-                    .submit_leased_group(
-                        1,
-                        vec![fixture.page_batch(sequence, 1)],
-                        &timeline,
-                        2,
-                        true,
-                        false
-                    )
-                    .unwrap(),
-                LeasedSubmit::Submitted(id) if id == sequence + 1
-            ),
-            "frame {sequence} was not reserved as slot {}",
-            sequence + 1
-        );
+        let submit = client
+                .submit_leased_group(
+                    1,
+                    vec![fixture.page_batch(sequence, 1)],
+                    &timeline,
+                    2,
+                    true,
+                    false
+                )
+                .unwrap();
+        let LeasedSubmit::Submitted(id) = submit else {
+            panic!("frame {sequence} was not sealed");
+        };
+        ids.push(id);
     }
     let mut released = Vec::new();
     progress_until(&mut client, &mut released, &timeline, |client| {
@@ -2306,7 +2317,7 @@ fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
     });
     assert_eq!(
         sorted_ids(&released),
-        vec![2, 4],
+        vec![ids[1], ids[3]],
         "completed slots release before the held front"
     );
     let current = client.live_leased.current.as_ref().expect("an extent");
@@ -2327,7 +2338,7 @@ fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
     ordered.sort_by_key(|entry| entry.0);
     assert_eq!(
         ordered.iter().map(|entry| entry.0).collect::<Vec<_>>(),
-        vec![1, 2, 3, 4],
+        ids,
         "every slot releases exactly once"
     );
     let mut previous_end = 0;
@@ -2364,23 +2375,22 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
         client.leased_test_set_window(window);
         let _hold = client.leased_test_hold(HeldWrite::Every);
         let timeline = WriteTimeline::default();
+        let mut ids = Vec::new();
         for sequence in 0..window as u64 {
-            assert!(
-                matches!(
-                    client
-                        .submit_leased_group(
-                            1,
-                            vec![fixture.batch(sequence)],
-                            &timeline,
-                            2,
-                            true,
-                            false
-                        )
-                        .unwrap(),
-                    LeasedSubmit::Submitted(id) if id == sequence + 1
-                ),
-                "window {window}: the lone frame {sequence} was not sealed at once"
-            );
+            let submit = client
+                .submit_leased_group(
+                    1,
+                    vec![fixture.batch(sequence)],
+                    &timeline,
+                    2,
+                    true,
+                    false,
+                )
+                .unwrap();
+            let LeasedSubmit::Submitted(id) = submit else {
+                panic!("window {window}: the lone frame {sequence} was not sealed at once");
+            };
+            ids.push(id);
         }
         assert!(
             matches!(
@@ -2399,7 +2409,7 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
             "window {window}: a full window admitted another frame"
         );
         assert_eq!(
-            client.leased_flights_in_flight(),
+            client.leased_test_slots_len(),
             window,
             "window {window}: the slot window is not full"
         );
@@ -2410,96 +2420,81 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
             .unwrap();
         assert_eq!(
             sorted_ids(&released),
-            (1..=window as u64).collect::<Vec<_>>(),
+            ids,
             "window {window}: not every sealed frame released once"
         );
     }
 }
 
-/// §10.7: a rollover with the closing grant's slots still in flight. The tail
-/// marker takes its place in the closing grant's release order, every frame is
-/// released into the grant named by its own token, and the closing grant is
-/// recycled only after its last slot and its adoption round.
+/// §10.7: a rollover while the grant's page writes are in flight. It writes no
+/// marker and switches nothing until they completed; the retry switches, and
+/// the closing grant is recycled only after its adoption round.
 #[test]
-fn leased_switch_with_slots_in_flight_releases_per_token() {
+fn leased_switch_waits_for_frames_in_flight_and_recycles_after_adoption() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
+    // Every frame needs its own page write while all of them are held.
+    client.set_packed_page_inflight(4);
     let _holds = [0, 1, 2].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let timeline = WriteTimeline::default();
     // Grant the successor before the switch, as the worker's adoption step
     // does, so the switch itself is not deferred on a missing prelease.
     client.wait_closing_extent(true).unwrap();
+    let mut ids = Vec::new();
     for sequence in 0..3 {
-        assert!(
-            matches!(
-                client
-                    .submit_leased_group(
-                        1,
-                        vec![fixture.page_batch(sequence, 1)],
-                        &timeline,
-                        2,
-                        true,
-                        false
-                    )
-                    .unwrap(),
-                LeasedSubmit::Submitted(id) if id == sequence + 1
-            ),
-            "frame {sequence} was not submitted on the closing grant"
-        );
+        let submit = client
+                .submit_leased_group(
+                    1,
+                    vec![fixture.page_batch(sequence, 1)],
+                    &timeline,
+                    2,
+                    true,
+                    false
+                )
+                .unwrap();
+        let LeasedSubmit::Submitted(id) = submit else {
+            panic!("frame {sequence} was not submitted on the first grant");
+        };
+        ids.push(id);
     }
-    // A two-block frame leaves one block in the closing grant: the switch
-    // writes the marker above the three in-flight frames, and the marker takes
-    // the last window slot, so this frame defers to the next harvest turn.
+    // A two-block frame does not fit the one block the grant has left.
     let LeasedSubmit::Deferred(batches) = client
         .submit_leased_group(1, vec![fixture.page_batch(3, 2)], &timeline, 2, true, false)
         .unwrap()
     else {
-        panic!("the switched frame was submitted past the window");
+        panic!("the switch ran with page writes in flight");
     };
     assert_eq!(batches.len(), 1, "the deferred frame changed its batches");
     assert_eq!(
         fixture.metrics.snapshot().counts.leased_skip_markers,
-        1,
-        "the switch did not write its tail marker"
+        0,
+        "the tail marker was written above unwritten frames"
     );
-    let closing_token = client
-        .live_leased
-        .closing
-        .as_ref()
-        .expect("a closing grant")
-        .lease
-        .extent
-        .token;
-    assert!(client.live_leased.closing.is_some());
+    assert!(client.live_leased.closing.is_none());
     assert!(
-        client.live_leased.next.is_none(),
-        "the preleased successor was not installed"
-    );
-    assert_eq!(
-        client.live_leased.slots.len(),
-        4,
-        "three frames and the marker must be in flight before the release"
-    );
-    assert!(
-        client.live_leased.slots.has_token(closing_token),
-        "the in-flight frames do not name the closing grant"
+        client.live_leased.next.is_some(),
+        "the deferred switch consumed the successor grant"
     );
     let mut released = Vec::new();
     client.leased_test_release_held();
     client.drain_leased_flights(&mut released, None).unwrap();
     assert_eq!(
         sorted_ids(&released),
-        vec![1, 2, 3],
-        "the closing grant's frames did not all release"
+        ids,
+        "the first grant's frames did not all release"
+    );
+    let receipts = client
+        .submit_and_drain_leased_group(1, batches, &timeline, 2)
+        .unwrap();
+    assert_eq!(
+        fixture.metrics.snapshot().counts.leased_skip_markers,
+        1,
+        "the switch did not write its tail marker"
     );
     assert!(
         client.live_leased.closing.is_some(),
         "the closing grant was recycled before its adoption round"
-    );
-    assert!(
-        !client.live_leased.slots.has_token(closing_token),
-        "the closing grant still owns an in-flight frame"
     );
     // The close is the worker's asynchronous step; drive it here.
     client.submit_leased_adoption(true).unwrap();
@@ -2508,9 +2503,6 @@ fn leased_switch_with_slots_in_flight_releases_per_token() {
         client.live_leased.closing.is_none(),
         "the closing grant was not recycled after its last slot"
     );
-    let receipts = client
-        .submit_and_drain_leased_group(1, batches, &timeline, 2)
-        .unwrap();
     assert_eq!(
         client
             .leased_test_write_submissions()
@@ -2537,24 +2529,24 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
+    // Every frame needs its own page write while all of them are held.
+    client.set_packed_page_inflight(4);
     let _holds = [0, 1, 2].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let timeline = WriteTimeline::default();
     client.wait_closing_extent(true).unwrap();
     for sequence in 0..3 {
+        let submit = client
+            .submit_leased_group(
+                1,
+                vec![fixture.page_batch(sequence, 1)],
+                &timeline,
+                2,
+                true,
+                false,
+            )
+            .unwrap();
         assert!(
-            matches!(
-                client
-                    .submit_leased_group(
-                        1,
-                        vec![fixture.page_batch(sequence, 1)],
-                        &timeline,
-                        2,
-                        true,
-                        false
-                    )
-                    .unwrap(),
-                LeasedSubmit::Submitted(id) if id == sequence + 1
-            ),
+            matches!(submit, LeasedSubmit::Submitted(_)),
             "frame {sequence} was not submitted"
         );
     }

@@ -224,12 +224,14 @@ impl WalWriter {
         let allocation_result = self
             .allocator
             .allocate(self.wal.layout.align(len as u64));
+        self.fp.fp_multi_write_after_allocate();
         if let Some(skip_marker_pos) = allocation_result.need_skip_marker() {
             self.write_skip_marker(skip_marker_pos);
         }
         let position = allocation_result.allocated_position();
         let (map, offset) = self.get_writeable_map(position);
         let wal_batch = self.wal_tracker.allocated(allocation_result);
+        self.fp.fp_multi_write_before_write_buf();
         fill(position, write_buf_at(&map.data, offset, len));
         Ok(wal_batch.guard(WalPosition::new(position, len as u32)))
     }

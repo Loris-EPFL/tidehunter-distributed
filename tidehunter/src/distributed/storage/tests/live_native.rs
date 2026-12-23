@@ -5,22 +5,22 @@ use super::*;
 use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
 use std::path::PathBuf;
 
-fn frame_file(path: &Path, config: &PartitionConfig, frame: u64) -> PathBuf {
-    let file = crate::wal::position::WalFileId::from_u64(frame * 4096 / config.wal_file_bytes);
-    config.layout().wal_file_name(path, file)
-}
-
-/// Overwrite part of frame `frame`, modelling pages the kernel never wrote back.
-fn damage(path: &Path, config: &PartitionConfig, frame: u64, from: u64, len: u64) {
+/// Zero `len` bytes at log offset `offset`, modelling pages the kernel never
+/// wrote back.
+fn damage(path: &Path, config: &PartitionConfig, offset: u64, len: u64) {
+    let file = crate::wal::position::WalFileId::from_u64(offset / config.wal_file_bytes);
     let file = OpenOptions::new()
         .write(true)
-        .open(frame_file(path, config, frame))
+        .open(config.layout().wal_file_name(path, file))
         .unwrap();
-    file.write_all_at(
-        &vec![0; len as usize],
-        frame * 4096 % config.wal_file_bytes + from,
-    )
-    .unwrap();
+    file.write_all_at(&vec![0; len as usize], offset % config.wal_file_bytes)
+        .unwrap();
+}
+
+/// Zero the whole frame that holds `receipt`'s batch.
+fn lose_frame(path: &Path, config: &PartitionConfig, receipt: AppendedBatch) {
+    let start = receipt.address().offset - 8;
+    damage(path, config, start, frame_end(receipt) - start);
 }
 
 /// A live stream with `synced` frames covered by the frontier root followed by
@@ -38,7 +38,8 @@ fn crashed(
     let config = live_config();
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    // Frame `n` starts its own extent, at `n * 4096`.
+    // Frame `n` gets its own extent, at `n * 4096`: recovery reaches it only
+    // through the tail marker of the extent before.
     let append = |n| {
         live_fixture_extent(&log, &config, config.fragment_bytes);
         append_live_fixture(&log, &config, n)
@@ -103,27 +104,27 @@ fn adopted_suffix_is_covered_by_the_frontier_root_and_recovers_again() {
 #[test]
 fn kernel_crash_drops_only_the_unsynced_suffix_without_error() {
     // The last unsynced frame never reached the disk.
-    let (_temp, path, config, _) = crashed(2, 3);
-    damage(&path, &config, 4, 0, 4096);
+    let (_temp, path, config, receipts) = crashed(2, 3);
+    lose_frame(&path, &config, receipts[4]);
     assert_eq!(recover(&path, &config).unwrap().receipt_count(), 4);
-    // A torn frame (second half missing) fails its CRC and ends the replay.
-    let (_temp, path, config, _) = crashed(2, 3);
-    damage(&path, &config, 3, 24, 64);
+    // A torn frame (part of an entry missing) fails a CRC and ends the replay.
+    let (_temp, path, config, receipts) = crashed(2, 3);
+    damage(&path, &config, receipts[3].address().offset + 16, 64);
     assert_eq!(recover(&path, &config).unwrap().receipt_count(), 3);
 }
 
 #[test]
 fn replay_stops_at_the_first_invalid_frame_even_if_a_later_one_is_valid() {
-    // Page writeback is unordered: frame 3 is lost, frame 4 survived.
-    let (_temp, path, config, _) = crashed(2, 3);
-    damage(&path, &config, 3, 0, 4096);
+    // Writeback is unordered: frame 3 is lost, frame 4 survived.
+    let (_temp, path, config, receipts) = crashed(2, 3);
+    lose_frame(&path, &config, receipts[3]);
     assert_eq!(recover(&path, &config).unwrap().receipt_count(), 3);
 }
 
 #[test]
 fn a_defect_below_the_synced_root_stays_fatal() {
-    let (_temp, path, config, _) = crashed(3, 1);
-    damage(&path, &config, 1, 100, 200);
+    let (_temp, path, config, receipts) = crashed(3, 1);
+    damage(&path, &config, receipts[1].address().offset + 16, 64);
     assert!(matches!(
         recover(&path, &config),
         Err(StorageError::Invalid(_))
@@ -216,7 +217,7 @@ fn an_abandoned_reservation_with_a_torn_frame_ends_replay_before_it() {
     let abandoned = write_unfinished(&log, &config, batch(&config, 1));
     drop(log);
     // Inside the second frame, after its headers.
-    damage(&path, &config, 0, abandoned.address().offset + 16, 64);
+    damage(&path, &config, abandoned.address().offset + 16, 64);
     let recovered = recover(&path, &config).unwrap();
     assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
     assert_eq!(recovered.lookup(abandoned.id()).unwrap(), None);

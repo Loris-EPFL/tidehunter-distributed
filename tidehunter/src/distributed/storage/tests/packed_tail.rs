@@ -94,19 +94,91 @@ fn packed_page(
     (page, fill)
 }
 
-/// Place the extent tail marker at the page boundary above `end`, when the
-/// extent still has room for it (a full last page leaves none).
+/// Place the extent tail marker where the coordinator does. Frames that end
+/// exactly at the extent end need none.
 fn write_tail_marker(path: &Path, segment_bytes: u64, end: u64, extent_end: u64) {
-    let marker = crate::distributed::group::packed::page_ceil(end);
-    if marker < extent_end {
-        let mut skip = [0u8; 4096];
-        skip[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());
-        write_at(path, marker % segment_bytes, &skip);
+    if end < extent_end {
+        let marker = tail_marker_offset(end, extent_end);
+        write_at(path, marker % segment_bytes, CrcFrame::skip_marker().as_ref());
+    }
+}
+
+/// Fill one extent with frames up to exactly its end, so no marker follows.
+/// Returns the start of the second frame.
+fn write_exact_fill_extent(log: &PartitionLog, config: &PartitionConfig) -> (u64, u64) {
+    let extent = log.lease_live_extent(authority(config)).unwrap().0;
+    let empty = frames_of(config, &[0], Some(0))[0].encoded().len();
+    let mut data = vec![0u8; (extent.end - extent.start) as usize];
+    let mut fill = 0;
+    let mut second_start = 0;
+    let mut sequence = 0;
+    while fill < data.len() {
+        // 1 KiB values, then one frame that takes exactly the rest.
+        let rest = data.len() - fill;
+        let value_len = if rest > 2048 { 1024 } else { rest - 8 - empty };
+        let frame = LiveFrame::new(
+            &shape(),
+            frames_of(config, &[sequence], Some(value_len)),
+            config.batch_limits,
+            config.group_limits,
+        )
+        .unwrap();
+        frame
+            .encode_into_at(&log_stream(config), extent.start, &mut data, fill)
+            .unwrap();
+        if sequence == 1 {
+            second_start = extent.start + fill as u64;
+        }
+        fill += frame.len();
+        sequence += 1;
+    }
+    write_at(
+        &extent.segment.path,
+        extent.start % extent.segment.bytes,
+        &data,
+    );
+    log.adopt_live_extent(authority(config), extent.token, extent.end, true)
+        .unwrap();
+    (second_start, extent.end)
+}
+
+/// Frames that end exactly at a fragment end need no marker: without any sync,
+/// recovery still reads the next fragment's frames. A lost frame in the first
+/// fragment still stops it there.
+#[test]
+fn frames_that_fill_a_fragment_recover_the_next_one_without_a_sync() {
+    for hole in [false, true] {
+        let temp = tempdir::TempDir::new("packed-exact-fill").unwrap();
+        let config = packed_extent_config();
+        let path = temp.path().join("stream");
+        let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+        let (second_frame, first_extent_end) = write_exact_fill_extent(&log, &config);
+        let (_, end) = write_packed_extent(&log, &config, &[1000, 1001]);
+        assert!(end > first_extent_end);
+        assert_eq!(log.synced_frontier(), 0, "premise: nothing was synced");
+        if hole {
+            let wal = config
+                .layout()
+                .wal_file_name(&path, crate::wal::position::WalFileId::from_u64(0));
+            write_at(&wal, second_frame, &[0; 64]);
+        }
+        drop(log);
+
+        let recovered = recover(&path, &config);
+        assert_eq!(recovered.recovery_found_hole(), hole);
+        assert_eq!(
+            recovered.appended_frontier(),
+            if hole { second_frame } else { end }
+        );
+        assert_eq!(
+            recovered.lookup(id_for(&config, 1001)).unwrap().is_some(),
+            !hole
+        );
     }
 }
 
 /// Write `batches` as exact packed frames into one leased extent, pad the page
-/// with zeros, place the skip marker at the next page boundary and close the
+/// with zeros, place the skip marker where the coordinator does and close the
 /// extent at the exact frame end. Returns the extent end and the frame end.
 fn write_packed_extent_of(
     log: &PartitionLog,

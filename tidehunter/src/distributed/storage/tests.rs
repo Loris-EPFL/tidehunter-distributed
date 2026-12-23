@@ -114,8 +114,8 @@ fn live_fixture_extent(
     match open {
         Some((extent, end)) if end + span <= extent.end => (extent, end),
         Some((extent, end)) => {
-            let marker = crate::distributed::group::packed::page_ceil(end);
-            if marker < extent.end {
+            if end < extent.end {
+                let marker = tail_marker_offset(end, extent.end);
                 write_live_fixture(&extent, marker, CrcFrame::skip_marker().as_ref());
             }
             log.adopt_live_extent(authority(config), extent.token, end, true)
@@ -143,6 +143,14 @@ fn write_live_fixture(
         .unwrap()
         .write_all_at(bytes, offset % extent.segment.bytes)
         .unwrap();
+}
+
+/// Where the coordinator writes the tail marker of an extent whose frames end
+/// at `end < extent_end`: at the next page boundary, or right after the frames
+/// when they end in the extent's last page.
+fn tail_marker_offset(end: u64, extent_end: u64) -> u64 {
+    let page = crate::distributed::group::packed::page_ceil(end);
+    if page < extent_end { page } else { end }
 }
 
 /// End of the single-batch frame that holds `receipt`'s batch.

@@ -150,7 +150,7 @@ fn session_reset_mid_flight_resumes_without_a_rewrite() {
         submit(&mut client, &fixture, sequence);
     }
     assert_eq!(
-        client.leased_flights_in_flight(),
+        client.leased_test_slots_len(),
         4,
         "four frames are in flight before the reset"
     );
@@ -875,7 +875,7 @@ fn timeout_probe_escalates_to_a_fail_stop_when_the_queue_stalls() {
             .expect("the queue reaps the write");
     }
     assert_eq!(
-        client.leased_flights_in_flight(),
+        client.leased_test_slots_len(),
         1,
         "the withheld completion leaves the flight outstanding"
     );
@@ -2169,42 +2169,6 @@ fn a_verify_report_of_a_dead_controller_resumes_before_any_eio() {
     );
     assert_eq!(fixture.node.log_for_test(1).receipt_count(), 3);
     assert_released_read_back(&fixture, &released);
-}
-
-/// A sampled group takes the extra `submit_pending_write` syscall. A controller
-/// lost on that syscall is the same data break as for an untraced submission;
-/// tracing must not change the outcome of the same kernel error.
-#[test]
-fn a_sampled_group_takes_a_data_break_on_submit() {
-    let fixture = Fixture::new(64 * 1024);
-    let mut client = resumed_writer(&fixture);
-    let mut released = Vec::new();
-    submit(&mut client, &fixture, 0);
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("the first frame completes");
-    client
-        .settle_leased_extent(&mut released, None)
-        .expect("the owner adopts the first frame");
-    client.leased_test_controller_lost(true);
-    client.leased_test_fail_pending_submit(libc::EIO);
-    let timeline = WriteTimeline::default();
-    timeline.arm(1, 1).expect("the timeline arms one sample");
-    let batch = fixture.batch(1);
-    let sample = timeline.begin(0).expect("the sampled operation begins");
-    timeline.batch(sample, batch.id().operation, batch.version());
-    let error = client
-        .submit_and_drain_leased_group(1, vec![batch], &timeline, 2)
-        .expect_err("a data break with a write outstanding fail-stops");
-    assert_eq!(
-        error.kind(),
-        std::io::ErrorKind::PermissionDenied,
-        "the data break fail-stops: {error}"
-    );
-    assert!(
-        error.to_string().contains("kind=Data"),
-        "the lost controller is a data break, not a media verdict: {error}"
-    );
 }
 
 /// The first connect the pool makes for a write queue can fail while it

@@ -12,7 +12,7 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
         let timeline = WriteTimeline::default();
         for sequence in 0..9 {
             let mut batches: crate::distributed::group::FrameBatches =
-                smallvec::smallvec![std::sync::Arc::new(fixture.batch(sequence))];
+                smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
             loop {
                 match client
                     .submit_leased_group(1, batches, &timeline, 2, true, false)
@@ -85,7 +85,7 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
         );
         assert_eq!(adopted[..], appended[..adopted.len()]);
         for (sequence, receipt) in receipts.into_iter().enumerate() {
-            let batch = fixture.batch(sequence as u64);
+            let batch = fixture.page_batch(sequence as u64, 1);
             let reference = batch
                 .record_reference(receipt.appended().address(), 0)
                 .unwrap();
@@ -134,7 +134,7 @@ fn per_owner_rebind_route_names_the_opened_member() {
     let mut released = Vec::new();
     for sequence in 0..9 {
         let mut batches: crate::distributed::group::FrameBatches =
-            smallvec::smallvec![std::sync::Arc::new(fixture.batch(sequence))];
+            smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
         loop {
             match client
                 .submit_leased_group(1, batches, &timeline, 2, true, false)
@@ -196,7 +196,7 @@ fn leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding() {
     let mut client = fixture.writer();
     let mut receipts = Vec::with_capacity(9);
     for sequence in 0..9 {
-        let batch = fixture.batch(sequence);
+        let batch = fixture.page_batch(sequence, 1);
         receipts.push(
             client
                 .submit_and_drain_leased_group(1, vec![batch], &WriteTimeline::default(), 2)
@@ -217,7 +217,7 @@ fn leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding() {
     // Each switch used a pre-leased successor.
     assert_eq!(fixture.metrics.snapshot().counts.adoption_sync_exchanges, 0);
     for (sequence, receipt) in receipts.into_iter().enumerate() {
-        let batch = fixture.batch(sequence as u64);
+        let batch = fixture.page_batch(sequence as u64, 1);
         let reference = batch
             .record_reference(receipt.appended().address(), 0)
             .unwrap();
@@ -233,7 +233,7 @@ fn leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding() {
 fn leased_receipts_use_new_epoch_generation_after_clean_close_and_fence() {
     let fixture = leased_tests::Fixture::new(16384);
     let mut client = fixture.writer();
-    let first = fixture.batch(0);
+    let first = fixture.page_batch(0, 1);
     client
         .submit_and_drain_leased_group(1, vec![first], &WriteTimeline::default(), 2)
         .unwrap();

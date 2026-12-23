@@ -57,8 +57,8 @@ fn hash_of(value: impl Hash) -> u64 {
 #[test]
 fn member_points_at_the_member_frame() {
     let got = position(1, 4, 7);
-    // batch address 100 + native CRC header 8 + in-batch member offset 12.
-    assert_eq!(got.offset(), 120);
+    // batch address 100 + in-batch member offset 12.
+    assert_eq!(got.offset(), 112);
     assert_eq!(got.len(), 30);
     assert_eq!(got.location_id(), 3);
     assert_eq!(got.payload_crc(), 0xdead_beef);
