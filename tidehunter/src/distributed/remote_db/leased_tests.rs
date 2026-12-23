@@ -373,7 +373,7 @@ fn full_local_controls_keep_driving_pending_adoption() {
     let (entered, release) = fixture
         .node
         .log_for_test(1)
-        .pause_live(LivePausePoint::FrameProbe);
+        .pause_live(LivePausePoint::RoundRead);
     client.submit_leased_adoption(true).unwrap();
     let (worker, failure) = worker_with_capacity(&fixture, client, 1);
     entered.recv_timeout(PROGRESS_CAP).unwrap();
@@ -806,7 +806,7 @@ fn leased_worker_completes_flight_while_adoption_pending_without_timer_wait() {
     let (entered, release) = fixture
         .node
         .log_for_test(1)
-        .pause_live(LivePausePoint::FrameProbe);
+        .pause_live(LivePausePoint::RoundRead);
     let (worker, failure) = worker(&fixture, client);
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
     entered.recv_timeout(PROGRESS_CAP).unwrap();

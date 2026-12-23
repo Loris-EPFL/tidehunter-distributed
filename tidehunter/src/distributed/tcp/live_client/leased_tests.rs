@@ -1719,7 +1719,7 @@ fn leased_switch_harvests_delayed_adoption_before_replacing_extent() {
     let (entered, release) = fixture
         .node
         .log_for_test(1)
-        .pause_live(LivePausePoint::FrameProbe);
+        .pause_live(LivePausePoint::RoundRead);
     client.submit_leased_adoption(true).unwrap();
     // Shared cap for the pause-entry and skip-marker progress loops below.
     let deadline = Instant::now() + PROGRESS_CAP;

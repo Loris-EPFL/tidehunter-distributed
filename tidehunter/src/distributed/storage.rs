@@ -396,12 +396,6 @@ const ADOPTION_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const ADOPTION_ROUND_FRAMES: usize = 32;
 const ADOPTION_ROUND_BYTES: u64 = 8 * 1024 * 1024;
 
-struct PlannedLiveFrame {
-    start: u64,
-    len: u64,
-    probe: Result<u32, StorageError>,
-}
-
 struct ValidatedLiveFrame {
     group: CompleteGroup,
     crc: u32,
@@ -422,7 +416,7 @@ enum LiveFrameStep {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum LivePausePoint {
     ScanSnapshot,
-    FrameProbe,
+    RoundRead,
     ValidateUnlocked,
     ValidatedBeforePublish,
     CloseSuffix,
@@ -1905,10 +1899,9 @@ impl PartitionLog {
                     )
                 };
                 // One reusable read buffer, 64 MiB maximum capacity. The round
-                // hands it to the decoders as the owner of its frames, so at
-                // most 32 validated groups (<= 8 MiB of frames, or one
-                // oversized frame <= 64 MiB) slice that allocation instead of
-                // holding detached copies of it.
+                // reads its window into it once and hands it to the decoders as
+                // the owner of its frames, so at most 32 validated groups slice
+                // that allocation instead of holding detached copies of it.
                 #[cfg(test)]
                 let wall_started = Instant::now();
                 #[cfg(test)]
@@ -1923,88 +1916,19 @@ impl PartitionLog {
                     cursor,
                     0,
                 );
-                let mut plans = self.plan_adoption_round(
+                #[cfg(test)]
+                self.pause_live_at(LivePausePoint::ValidateUnlocked);
+                // The buffer must not be refilled while decoded slices live, so
+                // it is returned here and reclaimed after publication drops
+                // those slices.
+                let (frames, prepared) = self.prepare_adoption_round(
                     &file,
-                    &mut round.buffer,
+                    std::mem::take(&mut round.buffer),
                     cursor,
                     through,
                     end,
                     file_bytes,
                 );
-                let mut prepared: [Option<PreparedLiveFrame>; ADOPTION_ROUND_FRAMES] =
-                    std::array::from_fn(|_| None);
-                #[cfg(test)]
-                self.pause_live_at(LivePausePoint::ValidateUnlocked);
-                // Every planned frame is read into its own window of the buffer,
-                // then decoded as a slice of it: no frame or member payload is
-                // copied. The buffer must not be refilled while decoded slices
-                // live, so it is returned here and reclaimed after publication
-                // drops those slices.
-                let frames = {
-                    let mut owned = std::mem::take(&mut round.buffer);
-                    let mut filled = 0usize;
-                    let mut consumed = 0usize;
-                    let mut read_failed = None;
-                    for (index, plan) in plans.iter().enumerate() {
-                        let Some(plan) = plan.as_ref() else {
-                            break;
-                        };
-                        consumed = index + 1;
-                        if plan.probe.is_err() {
-                            break;
-                        }
-                        let offset = filled;
-                        let end = offset + plan.len as usize;
-                        if owned.len() < end {
-                            owned.resize(end, 0);
-                        }
-                        if file
-                            .read_exact_at(&mut owned[offset..end], plan.start % file_bytes)
-                            .is_err()
-                        {
-                            read_failed = Some(index);
-                            break;
-                        }
-                        filled = end;
-                    }
-                    let frames = Bytes::from(owned);
-                    let mut offset = 0usize;
-                    for (index, (plan, result)) in plans.iter_mut().zip(&mut prepared).enumerate() {
-                        if index >= consumed {
-                            break;
-                        }
-                        let Some(plan) = plan.take() else {
-                            break;
-                        };
-                        let len = plan.len as usize;
-                        let validated = match plan.probe {
-                            Ok(probe_crc) if Some(index) != read_failed => {
-                                let frame = frames.slice(offset..offset + len);
-                                self.decode_live_frame(&frame).and_then(|validated| {
-                                    // Re-read the full frame, but never attach
-                                    // authority to a different CRC than the
-                                    // boundary probe saw.
-                                    if validated.crc != probe_crc {
-                                        return Err(StorageError::IncompleteLiveFrame);
-                                    }
-                                    Ok(validated)
-                                })
-                            }
-                            _ => Err(StorageError::IncompleteLiveFrame),
-                        };
-                        offset += len;
-                        let failed = validated.is_err();
-                        *result = Some(PreparedLiveFrame {
-                            start: plan.start,
-                            len: plan.len,
-                            validated,
-                        });
-                        if failed {
-                            break;
-                        }
-                    }
-                    frames
-                };
                 #[cfg(test)]
                 {
                     round.active.fetch_sub(1, Ordering::Relaxed);
@@ -2201,157 +2125,125 @@ impl PartitionLog {
         Ok(None)
     }
 
-    fn plan_adoption_round(
-        &self,
-        file: &File,
-        buffer: &mut Vec<u8>,
-        mut cursor: u64,
-        through: u64,
-        end: u64,
-        file_bytes: u64,
-    ) -> [Option<PlannedLiveFrame>; ADOPTION_ROUND_FRAMES] {
-        let mut plans = std::array::from_fn(|_| None);
-        if cursor >= through {
-            return plans;
-        }
-        // The block layout always starts a frame on a page boundary with a
-        // page-multiple length. Any other first frame is packed, and the round
-        // is planned by the exact-length scanner instead of one block probe per
-        // frame. This probe is also the round's first plan: the block path must
-        // keep exactly one header read per frame, because the CRC it publishes
-        // is the CRC of the header bytes that probe read, and re-reading the
-        // header would let a rewrite between the two reads publish a tail CRC
-        // the probed frame never had.
-        let first = self.probe_adoption_frame(file, buffer, cursor, through, end, file_bytes);
-        let block_shaped =
-            cursor.is_multiple_of(4096) && first.as_ref().is_ok_and(|len| len.is_multiple_of(4096));
-        if !block_shaped {
-            return self.plan_packed_round(file, buffer, cursor, through, end, file_bytes);
-        }
-        let mut bytes = 0;
-        // `block_shaped` just proved this probe succeeded, so slot 0 is the
-        // probe the loop would have run, not a re-read.
-        let len = first.as_ref().copied().unwrap_or(0);
-        plans[0] = Some(PlannedLiveFrame {
-            start: cursor,
-            len,
-            probe: first.map(|_| u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]])),
-        });
-        cursor += len;
-        bytes += len;
-        for slot in &mut plans[1..] {
-            if cursor >= through || bytes >= ADOPTION_ROUND_BYTES {
-                break;
-            }
-            let start = cursor;
-            let probe = self.probe_adoption_frame(file, buffer, start, through, end, file_bytes);
-            let len = probe.as_ref().copied().unwrap_or(0);
-            let failed = probe.is_err();
-            if bytes != 0 && len > ADOPTION_ROUND_BYTES - bytes {
-                break;
-            }
-            *slot = Some(PlannedLiveFrame {
-                start,
-                len,
-                probe: probe
-                    .map(|_| u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]])),
-            });
-            if failed {
-                break;
-            }
-            cursor += len;
-            bytes += len;
-        }
-        plans
+    /// The longest frame adoption accepts: the group limit rounded up to a
+    /// block, capped at `ADOPTION_MAX_FRAME_BYTES`.
+    fn max_live_frame(&self) -> u64 {
+        ((self.config().group_limits.max_encoded_bytes as u64 + 8).div_ceil(4096) * 4096)
+            .min(ADOPTION_MAX_FRAME_BYTES as u64)
     }
 
-    /// Plan one adoption round of packed frames by their exact lengths. The
-    /// scanner reads four header bytes per frame; the frame body and its CRC
-    /// are validated by the round's existing readers. A shape break is
-    /// reported as the failing plan the block path would also produce, so the
-    /// round publishes exactly the valid prefix.
-    fn plan_packed_round(
+    /// The exact length the header at `start` declares, if the shape rule
+    /// accepts a frame of that length there.
+    fn live_frame_len(&self, header: &[u8], start: u64, through: u64, end: u64) -> Option<u64> {
+        let len = u64::from(u32::from_be_bytes(header.try_into().ok()?)) + 8;
+        crate::distributed::group::packed::frame_len_is_valid(
+            len,
+            start,
+            through,
+            end,
+            self.max_live_frame(),
+        )
+        .then_some(len)
+    }
+
+    /// Read the declared bytes of one adoption round once and validate its
+    /// frames in memory, so the header that places a frame and the bytes that
+    /// are checked are the same bytes. The read covers at most
+    /// `ADOPTION_ROUND_BYTES` from `cursor`, never past `through` or the
+    /// extent end; a first frame longer than that is read whole, and a later
+    /// frame that the read cuts waits for the next round. The first failing
+    /// frame ends the round.
+    fn prepare_adoption_round(
         &self,
         file: &File,
-        buffer: &mut Vec<u8>,
+        mut buffer: Vec<u8>,
         cursor: u64,
         through: u64,
         end: u64,
         file_bytes: u64,
-    ) -> [Option<PlannedLiveFrame>; ADOPTION_ROUND_FRAMES] {
-        let mut plans = std::array::from_fn(|_| None);
-        let max_frame =
-            (self.config().group_limits.max_encoded_bytes as u64 + 8).div_ceil(4096) * 4096;
-        let max_frame = max_frame.min(ADOPTION_MAX_FRAME_BYTES as u64);
-        let scan = crate::distributed::group::packed::scan(
-            |offset, out| file.read_exact_at(out, offset % file_bytes),
-            cursor,
-            through,
-            end,
-            max_frame,
-            ADOPTION_ROUND_FRAMES,
-        );
-        let scan = match scan {
-            Ok(scan) => scan,
-            Err(error) => {
-                plans[0] = Some(PlannedLiveFrame {
-                    start: cursor,
-                    len: 0,
-                    probe: Err(StorageError::Io(error)),
-                });
-                return plans;
-            }
-        };
-        let mut bytes = 0u64;
-        let mut index = 0usize;
-        let mut next = cursor;
-        for placed in &scan.frames {
-            if index == ADOPTION_ROUND_FRAMES || bytes >= ADOPTION_ROUND_BYTES {
-                break;
-            }
-            let len = u64::from(placed.len);
-            if bytes != 0 && len > ADOPTION_ROUND_BYTES - bytes {
-                break;
-            }
-            if buffer.len() < 8 {
-                buffer.resize(8, 0);
-            }
-            let probe = file
-                .read_exact_at(&mut buffer[..8], placed.start % file_bytes)
-                .map_err(Self::adoption_read_error)
-                .map(|()| u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]));
-            #[cfg(test)]
-            self.pause_live_at(LivePausePoint::FrameProbe);
-            let failed = probe.is_err();
-            plans[index] = Some(PlannedLiveFrame {
-                start: placed.start,
-                len,
-                probe,
-            });
-            bytes += len;
-            index += 1;
-            next = placed.start + len;
-            if failed {
-                return plans;
-            }
-        }
-        if index == scan.frames.len()
-            && index < ADOPTION_ROUND_FRAMES
-            && next < through
-            && bytes < ADOPTION_ROUND_BYTES
-            && matches!(
-                scan.stop,
-                crate::distributed::group::packed::ScanStop::Zero
-                    | crate::distributed::group::packed::ScanStop::Invalid
-            )
+    ) -> (Bytes, [Option<PreparedLiveFrame>; ADOPTION_ROUND_FRAMES]) {
+        let declared = through.min(end).saturating_sub(cursor);
+        let offset_in_file = cursor % file_bytes;
+        let window = declared.min(ADOPTION_ROUND_BYTES) as usize;
+        let mut filled = Self::fill_adoption_buffer(file, &mut buffer, 0, window, offset_in_file);
+        if let Some(header) = buffer[..filled].get(..4)
+            && let Some(first) = self.live_frame_len(header, cursor, through, end)
+            && first > window as u64
         {
-            plans[index] = Some(PlannedLiveFrame {
-                start: next,
-                len: 0,
-                probe: Err(StorageError::IncompleteLiveFrame),
-            });
+            filled = Self::fill_adoption_buffer(
+                file,
+                &mut buffer,
+                filled,
+                first as usize,
+                offset_in_file,
+            );
         }
-        plans
+        let frames = Bytes::from(buffer);
+        let mut prepared: [Option<PreparedLiveFrame>; ADOPTION_ROUND_FRAMES] =
+            std::array::from_fn(|_| None);
+        let mut offset = 0usize;
+        for slot in &mut prepared {
+            let start = cursor + offset as u64;
+            if start >= through || offset as u64 >= ADOPTION_ROUND_BYTES {
+                break;
+            }
+            let len = frames[..filled]
+                .get(offset..offset + 4)
+                .map(|header| self.live_frame_len(header, start, through, end));
+            let (len, validated) = match len {
+                Some(Some(len)) if offset + len as usize <= filled => {
+                    #[cfg(test)]
+                    if offset == 0 {
+                        self.pause_live_at(LivePausePoint::RoundRead);
+                    }
+                    let frame = frames.slice(offset..offset + len as usize);
+                    (len, self.decode_live_frame(&frame))
+                }
+                // A refused header, or a frame the file does not hold.
+                Some(None) => (0, Err(StorageError::IncompleteLiveFrame)),
+                _ if offset == 0 => (0, Err(StorageError::IncompleteLiveFrame)),
+                // The read ended inside this frame: the next round starts at it.
+                _ => break,
+            };
+            let failed = validated.is_err();
+            *slot = Some(PreparedLiveFrame {
+                start,
+                len,
+                validated,
+            });
+            if failed {
+                break;
+            }
+            offset += len as usize;
+        }
+        (frames, prepared)
+    }
+
+    /// Read `[offset_in_file + from, offset_in_file + to)` into
+    /// `buffer[from..to]` and return the bytes now filled. A short file or a
+    /// read error stops the fill; the frames beyond it then fail to validate.
+    fn fill_adoption_buffer(
+        file: &File,
+        buffer: &mut Vec<u8>,
+        from: usize,
+        to: usize,
+        offset_in_file: u64,
+    ) -> usize {
+        // Grow only: a refill overwrites the bytes it uses, so no zero fill.
+        if buffer.len() < to {
+            buffer.reserve_exact(to - buffer.len());
+            buffer.resize(to, 0);
+        }
+        let mut filled = from;
+        while filled < to {
+            match file.read_at(&mut buffer[filled..to], offset_in_file + filled as u64) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        filled
     }
 
     fn probe_adoption_frame(
@@ -2378,23 +2270,8 @@ impl PartitionLog {
         }
         file.read_exact_at(&mut buffer[..read_len], start % file_bytes)
             .map_err(Self::adoption_read_error)?;
-        let len = u64::from(u32::from_be_bytes([
-            buffer[0], buffer[1], buffer[2], buffer[3],
-        ])) + 8;
-        let max_frame =
-            (self.config().group_limits.max_encoded_bytes as u64 + 8).div_ceil(4096) * 4096;
-        if !crate::distributed::group::packed::frame_len_is_valid(
-            len,
-            start,
-            through,
-            end,
-            max_frame.min(ADOPTION_MAX_FRAME_BYTES as u64),
-        ) {
-            return Err(StorageError::IncompleteLiveFrame);
-        }
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::FrameProbe);
-        Ok(len)
+        self.live_frame_len(&buffer[..4], start, through, end)
+            .ok_or(StorageError::IncompleteLiveFrame)
     }
 
     /// Read one complete frame into `buffer` and hand the allocation to the
