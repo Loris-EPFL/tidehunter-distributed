@@ -42,6 +42,7 @@ use minibytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 pub(crate) use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -2890,11 +2891,11 @@ impl RemoteDatabase {
 
     /// The value of `key` at `cut`, given what the index names for it.
     ///
-    /// The value path takes the *indexed* (reduced) key: it binds the member it
-    /// decodes to that key. A `Reduction` keyspace indexes only a slice of the
-    /// key, so another full key can share the index entry; native's `get` then
-    /// compares the full key, and so does this (`need_check_index_key`), through
-    /// the entry read that returns the member's own key and bypasses the
+    /// `reduced` is the index key of `key`, computed once per read. As native's
+    /// record read, the value path compares the member's full key with `key`. A
+    /// `Reduction` keyspace indexes only a slice of the key, so another full key
+    /// can share the index entry (`need_check_index_key`): it reads through the
+    /// entry read that returns the member's own key and bypasses the
     /// position-keyed reader cache, which would answer for the wrong key.
     ///
     /// `refill` installs a fetched value into the native per-cell LRU, exactly
@@ -2906,13 +2907,13 @@ impl RemoteDatabase {
         &self,
         ks: KeySpace,
         key: &[u8],
+        reduced: Cow<'_, [u8]>,
         cut: BatchVersion,
         resolved: ResolvedValue,
         refill: bool,
     ) -> Result<Option<Bytes>, LocalDbError> {
         let table = &self.core.table;
         let descriptor = table.ks_desc(ks);
-        let reduced = descriptor.reduce_key(key);
         let position = match resolved {
             ResolvedValue::Position(position) => position,
             ResolvedValue::Resident { full_key, value } => {
@@ -2938,7 +2939,7 @@ impl RemoteDatabase {
         }
         let at = reduced.as_ref();
         let reader = &self.reader;
-        let resolve = || table.get_value(ks, key, cut);
+        let resolve = || table.resolve_value(ks, at, cut);
         if descriptor.need_check_index_key() {
             let entry = reader.read_entry_with_resolve(ks, at, position, resolve, false)?;
             let Some((full_key, value)) = entry else {
@@ -2962,7 +2963,7 @@ impl RemoteDatabase {
             }
             return Ok(Some(value));
         }
-        let value = reader.read_with_resolve(ks, at, position, resolve, false)?;
+        let value = reader.read_with_resolve(ks, key, position, resolve, false)?;
         if refill && let Some(value) = &value {
             table.refill_value(
                 ks,
@@ -2995,7 +2996,8 @@ impl RemoteDatabase {
         // relaxed load, with no clock and no shared read-modify-write.
         let timing = self.reader.profile_timing();
         let resolve_started = timing.then(Instant::now);
-        let resolved = self.core.table.get_value(ks, key, cut)?;
+        let reduced = self.core.table.ks_desc(ks).reduce_key(key);
+        let resolved = self.core.table.resolve_value(ks, &reduced, cut)?;
         if let Some(started) = resolve_started {
             self.core
                 .read_resolve_ns
@@ -3005,7 +3007,7 @@ impl RemoteDatabase {
             return Ok(None);
         };
         let fetch_started = timing.then(Instant::now);
-        let value = self.read_value(ks, key, cut, resolved, refill);
+        let value = self.read_value(ks, key, reduced, cut, resolved, refill);
         if let Some(started) = fetch_started {
             self.core
                 .value_read_ns
@@ -3028,7 +3030,8 @@ impl RemoteDatabase {
         self.ensure_healthy()?;
         // Relaxed: diagnostic time only, and only while the read profile is armed.
         let started = self.reader.profile_timing().then(Instant::now);
-        let resolved = self.core.table.get_value(ks, key, cut)?;
+        let reduced = self.core.table.ks_desc(ks).reduce_key(key);
+        let resolved = self.core.table.resolve_value(ks, &reduced, cut)?;
         if let Some(started) = started {
             self.core
                 .read_resolve_ns
@@ -3041,7 +3044,9 @@ impl RemoteDatabase {
             return Ok(true);
         }
         // Native `exists` never refills the LRU: presence is not a value read.
-        Ok(self.read_value(ks, key, cut, resolved, false)?.is_some())
+        Ok(self
+            .read_value(ks, key, reduced, cut, resolved, false)?
+            .is_some())
     }
 
     /// Any number of keys at one cut, fetched in pages of the value reader's
@@ -3136,11 +3141,16 @@ impl RemoteDatabase {
             // Allocated on the first position of the page: a page answered
             // entirely from resident values and empty cells touches no owner,
             // and pre-sizing these two vectors would allocate for nothing.
+            // Each row holds the key its member must name: the full key, or
+            // the index key of a reducing keyspace. `reduced_keys` holds the
+            // index key of each row.
             let mut rows: Vec<(Bytes, VersionPosition)> = Vec::new();
+            let mut reduced_keys: Vec<Bytes> = Vec::new();
             let mut slots: Vec<usize> = Vec::new();
             for key in page {
                 let key = key.as_ref();
-                match table.get_value(ks, key, cut) {
+                let reduced = descriptor.reduce_key(key);
+                match table.resolve_value(ks, &reduced, cut) {
                     Ok(Some(ResolvedValue::Resident { full_key, value })) => {
                         results.push(Ok((!descriptor.need_check_index_key()
                             || full_key.as_ref() == key)
@@ -3152,7 +3162,7 @@ impl RemoteDatabase {
                             if refill && descriptor.value_cache_size().is_some() {
                                 table.refill_value(
                                     ks,
-                                    Bytes::copy_from_slice(descriptor.reduce_key(key).as_ref()),
+                                    reduced.into_owned().into(),
                                     position,
                                     Bytes::copy_from_slice(key),
                                     value.clone(),
@@ -3163,13 +3173,23 @@ impl RemoteDatabase {
                         }
                         if rows.is_empty() {
                             rows.reserve(page.len());
+                            reduced_keys.reserve(page.len());
                             slots.reserve(page.len());
                         }
                         slots.push(results.len());
-                        rows.push((
-                            Bytes::copy_from_slice(descriptor.reduce_key(key).as_ref()),
-                            position,
-                        ));
+                        let row_key =
+                            Bytes::copy_from_slice(if descriptor.need_check_index_key() {
+                                &reduced
+                            } else {
+                                key
+                            });
+                        reduced_keys.push(match reduced {
+                            Cow::Owned(hashed) => hashed.into(),
+                            // Fixed and variable-length keys are their own
+                            // index key, and a reducing row already holds it.
+                            Cow::Borrowed(_) => row_key.clone(),
+                        });
+                        rows.push((row_key, position));
                         results.push(Ok(None));
                     }
                     Ok(None) => results.push(Ok(None)),
@@ -3192,11 +3212,13 @@ impl RemoteDatabase {
                         results[slots[index]] = Err(waited());
                     } else {
                         rows.swap(kept, index);
+                        reduced_keys.swap(kept, index);
                         slots.swap(kept, index);
                         kept += 1;
                     }
                 }
                 rows.truncate(kept);
+                reduced_keys.truncate(kept);
                 slots.truncate(kept);
             }
             if rows.is_empty() {
@@ -3240,15 +3262,19 @@ impl RemoteDatabase {
             } else {
                 self.reader.read_many(ks, &rows).map(|values| {
                     let refill = refill && descriptor.value_cache_size().is_some();
-                    for ((slot, (reduced, position)), value) in
-                        slots.iter().copied().zip(&rows).zip(values)
+                    for (((slot, reduced), (full, position)), value) in slots
+                        .iter()
+                        .copied()
+                        .zip(&reduced_keys)
+                        .zip(&rows)
+                        .zip(values)
                     {
                         if refill && let Some(value) = &value {
                             table.refill_value(
                                 ks,
                                 reduced.clone(),
                                 *position,
-                                Bytes::copy_from_slice(keys[slot].as_ref()),
+                                full.clone(),
                                 value.clone(),
                             );
                         }
@@ -3272,7 +3298,9 @@ impl RemoteDatabase {
                     }
                 }
                 Err(_) => {
-                    for (slot, (_, position)) in slots.iter().copied().zip(&rows) {
+                    for ((slot, reduced), (_, position)) in
+                        slots.iter().copied().zip(&reduced_keys).zip(&rows)
+                    {
                         if !late.is_empty()
                             && waits_on_late(*position).is_some_and(|node| late.contains(&node))
                         {
@@ -3282,6 +3310,7 @@ impl RemoteDatabase {
                         results[slot] = self.read_value(
                             ks,
                             keys[slot].as_ref(),
+                            Cow::Borrowed(reduced.as_ref()),
                             cut,
                             ResolvedValue::Position(*position),
                             refill,
@@ -3320,13 +3349,14 @@ impl RemoteDatabase {
         self.ensure_healthy()?;
         let cut = self.core.table.live_cut();
         let started = Instant::now();
-        let resolved = self.core.table.get_value(ks, key, cut)?;
+        let reduced = self.core.table.ks_desc(ks).reduce_key(key);
+        let resolved = self.core.table.resolve_value(ks, &reduced, cut)?;
         let index_ns = elapsed(started);
         let hits = self.reader.cache_hits();
         let started = Instant::now();
         let remote = matches!(resolved, Some(ResolvedValue::Position(_)));
         let value = match resolved {
-            Some(resolved) => self.read_value(ks, key, cut, resolved, true)?,
+            Some(resolved) => self.read_value(ks, key, reduced, cut, resolved, true)?,
             None => None,
         };
         self.ensure_healthy()?;

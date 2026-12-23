@@ -284,6 +284,13 @@ fn sui_adapter_hash_enumeration_and_reduced_key_collisions() {
             assert!(!db.exists(ks, &a).unwrap());
         }
         assert_eq!(db.get(ks, &b).unwrap().unwrap().as_ref(), &[8]);
+        let batch = db
+            .multi_get(ks, &[a.clone(), b.clone()])
+            .into_iter()
+            .map(|value| value.unwrap().map(|value| value.to_vec()))
+            .collect::<Vec<_>>();
+        let hashed = matches!(indexing, KeyIndexing::Hash);
+        assert_eq!(batch, vec![hashed.then(|| vec![7]), Some(vec![8])]);
         db.remove(ks, b.clone()).unwrap();
         assert!(!db.exists(ks, &b).unwrap());
     }
