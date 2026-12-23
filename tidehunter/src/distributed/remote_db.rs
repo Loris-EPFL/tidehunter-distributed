@@ -3533,7 +3533,6 @@ impl RemoteDatabase {
             total.live_frontier_installs += stats.live_frontier_installs;
             total.live_frontier_bytes += stats.live_frontier_bytes;
             total.live_frontier_deferred += stats.live_frontier_deferred;
-            total.read_persist_requests += stats.read_persist_requests;
             total.deferred_retirements += stats.deferred_retirements;
             total.registered_records += stats.registered_records;
             total.reference_metadata_bytes += stats.reference_metadata_bytes;
@@ -4076,12 +4075,14 @@ impl ClientWorker {
         }
         let sequence = batch.version().sequence;
         let (owner_sequence, _) = self.queue.reserve(|| sequence);
-        if self.queue.ready(owner_sequence, sequence, batch, false) {
-            self.sender
+        match self.queue.ready(owner_sequence, sequence, batch, false) {
+            Some(tidehunter_sync_core::wake::WaitAt::Thread) => self
+                .sender
                 .as_ref()
                 .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
-                .unpark_worker();
-            signal_worker_wake(&self.worker_wake)?;
+                .unpark_worker(),
+            Some(tidehunter_sync_core::wake::WaitAt::Io) => signal_worker_wake(&self.worker_wake)?,
+            None => {}
         }
         Ok(())
     }
