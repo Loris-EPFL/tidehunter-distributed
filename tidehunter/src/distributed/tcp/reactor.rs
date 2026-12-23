@@ -274,8 +274,13 @@ impl Session {
         Ok(Self::from_parts(None, sock, 0, false))
     }
     fn queue<T: Serialize>(&mut self, id: u64, body: &T, limit: usize) -> Result<(), TcpError> {
-        let size = self.queue_size(id, body, limit)?;
-        self.queue_sized(id, body, limit, size)
+        // A frame refused by its size counts as a failed encode too.
+        let began = self.time_work.then(Instant::now);
+        let queued = self
+            .queue_size(id, body, limit)
+            .and_then(|size| self.queue_inner(id, body, limit, size));
+        self.stats.frame_encode.record(began, &queued);
+        queued.map(|_| ())
     }
 
     /// Queues one frame of `size` bytes, which [`Self::queue_size`] returned
