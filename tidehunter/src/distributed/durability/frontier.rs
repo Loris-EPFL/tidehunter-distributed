@@ -300,10 +300,6 @@ impl Frontier {
     }
 
     /// Highest position below which every position is durable (fsynced). Lock-free.
-    ///
-    /// Receipt-checkpoint capture bounds its persisted index cut by this frontier.
-    /// WAL-position checkpoint capture instead uses the installed position root
-    /// and its proof reply; that root can be ahead without publishing receipts.
     #[must_use]
     pub fn synced(&self) -> u64 {
         self.synced.load(Ordering::Acquire)
@@ -468,8 +464,8 @@ impl Frontier {
     }
 
     /// Ask the syncer to run one explicit barrier round: cover everything appended
-    /// now and apply the sync callback's barrier policy (for an owner log, install
-    /// the strict live root, which is what publishes a durable-progress report).
+    /// now and apply the sync callback's barrier policy (for an owner log, adopt
+    /// and sync the leased bytes, which publishes a durable-progress report).
     /// Never blocks: the demand is raised and the syncer is notified, and the round
     /// runs on the syncer thread. Returns the position to wait for and the raise
     /// epoch: the count of demands raised so far, which the serving round reports

@@ -12,6 +12,7 @@ use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
 use super::sequencer::{Resolution, Sequencer};
 use crate::distributed::hybrid::table::HybridTable;
+use crate::distributed::remote_db::owner_sessions::OwnerConnections;
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use crate::key_shape::KeyShape;
 use crate::lock_metrics::ShardedCounter;
@@ -333,9 +334,9 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// publication suffix and the atomic install of a range's sequence.
     pub(super) range: Arc<RangeGate>,
     /// Serialises owner-file retirement with the callback-start adoption of a
-    /// relocation pass. It carries no state: the watermark is computed from the
-    /// stored terms under this lock.
-    pub(crate) retirement: Mutex<()>,
+    /// relocation pass: the watermark is computed from the stored terms under
+    /// this lock. It holds only the owner sessions of the retries of left files.
+    pub(in crate::distributed::remote_db) retirement: Mutex<OwnerConnections>,
     /// Opt-in ordered R1 evidence stream; inert until enabled.
     pub(crate) r1_events: super::super::r1_events::R1EventSlot,
     pub stats: CoreCounters,
@@ -459,7 +460,7 @@ impl WriteCore {
             write_timeline: open.write_timeline,
             floor,
             range,
-            retirement: Mutex::new(()),
+            retirement: Default::default(),
             r1_events: Default::default(),
             stats: CoreCounters::new(open.recovery),
             admission,

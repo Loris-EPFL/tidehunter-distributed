@@ -2099,8 +2099,8 @@ impl Client {
         self.broken = true;
     }
 
-    #[cfg(test)]
-    pub(crate) fn session_broken_for_test(&self) -> bool {
+    /// True once an exchange failed: the session carries no further request.
+    pub(crate) fn is_broken(&self) -> bool {
         self.broken
     }
 

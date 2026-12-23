@@ -81,7 +81,7 @@ fn live_write_into_a_reopened_versioned_cell_keeps_its_cadence() {
 }
 
 /// The engine restores a reopened cell's own counter with `set_flushed_at`:
-/// it sticks across a live write and is what `flushed_at_snapshot` reports.
+/// it sticks across a live write and is what a table snapshot reports.
 #[cfg(feature = "experimental-distributed")]
 #[test]
 fn set_flushed_at_restores_a_reopened_versioned_cell() {
@@ -95,7 +95,7 @@ fn set_flushed_at_restores_a_reopened_versioned_cell() {
     table.set_flushed_at(context, &cell, 12_345);
     assert_eq!(only_cadence(&table), 12_345);
     assert_eq!(
-        table.flushed_at_snapshot(),
+        table.snapshot(&loader).flushed_at,
         BTreeMap::from([((KeySpace::first().0, cell), 12_345)]),
         "the snapshot lists every cell with its cadence"
     );

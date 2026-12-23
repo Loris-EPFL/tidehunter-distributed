@@ -18,9 +18,8 @@ pub(super) enum DurablePoll {
 /// log syncer has work: an open live extent with leased bytes it has not adopted,
 /// or a synced frontier lagging the appended one. When it does, the nudge raises
 /// a barrier demand and parks; the syncer adopts before it persists, so the
-/// serving round makes the leased bytes durable and installs the strict live root
-/// over them. The hub answers the parked poll when the round completes, or at the
-/// deadline with the current report.
+/// serving round makes the leased bytes durable. The hub answers the parked poll
+/// when the round completes, or at the deadline with the current report.
 pub(super) fn durable_progress_poll(
     shared: &Shared,
     authority_epoch: u64,
