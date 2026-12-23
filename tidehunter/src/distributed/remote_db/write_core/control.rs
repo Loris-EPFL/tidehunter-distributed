@@ -501,6 +501,7 @@ impl WriteCore {
         let skip_checkpoint = std::mem::take(&mut self.test_hooks.lock().skip_shutdown_checkpoint);
         #[cfg(not(test))]
         let skip_checkpoint = false;
+        let mut deferred_store = None;
         if result.is_ok() && !skip_checkpoint {
             // Test hooks at the shutdown snapshot: park here (so a test can
             // observe the closed allocation state), or fail before it stores
@@ -525,15 +526,10 @@ impl WriteCore {
             result = if interrupted {
                 Err(LocalDbError::new("injected shutdown snapshot interruption"))
             } else {
-                // A deferred shutdown store is reported: the region on disk is
-                // the previous one.
-                let mut deferral = None;
-                self.snapshot_with_gate(&AtomicBool::new(false), &mut deferral)
-                    .and_then(|_| match deferral.take() {
-                        Some(deferral) => Err(deferral),
-                        None => {
+                self.snapshot_with_gate(&AtomicBool::new(false), &mut deferred_store)
+                    .map(|_| {
+                        if deferred_store.is_none() {
                             self.retire_left_files();
-                            Ok(())
                         }
                     })
             };
@@ -648,6 +644,11 @@ impl WriteCore {
             .store(elapsed(started), Ordering::Relaxed);
         if result.is_ok() {
             result = after_seal(self);
+        }
+        // Reported only now: the owners still seal, but the region on disk is
+        // the previous one.
+        if let Some(deferral) = deferred_store {
+            combine_error(&mut result, deferral);
         }
         if let Err(error) = &result {
             self.fail(LocalDbError::new(error.message()));
