@@ -205,6 +205,14 @@ type FailureReply = Result<(), TcpError>;
 type QuiesceReply = Result<(), TcpError>;
 type ShutdownReply = ();
 
+/// An owner asked for the slot of a file.
+enum Asked {
+    Attached(Arc<FileSlot>),
+    Reply(mpsc::Receiver<ResolveReply>),
+    /// The owner's mailbox was full: ask again, waiting for room.
+    Full,
+}
+
 enum ControlCommand {
     Resolve {
         position: PhysicalValueAddress,
@@ -231,6 +239,9 @@ enum ControlCommand {
     ForceControllerLost { reply: mpsc::SyncSender<()> },
     #[cfg(test)]
     FailNextResolve { kind: io::ErrorKind },
+    /// Takes the client lock and does nothing.
+    #[cfg(test)]
+    Noop,
 }
 
 struct MailboxState {
@@ -426,6 +437,9 @@ struct RingSlab {
     next_ring: Mutex<Option<RingHook>>,
     #[cfg(test)]
     next_resolve_cold: AtomicBool,
+    /// Resolve questions sent to the control actors.
+    #[cfg(test)]
+    resolves_sent: std::sync::atomic::AtomicUsize,
     /// One-shot pause of a read after its submission.
     #[cfg(test)]
     submitted_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<bool>)>>,
@@ -464,6 +478,8 @@ impl RingSlab {
             next_ring: Mutex::new(None),
             #[cfg(test)]
             next_resolve_cold: AtomicBool::new(false),
+            #[cfg(test)]
+            resolves_sent: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1017,7 +1033,7 @@ impl DirectReads {
         if self.state.serving_generation.load(Ordering::Acquire) != self.epoch {
             return None;
         }
-        // The test hook of `resolve_one`, which takes it, also covers this path.
+        // The test hook of `ask`, which takes it, also covers this path.
         #[cfg(test)]
         if self.slab.next_resolve_cold.load(Ordering::SeqCst) {
             return None;
@@ -1045,19 +1061,74 @@ impl DirectReads {
         Some(snapshots)
     }
 
-    /// Resolve one position to its attached file slot, asking the owner
-    /// control actor on a snapshot miss. A temporary pin or capacity wait
-    /// returns after one owner wake slice and retries within the deadline.
-    fn resolve_one(
+    /// The attached file slot of a position from the owner's snapshot, or the
+    /// question to its control actor. Does not wait for the answer. With
+    /// `wait`, a full mailbox is waited on until `deadline`.
+    fn ask(
         &self,
         node: usize,
         position: PhysicalValueAddress,
         deadline: Instant,
-    ) -> Result<Arc<FileSlot>, LocalDbError> {
+        wait: bool,
+    ) -> Result<Asked, LocalDbError> {
         let owner = self
             .owners
             .get(node)
             .ok_or_else(|| LocalDbError::new("read owner index out of range"))?;
+        if Instant::now() >= deadline {
+            return Err(deadline_error("remote read deadline expired"));
+        }
+        if self.state.failed.load(Ordering::Acquire) || self.state.stopped.load(Ordering::SeqCst) {
+            return Err(LocalDbError::new("read authority is poisoned or closed"));
+        }
+        if self.state.serving_generation.load(Ordering::Acquire) != self.epoch {
+            return Err(LocalDbError::new("read authority changed"));
+        }
+        #[cfg(test)]
+        let cold = self.slab.next_resolve_cold.swap(false, Ordering::SeqCst);
+        #[cfg(not(test))]
+        let cold = false;
+        if !cold {
+            let snapshot = owner.snapshot.load();
+            if snapshot.authority == self.epoch
+                && snapshot.session == owner.session.load(Ordering::Acquire)
+                && snapshot.lost_pins == owner.pins.lost_sessions()
+                && let Some(slot) = snapshot.lookup(self.wal_file_bytes, &position)
+            {
+                return Ok(Asked::Attached(Arc::clone(slot)));
+            }
+        }
+        let (reply, responses) = mpsc::sync_channel(1);
+        let command = ControlCommand::Resolve {
+            position,
+            deadline,
+            reply,
+        };
+        let send_by = if wait { deadline } else { Instant::now() };
+        match owner.send(command, send_by) {
+            Ok(()) => {
+                // Relaxed: a count tests read after the call returned.
+                #[cfg(test)]
+                self.slab.resolves_sent.fetch_add(1, Ordering::Relaxed);
+                Ok(Asked::Reply(responses))
+            }
+            Err(ControlSendError::TimedOut) if !wait => Ok(Asked::Full),
+            Err(ControlSendError::TimedOut) => Err(deadline_error("remote read deadline expired")),
+            Err(ControlSendError::Closed) => Err(LocalDbError::new("read control actor stopped")),
+        }
+    }
+
+    /// Wait for the slot that `asked` leads to, asking again while the slot
+    /// retires, a pin waits or a lost connection is replaced. A temporary pin
+    /// or capacity wait returns after one owner wake slice and retries within
+    /// the deadline.
+    fn answer(
+        &self,
+        node: usize,
+        position: PhysicalValueAddress,
+        deadline: Instant,
+        mut asked: Asked,
+    ) -> Result<Arc<FileSlot>, LocalDbError> {
         // A read that began before a pin session loss may finish: retirement
         // revokes the namespace (enable=0 drains target I/O and leaves a
         // durable tombstone) before the root commit and unlink, and the read
@@ -1066,85 +1137,53 @@ impl DirectReads {
         // descriptor stays dead.
         let mut reconnect_retries = 0u8;
         loop {
-            if Instant::now() >= deadline {
-                return Err(deadline_error("remote read deadline expired"));
-            }
-            if self.state.failed.load(Ordering::Acquire)
-                || self.state.stopped.load(Ordering::SeqCst)
-            {
-                return Err(LocalDbError::new("read authority is poisoned or closed"));
-            }
-            if self.state.serving_generation.load(Ordering::Acquire) != self.epoch {
-                return Err(LocalDbError::new("read authority changed"));
-            }
-            #[cfg(test)]
-            let cold = self.slab.next_resolve_cold.swap(false, Ordering::SeqCst);
-            #[cfg(not(test))]
-            let cold = false;
-            if !cold {
-                let snapshot = owner.snapshot.load();
-                if snapshot.authority == self.epoch
-                    && snapshot.session == owner.session.load(Ordering::Acquire)
-                    && snapshot.lost_pins == owner.pins.lost_sessions()
-                    && let Some(slot) = snapshot.lookup(self.wal_file_bytes, &position)
-                {
-                    return Ok(Arc::clone(slot));
+            let responses = match asked {
+                Asked::Attached(slot) => return Ok(slot),
+                Asked::Reply(responses) => responses,
+                Asked::Full => {
+                    asked = self.ask(node, position, deadline, true)?;
+                    continue;
                 }
-            }
-            let (reply, responses) = mpsc::sync_channel(1);
-            let command = ControlCommand::Resolve {
-                position,
-                deadline,
-                reply,
             };
-            match owner.send(command, deadline) {
-                Ok(()) => {}
-                Err(ControlSendError::TimedOut) => {
-                    return Err(deadline_error("remote read deadline expired"));
-                }
-                Err(ControlSendError::Closed) => {
-                    return Err(LocalDbError::new("read control actor stopped"));
-                }
-            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(deadline_error("remote read deadline expired"));
             }
             match responses.recv_timeout(remaining) {
                 Ok(Ok(Some(slot))) => {
-                    if slot.is_retiring() || slot.controller_lost() {
-                        continue;
+                    if !slot.is_retiring() && !slot.controller_lost() {
+                        return Ok(slot);
                     }
-                    return Ok(slot);
                 }
                 Ok(Ok(None)) => {
-                    self.wait_owner_wake(owner, deadline)?;
+                    // `ask` checked the index.
+                    self.wait_owner_wake(&self.owners[node], deadline)?;
                 }
                 Ok(Err(error)) => {
-                    if error.kind() == io::ErrorKind::ConnectionAborted
+                    if !(error.kind() == io::ErrorKind::ConnectionAborted
                         && reconnect_retries < MAX_CONTROLLER_LOSSES
-                        && Instant::now() < deadline
+                        && Instant::now() < deadline)
                     {
-                        reconnect_retries += 1;
-                        continue;
+                        let local = transport_error(error);
+                        self.state.note_read_error(node);
+                        // The owner, the controller pool or the session
+                        // refused: only this read fails, and the next one asks
+                        // again. A superseded epoch is not a read error: another
+                        // coordinator fenced this one, which must stop serving,
+                        // caches included.
+                        if local.message() == crate::distributed::tcp::STALE_AUTHORITY {
+                            super::super::record_first_failure(
+                                &self.state.first_failure,
+                                None,
+                                None,
+                                "read_control",
+                                &local,
+                            );
+                            self.state.poison();
+                        }
+                        return Err(local);
                     }
-                    let local = transport_error(error);
-                    self.state.note_read_error(node);
-                    // The owner, the controller pool or the session refused:
-                    // only this read fails, and the next one asks again. A
-                    // superseded epoch is not a read error: another coordinator
-                    // fenced this one, which must stop serving, caches included.
-                    if local.message() == crate::distributed::tcp::STALE_AUTHORITY {
-                        super::super::record_first_failure(
-                            &self.state.first_failure,
-                            None,
-                            None,
-                            "read_control",
-                            &local,
-                        );
-                        self.state.poison();
-                    }
-                    return Err(local);
+                    reconnect_retries += 1;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Err(deadline_error("remote read deadline expired"));
@@ -1153,7 +1192,72 @@ impl DirectReads {
                     return Err(LocalDbError::new("read control actor stopped"));
                 }
             }
+            asked = self.ask(node, position, deadline, true)?;
         }
+    }
+
+    /// The file slot of every one of `members`. Members of one file share one
+    /// question. Every owner is asked before any answer is waited for, so that
+    /// the call takes as long as its slowest owner. A deadline names every
+    /// owner that had time and did not answer.
+    fn resolve_all(
+        &self,
+        members: &[(usize, PhysicalValueAddress)],
+        deadline: Instant,
+    ) -> Result<SmallVec<[Arc<FileSlot>; 1]>, LocalDbError> {
+        let file = |&(node, position): &(usize, PhysicalValueAddress)| {
+            (
+                node,
+                position.segment_generation,
+                position.partition,
+                position.offset / self.wal_file_bytes,
+            )
+        };
+        let mut files = SmallVec::<[(usize, PhysicalValueAddress); 1]>::new();
+        let of_member: SmallVec<[usize; 1]> = members
+            .iter()
+            .map(|member| {
+                files
+                    .iter()
+                    .position(|known| file(known) == file(member))
+                    .unwrap_or_else(|| {
+                        files.push(*member);
+                        files.len() - 1
+                    })
+            })
+            .collect();
+        let sent = Instant::now();
+        let mut asked = SmallVec::<[Asked; 1]>::with_capacity(files.len());
+        for (node, position) in &files {
+            // A full mailbox must not hold back the other owners.
+            asked.push(self.ask(*node, *position, deadline, false)?);
+        }
+        let mut slots = SmallVec::<[Arc<FileSlot>; 1]>::with_capacity(files.len());
+        let mut asked = asked.into_iter();
+        for (node, position) in &files {
+            let Some(question) = asked.next() else { break };
+            match self.answer(*node, *position, deadline, question) {
+                Ok(slot) => slots.push(slot),
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut
+                        && had_time(sent, deadline, self.timeout) =>
+                {
+                    let mut late = SmallVec::<[usize; 4]>::new();
+                    late.push(*node);
+                    for ((other, _), question) in files[slots.len() + 1..].iter().zip(asked) {
+                        if let Asked::Reply(responses) = question
+                            && matches!(responses.try_recv(), Err(mpsc::TryRecvError::Empty))
+                            && !late.contains(other)
+                        {
+                            late.push(*other);
+                        }
+                    }
+                    return Err(error.with_late_owners(late));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(of_member.iter().map(|&at| Arc::clone(&slots[at])).collect())
     }
 
     /// Wait for owner control progress, a pin release or a cold snapshot
@@ -1416,34 +1520,23 @@ impl DirectReads {
                 return Err(deadline_error("remote read deadline expired"));
             }
             let mut resolved = SmallVec::<[(SlotRef<'_>, usize); 1]>::with_capacity(unique.len());
-            for (node, position) in &unique {
-                let slot = match &warm {
-                    Some(snapshots) => {
+            match &warm {
+                Some(snapshots) => {
+                    for (node, position) in &unique {
                         let held = snapshots.iter().find(|(known, _)| known == node).and_then(
                             |(_, snapshot)| snapshot.lookup(self.wal_file_bytes, position),
                         );
                         // A slot started to retire since the check above.
                         let Some(slot) = held else { break };
-                        SlotRef::Snapshot(slot)
+                        resolved.push((SlotRef::Snapshot(slot), *node));
                     }
-                    None => {
-                        // Name the owner that missed the deadline, so that a
-                        // multi-get does not wait for it again. An owner asked
-                        // after others used most of the time is not blamed.
-                        let asked = Instant::now();
-                        let resolved = self.resolve_one(*node, *position, deadline);
-                        SlotRef::Resolved(resolved.map_err(|error| {
-                            if error.kind() == io::ErrorKind::TimedOut
-                                && had_time(asked, deadline, self.timeout)
-                            {
-                                error.with_late_owners([*node])
-                            } else {
-                                error
-                            }
-                        })?)
-                    }
-                };
-                resolved.push((slot, *node));
+                }
+                None => resolved.extend(
+                    self.resolve_all(&unique, deadline)?
+                        .into_iter()
+                        .zip(&unique)
+                        .map(|(slot, (node, _))| (SlotRef::Resolved(slot), *node)),
+                ),
             }
             if resolved.len() != unique.len() {
                 continue;
@@ -1856,6 +1949,27 @@ impl DirectReads {
             )
             .expect("read control actor takes the test command");
         self.slab.next_resolve_cold.store(true, Ordering::SeqCst);
+    }
+
+    /// Fill the mailbox of `node`'s stalled control actor: it holds one command
+    /// waiting for the client lock and takes no more.
+    #[cfg(test)]
+    pub(super) fn fill_mailbox_for_test(&self, node: usize) {
+        let owner = &self.owners[node];
+        let far = Instant::now() + Duration::from_secs(10);
+        owner
+            .send(ControlCommand::Noop, far)
+            .expect("read control actor takes the test command");
+        while !owner.mailbox.state.lock().queue.is_empty() {
+            assert!(Instant::now() < far, "the actor takes the command");
+            thread::yield_now();
+        }
+        while owner.send(ControlCommand::Noop, Instant::now()).is_ok() {}
+    }
+
+    #[cfg(test)]
+    pub(super) fn resolves_sent_for_test(&self) -> usize {
+        self.slab.resolves_sent.load(Ordering::Relaxed)
     }
 
     /// Stall `node`'s control actor while the guard lives.
@@ -2419,6 +2533,8 @@ fn run_owner_control(
             }
             #[cfg(test)]
             ControlCommand::FailNextResolve { kind } => cache.fail_next_resolve_for_test(kind),
+            #[cfg(test)]
+            ControlCommand::Noop => drop(client.lock()),
             #[cfg(test)]
             ControlCommand::ForceControllerLost { reply } => {
                 let client_guard = client.lock();

@@ -117,7 +117,7 @@ it.
 |---|---|
 | Control session lost, or a write deadline passed | Resumed: the coordinator reconnects, asks how far each extent is adopted and rewrites only the rest |
 | Data queue could not be opened, no write outstanding | Resumed |
-| Data path lost with writes outstanding (a failed or cancelled device write) | The database stops: a late older page image could erase a confirmed frame. Reopen |
+| Data path lost under an open write queue (a failed or cancelled device write, or a lost controller, which reads share) | The database stops: a late older page image could erase a confirmed frame. Reopen |
 
 ### 2.5 One path per WAL subsystem
 
@@ -203,7 +203,7 @@ then records the seal; a failed sync poisons the stream
 
 ## 6. Control plane
 
-- Wire protocol **53** (`tcp.rs` `PROTOCOL`). A peer with another protocol or
+- The wire protocol has one number (`tcp.rs` `PROTOCOL`). A peer with another protocol or
   transport mode is refused; rebuild all processes together. Request and
   response tags are frozen (`tcp/wire_tag_tests.rs`).
 - Every control request has one deadline: the data timeout, or at least 34.5 s

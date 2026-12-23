@@ -833,6 +833,8 @@ fn live_bench_closed_loop() {
 #[test]
 #[ignore = "explicit four-owner small-put contention diagnosis; not hardware evidence"]
 fn small_put_multiowner_workstation() {
+    // The report carries the authority times.
+    crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
     let calls = std::env::var("TH_SMALL_PUT_CALLS")
         .map(|value| value.parse::<usize>().unwrap())
         .unwrap_or(8192);
@@ -1182,7 +1184,6 @@ fn overhead_case(
         |config| {
             config.max_pending_batches = 128;
             config.max_pending_bytes = 64 * MIB;
-            config.max_admitted_batches = calls + 8192;
             config.owner_append_occupancy = 8;
             config.read_cache_bytes = 0;
             config.storage.batch_limits.max_operations = 32;

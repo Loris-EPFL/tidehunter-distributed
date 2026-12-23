@@ -283,7 +283,6 @@ pub(super) fn leased_owner(dir: &Path, native: &Config) -> BackendResult<LeasedO
         max_reference_metadata_bytes: 64 * MIB,
         coordinator: CoordinatorSpec {
             timeout_secs: 60,
-            max_admitted_batches: 8192,
             max_pending_batches: 64,
             max_pending_bytes: MAX_PENDING_BYTES,
             read_memory_allowance_bytes: 256 * MIB,

@@ -61,6 +61,9 @@ pub(crate) fn is_empty_value_position(
 /// Rows one `read_many` call may hold as fetched frames, the same page size the
 /// exact scan builder used.
 pub(crate) const MAX_PAGE_RECORDS: usize = 256;
+/// Bound on the lookups of one read whose record is missing: each further one
+/// needs another relocation pass to have moved the key during that read.
+const MAX_RE_RESOLVES: usize = 4;
 
 /// A failure the value path may retry once.
 ///
@@ -80,9 +83,9 @@ fn retryable_read_error(error: &LocalDbError) -> bool {
 
 /// Run `guard` and then `again` exactly once, if `first` failed retryably.
 ///
-/// The whole retry policy of the value path: one re-resolve after a failure that
-/// the index can repair, then a typed error. `again` runs at most once, so a
-/// permanently failing address cannot spin.
+/// The whole retry policy of the value path: one second attempt after a failure
+/// that the index can repair, then a typed error. `again` runs at most once, so
+/// a permanently failing address cannot spin.
 ///
 /// Three outcomes are returned unchanged, never wrapped:
 ///
@@ -123,19 +126,6 @@ pub(crate) fn retry_once<T>(
                 }
             })
         }
-    }
-}
-
-/// Apply the latched-view rule for an unreachable member: absent, exactly as
-/// native answers for a reclaimed position. A live read returns the typed
-/// eviction unchanged.
-fn latched_absent<T>(
-    result: Result<Option<T>, LocalDbError>,
-    latched: bool,
-) -> Result<Option<T>, LocalDbError> {
-    match result {
-        Err(error) if latched && error.is_evicted_during_read() => Ok(None),
-        other => other,
     }
 }
 
@@ -273,22 +263,24 @@ impl ValueReader {
         self.read_position(ks, key, position)
     }
 
-    /// Read with exactly one re-resolve.
+    /// Read, looking the key up again while its record is missing.
     ///
     /// The index resolved `position` at some cut, and the owner may retire the
     /// file that holds it between that lookup and this fetch (release is an
     /// unlink plus a directory sync, with no reader pin in this design). The
-    /// caller's `resolve` re-runs the same index lookup at the same cut once:
-    /// the entry either moved, in which case its new address is read, or it is
-    /// gone, in which case the read is not-found. A second fetch failure is the
-    /// typed `value evicted during read` error — never a retry loop.
+    /// caller's `resolve` re-runs the same index lookup at the same cut: the
+    /// entry either moved, in which case its new address is read, or it is
+    /// gone, in which case the read is not-found. A lookup that names the
+    /// missing record again ends the read, as do `MAX_RE_RESOLVES` lookups of
+    /// records that are all missing: with the typed `value evicted during read`
+    /// error, unless the record was reclaimed (below).
     ///
-    /// `latched` marks a read at a held checkpoint cut. Such a read answers a
-    /// frame a pass reclaimed as absent, which is native's storage-layer result
-    /// for an unreachable position (`Db::resolve_record_frame` returns `None`,
-    /// and `DbCheckpoint` reads through it); native's checkpoint docs say the
-    /// view does not hold WAL files. A live read keeps the typed eviction,
-    /// because only a held cut can name a frame retirement has passed.
+    /// A missing record that the lookup still names, below the retired start of
+    /// its stream, is absent, on a live read and on a checkpoint read: a pass
+    /// reclaimed it, and an index entry may still name it (a filtered key in a
+    /// deeper level, or a view older than the pass). This is native's answer
+    /// for an unreachable position (`Db::looked_up_position_reachable`). At or
+    /// above that start a missing record is lost, and stays an error.
     ///
     /// The re-resolve may instead find the key resident in the native per-cell
     /// value LRU (a newer write of the same key fills it at publication), and
@@ -299,16 +291,14 @@ impl ValueReader {
         ks: KeySpace,
         key: &[u8],
         position: VersionPosition,
-        resolve: impl FnOnce() -> Result<Option<ResolvedValue>, LocalDbError>,
-        latched: bool,
+        resolve: impl FnMut() -> Result<Option<ResolvedValue>, LocalDbError>,
     ) -> Result<Option<Bytes>, LocalDbError> {
-        let result = self.resolve_retrying(
+        self.resolve_retrying(
             position,
             resolve,
             |at| self.read_position(ks, key, at),
             |_full_key, value| Ok(Some(value)),
-        );
-        latched_absent(result, latched)
+        )
     }
 
     /// Like [`Self::read_with_resolve`], but returns the member's **full key** with
@@ -318,27 +308,32 @@ impl ValueReader {
     /// reduced one (`Reduction`/`Hash` keyspaces), so the scan needs the key the
     /// member itself carries; a resident value carries the key it was stored
     /// under. The same CRC and key-binding checks, retry policy and
-    /// decode-failure counter apply; `Ok(None)` means a tombstone or an entry the
-    /// re-resolve found gone.
+    /// decode-failure counter apply; `Ok(None)` means a tombstone, a reclaimed
+    /// record or an entry the re-resolve found gone.
     pub(crate) fn read_entry_with_resolve(
         &self,
         ks: KeySpace,
         indexed_key: &[u8],
         position: VersionPosition,
-        resolve: impl FnOnce() -> Result<Option<ResolvedValue>, LocalDbError>,
-        latched: bool,
+        resolve: impl FnMut() -> Result<Option<ResolvedValue>, LocalDbError>,
     ) -> Result<Option<(Bytes, Bytes)>, LocalDbError> {
-        let result = self.resolve_retrying(
+        self.resolve_retrying(
             position,
             resolve,
             |at| self.read_entry_position(ks, indexed_key, at),
             |full_key, value| Ok(Some((full_key, value))),
-        );
-        latched_absent(result, latched)
+        )
+    }
+
+    /// Whether the record at `position` may have been reclaimed: it is below
+    /// the retired start of its stream, so only a read can tell.
+    pub(crate) fn may_be_reclaimed(&self, position: VersionPosition) -> bool {
+        self.locations
+            .below_retired_start(position.location_id(), position.offset())
     }
 
     /// The one retry policy of the value path: read, and on a retired-member
-    /// failure re-resolve exactly once and read again.
+    /// failure look the key up again and read what it names.
     ///
     /// `resident` converts a re-resolve that the native value LRU answered: the
     /// value is already in hand, so no owner is contacted. Both readers keep
@@ -346,7 +341,7 @@ impl ValueReader {
     fn resolve_retrying<T>(
         &self,
         position: VersionPosition,
-        resolve: impl FnOnce() -> Result<Option<ResolvedValue>, LocalDbError>,
+        mut resolve: impl FnMut() -> Result<Option<ResolvedValue>, LocalDbError>,
         read: impl Fn(VersionPosition) -> Result<Option<T>, LocalDbError>,
         resident: impl FnOnce(Bytes, Bytes) -> Result<Option<T>, LocalDbError>,
     ) -> Result<Option<T>, LocalDbError> {
@@ -356,21 +351,39 @@ impl ValueReader {
             position.batch(),
             // Poison carries its own cause and must not be masked by a retry.
             || self.lanes.ensure_healthy(),
-            || match resolve()? {
-                Some(ResolvedValue::Resident { full_key, value }) => resident(full_key, value),
-                // The index returned the same physical member, so the fetch would
-                // fail again for the same reason: the member is unreachable and
-                // no relocation exists. A latched view answers absent, as native
-                // does for a reclaimed position.
-                Some(ResolvedValue::Position(resolved)) if resolved.same_physical(&position) => {
-                    Err(LocalDbError::evicted_during_read(
-                        position.batch(),
-                        "re-resolve returned the same physical member",
-                        "the member is unreachable",
-                    ))
+            || {
+                let mut missing = position;
+                for _ in 0..MAX_RE_RESOLVES {
+                    let resolved = match resolve()? {
+                        Some(ResolvedValue::Resident { full_key, value }) => {
+                            return resident(full_key, value);
+                        }
+                        Some(ResolvedValue::Position(resolved)) => resolved,
+                        None => return Ok(None),
+                    };
+                    // Nothing moved the record, so it would be missed again and
+                    // is not fetched twice. Only this repeat proves that a
+                    // reclaimed record has no other copy.
+                    if resolved.same_physical(&missing) {
+                        if self.may_be_reclaimed(resolved) {
+                            return Ok(None);
+                        }
+                        return Err(LocalDbError::evicted_during_read(
+                            position.batch(),
+                            "re-resolve returned the same physical member",
+                            "the member is unreachable",
+                        ));
+                    }
+                    match read(resolved) {
+                        Err(error) if retryable_read_error(&error) => missing = resolved,
+                        other => return other,
+                    }
                 }
-                Some(ResolvedValue::Position(resolved)) => read(resolved),
-                None => Ok(None),
+                Err(LocalDbError::evicted_during_read(
+                    position.batch(),
+                    "every re-resolved member was missing",
+                    "the lookups are exhausted",
+                ))
             },
         )
     }

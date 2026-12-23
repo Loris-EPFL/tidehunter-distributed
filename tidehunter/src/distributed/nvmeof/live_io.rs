@@ -573,28 +573,6 @@ impl LiveIo {
         )
     }
 
-    /// A single-namespace recovery read queue that never attaches another
-    /// namespace. It registers only its dense
-    /// one-slot file table, avoiding the sparse 1025-slot table allocated by
-    /// the attach-capable shared ring for every short-lived recovery queue.
-    pub(crate) fn new_exclusive(
-        namespace: impl Into<Arc<LiveNamespace>>,
-        max_inflight_slots: usize,
-        max_inflight_bytes: usize,
-        polled: bool,
-    ) -> Result<Self, LiveIoError> {
-        let namespace = namespace.into();
-        let block_size = namespace.block_size;
-        Self::create(
-            Some(namespace),
-            block_size,
-            max_inflight_slots,
-            max_inflight_bytes,
-            polled,
-            false,
-        )
-    }
-
     /// A private read ring with no own namespace and no fixed-file table.
     /// Every read names its namespace descriptor in the SQE. The ring keeps a
     /// small idle block cache so one reading thread does not allocate on every

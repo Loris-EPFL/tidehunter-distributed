@@ -650,6 +650,9 @@ struct OwnerShared {
     synced_end: AtomicU64,
     /// Set by a waiter, consumed by the poller's next poll.
     nudge: AtomicBool,
+    /// Test hook: the poller's next poll reports a lost wait.
+    #[cfg(test)]
+    lose_wait: AtomicBool,
 }
 
 #[derive(Default)]
@@ -1035,6 +1038,15 @@ impl DurableCut {
             .map_or(0, |samples| samples.load(Ordering::Relaxed))
     }
 
+    /// Test hook: the next poll of `owner` reports a lost wait.
+    #[cfg(test)]
+    pub(super) fn lose_next_wait(&self, owner: usize) {
+        if let Some(state) = self.shared.owners.get(owner) {
+            // Relaxed: the test arms it before the nudge that makes the poll.
+            state.lose_wait.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Test hook: how many times the poller of `owner` entered its idle park.
     #[cfg(test)]
     pub(super) fn park_entries(&self, owner: usize) -> u64 {
@@ -1124,9 +1136,9 @@ impl Drop for DurableCut {
 /// answers when its round ends. The stop wake (second part of `stop`) ends a
 /// parked request at once; that exit takes no failed-poll path and advances
 /// nothing. A route that cannot wait without spinning
-/// (`TcpError::is_wait_unavailable`) ends this poller: reconnecting would repeat
-/// the owner's Status without fixing the route, and the cut of this owner then
-/// stays at its last report, so a waiter reports the missing coverage.
+/// (`TcpError::is_wait_unavailable`) fails the cut, as a stopped owner does:
+/// reconnecting would repeat the owner's Status without fixing the route, and
+/// this owner's writes could then never be certified.
 fn poll_owner(
     owner: usize,
     target: &PollTarget,
@@ -1139,13 +1151,15 @@ fn poll_owner(
     let Some(state) = shared.owners.get(owner) else {
         return;
     };
-    let unavailable = |error: &TcpError| {
+    // Both classes end this poller and fail the cut: the owner's workers will
+    // never answer again, or no later poll can wait for them.
+    let terminal = |error: &TcpError| error.is_owner_failed() || error.is_wait_unavailable();
+    let fail = |error: &TcpError| {
         Shared::bump(&shared.counters.poll_failures);
-        // Observer output only; the stopped poller is the authority signal.
-        eprintln!(
-            "durable cut poller for partition {} stopped: {error}",
+        shared.fail_cut(format!(
+            "owner partition {} stopped: {error}",
             target.partition
-        );
+        ));
     };
     let mut client = Some(client);
     let mut generation = 0;
@@ -1170,15 +1184,8 @@ fn poll_owner(
         if client.is_none() {
             match (target.connect)(wake.clone()) {
                 Ok(connection) => client = Some(connection),
-                Err(error) if error.is_owner_failed() => {
-                    shared.fail_cut(format!(
-                        "owner partition {} stopped: {error}",
-                        target.partition
-                    ));
-                    return;
-                }
-                Err(error) if error.is_wait_unavailable() => {
-                    unavailable(&error);
+                Err(error) if terminal(&error) => {
+                    fail(&error);
                     return;
                 }
                 Err(_) => {
@@ -1195,28 +1202,21 @@ fn poll_owner(
         };
         // AcqRel: consume the request exactly once.
         state.nudge.swap(false, Ordering::AcqRel);
-        let report = match connection.durable_progress(
-            epoch,
-            epoch,
-            generation,
-            DURABLE_PROGRESS_MAX_WAIT,
-            true,
-        ) {
+        let polled =
+            connection.durable_progress(epoch, epoch, generation, DURABLE_PROGRESS_MAX_WAIT, true);
+        #[cfg(test)]
+        let polled = if state.lose_wait.swap(false, Ordering::Relaxed) {
+            Err(TcpError::wait_unavailable("injected lost wait"))
+        } else {
+            polled
+        };
+        let report = match polled {
             Ok(report) => Some(report).filter(|report| valid_report(report, epoch)),
             // The stop wake ended the wait; not a failed poll.
             Err(_) if shared.stopping() => return,
-            // The owner's control owner stopped after a persistence failure:
-            // its workers will never answer again, so fail the cut now instead
-            // of retrying to the waiter's timeout.
-            Err(error) if error.is_owner_failed() => {
-                shared.fail_cut(format!(
-                    "owner partition {} stopped: {error}",
-                    target.partition
-                ));
-                return;
-            }
-            Err(error) if error.is_wait_unavailable() => {
-                unavailable(&error);
+            // Fail the cut now instead of retrying to the waiter's timeout.
+            Err(error) if terminal(&error) => {
+                fail(&error);
                 return;
             }
             Err(_) => None,

@@ -96,7 +96,6 @@ fn external_document() -> serde_json::Value {
             "server_name": "fixture-admission"
         },
         "timeout": {"secs": 30, "nanos": 0},
-        "max_admitted_batches": 8192,
         "max_pending_batches": 64,
         "max_pending_bytes": 33_554_432,
         "owner_append_occupancy": 16,

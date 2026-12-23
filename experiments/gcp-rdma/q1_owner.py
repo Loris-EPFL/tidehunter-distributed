@@ -43,7 +43,7 @@ def verify_ready(receipt, launch, expected_boot_id, *, previous=None):
     if "history_persistence" in launch:  # L2 before the R3 cutover
         names += " history_persistence"
     fields(receipt, names, "OwnerHost receipt")
-    fields(receipt["durability"], "tier max_unsynced_age_ms max_pending_completions", "OwnerHost durability")
+    fields(receipt["durability"], "tier max_pending_completions", "OwnerHost durability")
     require(receipt.get("history_persistence") == launch.get("history_persistence")
             and integer(receipt["partition"], 0) and receipt["partition"] == launch["partition"]
             and receipt["address"] == launch["listen"] and receipt["launch_nonce"] == launch["launch_nonce"]
