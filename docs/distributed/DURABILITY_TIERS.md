@@ -31,6 +31,10 @@ Each owner WAL has one frontier and one syncer thread (`value-wal-syncer`,
   (default unset) adds an age trigger; it does not bound the loss.
 - A sync error is sticky: the frontier fails, waiters get an error and the
   owner must reopen.
+- A new WAL file is preallocated without a sync: its data and name become
+  durable with the first barrier that covers its bytes, as single-node. A
+  sealed target marker records its file's size, so the file and its directory
+  are synced before the marker is published (`nvmeof/live_target.rs`).
 
 ## Region store rule
 
@@ -79,9 +83,11 @@ end, fails the open: synced data is lost (`storage/wal_replay.rs`). Recovery
 syncs the files it keeps before it seals the stream, as native's next region
 store syncs its value WAL.
 
-A directory with a `commit-<partition>.log` ledger is refused at open.
+Recovery also refuses a missing file between two present ones. This relies on
+the filesystem persisting directory entries in order, as ext4 and XFS do; POSIX
+does not promise it.
 
-> Open: log frame format, part 2.
+A directory with a `commit-<partition>.log` ledger is refused at open.
 
 ## Failures
 

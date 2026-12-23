@@ -1095,6 +1095,58 @@ fn write_protect_refuses_a_namespace_whose_identify_uuids_differ() {
     );
 }
 
+/// A power loss must not leave a marker whose file or file name is lost, so a
+/// marker is published only after both syncs: a failed one publishes nothing,
+/// also for the other files of its batch, and a retry succeeds.
+#[test]
+fn a_marker_is_published_only_after_its_file_and_directory_are_synced() {
+    for (batch, fail_directory) in [(false, false), (false, true), (true, false), (true, true)] {
+        let f = Fixture::new();
+        let manager = f.open().unwrap();
+        let directory = f._tmp.path().join("epoch");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("wal");
+        fs::write(&path, [7u8; 4096]).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let second = LiveFileIdentity {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            ..f.file.clone()
+        };
+        let mut files = vec![&second];
+        if batch {
+            files.insert(0, &f.file);
+        }
+        let seal = || match batch {
+            true => manager.write_sealed_all(files.iter().copied()),
+            false => manager.write_sealed(&second),
+        };
+        FAIL_MARKED_SYNC.lock().push(if fail_directory {
+            directory.clone()
+        } else {
+            second.path.clone()
+        });
+
+        seal().unwrap_err();
+        for file in &files {
+            assert_eq!(manager.sealed_file(&file.path).unwrap(), None);
+        }
+        let pending = fs::read_dir(f.config.state_dir.join("sealed"))
+            .unwrap()
+            .count();
+        assert_eq!(pending, 0, "no staged marker is left");
+
+        seal().unwrap();
+        for file in &files {
+            assert_eq!(
+                manager.sealed_file(&file.path).unwrap().as_ref(),
+                Some(*file)
+            );
+        }
+    }
+}
+
 #[test]
 fn inode_reuse_on_different_wal_path_does_not_match_marker() {
     let f = Fixture::new();
@@ -1305,32 +1357,25 @@ fn crash_before_tombstone_release_is_durable_repeats_retirement() {
     reopened.shutdown().unwrap();
 }
 
-/// A file whose inventory witness is durable was preallocated before any byte
-/// was granted, so a restart must refuse it at any other length even when no
-/// durable end record survives (a Native leased acknowledgement releases on its
-/// target completion, before the owner's persistence barrier). An unwitnessed
-/// empty successor was never granted any byte and stays legal.
+/// A restart refuses a file shorter than the synced end requires; a file past
+/// it may be empty, as nothing in it was promised.
 #[test]
-fn a_witnessed_wal_file_must_keep_its_preallocated_size() {
-    let temp = tempdir::TempDir::new("witnessed-wal-geometry").unwrap();
+fn a_synced_wal_file_must_keep_its_synced_bytes() {
+    let temp = tempdir::TempDir::new("synced-wal-geometry").unwrap();
     let epoch = temp.path().join("epoch_0000000000000001");
     fs::create_dir(&epoch).unwrap();
-    let first = epoch.join("wal_0000000000000000");
-    let successor = epoch.join("wal_0000000000000001");
-    fs::write(&first, []).unwrap();
-    fs::write(&successor, []).unwrap();
-    super::verify_live_epoch_sizes(&epoch, 4096, None, &[])
-        .expect("an unwitnessed empty successor is legal");
-    let error = super::verify_live_epoch_sizes(&epoch, 4096, None, &[0])
-        .expect_err("a witnessed file below its preallocated size is truncated");
+    fs::write(epoch.join("wal_0000000000000000"), [0u8; 4096]).unwrap();
+    fs::write(epoch.join("wal_0000000000000001"), []).unwrap();
+    super::verify_live_epoch_sizes(&epoch, 8192, Some(4096))
+        .expect("an empty file past the synced end is legal");
+    let error = super::verify_live_epoch_sizes(&epoch, 8192, Some(8192 + 1))
+        .expect_err("a file below the synced end is truncated");
     assert!(
         error
             .to_string()
             .contains("WAL backing file identity, size or allocation changed"),
         "{error}"
     );
-    fs::write(&first, [0u8; 4096]).unwrap();
-    super::verify_live_epoch_sizes(&epoch, 4096, None, &[0]).expect("the witnessed size is intact");
 }
 
 /// A client must never reach a subsystem that has no enabled namespace yet.

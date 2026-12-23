@@ -17,8 +17,8 @@ The coordinator leases an extent of an owner WAL file, writes complete frames
 into it and confirms each frame when its write completes. It reports the
 written prefix to the owner (`AdoptLiveExtent`); the owner checks the frames,
 publishes them to its frontier and syncs them. The reply carries a running
-CRC-32 over the batches, which the coordinator compares with its own. The next
-extent is leased before the current one is full (`PreleaseLiveExtent`).
+CRC-32 over the frame CRCs, which the coordinator compares with its own. The
+next extent is leased before the current one is full (`PreleaseLiveExtent`).
 
 `polled_writes` (default off) uses IOPOLL for the writes. It needs
 `queue_geometry.poll_queues >= 1` (`tcp/live_client.rs`).
@@ -44,7 +44,7 @@ extent is leased before the current one is full (`PreleaseLiveExtent`).
 
 | Source | Responsibility |
 |---|---|
-| `group.rs`, `group/packed.rs` | Complete-group encoding, decode and packed page writes. |
+| `frame.rs`, `group.rs`, `group/packed.rs` | Log frames, the batches of a frame and packed page writes. |
 | `storage.rs`, `storage/` | Extent adoption, durable frontier, recovery, seals and retirement. |
 | `nvmeof/live_storage.rs` | Extent and pinned-location data types. |
 | `nvmeof/live_target.rs` | Owned configfs lifecycle, fencing and restart reconciliation. |

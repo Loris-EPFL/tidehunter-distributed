@@ -3,8 +3,7 @@
 //! A `ReplayLiveWal` page is an exclusive control on the owner: an unlocked
 //! sealed page starts without waiting for active stream work, then takes the
 //! flush barrier of the control worker and runs its handler (the page read).
-//! The coordinator's
-//! control deadline is stamped before the owner's, so a page that waits too
+//! The coordinator's control deadline is stamped before the owner's, so a page that waits too
 //! long always ends as a bare coordinator expiry. This module keeps the owner
 //! stages of each accepted page, so a peer that abandons one makes the owner
 //! name where the page stopped: not passed on by the session, admitted but

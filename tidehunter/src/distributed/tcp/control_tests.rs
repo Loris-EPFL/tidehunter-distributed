@@ -982,7 +982,6 @@ pub(super) mod live_fencing {
             .unwrap();
         assert_eq!(third.extent.segment.file_index, 1);
         assert_eq!(third.binding, binding);
-        assert_eq!(third.profile.namespace_sync_ns, 0);
         // Call the same grant handler directly to exclude a later preparation
         // from the export-count assertion.
         assert_eq!(
@@ -1433,10 +1432,9 @@ pub(super) mod live_fencing {
         shutdown(&node, 1);
     }
 
-    /// A fenced epoch starts with no file and no published namespace. The
-    /// owner prepares the first file (allocation, file sync, directory
-    /// witness, permanent export) in the background after the fence, so the
-    /// first lease does not run that persistence itself. This observes file
+    /// A fenced epoch starts with no file. The owner prepares the first file
+    /// (allocation, permanent export) in the background after the fence, so
+    /// the first lease does not run that work itself. This observes file
     /// preparation only: fragment materialization starts when the tier is
     /// frozen, so it may still be in flight when the lease lands.
     #[test]
@@ -1452,7 +1450,6 @@ pub(super) mod live_fencing {
             else {
                 panic!("expected lease")
             };
-            assert_eq!(leased.profile.namespace_sync_ns, 0);
             assert_eq!(leased.extent.segment.file_index, 0);
             assert_eq!(config.partition.wal_file_bytes, 32 * 1024);
             drop(log);
@@ -2830,11 +2827,13 @@ pub(super) mod live_fencing {
         shutdown(&node, 2);
     }
     #[test]
-    fn leased_pregrant_persistence_does_not_hold_inventory_ownership() {
+    fn leased_pregrant_preparation_does_not_hold_inventory_ownership() {
         let temp = tempdir::TempDir::new("live-lease-unlocked-inventory").unwrap();
         let (_config, node) = open_live(temp.path());
         let log = node.log_for_test(1);
-        let (entered, resume) = log.pause_next_persist();
+        log.set_unready_grants();
+        let (entered, resume) =
+            log.pause_live(crate::distributed::storage::LivePausePoint::LeasePreparingFile);
         let (completed, completions) = mpsc::sync_channel(1);
         assert!(
             command(
@@ -2848,7 +2847,7 @@ pub(super) mod live_fencing {
         );
         entered.recv_timeout(PROGRESS_CAP).unwrap();
         // The lookup worker owns the capacity-one reply; dropping either end
-        // unblocks shutdown. It must finish before pre-grant I/O is released.
+        // unblocks shutdown. It must finish before the preparation is released.
         let (sent, received) = mpsc::sync_channel(1);
         let lookup = node.clone();
         let reader = thread::spawn(move || {
@@ -2882,7 +2881,11 @@ pub(super) mod live_fencing {
         let temp = tempdir::TempDir::new("live-exclusive-lease").unwrap();
         let (config, node) = open_live(temp.path());
         let log = node.log_for_test(1);
-        let (entered, resume) = log.pause_next_persist();
+        // Hold the first lease before it reserves; the second lease then waits
+        // for persistence and finds the first extent open.
+        log.set_unready_grants();
+        let (entered, resume) =
+            log.pause_live(crate::distributed::storage::LivePausePoint::LeasePreparingFile);
         let (completed, completions) = mpsc::sync_channel(1);
         assert!(
             command(
@@ -3226,7 +3229,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 51);
+    assert_eq!(PROTOCOL, 54);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }

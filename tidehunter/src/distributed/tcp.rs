@@ -189,8 +189,12 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// place).
 /// 52 removes `payload_crc` from `OwnerPosition` in the relocation scan reply
 /// (payloads change in place).
-/// 53 sends each replayed batch without its values, and no export grant or pin.
-const PROTOCOL: u32 = 53;
+/// 53 removes the inventory witness counters of the statistics replies, the
+/// lease namespace sync time and the preparation and lease sync owner events
+/// (payloads change in place).
+/// 54 sends each replayed batch without its values, and no export grant or
+/// pin with the page.
+const PROTOCOL: u32 = 54;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -1262,7 +1266,6 @@ enum Response {
     Stats {
         groups: u64,
         barriers: u64,
-        inventory_witnesses: u64,
         records: usize,
         metadata: usize,
     },
@@ -1273,7 +1276,6 @@ enum Response {
         groups: u64,
         barriers: u64,
         namespace_syncs: u64,
-        inventory_witnesses: u64,
         records: usize,
         metadata: usize,
     },

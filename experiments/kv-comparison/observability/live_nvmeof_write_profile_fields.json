@@ -35,7 +35,6 @@
     "grant_evictions",
     "grant_misses",
     "lease_exchanges",
-    "lease_namespace_sync_ns",
     "lease_profile_samples",
     "lease_publish_ns",
     "lease_reserve_ns",

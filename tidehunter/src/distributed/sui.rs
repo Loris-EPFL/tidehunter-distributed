@@ -531,17 +531,11 @@ pub(crate) fn visit_write_connection_profile(
         persist_validation_ns,
         persist_wal_file_ns,
         persist_namespace_ns,
-        persist_inventory_file_ns,
-        persist_inventory_namespace_ns,
         persist_publication_ns,
         file_persist_calls,
         file_persist_successes,
         namespace_persist_calls,
         namespace_persist_successes,
-        inventory_file_persist_calls,
-        inventory_file_persist_successes,
-        inventory_namespace_persist_calls,
-        inventory_namespace_persist_successes,
         durable_publications,
     );
 }

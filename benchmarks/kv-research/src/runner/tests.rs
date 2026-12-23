@@ -3897,7 +3897,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "short_write_ops",
         "short_write_bytes",
         "lease_reserve_ns",
-        "lease_namespace_sync_ns",
         "lease_publish_ns",
         "lease_profile_samples",
         "adopt_owner_ns",
@@ -4002,7 +4001,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
     );
     for name in [
         "lease_reserve_ns",
-        "lease_namespace_sync_ns",
         "lease_publish_ns",
         "lease_profile_samples",
         "adopt_owner_ns",

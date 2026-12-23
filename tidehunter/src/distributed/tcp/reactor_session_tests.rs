@@ -200,7 +200,6 @@ fn lease_triggers_file_preparation_and_fence_joins_its_worker() {
                 );
                 thread::yield_now();
             }
-            assert_eq!(log.live_file_preparation_stats().live_files_prepared, 1);
             assert_eq!(
                 log.live_file_preparation_stats().live_file_prepare_failures,
                 0

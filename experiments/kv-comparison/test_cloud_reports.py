@@ -1867,7 +1867,7 @@ class CloudReports(unittest.TestCase):
                                         dict.fromkeys(fields, 0) | {
                                             "completed_write_ops": 3, "completed_write_bytes": 12288,
                                             "queue_ns": 600, "queue_samples": 3,
-                                            "lease_reserve_ns": 600, "lease_namespace_sync_ns": 800,
+                                            "lease_reserve_ns": 600,
                                             "lease_publish_ns": 1000, "lease_profile_samples": 2,
                                             "adopt_owner_ns": 900, "adopt_close_scan_ns": 600,
                                             "adopt_profile_samples": 3, "adopt_close_scan_bytes": 4096}}}}
@@ -1881,7 +1881,6 @@ class CloudReports(unittest.TestCase):
             self.assertEqual(clocks["queue"]["scope"], "measurement_nvme_io_cumulative_delta")
             self.assertIsNone(clocks["cq"]["mean_ns"])
             self.assertEqual(clocks["lease_reserve"]["mean_ns"], 300)
-            self.assertEqual(clocks["lease_namespace_sync"]["mean_ns"], 400)
             self.assertEqual(clocks["lease_publish"]["mean_ns"], 500)
             self.assertEqual(clocks["adopt_owner"]["mean_ns"], 300)
             self.assertEqual(clocks["adopt_close_scan"]["mean_ns"], 200)

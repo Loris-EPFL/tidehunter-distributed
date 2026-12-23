@@ -3195,7 +3195,6 @@ impl ControlContext {
                     groups: stats.appended_groups,
                     barriers: stats.persistence_barriers,
                     namespace_syncs: stats.namespace_syncs,
-                    inventory_witnesses: stats.inventory_witnesses,
                     records: stats.registered_records,
                     metadata: stats.reference_metadata_bytes,
                 })
@@ -3218,7 +3217,6 @@ impl ControlContext {
                 Ok(Response::Stats {
                     groups: stats.appended_groups,
                     barriers: stats.persistence_barriers,
-                    inventory_witnesses: stats.inventory_witnesses,
                     records: stats.registered_records,
                     metadata: stats.reference_metadata_bytes,
                 })

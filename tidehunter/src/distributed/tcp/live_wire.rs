@@ -170,7 +170,6 @@ pub struct LiveAdopted {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct LeaseProfile {
     pub reserve_ns: u64,
-    pub namespace_sync_ns: u64,
     pub publish_ns: u64,
 }
 
