@@ -1659,11 +1659,11 @@ impl StorageNode {
         if slot.is_some() || inventory.live_target_configured {
             return Err(TcpError::new("live target fixture already installed"));
         }
-        inventory.live_target_configured = true;
         inventory.set_archive_budget(
             super::nvmeof::target_accounting::ArchiveBudget::of_export(Some(target.export()))
                 .map_err(TcpError::component)?,
         );
+        inventory.live_target_configured = true;
         *slot = Some(target);
         Ok(())
     }
