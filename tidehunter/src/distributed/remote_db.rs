@@ -1643,8 +1643,7 @@ pub struct RemoteDatabase {
     resume_reaper: super::tcp::ResumeReaper,
     /// The sessions of the owner counter reads, opened at the first read and
     /// dropped by the engine close.
-    stats_sessions:
-        Mutex<Option<owner_sessions::OwnerSessions<Arc<write_core::core::WriteCore>>>>,
+    stats_sessions: Mutex<Option<owner_sessions::OwnerSessions<Arc<write_core::core::WriteCore>>>>,
     // The shared core joins every worker before this directory lock is dropped.
     _lock: DbLock,
 }
@@ -3549,9 +3548,8 @@ impl RemoteDatabase {
         // adoptions in flight on the write workers. The set is taken out, so no
         // lock is held during the requests; a concurrent read opens its own.
         let kept = self.stats_sessions.lock().take();
-        let mut sessions = kept.unwrap_or_else(|| {
-            owner_sessions::OwnerSessions::new(Arc::clone(&self.core))
-        });
+        let mut sessions =
+            kept.unwrap_or_else(|| owner_sessions::OwnerSessions::new(Arc::clone(&self.core)));
         let read = self
             .core
             .config
