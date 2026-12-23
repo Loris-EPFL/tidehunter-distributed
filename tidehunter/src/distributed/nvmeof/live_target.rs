@@ -850,6 +850,12 @@ impl LiveTargetManager {
         file: LiveFileIdentity,
         readonly: bool,
     ) -> io::Result<LiveTargetBinding> {
+        // The pending teardown of an unpublished subsystem would remove the
+        // new export with it.
+        assert!(
+            !self.unpublished.contains(nqn),
+            "export into the unpublished subsystem {nqn}"
+        );
         let pin = self.file(&file)?;
         let sub = PathBuf::from("subsystems").join(nqn);
         let sub_full = self.full(&sub)?;
@@ -1374,6 +1380,8 @@ impl LiveTargetManager {
             .join(self.config.port_id.to_string())
             .join("subsystems")
             .join(nqn);
+        // A staged shard was unpublished: its exports are live from here on.
+        self.unpublished.remove(nqn);
         let result = (|| {
             self.link_if_absent(&host_link, &host)?;
             self.link_if_absent(&public_link, &sub)

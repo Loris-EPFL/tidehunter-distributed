@@ -2108,6 +2108,33 @@ fn a_file_is_retired_while_its_old_export_waits_for_teardown() {
 }
 
 #[test]
+fn a_staged_shard_published_later_keeps_its_exports() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let items = archive_items(&f);
+    let nqn = items[0].0.nqn.clone();
+    // As the stager leaves a shard, and as the next open publishes it.
+    manager.export_archive_shard(&nqn, &items).unwrap();
+    manager
+        .unpublish_subsystems(std::slice::from_ref(&nqn))
+        .unwrap();
+    manager.publish_archive_shard(&nqn).unwrap();
+    assert!(
+        manager
+            .export_permanent(&f.name(0), f.file.clone(), true)
+            .is_err(),
+        "the file is still exported by the published shard"
+    );
+    let namespace = f
+        .configfs
+        .join("subsystems")
+        .join(&nqn)
+        .join(format!("namespaces/{}", items[0].0.nsid));
+    assert!(namespace.exists(), "the live archive namespace was removed");
+    manager.shutdown().unwrap();
+}
+
+#[test]
 fn archive_shard_refuses_a_marker_for_another_inode() {
     let f = Fixture::new();
     let mut manager = f.open().unwrap();
