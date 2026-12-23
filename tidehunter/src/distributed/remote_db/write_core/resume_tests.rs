@@ -360,6 +360,24 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
         }
     }
 
+    /// Waits until the warm writes' adoption and prelease are harvested. The
+    /// stall parks the first live-extent control it sees, and a prelease waits
+    /// for its reply with a lifecycle budget: the test needs that control to
+    /// be the stalled write's adoption.
+    fn await_quiet_controls(db: &super::super::RemoteDatabase) {
+        let deadline = Instant::now() + PROGRESS_CAP;
+        loop {
+            {
+                let client = db.core.clients[1].client.lock();
+                if !client.leased_adoption_pending() && client.leased_test_ahead_state().1 {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "the warm controls never settled");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     // The owner's stall is its live-extent control worker, the path that reads
     // the extent for adoption, paused before the handler. Every such control
     // (lease, prelease, adoption) parks until the test closes the release
@@ -400,6 +418,7 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
             .lock()
             .leased_test_coalesce_every_frame();
         warm(&mut db);
+        await_quiet_controls(&db);
         let (owner_entered, owner_release) = install_adoption_stall(&fixture);
         let attempts_before = db
             .live_nvmeof_stats()

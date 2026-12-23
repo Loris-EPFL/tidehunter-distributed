@@ -1792,16 +1792,33 @@ fn writer_with_an_adopted_tail(
 }
 
 /// An idle stream holds no frame once the owner adopted everything, even when
-/// the last frame ends inside its page.
+/// the last frame ends inside its page, and the next write of that page leaves
+/// the adopted bytes as they are.
 #[test]
 fn adoption_releases_the_last_frame_of_an_idle_page() {
     let fixture = Fixture::single_partition(1 << 20);
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let client = writer_with_an_adopted_tail(&fixture, &shape, &mut Vec::new());
+    let mut released = Vec::new();
+    let mut client = writer_with_an_adopted_tail(&fixture, &shape, &mut released);
     assert_eq!(client.leased_test_retained(), (0, 0));
     assert!(
         client.live_leased.packed.frames.is_empty(),
         "an adopted frame is still held"
+    );
+    let (adopted, _, end) = read_extent(&client);
+    assert!(end % 4096 != 0, "premise: the frame ends inside its page");
+    let next = batch_with_value_len(&fixture, &shape, 1, 40);
+    assert!(matches!(
+        submit_packed_batch(&mut client, next, true),
+        LeasedSubmit::Submitted(_)
+    ));
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the page write completes");
+    assert_eq!(
+        read_extent(&client).0[..adopted.len()],
+        adopted,
+        "the page write changed adopted bytes"
     );
 }
 

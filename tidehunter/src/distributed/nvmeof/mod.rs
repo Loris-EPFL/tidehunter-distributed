@@ -23,7 +23,10 @@ use std::fmt;
 /// retired: sixteen current shards of
 /// [`live_storage::FILES_PER_SUBSYSTEM`] files. The WAL root lists every
 /// sealed one. Retirement makes room; file indexes and export names are never
-/// used again.
+/// used again, so sparse retirement can spread the files over more subsystems
+/// than the read grants sized from this cap. A read of another subsystem then
+/// retires the least recently used idle grant, whose files attach again on
+/// their next read without a reconnect while the pool keeps the controller.
 pub const MAX_UNRETIRED_FILES_PER_OWNER: u64 = 16 * live_storage::FILES_PER_SUBSYSTEM;
 
 /// Typed refusal when a new current-generation file would exceed the per-owner

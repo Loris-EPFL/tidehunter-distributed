@@ -25,7 +25,7 @@ pub use buffers::LiveWriteBuffer;
 use buffers::*;
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_MERGE_MEMBERS: usize = 32;
+pub(crate) const MAX_MERGE_MEMBERS: usize = 32;
 /// Idle buffer bytes one private read ring may retain. Active calls are
 /// bounded by the global pending-read byte credit; this bounds only the
 /// blocks left in a ring between calls.
@@ -942,6 +942,35 @@ impl LiveIo {
                 }
             }
         }
+    }
+
+    /// Point this queue's own namespace at `namespace`, keeping the ring and
+    /// its buffers. Refused while an operation is queued or in flight, so no
+    /// write planned for the old namespace can reach a device afterwards. A
+    /// queued wake poll names no file and stays.
+    pub(crate) fn replace_namespace(
+        &mut self,
+        namespace: Arc<LiveNamespace>,
+    ) -> Result<(), LiveIoError> {
+        if self.closed || !self.operations.is_empty() {
+            return Err(LiveIoError::Invalid("queue is closed or busy"));
+        }
+        if self.namespace.is_none() {
+            return Err(LiveIoError::Invalid("queue has no own namespace"));
+        }
+        if namespace.block_size != self.block_size {
+            return Err(LiveIoError::Invalid("namespace block size differs"));
+        }
+        if self.own_registered
+            && !self
+                .ring
+                .register_files_update(0, &[namespace.file.as_raw_fd()])
+                .is_ok_and(|updated| updated == 1)
+        {
+            return Err(LiveIoError::Invalid("cannot replace the fixed file"));
+        }
+        self.namespace = Some(namespace);
+        Ok(())
     }
 
     #[cfg(test)]
