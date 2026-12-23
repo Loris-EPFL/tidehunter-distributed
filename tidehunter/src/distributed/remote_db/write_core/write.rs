@@ -71,6 +71,9 @@ struct QueuedWindow<'a> {
     /// The batch of a relocation copy, whose one caller reads the member
     /// positions from it.
     relocated: Option<Arc<CompleteBatch>>,
+    /// When the batches were queued for their owner; the caller's outcome
+    /// deadline runs from here.
+    submitted: Instant,
     _credit: WriteCredit,
 }
 
@@ -160,6 +163,7 @@ impl WriteCore {
             sample,
             WindowKind::Point,
             staged.is_some(),
+            started,
         )?;
         // The outcome deadline starts when the frame is submitted (the READY
         // handoff inside enqueue_window), not at call start: admission time
@@ -167,7 +171,7 @@ impl WriteCore {
         // which covers one live frame timeout: until that deadline the
         // transport still owns the I/O, so the caller must not call the outcome
         // unknown.
-        let deadline = Instant::now() + self.outcome_timeout;
+        let deadline = queued.submitted + self.outcome_timeout;
         // Already expired: the resolution wait below fails at its first
         // predicate check, which is how a real deadline behaves once it passes.
         // Tests use this to time a caller out without a delay.
@@ -244,13 +248,20 @@ impl WriteCore {
             ));
         }
         let inputs = [vec![mutation]];
-        let queued =
-            self.enqueue_window(&inputs, true, false, None, WindowKind::DropCells, false)?;
+        let queued = self.enqueue_window(
+            &inputs,
+            true,
+            false,
+            None,
+            WindowKind::DropCells,
+            false,
+            Instant::now(),
+        )?;
         let version = *queued
             .versions
             .first()
             .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
-        let deadline = Instant::now() + self.outcome_timeout;
+        let deadline = queued.submitted + self.outcome_timeout;
         let _cold = ColdWaiterGuard::new(&self.publisher.shared);
         self.sequencer.wait(version, deadline)
     }
@@ -268,8 +279,15 @@ impl WriteCore {
         mutations: Vec<Mutation>,
     ) -> Result<(BatchVersion, PhysicalValueAddress, Arc<CompleteBatch>), LocalDbError> {
         let inputs = [mutations];
-        let mut queued =
-            self.enqueue_window(&inputs, true, true, None, WindowKind::Relocated, false)?;
+        let mut queued = self.enqueue_window(
+            &inputs,
+            true,
+            true,
+            None,
+            WindowKind::Relocated,
+            false,
+            Instant::now(),
+        )?;
         let version = *queued
             .versions
             .first()
@@ -277,7 +295,7 @@ impl WriteCore {
         let version = self.publisher.wait_owning_caller(
             self,
             version,
-            Instant::now() + self.outcome_timeout,
+            queued.submitted + self.outcome_timeout,
             self.config.ack_spin(),
             self.publication_counters.as_deref(),
         )?;
@@ -307,7 +325,15 @@ impl WriteCore {
             return Ok(BatchVersion::NONE);
         }
         let inputs = [mutations];
-        let queued = self.enqueue_window(&inputs, false, false, None, WindowKind::Point, false)?;
+        let queued = self.enqueue_window(
+            &inputs,
+            false,
+            false,
+            None,
+            WindowKind::Point,
+            false,
+            Instant::now(),
+        )?;
         queued
             .versions
             .first()
@@ -330,8 +356,15 @@ impl WriteCore {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut queued =
-            self.enqueue_window(inputs, false, false, None, WindowKind::Point, false)?;
+        let mut queued = self.enqueue_window(
+            inputs,
+            false,
+            false,
+            None,
+            WindowKind::Point,
+            false,
+            Instant::now(),
+        )?;
         Ok(std::mem::take(&mut queued.versions).into_vec())
     }
 
@@ -344,6 +377,7 @@ impl WriteCore {
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
         sampled: bool,
+        entered: Instant,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let first_allocated = Cell::new(None);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -355,6 +389,7 @@ impl WriteCore {
                 kind,
                 &first_allocated,
                 sampled,
+                entered,
             )
         })) {
             Ok(result) => result,
@@ -381,6 +416,7 @@ impl WriteCore {
         kind: WindowKind,
         first_allocated: &Cell<Option<BatchVersion>>,
         sampled: bool,
+        entered: Instant,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let drop_cells = kind == WindowKind::DropCells;
         self.ensure_writable()?;
@@ -404,7 +440,6 @@ impl WriteCore {
             self.write_timeline
                 .event(sample, WriteTimelineStage::ValidationStart);
         }
-        let started = Instant::now();
         let mut plans = SmallVec::<[Planned<'_>; 1]>::with_capacity(inputs.len());
         for mutations in inputs {
             let validated = if kind == WindowKind::Relocated {
@@ -454,7 +489,9 @@ impl WriteCore {
                 publication: None,
             });
         }
-        let preparation_ns = elapsed(started);
+        // One read ends the preparation and starts the admission budget.
+        let prepared_at = Instant::now();
+        let preparation_ns = nanos_between(entered, prepared_at);
         {
             // Relaxed: diagnostic counters, no decision reads them.
             self.stats.authority_windows.fetch_add(1, Ordering::Relaxed);
@@ -485,6 +522,11 @@ impl WriteCore {
                 kind != WindowKind::Point,
                 caller_applies,
                 sampled,
+                if index == 0 {
+                    prepared_at
+                } else {
+                    Instant::now()
+                },
             );
             queued = Some(match (result, prefix) {
                 (Ok(segment), _) => segment,
@@ -631,18 +673,16 @@ impl WriteCore {
         cold: bool,
         caller_applies: bool,
         sampled: bool,
+        since: Instant,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         // The absolute deadline bounds repeated contention with another fresh
         // range and the admission credit wait, on the admission budget: a slow
         // owner parks callers here (backpressure) instead of failing their
         // outcome wait.
-        let deadline = Instant::now() + self.config.effective_admission_timeout();
+        let deadline = since + self.config.effective_admission_timeout();
         let requests = plans.len();
         loop {
             self.ensure_writable()?;
-            if Instant::now() >= deadline {
-                return Err(LocalDbError::new("write admission deadline expired"));
-            }
             let mut grant = WriteGrant {
                 requests,
                 bytes,
@@ -690,6 +730,7 @@ impl WriteCore {
                 versions: SmallVec::with_capacity(requests),
                 owned: SmallVec::with_capacity(requests),
                 relocated: None,
+                submitted: since,
                 _credit: credit,
             };
             // The plans need no work here: the sparse-view budget is a standing
@@ -823,13 +864,19 @@ impl WriteCore {
                 block_started,
                 plans.len(),
             );
-            self.stats
-                .authority_admit_ns
-                .fetch_add(elapsed(allocate_started), Ordering::Relaxed);
+            // One read ends the allocation and starts the encoding.
+            let allocated_at = Instant::now();
+            self.stats.authority_admit_ns.fetch_add(
+                nanos_between(allocate_started, allocated_at),
+                Ordering::Relaxed,
+            );
             match allocated {
                 Ok(AllocationResult::RangeBusy) => {
                     drop(queued);
                     self.wait_range_barrier(deadline)?;
+                    if Instant::now() >= deadline {
+                        return Err(LocalDbError::new("write admission deadline expired"));
+                    }
                     continue;
                 }
                 Ok(AllocationResult::Allocated) => {
@@ -880,7 +927,6 @@ impl WriteCore {
                     panic!("injected caller allocation panic");
                 }
             }
-            let encoding_started = Instant::now();
             let block_started = self.write_timeline.block_started();
             let encoding = (|| {
                 // Every caller-caused encoding rejection (operation count,
@@ -942,7 +988,9 @@ impl WriteCore {
                 queued.owned.len(),
             );
             {
-                let encoded_ns = elapsed(encoding_started);
+                // The encoded batches are queued for their owner from here.
+                queued.submitted = Instant::now();
+                let encoded_ns = nanos_between(allocated_at, queued.submitted);
                 // Relaxed: diagnostic counters, no decision reads them.
                 self.stats
                     .validation_ns
@@ -1041,6 +1089,10 @@ impl WriteCore {
             return Ok(queued);
         }
     }
+}
+
+fn nanos_between(from: Instant, to: Instant) -> u64 {
+    u64::try_from(to.duration_since(from).as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Preserve the exact message and uncertain version of a fail-stop cause.
