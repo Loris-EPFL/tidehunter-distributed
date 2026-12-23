@@ -181,7 +181,7 @@ fn a_batch_refills_the_cache_of_hashed_and_reduced_keyspaces() {
         let keys = vec![vec![1u8, 2, 3, 4], vec![5u8, 6, 7, 8]];
         {
             let db = fixture.open();
-            db.write_batch([1; 16], vec![put(&keys[0], 1), put(&keys[1], 2)])
+            db.write_batch(vec![put(&keys[0], 1), put(&keys[1], 2)])
                 .expect("write");
             db.drain().expect("drain");
             db.shutdown().expect("shutdown");
