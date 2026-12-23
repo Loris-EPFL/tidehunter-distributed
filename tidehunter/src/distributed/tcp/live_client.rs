@@ -3158,7 +3158,7 @@ impl super::Client {
                 attempt += 1;
                 self.live_leased.probe_unhealed = false;
                 self.record_original_break(BreakKind::Data, request, &error);
-                self.resume_after_break(BreakKind::Data)?;
+                self.resume_after_open_break()?;
                 match self.ensure_leased_queue() {
                     Ok(()) => return Ok(()),
                     Err(next) => {
@@ -3503,7 +3503,7 @@ impl super::Client {
                     attempt += 1;
                     self.live_leased.probe_unhealed = false;
                     self.record_original_break(BreakKind::Data, "bind_queue", &error);
-                    self.resume_after_break(BreakKind::Data)?;
+                    self.resume_after_open_break()?;
                     continue;
                 }
                 return Err(error);

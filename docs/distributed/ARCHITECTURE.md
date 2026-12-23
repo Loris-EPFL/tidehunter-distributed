@@ -322,6 +322,14 @@ from the index position. A relocated position keeps its logical epoch. It
 names the generation that now holds its bytes. The generation is never
 inferred from the epoch. A retired range answers `NotFound`.
 
+A control request has one deadline: the data timeout, or at least
+`LIFECYCLE_TIMEOUT` (34.5 s) for a lifecycle request (`tcp.rs`
+`Request::timeout`). A session setup, connect and handshake together, ends at
+the deadline of its caller. No retry renews a deadline: a stalled owner gives
+the caller an error at that time. The client sends `Fence`, `Seal`,
+`OpenLiveExports` and `Status` once per call. A write resume ends its wait for a
+recovered prelease at the resume bound.
+
 ### Coordinator lease: one writer across machines
 
 The distributed form of single Tidehunter's database lock. An owner grants a
