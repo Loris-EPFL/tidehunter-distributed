@@ -359,9 +359,9 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
 }
 
 /// PR #62 P2: a pending adoption with no leased flight, and full local
-/// controls behind an earlier ALLOCATED owner entry. The worker must keep its
-/// 1 ms adoption cadence: after the owner replies, no sender, READY entry or
-/// eventfd signal wakes it, yet it still harvests the adoption.
+/// controls behind an earlier ALLOCATED owner entry. After the owner replies,
+/// no sender, READY entry or eventfd signal wakes the worker: the reply on the
+/// session socket alone must, and the worker harvests the adoption.
 #[test]
 fn full_local_controls_keep_driving_pending_adoption() {
     use crate::distributed::storage::LivePausePoint;
@@ -378,7 +378,11 @@ fn full_local_controls_keep_driving_pending_adoption() {
     client.submit_leased_adoption(true).unwrap();
     let (worker, failure) = worker_with_capacity(&fixture, client, 1);
     entered.recv_timeout(PROGRESS_CAP).unwrap();
-    let guard = worker.client.lock();
+    // The worker holds its client while it waits for the adoption, so nothing
+    // below locks the client until the owner has replied.
+    let (parked_entered, parked) = mpsc::sync_channel(1);
+    let sender = worker.sender.as_ref().unwrap();
+    sender.observe_full_park(parked_entered);
     // The earlier allocation stays ALLOCATED, so the control behind its
     // owner-sequence fence fills the one-entry local control metadata.
     let (fence, _) = worker.queue.reserve(|| 1);
@@ -388,15 +392,10 @@ fn full_local_controls_keep_driving_pending_adoption() {
             let _ = reply.send(());
         })))
         .unwrap();
-    let (parked_entered, parked) = mpsc::sync_channel(1);
-    let sender = worker.sender.as_ref().unwrap();
-    sender.observe_full_park(parked_entered);
     let before = fixture.metrics.snapshot().counts.adoption_async_samples;
-    drop(guard);
     let parked_full = parked.recv_timeout(PROGRESS_CAP);
-    let pending_when_parked = worker.client.lock().leased_adoption_pending();
     let released = release.send(());
-    // Liveness guard only: the harvest needs one 1 ms worker turn.
+    // Liveness guard only: the harvest needs one worker turn.
     let deadline = Instant::now() + PROGRESS_CAP;
     let harvested = loop {
         if fixture.metrics.snapshot().counts.adoption_async_samples != before {
@@ -423,7 +422,6 @@ fn full_local_controls_keep_driving_pending_adoption() {
     let _ = sender.try_send(Command::QueueReady);
     parked_full.unwrap();
     released.unwrap();
-    assert!(pending_when_parked);
     assert!(
         harvested,
         "full local controls stalled the pending adoption"
@@ -811,7 +809,6 @@ fn leased_worker_completes_flight_while_adoption_pending_without_timer_wait() {
     let (worker, failure) = worker(&fixture, client);
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
     entered.recv_timeout(PROGRESS_CAP).unwrap();
-    let before = worker.client.lock().leased_test_flight_adoption_waits();
     for sequence in 1..=20 {
         let batch = fixture.batch(sequence);
         let version = batch.version();
@@ -819,12 +816,13 @@ fn leased_worker_completes_flight_while_adoption_pending_without_timer_wait() {
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].appended().version(), version);
     }
-    let waits = worker.client.lock().leased_test_flight_adoption_waits() - before;
-    // CQE waits may time out on slow local storage. Only the adoption timer
-    // wait with a frame in flight identifies the acknowledgement-path bug.
+    // The worker holds its client while it waits for the adoption alone.
     release.send(()).unwrap();
+    // CQE waits may time out on slow local storage. Only a wait for the
+    // adoption with a frame in flight identifies the acknowledgement-path bug.
+    let waits = worker.client.lock().leased_test_flight_adoption_waits();
     drop(worker);
-    assert_eq!(waits, 0, "adoption timer blocked an in-flight frame");
+    assert_eq!(waits, 0, "the adoption wait blocked an in-flight frame");
     // Acquire observes the worker's fatal-outcome publication, if any.
     assert!(!failure.load(Ordering::Acquire));
 }
@@ -1292,7 +1290,8 @@ fn leased_worker_closes_old_extent_and_preleases_while_appends_continue() {
         fixture.metrics.snapshot().counts.adoption_sync_exchanges,
         before
     );
-    assert!(worker.client.lock().leased_test_ahead_state().0);
+    // The close is still paused, so the worker may hold its client until the
+    // reply: nothing here may lock it before `resume`.
     resume.send(()).unwrap();
     // Progress wait on the close/prelease state.
     let deadline = Instant::now() + PROGRESS_CAP;

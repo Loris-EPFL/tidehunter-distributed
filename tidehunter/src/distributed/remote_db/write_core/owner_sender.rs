@@ -198,14 +198,8 @@ impl OwnerReceiver {
         thread::park();
     }
 
-    /// `park_full` for a worker that must still drive a pending leased
-    /// adoption and its deadline: wake after `timeout` at the latest.
-    pub fn park_full_timeout(&self, timeout: Duration) {
-        self.note_full_park();
-        thread::park_timeout(timeout);
-    }
-
-    fn note_full_park(&self) {
+    /// Reports a wait with full local metadata to a test.
+    pub fn note_full_park(&self) {
         #[cfg(test)]
         if let Some(entered) = self.capacity.full_park.lock().take() {
             let _ = entered.try_send(());
@@ -252,30 +246,29 @@ impl OwnerReceiver {
         (bound, disconnected)
     }
 
-    /// Waits for a control, a READY entry or close, then takes at most one
-    /// control; `Empty` after a READY wake or `timeout`. The caller has done the
-    /// owner-queue parking handshake. Every producer unparks this thread after
-    /// its send or entry. The channel is checked right before the park, so a
-    /// control whose token an earlier park consumed cannot be stranded.
-    pub fn park_recv(
-        &self,
-        timeout: Option<Duration>,
-    ) -> Result<OrderedCommand, mpsc::TryRecvError> {
-        let result = check_park_check(
-            || match self.receiver.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => None,
-                other => Some(other),
-            },
-            || match timeout {
-                Some(timeout) => thread::park_timeout(timeout),
-                None => thread::park(),
-            },
-        )
-        .unwrap_or(Err(mpsc::TryRecvError::Empty));
+    /// Takes at most one queued control without waiting.
+    pub fn try_recv(&self) -> Result<OrderedCommand, mpsc::TryRecvError> {
+        let result = self.receiver.try_recv();
         if result.is_ok() {
             self.notify_capacity();
         }
         result
+    }
+
+    /// Waits for a control, a READY entry or close, then takes at most one
+    /// control; `Empty` after a READY wake. The caller has done the owner-queue
+    /// parking handshake. Every producer unparks this thread after its send or
+    /// entry. The channel is checked right before the park, so a control whose
+    /// token an earlier park consumed cannot be stranded.
+    pub fn park_recv(&self) -> Result<OrderedCommand, mpsc::TryRecvError> {
+        check_park_check(
+            || match self.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => None,
+                other => Some(other),
+            },
+            thread::park,
+        )
+        .unwrap_or(Err(mpsc::TryRecvError::Empty))
     }
 
     #[cfg(test)]

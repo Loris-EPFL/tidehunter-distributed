@@ -417,8 +417,8 @@ fn sharded_cell_unmatched_expectations_keep_narrow_loads() {
     let published = fixture.table.current();
     let targets = [(0u32, 1u64, 20_000u64)];
 
-    // (a) Stale expectation in shard 1: loads shard 1 once and keeps the
-    // cell clean (`Loaded`).
+    // (a) Stale expectation in shard 1: loads shard 1 once and leaves the
+    // cell unloaded.
     let s1_min = fixture.shard_min_seed(1);
     let s1_actual = fixture.expected_position(s1_min);
     let stale_expected = position(u64::from(s1_min), 500);
@@ -446,8 +446,8 @@ fn sharded_cell_unmatched_expectations_keep_narrow_loads() {
         &fixture.cell,
     );
     assert_eq!(
-        state, "Loaded",
-        "unchanged relocation_apply must not dirty the cell, got {state}"
+        state, "Unloaded",
+        "unchanged relocation_apply must not dirty or load the cell, got {state}"
     );
 
     // (b) Key in the gap between shard 0's max_key and shard 1's min_key:

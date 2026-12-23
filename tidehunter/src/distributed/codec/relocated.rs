@@ -20,9 +20,11 @@
 //! carries the hybrid manifest format, which an older binary refuses at open, so
 //! an old decoder never meets a format 5 frame.
 
+#[cfg(test)]
+use super::{BatchId, BatchVersion};
 use super::{
-    BatchId, BatchLimits, BatchVersion, CodecError, CompleteBatch, DROP_CELLS_FORMAT_VERSION,
-    FORMAT_VERSION, HEADER_LEN, MEMBER_HEADER_LEN, Mutation, ValidatedMutations,
+    BatchLimits, CodecError, CompleteBatch, DROP_CELLS_FORMAT_VERSION, FORMAT_VERSION, HEADER_LEN,
+    MEMBER_HEADER_LEN, Mutation, ValidatedMutations,
 };
 use crate::crc::IntoBytesFixed;
 use crate::key_shape::KeyShape;
@@ -57,6 +59,7 @@ impl CompleteBatch {
     ///
     /// # Errors
     /// Any `new` error, or `InvalidMutation` for a non-`Put` member.
+    #[cfg(test)]
     pub(crate) fn new_relocated(
         shape: &KeyShape,
         id: BatchId,

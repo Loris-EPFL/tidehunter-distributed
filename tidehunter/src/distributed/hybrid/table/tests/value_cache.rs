@@ -516,7 +516,7 @@ fn a_live_hit_answers_from_the_value_cache_without_reading_the_index() {
     fixture
         .table
         .large_table()
-        .update_cell_index_with_cleanup(
+        .update_cell_index(
             fixture.table.contexts().ks_context(ks),
             &fixture.cell(1),
             fixture.table.loader(),
@@ -524,7 +524,6 @@ fn a_live_hit_answers_from_the_value_cache_without_reading_the_index() {
                 *index = Default::default();
                 Ok(((), true))
             },
-            |_, _| {},
         )
         .expect("clear the cell index");
     match fixture.lookup(1, fixture.table.live_cut()) {
