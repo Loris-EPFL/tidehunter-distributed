@@ -11,6 +11,7 @@
 //! guard.
 
 use super::core::WriteCore;
+use super::write::owner_pin::on_owner;
 use crate::distributed::codec::Mutation;
 use crate::distributed::remote_db::RemoteDatabase;
 use crate::distributed::remote_db::pipeline_tests::Fixture;
@@ -68,7 +69,6 @@ fn a_frame_slower_than_the_configured_timeout_resolves_before_the_frame_deadline
         Duration::from_millis(FRAME_TIMEOUT_MS) * 2 + Duration::from_secs(1),
         "the caller deadline covers two live frame timeouts plus the margin"
     );
-    let operation = fixture.operation(0, 1);
     let (entered, entering) = mpsc::sync_channel(1);
     let (resume, resumed) = mpsc::sync_channel(1);
     core.test_hooks.lock().before_publish = Some((entered, resumed));
@@ -76,7 +76,7 @@ fn a_frame_slower_than_the_configured_timeout_resolves_before_the_frame_deadline
     let caller = {
         let core = Arc::clone(&core);
         thread::spawn(move || {
-            let result = core.write(operation, vec![put(1, 1)], None);
+            let result = on_owner(0, || core.write(vec![put(1, 1)], None));
             drop(core);
             let _ = sender.send(result);
         })

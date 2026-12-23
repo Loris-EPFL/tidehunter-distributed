@@ -106,6 +106,7 @@ impl ClientWorker {
         // start); recording is opt-in so no other route retains an entry, and the
         // worker drains it after each submission.
         client.enable_lease_reservations();
+        let granted_end = client.granted_end();
         let thread_wake = Arc::clone(&worker_wake);
         let leased_write_window = client.leased_write_window();
         let client = Arc::new(Mutex::new(client));
@@ -175,8 +176,7 @@ impl ClientWorker {
                                     Some(&write_timeline),
                                 )
                             }
-                            WorkerItem::Control(Command::Stats(_))
-                            | WorkerItem::Control(Command::ArmProfile(..))
+                            WorkerItem::Control(Command::ArmProfile(..))
                             | WorkerItem::Control(Command::OwnerTimelineArm(..))
                             | WorkerItem::Control(Command::FinishProfile(_)) => {
                                 client.wait_leased_control(released, Some(&write_timeline))
@@ -712,32 +712,60 @@ impl ClientWorker {
                             && client.leased_flights_in_flight() == 0
                             && !matches!(queued.front(), Some(WorkerItem::Append(..)))
                         {
-                            // The control slot progresses only on this thread. Do
-                            // not park forever on the command channel or spin on
-                            // an adoption: wake within 1 ms to drive its deadline.
+                            // The control slot progresses only on this thread:
+                            // wait for its reply or its deadline on the session
+                            // socket, and for a queue entry, a command or a
+                            // close on the eventfd they signal. The next turn
+                            // takes what woke it. The client stays locked: no
+                            // other exchange can start while the slot is taken.
                             // A guard regression would wait here with a frame in flight.
                             #[cfg(test)]
                             if client.leased_flights_in_flight() != 0 {
                                 client.leased_test_note_flight_adoption_wait();
                             }
-                            // A ready frame waits for the adoption on the session
-                            // socket and the eventfd; every other wait below is a
-                            // thread park.
-                            let at = if deferred.is_some() {
-                                WaitAt::Io
-                            } else {
-                                WaitAt::Thread
-                            };
-                            if !worker_queue.park(at) && !queue_credit_blocked {
+                            // With credit blocked a READY entry cannot be taken
+                            // either, so waiting without its wake is correct.
+                            if !worker_queue.park(WaitAt::Io) && !queue_credit_blocked {
                                 continue;
                             }
-                            if deferred.is_some() {
-                                // A ready frame is waiting on this adoption;
-                                // park on the control exchange's reply or a
-                                // worker wake instead of a polling timer.
-                                let waited = client.wait_session_reply_or_wake(worker_wake_fd);
-                                worker_queue.unpark();
-                                if let Err(error) = waited {
+                            if controls.len() == queue_capacity {
+                                receiver.note_full_park();
+                            } else if !disconnected
+                                && queued.len() + controls.len() < queue_capacity
+                            {
+                                // A ring progress pass may have consumed the
+                                // signal of a command sent since this turn's
+                                // poll: look at the channel before sleeping.
+                                match receiver.try_recv() {
+                                    Ok(ordered) => {
+                                        if !matches!(ordered.command, Command::QueueReady) {
+                                            controls.push_back(ordered);
+                                        }
+                                        worker_queue.unpark();
+                                        continue;
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => {}
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        disconnected = true;
+                                        worker_queue.unpark();
+                                        continue;
+                                    }
+                                }
+                            }
+                            // Nothing between the channel check and this wait
+                            // reads the eventfd.
+                            let waited = client.wait_session_reply_or_wake(worker_wake_fd);
+                            worker_queue.unpark();
+                            match waited {
+                                // Nothing was waited for and no frame needs the
+                                // reply now: a transport without a wait
+                                // descriptor must not spin here.
+                                Ok(false) if deferred.is_none() => {
+                                    drop(client);
+                                    thread::park_timeout(Duration::from_millis(1));
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
                                     client.record_live_write_error();
                                     record_first_failure(
                                         &first_failure,
@@ -749,33 +777,7 @@ impl ClientWorker {
                                     failure.store(true, std::sync::atomic::Ordering::Release);
                                     break;
                                 }
-                                continue;
                             }
-                            drop(client);
-                            if controls.len() == queue_capacity {
-                                // Receive no more controls while local metadata
-                                // is full, but keep the 1 ms cadence: no reply
-                                // wakes this thread, and this thread alone
-                                // drives and harvests the adoption and its
-                                // deadline.
-                                receiver.park_full_timeout(Duration::from_millis(1));
-                                worker_queue.unpark();
-                                continue;
-                            }
-                            if disconnected || queued.len() + controls.len() >= queue_capacity {
-                                // Keep the bounded FIFO intact while a command
-                                // waits for the adoption slot, without a CQ spin.
-                                thread::park_timeout(Duration::from_millis(1));
-                                worker_queue.unpark();
-                                continue;
-                            }
-                            match receiver.park_recv(Some(Duration::from_millis(1))) {
-                                Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
-                                Ok(ordered) => controls.push_back(ordered),
-                                Err(mpsc::TryRecvError::Empty) => {}
-                                Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
-                            }
-                            worker_queue.unpark();
                             continue;
                         }
                     }
@@ -814,7 +816,7 @@ impl ClientWorker {
                             if controls.len() == queue_capacity {
                                 receiver.park_full();
                             } else {
-                                match receiver.park_recv(None) {
+                                match receiver.park_recv() {
                                     Ok(ordered)
                                         if matches!(ordered.command, Command::QueueReady) => {}
                                     Ok(ordered) => controls.push_back(ordered),
@@ -832,7 +834,7 @@ impl ClientWorker {
                         if controls.len() == queue_capacity {
                             receiver.park_full();
                         } else {
-                            match receiver.park_recv(None) {
+                            match receiver.park_recv() {
                                 Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
                                 Ok(ordered) => controls.push_back(ordered),
                                 Err(mpsc::TryRecvError::Empty) => {}
@@ -953,9 +955,6 @@ impl ClientWorker {
                                     let first = batches[0].version();
                                     let _ = reply.send(Err(LocalDbError::unknown(first, &message)));
                                 }
-                                WorkerItem::Control(Command::Stats(reply)) => {
-                                    let _ = reply.send(Err(LocalDbError::new(&message)));
-                                }
                                 WorkerItem::Control(Command::ArmProfile(_, reply))
                                 | WorkerItem::Control(Command::OwnerTimelineArm(_, reply))
                                 | WorkerItem::Control(Command::Seal(_, reply))
@@ -1008,8 +1007,7 @@ impl ClientWorker {
                     }
 
                     match queued.front() {
-                        Some(WorkerItem::Control(Command::Stats(_)))
-                        | Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
+                        Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
                         | Some(WorkerItem::Control(Command::Seal(_, _)))
                         | Some(WorkerItem::Control(Command::ArmProfile(_, _)))
                         | Some(WorkerItem::Control(Command::FinishProfile(_)))
@@ -1039,10 +1037,6 @@ impl ClientWorker {
                                     );
                                     allocations.drain_to(target);
                                     let _ = ack.send(Ok(()));
-                                }
-                                Command::Stats(reply) => {
-                                    let _ =
-                                        reply.send(client.stats().map_err(LocalDbError::component));
                                 }
                                 Command::OwnerTimelineArm(limit, reply) => {
                                     let result = client
@@ -1181,6 +1175,7 @@ impl ClientWorker {
         sender.set_worker(thread.thread().clone());
         Ok(Self {
             client,
+            granted_end,
             sender: Some(Arc::new(sender)),
             worker_wake,
             thread: Mutex::new(Some(thread)),

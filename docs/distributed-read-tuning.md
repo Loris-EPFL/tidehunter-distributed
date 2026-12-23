@@ -9,10 +9,10 @@ page read. There are no read-lane threads, grants, or settings.
 
 | Knob | Default | Controls |
 | --- | --- | --- |
-| `max_pending_reads` | 256 | Maximum number of private read rings in the pool, and the parked admission bound. |
-| `max_pending_read_bytes` | 64 MiB | Global byte credit for admitted member reads. |
+| `max_pending_reads` | 256 | Number of private read rings. |
+| `max_pending_read_bytes` | 64 MiB | Block bytes of the reads in flight. |
 | `read_memory_allowance_bytes` | 512 MiB | Upper bound validated at open for rings, grant and pin metadata, value cache and pending read bytes. |
-| `read_grants_per_owner` | 32 | Cached subsystem grants per owner, shared by every reader. |
+| `read_grants_per_owner` | 32 | Cached subsystem grants per owner, shared by every reader. A database whose archive and current shards need more gets more at open, within the allowance. |
 | `live_nvme.queue_geometry.io_queues` | 4 | Current-generation controller I/O queues per owner. |
 | `live_nvme.queue_geometry.queue_size` | 128 | Current-generation controller queue size. |
 | `live_nvme.queue_geometry.poll_queues` | 0 | Current-generation IOPOLL queues. |
@@ -24,7 +24,21 @@ A ring is created lazily on first use and reused by later calls from the same
 thread. A read service needs no ring while no call runs. Each retained ring is
 charged at open as 32 KiB of kernel state plus 64 KiB for its block cache and
 64 KiB for its return channel. The 256 default rings are charged as 40 MiB.
-Active read bytes are charged separately against `max_pending_read_bytes`.
+Read blocks are bounded by `max_pending_read_bytes`, apart from the rings.
+
+Each ring holds up to 64 KiB of blocks (less when the budget is below twice
+that per ring) without any shared accounting. A read with more block bytes
+takes all of them from a byte gate before it claims a ring; the gate holds the
+budget less what the rings hold. It grants in arrival order, and an owner that
+holds bytes takes more only up to half the gate. A value larger than the gate
+is read alone, so every value the frame bound admits (64 MiB) can be read.
+
+With two or more owners, each keeps `max_pending_reads / (4 * owners)` rings
+for its own reads (12 of 256 for 5 owners); the rest are shared. A dead or slow
+owner can hold the shared rings and its own reserve, never another's, until its
+reads reach their deadline; a ring whose I/O the kernel holds stays with the
+reaper until the completion, at most 30 s. A page of several owners claims a
+shared ring, or else splits so that each owner's part uses its reserve.
 
 A queue is one NVMe-oF I/O queue pair: one RDMA QP, one CQ, and its MRs. Each
 owner has one current controller and one archive controller. The open

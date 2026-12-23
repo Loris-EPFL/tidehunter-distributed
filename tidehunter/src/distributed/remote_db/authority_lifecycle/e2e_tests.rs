@@ -10,6 +10,7 @@
 //! install, unlink + directory sync, or rename).
 
 use super::super::pipeline_tests::Fixture;
+use super::super::write_core::write::owner_pin::on_owner;
 use super::super::*;
 use super::{
     AuthorityLifecycle, AuthorityStep, drop_tx, read_authority_manifest, read_lifecycle,
@@ -54,52 +55,17 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<Vec<u8>> {
         .map(|value| value.to_vec())
 }
 
-/// An operation of `database` routed to `partition` (as `Fixture::operation`).
-fn operation(
-    config: &RemoteDatabaseConfig,
-    database: [u8; 16],
-    partition: u32,
-    seed: u64,
-) -> [u8; 16] {
-    let mut config = config.clone();
-    config.storage.database = database;
-    (seed * 1024..seed * 1024 + 1024)
-        .map(|number| {
-            let mut operation = [0u8; 16];
-            operation[..8].copy_from_slice(&number.to_le_bytes());
-            operation
-        })
-        .find(|operation| {
-            config
-                .inventory(1)
-                .partition_for(BatchId {
-                    database,
-                    operation: *operation,
-                })
-                .unwrap()
-                == partition
-        })
-        .unwrap()
-}
-
 fn open(fixture: &Fixture, path: &Path) -> Result<RemoteDatabase, LocalDbError> {
     RemoteDatabase::open_local_live_fixture(path, &fixture.shape, fresh_config(fixture))
 }
 
 /// Write one value through every owner and read it back.
 fn serves(fixture: &Fixture, db: &mut RemoteDatabase, seed: u64) {
-    let database = db.database_id();
     for partition in 0..fixture.config.endpoints.len() as u32 {
         let key = (seed * 16 + u64::from(partition)) as u32;
-        db.write_batch(
-            operation(
-                &fixture.config,
-                database,
-                partition,
-                seed + u64::from(partition) * 64,
-            ),
-            vec![put(key, partition as u8 + 1)],
-        )
+        on_owner(partition, || {
+            db.write_batch(vec![put(key, partition as u8 + 1)])
+        })
         .unwrap();
         assert_eq!(value(db, key), Some(vec![partition as u8 + 1; 32]));
     }
@@ -148,10 +114,8 @@ fn provision_write_reopen_drop_reprovision_gets_a_new_identity() {
     let first = fixture.config.storage.database;
     {
         let db = fixture.open();
-        db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-            .unwrap();
-        db.write_batch(fixture.operation(1, 2), vec![put(2, 2)])
-            .unwrap();
+        on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
+        on_owner(1, || db.write_batch(vec![put(2, 2)])).unwrap();
         db.shutdown().unwrap();
     }
     {
@@ -205,8 +169,7 @@ fn coordinator_drop_recovers_from_a_crash_at_every_boundary() {
         let database = fixture.config.storage.database;
         {
             let db = fixture.open();
-            db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-                .unwrap();
+            on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
             db.shutdown().unwrap();
         }
         fixture.nodes.clear();
@@ -441,16 +404,7 @@ fn parked_provision_does_not_stop_writes_of_another_database() {
     for seed in 3..6u64 {
         for partition in 0..fixture.config.endpoints.len() as u32 {
             let key = (seed * 16 + u64::from(partition)) as u32;
-            b.write_batch(
-                operation(
-                    &fixture.config,
-                    b_id,
-                    partition,
-                    seed + u64::from(partition) * 64,
-                ),
-                vec![put(key, seed as u8)],
-            )
-            .unwrap();
+            on_owner(partition, || b.write_batch(vec![put(key, seed as u8)])).unwrap();
             written.push((key, seed as u8));
         }
     }

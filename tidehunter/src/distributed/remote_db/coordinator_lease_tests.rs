@@ -12,39 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::super::pipeline_tests::Fixture;
-use super::super::{ConcurrentRemoteDatabase, RemoteDatabase, RemoteDatabaseConfig};
+use super::super::write_core::write::owner_pin::on_owner;
+use super::super::{ConcurrentRemoteDatabase, RemoteDatabase};
 use super::SendHook;
 use crate::distributed::codec::Mutation;
 use crate::distributed::tcp::Client;
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::types::BatchId;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
-
-/// One operation id the coordinator routes to `partition`.
-fn operation(
-    config: &RemoteDatabaseConfig,
-    database: [u8; 16],
-    partition: u32,
-    seed: u64,
-) -> [u8; 16] {
-    (seed * 1024..seed * 1024 + 1024)
-        .map(|number| {
-            let mut operation = [0u8; 16];
-            operation[..8].copy_from_slice(&number.to_le_bytes());
-            operation
-        })
-        .find(|operation| {
-            config
-                .inventory(1)
-                .partition_for(BatchId {
-                    database,
-                    operation: *operation,
-                })
-                .expect("the fixture inventory routes every batch id")
-                == partition
-        })
-        .expect("one operation id of a thousand routes to the partition")
-}
 
 fn put(key: u32, value: u8) -> Mutation {
     Mutation::Put {
@@ -106,18 +80,9 @@ fn lease_lapse_fail_stops_the_database_and_write_protects_the_owner() {
         hook,
     )
     .expect("the database opens once every first grant succeeds");
-    let database = db.database_id();
     for partition in 0..2u32 {
-        db.write_batch(
-            operation(
-                &fixture.config,
-                database,
-                partition,
-                7 + u64::from(partition),
-            ),
-            vec![put(partition, 1)],
-        )
-        .expect("a write before the lapse lands");
+        on_owner(partition, || db.write_batch(vec![put(partition, 1)]))
+            .expect("a write before the lapse lands");
     }
     let deadline = Instant::now() + PROGRESS_CAP;
     assert!(
@@ -128,8 +93,7 @@ fn lease_lapse_fail_stops_the_database_and_write_protects_the_owner() {
     wait_until(deadline, "the lease of partition 1 to lapse", || {
         db.core.concurrent_failure.load(Ordering::Acquire)
     });
-    let error = db
-        .write_batch(operation(&fixture.config, database, 1, 31), vec![put(3, 2)])
+    let error = on_owner(1, || db.write_batch(vec![put(3, 2)]))
         .expect_err("a write after the lapse must fail-stop");
     assert!(
         error
@@ -190,19 +154,10 @@ fn a_shutdown_slower_than_the_lease_keeps_the_owner_leased_until_the_seal() {
     let path = fixture.temp.path().join("authority");
     let db = RemoteDatabase::open_local_live_fixture(&path, &fixture.shape, fixture.config.clone())
         .expect("the database opens once every first grant succeeds");
-    let database = db.database_id();
     let epoch = db.epoch();
     for partition in 0..2u32 {
-        db.write_batch(
-            operation(
-                &fixture.config,
-                database,
-                partition,
-                5 + u64::from(partition),
-            ),
-            vec![put(partition, 1)],
-        )
-        .expect("a write before the shutdown lands");
+        on_owner(partition, || db.write_batch(vec![put(partition, 1)]))
+            .expect("a write before the shutdown lands");
     }
     let (checkpointing_tx, checkpointing_rx) = std::sync::mpsc::sync_channel(1);
     let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);

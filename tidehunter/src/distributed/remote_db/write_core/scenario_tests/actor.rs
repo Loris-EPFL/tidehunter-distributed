@@ -21,9 +21,7 @@ fn a_covered_caller_takes_no_lock_on_the_publish_path() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    let written = core
-        .write(fixture.operation(0, 1), vec![put(1, 1)], None)
-        .unwrap();
+    let written = on_owner(0, || core.write(vec![put(1, 1)], None)).unwrap();
     settle(&core);
     assert!(
         core.published_floor() > written.sequence,
@@ -54,9 +52,7 @@ fn a_publication_failure_is_serialised_on_the_actor() {
     let core = Arc::clone(&db.core);
     core.test_hooks.lock().fail_publication = Some(0);
     let version = version(&core, 0);
-    let error = core
-        .write(fixture.operation(0, 1), vec![put(1, 1)], None)
-        .unwrap_err();
+    let error = on_owner(0, || core.write(vec![put(1, 1)], None)).unwrap_err();
     assert_eq!(
         error.uncertain_version,
         Some(version),
@@ -92,10 +88,9 @@ fn a_floor_waiter_is_woken_by_a_failure_with_its_own_version() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    let sequence = core.sequencer.allocate(crate::distributed::types::BatchId {
-        database: fixture.config.storage.database,
-        operation: fixture.operation(0, 77),
-    });
+    let sequence = core
+        .sequencer
+        .allocate(fixture.config.storage.database, core.epoch);
     let version = BatchVersion {
         epoch: core.epoch,
         sequence,
@@ -130,14 +125,7 @@ fn the_stop_drain_publishes_every_handed_over_batch() {
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     let versions: Vec<_> = (0..4)
-        .map(|seed| {
-            core.write(
-                fixture.operation(seed % 2, 200 + seed as u64),
-                vec![put(2000 + seed, 1)],
-                None,
-            )
-            .unwrap()
-        })
+        .map(|seed| on_owner(seed % 2, || core.write(vec![put(2000 + seed, 1)], None)).unwrap())
         .collect();
     settle(&core);
     let captured = core.capture_publisher().unwrap();
@@ -170,9 +158,10 @@ fn a_capture_is_self_consistent_under_a_burst() {
         .map(|seed| {
             let core = Arc::clone(&core);
             let completed = Arc::clone(&completed);
-            let operation = fixture.operation((seed % 2) as u32, 300 + seed as u64);
             std::thread::spawn(move || {
-                let result = core.write(operation, vec![put(3000 + seed as u32, 1)], None);
+                let result = on_owner((seed % 2) as u32, || {
+                    core.write(vec![put(3000 + seed as u32, 1)], None)
+                });
                 completed.fetch_add(1, std::sync::atomic::Ordering::Release);
                 result
             })
@@ -239,9 +228,9 @@ fn a_position_advances_only_when_the_prefix_crosses_its_batch() {
     let seeded = core.capture_publisher().unwrap().positions;
     let (hook, handed, resume) = gate();
     core.test_hooks.lock().before_publish = Some(hook);
-    let head = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    let head = spawn_write(&core, 0, vec![put(1, 1)]);
     handed.recv_timeout(WAIT).unwrap();
-    let later = spawn_write(&core, fixture.operation(1, 2), vec![put(2, 2)]);
+    let later = spawn_write(&core, 1, vec![put(2, 2)]);
     wait_for("the later batch is inserted beyond the hole", || {
         core.sequencer.resolution(1) == Some(Resolution::Published)
     });

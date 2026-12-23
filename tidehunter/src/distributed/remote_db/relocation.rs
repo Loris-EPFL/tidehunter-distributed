@@ -366,7 +366,7 @@ impl ConcurrentRemoteDatabase {
         if let Err(error) = self.relocation_pass(false, cancel) {
             if error.defers_relocation() {
                 self.value_reader().note_relocation_deferral();
-                eprintln!("relocation pass deferred by a filter read: {error}");
+                eprintln!("relocation pass deferred: {error}");
                 return;
             }
             // Relaxed: the flag only selects the outcome; no data is handed off.
@@ -432,7 +432,7 @@ impl ConcurrentRemoteDatabase {
             .collect();
         // Relocation pages and the pass's retirements share one session per
         // owner; neither uses the owner worker's control lane.
-        let mut sessions = OwnerSessions::new(core);
+        let mut sessions = OwnerSessions::new(core.as_ref());
         // One page per stream first: the per-owner budget needs the stream's
         // current oldest unretired offset, and a kept survivor must never fall
         // outside a budget the pass later reclaims against.

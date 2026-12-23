@@ -447,11 +447,15 @@ pub(super) fn generation_unused(
 /// RF1 owner is an error, never absence.
 fn owners_ready(core: &WriteCore, generation: u64) -> Result<bool, LocalDbError> {
     let authority = core.epoch;
-    for node in 0..core.config.endpoints.len() {
-        let readiness = core.control_owner(node, move |client| {
-            client.check_trim_generation(authority, generation)
-        })?;
-        if readiness == TrimReadiness::Blocked {
+    let asked = (0..core.config.endpoints.len())
+        .map(|node| {
+            core.start_owner_control(node, move |client| {
+                client.check_trim_generation(authority, generation)
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for readiness in asked {
+        if super::receive(readiness)? == TrimReadiness::Blocked {
             return Ok(false);
         }
     }
@@ -485,14 +489,29 @@ fn finish_trim(
         return Err(injected(core, "after trim commit"));
     }
     let authority = core.epoch;
-    for node in 0..core.config.endpoints.len() {
-        core.control_owner(node, move |client| {
-            client.trim_generation(authority, generation)
-        })?;
-        #[cfg(test)]
-        if crash == Some(TrimCrash::AfterOwnerAcks(node + 1)) {
-            return Err(injected(core, "after owner trim acknowledgements"));
-        }
+    let owners = core.config.endpoints.len();
+    // The injected crash after `acks` owners asks no owner beyond them.
+    #[cfg(test)]
+    let owners = match crash {
+        Some(TrimCrash::AfterOwnerAcks(acks)) => owners.min(acks),
+        _ => owners,
+    };
+    // Every owner gets its request before the first reply is awaited, and
+    // every reply is awaited before an error returns.
+    let trims = (0..owners)
+        .map(|node| {
+            core.start_owner_control(node, move |client| {
+                client.trim_generation(authority, generation)
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    trims
+        .into_iter()
+        .map(|trim| super::receive(trim).map(drop))
+        .fold(Ok(()), Result::and)?;
+    #[cfg(test)]
+    if matches!(crash, Some(TrimCrash::AfterOwnerAcks(_))) {
+        return Err(injected(core, "after owner trim acknowledgements"));
     }
     if let Some(record) = record.as_mut()
         && record.forget_retired_generation(generation)
