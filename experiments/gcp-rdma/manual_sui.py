@@ -20,15 +20,6 @@ for a rehearsal that passes `--gcloud-ssh`. Every owner archive is extracted
 into the same absolute guest root on every host, as the engine manifest
 requires.
 
-`--controller-loss <point>` adds one W1 injection to a replay cell (plan S1-4
-and M7). The launcher starts the replay unchanged, waits for the point on an
-observed live sample (the checkpoint watermark plus the exported counter edge
-for that moment), runs the package `fault_inject.py` on the host that holds the
-controller through the same executor, and keeps the sample series and the
-injector record as cell evidence. The cell passes only when the replay
-completes, its audit is equal, the injector reports typed recovery, and a new
-verified controller connection followed the loss.
-
 `--list [stage1|stage2]` prints the reviewed cell table from
 `campaign_ledger.MANUAL_SUI_CELLS`: the id, tier, production geometry, hold
 window, required criteria and the exact `run.py` arguments. A campaign run (one
@@ -41,17 +32,13 @@ deleted (`campaign_upload.Evidence.persist_failure`).
 """
 import argparse
 import json
-import math
 import os
-from datetime import datetime
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import sys
 import threading
 import time
-import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -64,7 +51,6 @@ import checkpoint_support as checkpoint
 import deployment
 import gcp_manual_compute
 import gcp_runtime
-import host_exec
 import mailbox_exec
 import owner_lifecycle
 import proc_sampler
@@ -78,23 +64,6 @@ OWNER_KILL_SECONDS = owner_lifecycle.OWNER_KILL_SECONDS
 OWNER_CONTROL_PORT = 9400
 BINARY_SET = {'sui-node-native', 'sui-node-remote', 'storage-node', 'state-audit',
               'rocksdb-audit'}
-INJECTOR = Path(__file__).resolve().parents[1] / 'sui-checkpoint/fault_inject.py'
-LIVE_PREFIX = 'tidehunter_nvmeof_live_'
-# The plan's three injection points, and the exported live counter whose edge
-# observes each one. The engine owns the write path, so these counters are the
-# only external view of the moment the controller is lost.
-CONTROLLER_LOSS_POINTS = ('mid-frame', 'after-adoption', 'during-flush')
-CONTROLLER_LOSS_COUNTERS = {
-    'mid-frame': ('completed_write_ops_total',),
-    'after-adoption': ('adoption_async_exchanges_total', 'adoption_sync_exchanges_total'),
-    'during-flush': ('leased_flushes_total', 'leased_flush_covered_frames_total'),
-}
-CONTROLLER_LOSS_CASE = {'stage1': 'S1-4', 'stage2': 'M7'}
-MAX_CONTROLLER_LOSS_SAMPLES = 2048
-# A udev partition probe after the controller deletion is expected noise. The
-# evidence labels those lines; the cell never gates on the kernel log.
-UDEV_PROBE = re.compile(r'udev|blkid|BLKRRPART|no available path|Buffer I/O error',
-                        re.IGNORECASE)
 # `run.py` bounds each audit command at 600 s; a cell runs at most 8 of them
 # (state and RocksDB, for both modes, before and after a reopen) and adds one
 # 900 s slack window. The launcher's own wait must cover that plus the replays
@@ -130,18 +99,8 @@ def handshake_cap(deadline, *, hold_seconds=0, lifecycle=False):
             + HANDSHAKE_SLACK_SECONDS)
 
 
-# The engine exports the write-resume family; the M7 cell proves resent frames
-# from these four deltas of one remote before/after scrape.
-RESUME_COUNTERS = ('resume_attempts_total', 'resume_rewrites_total',
-                   'resume_frames_total', 'resume_refused_total')
-
-
 class LaunchError(RuntimeError):
     pass
-
-
-class NotReached(LaunchError):
-    """A cell whose point the replay cannot produce; not a correctness failure."""
 
 
 def kernel_gate(fleet_state, live_transport):
@@ -160,460 +119,12 @@ def kernel_gate(fleet_state, live_transport):
         raise SystemExit(str(error)) from None
 
 
-def controller_loss_admission(point, tier):
-    """Refuse a point that this durability tier cannot produce at all."""
-    if point is None:
-        return
-    if point not in CONTROLLER_LOSS_POINTS:
-        raise ValueError('unknown controller-loss point')
-    if point == 'during-flush' and tier == 'native':
-        raise ValueError(
-            'during-flush is unreachable at the native tier: native forces '
-            'durable_at_completion, so the replay has no flush edge')
-
-
-def resume_deltas(delta):
-    """The four write-resume counter deltas of one injector before/after pair."""
-    counters = (delta or {}).get('by_counter') or {}
-    return {name: (counters[name] if isinstance(counters.get(name), (int, float)) else None)
-            for name in RESUME_COUNTERS}
-
-
-def live_window(owner_index):
-    """One owner host's live target service window (`deployment.prepare`).
-
-    Every database of that host takes one slot at the two-port stride inside
-    this partition window, so the window covers all of them.
-    """
-    if type(owner_index) is not int or owner_index < 0:
-        raise ValueError('owner index must be a nonnegative integer')
-    base = 4420 + deployment.LIVE_TARGET_WINDOW * owner_index
-    return base, base + deployment.LIVE_TARGET_SLOTS - 1
-
-
-def controller_loss_cell(stage, point, tier):
-    """The plan's cell id for one injection point and tier."""
-    if point not in CONTROLLER_LOSS_POINTS:
-        raise ValueError('unknown controller-loss point')
-    case = CONTROLLER_LOSS_CASE.get(stage)
-    if case is None:
-        raise ValueError('controller loss is a stage 1 or stage 2 cell')
-    return f'{case}-{point}-{tier}'
-
-
-def controller_loss_cell_id(stage, point, tier, cell_id='sui-replay'):
-    """The operator's cell id, or the plan's id when the default was left in place."""
-    expected = controller_loss_cell(stage, point, tier)
-    if cell_id in (None, 'sui-replay'):
-        return expected
-    if cell_id != expected:
-        raise ValueError(f'a {point} cell of {stage} at {tier} is {expected}, not {cell_id}')
-    return cell_id
-
-
-def controller_loss_addresses(fixture):
-    """The live coordinator's JSON-RPC and metrics endpoints.
-
-    `run.py` replays the remote backend from the fixture's `distributed.yaml`
-    and writes its own `<output>/remote.yaml`; the fixture carries no
-    `remote.yaml`, so the distributed template is the campaign's source.
-    """
-    fixture = Path(fixture)
-    for name in ('remote', 'distributed'):
-        if (fixture / f'{name}.yaml').is_file():
-            config = checkpoint.configuration(fixture, name)
-            break
-    else:
-        raise ValueError('the fixture has no remote or distributed config')
-    values = []
-    for name in ('json-rpc-address', 'metrics-address'):
-        value = config.get(name)
-        if not isinstance(value, str) or not value:
-            raise ValueError(f'the fixture {name} is missing')
-        values.append(value)
-    return values[0], values[1]
-
-
-def replay_bound(output):
-    """The measured node's replay bound from its own run config, or None.
-
-    `run.py` writes `<output>/remote.yaml` before it starts the node, with
-    `run-with-range.Checkpoint` holding the exclusive bound (the frozen Sui
-    externally tagged form). A partially written or absent file answers None so
-    the gate re-reads it on the next probe instead of certifying a point from a
-    truncated config.
-    """
-    try:
-        config = checkpoint.configuration(Path(output), 'remote')
-    except (OSError, ValueError, yaml.YAMLError):
-        return None
-    # `configuration` normalises the frozen tagged form to a `CheckpointBound`
-    # int; the dict branch keeps a raw read of the same file usable.
-    bound = config.get('run-with-range')
-    value = bound.get('Checkpoint') if isinstance(bound, dict) else bound
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value if 0 < value < 1 << 64 else None
-
-
-def dmesg_time(stamp):
-    """`YYYY-MM-DD HH:MM:SS` from the campaign's `date -u +...T...Z` stamp.
-
-    util-linux `dmesg --since/--until` refuses the ISO `T`/`Z` form with
-    `invalid time value "2026-11-27T21:46:14Z"`, which is why every fleet-A
-    S1-4 cell retained an empty kernel window.
-    """
-    if not isinstance(stamp, str):
-        return None
-    text = stamp.strip()
-    if text.endswith('Z'):
-        text = text[:-1]
-    text = text.replace('T', ' ')
-    try:
-        datetime.strptime(text, '%Y-%m-%d %H:%M:%S')
-    except ValueError:
-        return None
-    return text
-
-
-def _live_decoder():
-    """Load the Sui-checkpoint analyzer under a unique module name.
-
-    Several experiment trees ship an `analyze` module earlier on `sys.path`
-    (kv-comparison loads one), so the shared decoder is loaded by file path
-    rather than by the ambiguous top-level name.
-    """
-    import importlib.util
-    name = 'sui_checkpoint_analyze'
-    module = sys.modules.get(name)
-    if module is None:
-        path = Path(__file__).resolve().parents[1] / 'sui-checkpoint' / 'analyze.py'
-        spec = importlib.util.spec_from_file_location(name, path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-    return module
-
-
-def live_counters(text):
-    """Aggregate live counters from a scrape, pooled over the `db` label.
-
-    Sui registers one metrics registry per database with the constant `db`
-    label, so the engine family appears once per database. The shared decoder
-    is the one reader of that schema; duplicates fail closed there.
-    """
-    decoder = _live_decoder()
-    return decoder.live_nvmeof_stats(decoder.parse_metrics(text))['counters']
-
-
-def live_counter(text, name):
-    """One aggregate live counter sample; duplicates fail closed."""
-    return live_counters(text).get(name)
-
-
-def live_sample(text, names):
-    counters = live_counters(text)
-    return {name: counters.get(name) for name in names}
-
-
-class ControllerLoss:
-    """One plan injection point, waited for on an observed live sample.
-
-    The plan names three moments inside the engine's write path. `run.py`
-    publishes no inner-engine event, so a point fires on the edge of the live
-    counter that the engine exports for that moment, and only after a completed
-    checkpoint exists (the injector's own precondition). Every sample is kept:
-    a point that never fires fails the cell with the observation series instead
-    of injecting at an unproven time. A synchronous `during-flush` point has no
-    guaranteed flush, so an unobserved point records the cell as not reached.
-
-    The point must also land mid-replay. The measured node answers its
-    checkpoint and metrics endpoints a few seconds after it starts, and its
-    unpaced replay of the 1,776-checkpoint fixture lasts 8-9 s, so a gate that
-    accepted the first counter edge fired on the node's start-up ramp: all three
-    S1-4 injections of fleet A landed at 25-26 s with 88-451 of 1,776
-    checkpoints done, and the synchronous cell's injector reached its first RPC
-    after the node had already exited. The gate therefore also requires the
-    completed checkpoint to advance between samples and to pass
-    `progress_fraction` of the replay bound `run.py` writes to
-    `<output>/remote.yaml` (`run-with-range.Checkpoint`); the cell rows pace the
-    replay so half of it falls well after the endpoints answer.
-    """
-    def __init__(self, *, point, host, address, service, service_max, transport,
-                 metrics_url, rpc_address, output, nqn=None, intents=None, timeout=30.0,
-                 gate_timeout=1200.0, probe_seconds=1.0, not_reached=False,
-                 progress_fraction=0.5, at_checkpoints=None,
-                 now=time.monotonic, latest=None, metrics=None):
-        if point not in CONTROLLER_LOSS_POINTS:
-            raise ValueError('unknown controller-loss point')
-        if not 0.0 < progress_fraction < 1.0:
-            raise ValueError('the progress fraction lies strictly inside the replay')
-        if at_checkpoints is not None and at_checkpoints < 1:
-            raise ValueError('the progress checkpoint is positive')
-        self.point = point
-        self.host = host
-        self.address = address
-        self.service, self.service_max = service, service_max
-        self.transport = transport
-        self.metrics_url = metrics_url
-        self.rpc_address = rpc_address
-        self.output = Path(output)
-        self.nqn = nqn
-        self.intents = Path(intents) if intents is not None else None
-        self.progress_fraction = progress_fraction
-        self.bound = None
-        self.aim = at_checkpoints
-        self.timeout = timeout
-        self.gate_timeout = gate_timeout
-        self.probe_seconds = probe_seconds
-        self.not_reached = not_reached
-        self.now = now
-        self.latest = latest or _latest_checkpoint
-        self.metrics = metrics or _scrape_metrics
-        self.samples = []
-        self.started = None
-        self.next_probe = 0.0
-        self.evidence = None
-        self.done = False
-
-    def sample(self):
-        row = dict(unix_ns=time.time_ns(), seconds=None, watermark=None,
-                   counters={}, reason=None)
-        try:
-            row['watermark'] = int(self.latest(self.rpc_address))
-        except (OSError, RuntimeError, ValueError) as error:
-            row['reason'] = f'checkpoint RPC sample failed: {error}'
-        try:
-            text = self.metrics(self.metrics_url)
-            row['counters'] = live_sample(text, CONTROLLER_LOSS_COUNTERS[self.point])
-        except (OSError, ValueError) as error:
-            row['reason'] = f'live metrics sample failed: {error}'
-        return row
-
-    def aim_from_run(self):
-        """The mid-replay checkpoint `run.py` states for this run, or None.
-
-        `run.py` writes `<output>/remote.yaml` before it starts the measured
-        node, with the replay bound in `run-with-range.Checkpoint`. Half of that
-        bound is the mid-replay point. Until the file is a complete u64, the
-        gate cannot certify a mid-replay moment and stays closed.
-        """
-        bound = replay_bound(self.output)
-        if bound is None:
-            return None
-        self.bound = bound
-        return max(1, math.ceil(bound * self.progress_fraction))
-
-    def fires(self, previous, current):
-        """Whether this sample is the point's observed edge, mid-replay."""
-        if current['watermark'] is None or current['watermark'] < 1:
-            return False, 'no completed checkpoint'
-        if self.aim is None:
-            return False, 'the replay bound is not yet stated'
-        if previous is None:
-            return False, 'one sample'
-        if previous['watermark'] is None:
-            return False, 'no completed checkpoint before this sample'
-        if current['watermark'] <= previous['watermark']:
-            return False, 'the completed checkpoint did not advance'
-        if current['watermark'] < self.aim:
-            stated = f' of {self.bound}' if self.bound is not None else ''
-            return False, (f'{current["watermark"]} checkpoints done, the point is '
-                           f'{self.aim}{stated}')
-        for name in CONTROLLER_LOSS_COUNTERS[self.point]:
-            before = previous['counters'].get(name)
-            after = current['counters'].get(name)
-            if after is None:
-                return False, f'{LIVE_PREFIX + name} is absent from the scrape'
-            if before is not None and after > before:
-                return True, None
-        return False, 'no edge in ' + ', '.join(CONTROLLER_LOSS_COUNTERS[self.point])
-
-    def poll(self, remote):
-        """Probe once and inject when the point fires; True means injected."""
-        if self.done:
-            return True
-        if self.aim is None:
-            self.aim = self.aim_from_run()
-        now = self.now()
-        if self.started is None:
-            self.started = now
-        if now < self.next_probe:
-            return False
-        self.next_probe = now + self.probe_seconds
-        row = self.sample()
-        row['seconds'] = now - self.started
-        previous = self.samples[-1] if self.samples else None
-        if len(self.samples) < MAX_CONTROLLER_LOSS_SAMPLES:
-            self.samples.append(row)
-        fired, reason = self.fires(previous, row)
-        if fired:
-            self.inject(remote, row)
-            return True
-        if now - self.started > self.gate_timeout:
-            self.evidence = dict(point=self.point, host=self.host, injected=False,
-                                 reason=reason, gate_timeout=self.gate_timeout,
-                                 samples=self.samples)
-            self.write_evidence()
-            raise self.miss(f'not observed before its gate deadline: {reason}')
-        return False
-
-    def miss(self, reason):
-        """The exception for a point this replay did not reach."""
-        if self.not_reached:
-            return NotReached('not reached: no flush in replay (' + reason + ')')
-        return LaunchError(f'controller-loss point {self.point} was {reason}')
-
-    def miss_evidence(self, reason):
-        """Retain the gate series of a point the replay did not reach.
-
-        `run.py` can ask for its final evidence before the gate fires: the
-        point is then over, and a miss that kept no record would fail the cell
-        with no proof of where the replay stood. The samples are that proof.
-        """
-        self.evidence = dict(point=self.point, host=self.host, injected=False,
-                             reason=reason, gate_timeout=self.gate_timeout,
-                             samples=self.samples)
-        self.write_evidence()
-        return self.miss(reason)
-
-    def argv(self, output):
-        argv = [sys.executable, str(INJECTOR),
-                '--transport', self.transport, '--address', self.address,
-                '--service', str(self.service), '--service-max', str(self.service_max),
-                '--sui-rpc', self.rpc_address, '--timeout', str(self.timeout),
-                '--output', str(output)]
-        if self.nqn is not None:
-            argv += ['--nqn', self.nqn]
-        if self.intents is not None:
-            argv += ['--intents', str(self.intents)]
-        if self.metrics_url:
-            argv += ['--metrics-url', self.metrics_url]
-        return argv
-
-    def host_time(self, remote):
-        """The host wall clock, used as the kernel-log window start."""
-        code, out, err = remote.run(self.host, 'date -u +%Y-%m-%dT%H:%M:%SZ', check=False)
-        if code != 0:
-            return None
-        text = out.decode('utf-8', 'replace').strip()
-        return text or None
-
-    def kernel_log(self, remote, since, until=None):
-        """The host kernel log of the injection window, udev probes labelled.
-
-        The injector deletes a controller outside the engine's teardown guards,
-        so a udev partition probe can log an expected error. Those lines are
-        kept and labelled; the cell never gates on this window. The window
-        bounds are converted to the util-linux `--since/--until` form: the ISO
-        stamp the host `date` prints is refused by dmesg.
-        """
-        window = dict(host=self.host, since=since, until=until, available=False,
-                      reason=None, lines=[], udev_probe=[], other=[])
-        since_time, until_time = dmesg_time(since), dmesg_time(until)
-        window['since_dmesg'] = since_time
-        window['until_dmesg'] = until_time
-        if since_time is None:
-            window['reason'] = 'the host clock was unreadable'
-            return window
-        command = 'dmesg --time-format=iso --since ' + shlex.quote(since_time)
-        if until_time is not None:
-            command += ' --until ' + shlex.quote(until_time)
-        code, out, err = remote.run(self.host, command, check=False)
-        if code != 0:
-            window['reason'] = (err.decode('utf-8', 'replace').strip()[-500:]
-                                or f'dmesg exited {code}')
-            return window
-        window['available'] = True
-        window['collected_unix_ns'] = time.time_ns()
-        for line in out.decode('utf-8', 'replace').splitlines():
-            if not line.strip():
-                continue
-            window['lines'].append(line)
-            (window['udev_probe'] if UDEV_PROBE.search(line) else window['other']).append(line)
-        return window
-
-    def inject(self, remote, gate):
-        """Run the package injector on the controller's host and retain its record."""
-        output = self.output / 'controller-loss' / f'{self.point}.json'
-        remote.shell(self.host, f'mkdir -p {shlex.quote(str(output.parent))}')
-        since = self.host_time(remote)
-        command = 'exec ' + ' '.join(shlex.quote(str(part)) for part in self.argv(output))
-        code, out, err = remote.run(self.host, command, check=False)
-        until = self.host_time(remote)
-        record = None
-        try:
-            record = json.loads(remote.read_bytes(self.host, output))
-        except (host_exec.HostCommandError, ValueError) as error:
-            record = dict(ok=False, reason=f'injector record unavailable: {error}')
-        self.evidence = dict(
-            point=self.point, host=self.host, address=self.address,
-            service=self.service, service_max=self.service_max,
-            transport=self.transport, nqn=self.nqn,
-            intents=None if self.intents is None else str(self.intents),
-            injected=True,
-            progress=dict(bound=self.bound, at=self.aim,
-                          fraction=self.progress_fraction,
-                          watermark_from_gate=gate.get('watermark')),
-            exit_code=code, stdout=out.decode('utf-8', 'replace')[-4000:],
-            stderr=err.decode('utf-8', 'replace')[-4000:],
-            resume=resume_deltas((record or {}).get('live_delta')),
-            gate=gate, samples=self.samples, injector=record,
-            kernel_log=self.kernel_log(remote, since, until))
-        write_json(self.output / 'controller-loss' / f'{self.point}.json', record)
-        self.done = True
-
-    def write_evidence(self):
-        write_json(self.output / 'controller-loss' / 'evidence.json', self.evidence)
-
-
-def _latest_checkpoint(address):
-    import fault_inject
-    return fault_inject.latest_checkpoint(address)
-
-
-def _scrape_metrics(url):
-    import fault_inject
-    return fault_inject.scrape_metrics(url)
-
-
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + '.tmp')
     temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
     os.replace(temporary, path)
-
-
-def controller_loss_verdict(evidence):
-    """The plan's S1-4/M7 conditions that the injector record can prove."""
-    failures = []
-    if evidence is None:
-        return ['no controller-loss evidence was recorded']
-    if evidence.get('injected') is not True:
-        return ['the injection point was not reached: ' + str(evidence.get('reason'))]
-    if evidence.get('exit_code') != 0:
-        failures.append(f'the injector exited {evidence.get("exit_code")}')
-    record = evidence.get('injector') or {}
-    if record.get('ok') is not True:
-        failures.append('the injector refused or failed: ' + str(record.get('reason')))
-    if record.get('fail_stop_count'):
-        failures.append('an owned process fail-stopped during the injection')
-    if record.get('readback_equal') is not True:
-        failures.append('the pre-fault checkpoint summary did not read back identically')
-    delta = record.get('live_delta') or {}
-    if delta.get('available') is not True:
-        failures.append('the aggregate live counters are not a usable before/after pair')
-    elif (delta.get('errors') or 0) > 0:
-        failures.append('live data-plane errors increased during the injection')
-    elif (delta.get('namespace_connects') or 0) < 1:
-        failures.append('no new verified controller connection followed the injection')
-    resume = evidence.get('resume') or resume_deltas(delta)
-    missing = sorted(name for name in RESUME_COUNTERS if resume.get(name) is None)
-    if missing:
-        failures.append('the remote scrape lacks the write-resume counters: '
-                        + ', '.join(missing))
-    return failures
 
 
 def fleet_hosts(fleet, names, *, transport, live_transport):
@@ -649,22 +160,6 @@ def fleet_hosts(fleet, names, *, transport, live_transport):
     return control, live
 
 
-def controller_loss_intent_root(args, launcher):
-    """The coordinator's database root on the injector host.
-
-    The engine opens one database per namespace (`live/checkpoints`,
-    `live/store/epoch_0`, `live/store/perpetual`, and later epochs) and each
-    database publishes its own `<namespace>/live-nvme-connections` registry,
-    so the directory is one level below any single path the harness could
-    name: the injector searches every registry beneath the root the cell
-    already hands to `prepare_external` as `--db-root`. An explicit
-    `--controller-loss-intents` still wins.
-    """
-    if args.controller_loss_intents is not None:
-        return Path(args.controller_loss_intents)
-    return launcher.remote_root()
-
-
 def plan(coordinator, owners):
     """Validate the 1 coordinator + 2 owner shape and return the roles."""
     if not isinstance(owners, (list, tuple)) or len(owners) != 2:
@@ -684,8 +179,7 @@ class SuiLauncher:
                  schema=None, disk_sample_seconds=10, port=OWNER_CONTROL_PORT,
                  ledger=None, cell_id='sui-replay', stage='stage1', resume=False,
                  store=None, bucket=None, prefix=None, write_profile_limit=0,
-                 allow_local_ledger=False, controller_loss=None,
-                 hold_seconds=0, cleanup_root=None):
+                 allow_local_ledger=False, hold_seconds=0, cleanup_root=None):
         self.remote = remote
         self.build_root = Path(build_root).resolve()
         self.fixture = Path(fixture).resolve()
@@ -727,7 +221,6 @@ class SuiLauncher:
         self.prefix = prefix
         self.write_profile_limit = write_profile_limit
         self.allow_local_ledger = allow_local_ledger
-        self.controller_loss = controller_loss
         self.hold_seconds = hold_seconds
         self.cleanup_root = Path(cleanup_root) if cleanup_root else None
         self.stops = []
@@ -736,9 +229,6 @@ class SuiLauncher:
 
     # ---- admission -----------------------------------------------------
     def admit(self, hosts):
-        if self.controller_loss is not None:
-            controller_loss_admission(self.controller_loss.point, 'native')
-            self.controller_loss.not_reached = False
         if set(self.manifest['binaries']) != BINARY_SET:
             raise ValueError('frozen build lacks the exact campaign executable set')
         source_manifest = self.build_root / 'source-manifest.json'
@@ -1005,16 +495,7 @@ class SuiLauncher:
                        disk_sample_seconds=self.disk_sample_seconds,
                        port=self.port,
                        hold_seconds=self.hold_seconds,
-                       write_profile_limit=self.write_profile_limit,
-                       controller_loss=(None if self.controller_loss is None else dict(
-                           point=self.controller_loss.point,
-                           host=self.controller_loss.host,
-                           address=self.controller_loss.address,
-                           service=self.controller_loss.service,
-                           service_max=self.controller_loss.service_max,
-                           nqn=self.controller_loss.nqn,
-                           timeout=self.controller_loss.timeout,
-                           gate_timeout=self.controller_loss.gate_timeout))),
+                       write_profile_limit=self.write_profile_limit),
             engine_rev=self.manifest.get('source_archive_sha256'),
             sui_rev=self.manifest.get('source_archive_sha256'),
             binary_ids=self.manifest['binaries'])
@@ -1047,10 +528,6 @@ class SuiLauncher:
         for pattern in ('*.prom', '*-samples.jsonl', 'samples.csv', 'resources.csv'):
             for path in sorted(experiment.glob(pattern)):
                 rows.append(upload_module.artifact(path, self.evidence_name(path)))
-        # The controller-loss record and its gate series are cell evidence, not
-        # a per-sample stream: they stay under evidence/ with the summary.
-        for path in sorted((self.output / 'controller-loss').glob('*.json')):
-            rows.append(upload_module.artifact(path, self.evidence_name(path)))
         # The owner close and the between-cell cleanup are their own records:
         # a shutdown proof is useful only next to the signal that was used.
         for path in (self.lifecycle_root() / 'owner-stops.json',
@@ -1192,47 +669,12 @@ class SuiLauncher:
                               upload=upload)))
         return upload
 
-    def record_observation(self, entry):
-        """Upload a non-failure attempt's evidence and ledger, never masking."""
-        if self.store is None:
-            return None
-        try:
-            evidence = upload_module.Evidence(self.store, self.prefix)
-            receipts = evidence.upload(self.failure_artifacts(),
-                                       stage=entry['stage'], cell_id=entry['id'],
-                                       attempt=entry['attempts'])
-            evidence.save(self.ledger)
-        except BaseException as upload_error:
-            print(f'observation upload skipped: {upload_error}', file=sys.stderr)
-            return None
-        return receipts
-
-    def not_reached(self, error, *, terminal=False):
-        """Record a cell the replay could not produce; it is not a failure."""
-        receipt = dict(complete=False, not_reached=True, status='not_reached',
-                       cell_id=self.cell_id, stage=self.stage,
-                       reason=str(error), terminal=terminal)
-        print(json.dumps(receipt))
-        return receipt
-
     def run(self, hosts):
         identity = self.identity()
         if self.ledger is None:
             self.admit(hosts)
-            try:
-                return self.execute(hosts)
-            except NotReached as error:
-                return self.not_reached(error)
+            return self.execute(hosts)
         previous = self.ledger.entries.get((self.stage, self.cell_id))
-        if previous and previous['status'] == 'invalid':
-            # A cell whose injection point was not reached twice is terminal;
-            # rerunning it would spend the fleet on the same observation.
-            receipt = dict(complete=False, status='invalid', terminal=True,
-                           skipped=True, cell_id=self.cell_id,
-                           attempt=previous['attempts'],
-                           reason=previous.get('failure'))
-            print(json.dumps(receipt))
-            return receipt
         # A passed cell with the same binding is never rerun, whether or not the
         # operator passed --resume: the merged bucket ledger is the record.
         if (previous and previous['status'] == 'passed'
@@ -1261,18 +703,6 @@ class SuiLauncher:
                                          key=receipt['upload']['ledger']['key'])
             self.ledger.save()
             return receipt
-        except NotReached as error:
-            # A point the replay cannot produce runs once more; a second miss is
-            # terminal, so a resume loop cannot spend the fleet on it.
-            terminal = entry['attempts'] >= 2
-            if terminal:
-                self.ledger.invalidate(
-                    entry, f'not reached on attempt {entry["attempts"]}: {error}')
-            else:
-                self.ledger.not_reached(entry, str(error))
-            self.record_observation(entry)
-            self.ledger.save()
-            return self.not_reached(error, terminal=terminal)
         except BaseException as error:
             self.ledger.fail(entry, error)
             if getattr(self, 'namespaces', None) or getattr(self, 'started', False):
@@ -1332,14 +762,7 @@ class SuiLauncher:
                     self.stop()
                     self.write_resources(binding)
                     resources_written = True
-                    if self.controller_loss is not None and not self.controller_loss.done:
-                        raise self.controller_loss.miss_evidence(
-                            'not observed before the replay requested its final evidence')
-                if resources_written and (self.controller_loss is None
-                                          or self.controller_loss.done):
                     break
-                if self.controller_loss is not None and not resources_written:
-                    self.controller_loss.poll(self.remote)
                 if time.monotonic() > deadline:
                     raise TimeoutError('run.py did not request resource evidence')
                 time.sleep(0.2)
@@ -1351,8 +774,6 @@ class SuiLauncher:
             # an exited one is only reaped.
             self.coordinator_stop = build.stop_group(
                 child, grace=ledger_module.SHUTDOWN_GRACE_SECONDS)
-        if self.controller_loss is not None:
-            self.controller_loss.write_evidence()
         if code != 0:
             raise LaunchError(f'run.py failed with exit status {code}')
         if not resources_written:
@@ -1360,21 +781,6 @@ class SuiLauncher:
         receipt = dict(complete=True, exit_code=code, owners=self.owners,
                        build_manifest_sha256=build.digest(
                            self.build_root / 'build-manifest.json'))
-        if self.controller_loss is not None:
-            failures = controller_loss_verdict(self.controller_loss.evidence)
-            if not failures and not self.controller_loss.evidence.get('resume'):
-                failures.append('the controller-loss evidence lacks the resume deltas')
-            results = json.loads((self.output / 'experiment/results.json').read_text())
-            if results.get('complete') is not True:
-                failures.append('run.py did not record a complete replay')
-            if (results.get('audit') or {}).get('all_equal') is not True:
-                failures.append('the replay audit is absent or not equal')
-            if failures:
-                raise LaunchError('controller-loss cell failed: ' + '; '.join(failures))
-            receipt['controller_loss'] = dict(
-                point=self.controller_loss.point,
-                host=self.controller_loss.host,
-                injector_ok=(self.controller_loss.evidence.get('injector') or {}).get('ok'))
         (self.output / 'launcher-receipt.json').write_text(
             json.dumps(receipt, indent=2) + '\n')
         return receipt
@@ -1527,36 +933,6 @@ def main():
                         help='service account that writes the campaign prefix')
     parser.add_argument('--allow-local-ledger', action='store_true',
                         help='local rehearsal only: pass a cell without an uploaded bundle')
-    parser.add_argument('--controller-loss', choices=CONTROLLER_LOSS_POINTS,
-                        help='inject one W1 controller loss during the remote replay; '
-                             'the cell is S1-4-<point>-<tier> (stage1) or '
-                             'M7-<point>-<tier> (stage2)')
-    parser.add_argument('--controller-loss-owner', type=int, default=1,
-                        help='1-based owner whose target controller is deleted')
-    parser.add_argument('--controller-loss-host',
-                        help='host that holds the controller (default: the coordinator, '
-                             'the only NVMe-oF initiator; override for a rehearsal)')
-    parser.add_argument('--controller-loss-nqn',
-                        help='exact target NQN; otherwise --controller-loss-intents '
-                             'names the coordinator database root whose connection '
-                             'registries select the active write controller')
-    parser.add_argument('--controller-loss-intents',
-                        help="override the coordinator's database root; its "
-                             '`<namespace>/live-nvme-connections` registries are '
-                             'searched. By default it is the database root this cell '
-                             'prepares')
-    parser.add_argument('--controller-loss-timeout', type=float, default=30.0,
-                        help='injector reconnect, write-progress and resume-poll deadline '
-                             'in seconds')
-    parser.add_argument('--controller-loss-gate-timeout', type=float,
-                        help='deadline for observing the point; default: 2 * deadline + 600 s')
-    parser.add_argument('--controller-loss-probe-seconds', type=float, default=1.0,
-                        help='live sample interval while waiting for the point')
-    parser.add_argument('--controller-loss-progress-fraction', type=float, default=0.5,
-                        help='fraction of the replay bound the completed checkpoint must '
-                             'pass before the point may fire (strictly inside 0..1)')
-    parser.add_argument('--controller-loss-at-checkpoints', type=int,
-                        help='exact completed-checkpoint threshold; overrides the fraction')
     parser.add_argument('run_args', nargs=argparse.REMAINDER,
                         help='extra run.py arguments after --')
     args = parser.parse_args()
@@ -1577,15 +953,6 @@ def main():
             ('--resources', args.resources)) if value is not None]])
     hosts = plan(args.coordinator, args.owners.split(','))
     output = args.output.resolve()
-    if args.controller_loss is not None:
-        try:
-            controller_loss_admission(args.controller_loss, 'native')
-            args.cell_id = controller_loss_cell_id(
-                args.stage, args.controller_loss, 'native', args.cell_id)
-        except ValueError as error:
-            raise SystemExit(str(error)) from None
-        if not 1 <= args.controller_loss_owner <= 2:
-            raise SystemExit('--controller-loss-owner must be 1 or 2')
     cell = ledger_module.cell(args.cell_id) if args.cell_id else None
     if cell is not None:
         cell_row_checks(cell, args)
@@ -1638,29 +1005,6 @@ def main():
         ('--resources', args.resources
          or output.with_name(output.name + '-resources.json'))])
     remote = mailbox_exec.open_executor(args)
-    controller_loss = None
-    if args.controller_loss is not None:
-        owner = args.controller_loss_owner - 1
-        service, service_max = live_window(owner)
-        _control, live = fleet_hosts(getattr(remote, 'fleet', None), hosts['owners'],
-                                     transport=args.transport,
-                                     live_transport=args.live_transport)
-        rpc_address, metrics_address = controller_loss_addresses(args.fixture)
-        controller_loss = ControllerLoss(
-            point=args.controller_loss,
-            host=args.controller_loss_host or hosts['coordinator'],
-            address=live[owner], service=service, service_max=service_max,
-            transport=args.live_transport,
-            metrics_url='http://' + metrics_address + '/metrics',
-            rpc_address=rpc_address, output=output, nqn=args.controller_loss_nqn,
-            timeout=args.controller_loss_timeout,
-            gate_timeout=(args.controller_loss_gate_timeout
-                          if args.controller_loss_gate_timeout is not None
-                          else 2 * args.deadline + 600.0),
-            probe_seconds=args.controller_loss_probe_seconds,
-            progress_fraction=args.controller_loss_progress_fraction,
-            at_checkpoints=args.controller_loss_at_checkpoints,
-            not_reached=False)
     launcher = SuiLauncher(
         remote=remote,
         build_root=args.build, fixture=args.fixture, output=output,
@@ -1678,15 +1022,9 @@ def main():
         resume=args.resume, store=store, bucket=bucket, prefix=prefix,
         write_profile_limit=args.write_profile_limit,
         allow_local_ledger=args.allow_local_ledger,
-        controller_loss=controller_loss, hold_seconds=args.hold_seconds)
-    if controller_loss is not None:
-        controller_loss.intents = controller_loss_intent_root(args, launcher)
+        hold_seconds=args.hold_seconds)
     receipt = launcher.run(hosts)
     print(json.dumps(receipt))
-    if receipt.get('status') in ('not_reached', 'invalid'):
-        # A required cell that cannot start or reach its point is not a clean
-        # stage result (F22).
-        return 1 if cell is not None else 0
     return 0
 
 

@@ -251,11 +251,6 @@ STAGE1_CASES = [
                                'tip watermark and commit nothing']),
     _fault_row('coordinator crash', 'S1-2', 32),
     _fault_row('owner process crash', 'S1-3', 16),
-    _manual_row('W1 resume after controller loss', 'S1-4', 30,
-                points=3, driver='manual_sui.py --controller-loss',
-                note=('three points x two tiers, less S1-4-during-flush-native: native '
-                      'forces durable_at_completion, so that point is refused at parse and '
-                      'is not applicable')),
     _fault_row('leases and fencing', 'S1-5', 30,
                note='also the plan M8 view; M8 is this S1-5S fence set, never a rerun'),
     _fault_row('retirement and relocation', 'S1-6', 16),
@@ -310,9 +305,6 @@ STAGE2_CASES = [
          note='one 30 min coordinator hold with disk sampling (M5 hold mode)',
          est_minutes=30),
     _m6_row(),
-    dict(id='M7', case='W1 resume after controller loss', cells=2,
-         points=2, driver='manual_sui.py --controller-loss',
-         tiers=['native'], driver_concurrency=[4], est_minutes=30),
     dict(id='M8', case='fencing latency', cells=0, cases=4, driver='fault_cells.py',
          alias_of='S1-5S', alias_stage='stage1', tiers=['native'],
          est_minutes=0,

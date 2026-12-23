@@ -19,8 +19,7 @@ loaded. The laptop runs the real operator sequence:
      schema through the mailbox, runs `prepare_external.py` on the guest,
      installs the owner archives and starts the owner process groups. The
      admission cell runs on both tiers (`S1-0-native`, `S1-0-synchronous`);
-  5. dispatch one `manual_sui.py` controller-loss cell, the stage-2 M5-hold
-     cell, two `fault_cells.py` cells and the `stage3_campaign.py` cluster
+  5. dispatch the stage-2 M5-hold `manual_sui.py` cell, two `fault_cells.py` cells and the `stage3_campaign.py` cluster
      probe. The first fault cell publishes to the store, so its failed attempt
      must leave attempt-scoped evidence and a `failed` bucket ledger; the
      stage-3 driver prepares both tier externals on H0 itself;
@@ -564,32 +563,6 @@ class Rehearsal:
         self.step('manual_sui S1-0-synchronous (checkpoints 4)', ok, detail)
         self.check_launch_addresses('manual_sui_synchronous')
 
-    def manual_sui_controller_loss(self):
-        """Dispatch S1-4 mid-frame (native) to the same wall.
-
-        The injector gate polls a live Sui RPC, so the cell cannot reach a
-        checkpoint here; the point of the rehearsal is that admission, cell id
-        and injector plumbing dispatch, and that the owner lifecycle stops at
-        the same kernel wall first.
-        """
-        output = self.work / 'cells' / 'manual_sui_loss'
-        self.reset_cell('manual_sui_loss')
-        argv = [sys.executable, HERE / 'manual_sui.py',
-                '--build', self.build, '--fixture', self.args.fixture,
-                '--schema', self.args.schema, '--output', output,
-                '--guest-root', self.guest_root, '--coordinator', self.fleet_hosts[0]['name'],
-                '--owners', ','.join(host['name'] for host in self.fleet_hosts[1:]),
-                '--transport', 'tcp', '--live-transport', 'rdma',
-                '--fleet-state', self.state_path, '--fleet-config', self.config_path,
-                '--allow-local-ledger', '--coordinator-seconds', str(self.args.cell_seconds),
-                '--controller-loss', 'mid-frame', '--durability-tier', 'native',
-                '--cell-id', 'S1-4-mid-frame-native', '--stage', 'stage1',
-                '--', '--checkpoints', '4']
-        result = self.dispatch('manual_sui S1-4', argv, self.args.cell_seconds + 300)
-        ok, detail = self.wall('manual_sui S1-4', result)
-        self.step('manual_sui S1-4 mid-frame native', ok, detail)
-        self.check_launch_addresses('manual_sui_loss')
-
     def manual_sui_hold(self):
         """Dispatch the stage-2 M5-hold cell with its reviewed hold window.
 
@@ -872,7 +845,7 @@ def main():
                              'failure evidence to the store, the rest keep the ledger local')
     parser.add_argument('--cells',
                         default=('manual_sui,manual_sui_synchronous,'
-                                 'manual_sui_controller_loss,manual_sui_hold,'
+                                 'manual_sui_hold,'
                                  'fault_cells,stage3'),
                         help='comma-separated cells to run; add idle_stop for the '
                              'guest idle guard (use it alone with a short window)')

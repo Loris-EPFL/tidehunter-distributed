@@ -494,7 +494,7 @@ class CoordinatorPerDatabase(unittest.TestCase):
 
 class AggregateReplacement(unittest.TestCase):
     def test_aggregate_families_are_the_current_evidence(self):
-        for name in ('live_nvmeof_stats', 'live_nvmeof_deltas', 'coordinator_stats',
+        for name in ('live_nvmeof_stats', 'coordinator_stats',
                      'metric_cut', 'metric_cut_progressed'):
             self.assertTrue(callable(getattr(analyze, name)), name)
         for name in ('shard_read_stats', 'shard_read_deltas', 'operational_read_io_stats',

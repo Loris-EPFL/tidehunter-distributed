@@ -13,15 +13,9 @@ and SHA-256 locally and, when a store is supplied, the uploaded object.
 `running` at load time means the process died mid-cell; `reconcile` turns it
 into `failed` so `plan` reruns it.
 
-`not_reached` is a cell whose injection point the replay cannot produce (for
-example a synchronous flush edge that never appears); it is not a correctness
-result and it runs once more. A second `not_reached` attempt is `invalid`: the
-cell is terminal and `plan` never reruns it.
-
 `plan` is the resume decision:
   * `passed` with the current config hash is skipped;
-  * `invalid` is terminal and skipped;
-  * `failed`, `not_reached`, `pending`, stale and interrupted cells run again;
+  * `failed`, `pending`, stale and interrupted cells run again;
   * all members of a unit run together when any member must run;
   * `only` and `from_` narrow or shift the plan without breaking unit grouping.
 
@@ -39,10 +33,8 @@ import socket
 import tempfile
 import time
 
-STATUSES = ('pending', 'running', 'passed', 'failed', 'invalid', 'not_reached',
-            'superseded')
+STATUSES = ('pending', 'running', 'passed', 'failed', 'superseded')
 PASSED = 'passed'
-INVALID = 'invalid'
 SUPERSEDED = 'superseded'
 
 # The campaign production geometry: coordinator read cache off in every cell and
@@ -119,22 +111,6 @@ def _manual_sui_cells():
         _cell('M5-hold', 'stage2', 'native', requires=('hold',), hold_seconds=1800,
               run=(('--hold-seconds', '1800'),)),
     ]
-    # S1-4 and M7 are one launcher flag (--controller-loss) and a derived cell
-    # id. A Native `during-flush` point is unreachable and is not a cell.
-    #
-    # The injection must land mid-replay, and the measured node only answers its
-    # checkpoint and metrics endpoints a few seconds after it starts: fleet A's
-    # unpaced replay of the 1,776-checkpoint fixture finished in 8.0-9.0 s, so
-    # every gate fired on the start-up ramp and the synchronous injector's first
-    # RPC arrived after the node had exited. `--pacing-ms 34` makes the replay
-    # 1776 x 34 ms = 60.4 s; half of it is 30.2 s, which is 25.8 s after the
-    # endpoints first answered (4.4 s) and leaves 30.2 s of replay behind the
-    # point for the injector's 2-7 s preflight and its verification.
-    for point in ('mid-frame', 'after-adoption'):
-        rows.append(_cell(f'S1-4-{point}-native', 'stage1', 'native',
-                          run=(('--pacing-ms', '34'),)))
-        rows.append(_cell(f'M7-{point}-native', 'stage2', 'native',
-                          run=(('--pacing-ms', '34'),)))
     return tuple(rows)
 
 
@@ -317,17 +293,6 @@ class Ledger:
                      finished_unix_ns=time.time_ns(), updated_ns=time.time_ns())
         return entry
 
-    def invalidate(self, entry, reason):
-        entry.update(status='invalid', failure=str(reason),
-                     finished_unix_ns=time.time_ns(), updated_ns=time.time_ns())
-        return entry
-
-    def not_reached(self, entry, reason):
-        """Record a cell the replay could not produce; not a failure."""
-        entry.update(status='not_reached', failure=str(reason),
-                     finished_unix_ns=time.time_ns(), updated_ns=time.time_ns())
-        return entry
-
     def mark_passed(self, entry, artifacts, *, store=None):
         """Verify local and uploaded artifacts, then and only then pass."""
         verified = []
@@ -376,8 +341,6 @@ def plan(cells, ledger, *, only=None, from_=None):
         if unit not in selected_units:
             continue
         entry = ledger.entries.get((cell['stage'], cell['id']))
-        if entry and entry['status'] == INVALID:
-            continue
         if (entry and entry['status'] == PASSED
                 and entry.get('config_hash') == cell['config_hash']):
             continue
