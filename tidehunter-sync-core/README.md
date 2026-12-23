@@ -46,6 +46,9 @@ only by model tests, and excluded together with `shuttle` by a
   fresh-range barrier mutex while no range drop is pending. The engine's
   `write_core/range.rs` raises it before a range draws its sequence.
 - `src/range_flag/model_tests.rs`: the shuttle models.
+- `src/owed.rs`: `Owed`, a sharded count of items that one thread starts and
+  another finishes; the publisher's stop waits on it for handoffs.
+  `src/owed/tests.rs` (also under Miri) and `src/owed/model_tests.rs`.
 
 ## Models
 
@@ -71,6 +74,8 @@ only by model tests, and excluded together with `shuttle` by a
   gate, the registration race the production protocol excludes;
   `floor_unguarded_waiter_count_is_detected` deadlocks under `check_dfs` as
   designed.
+- `Owed`: an item that stays owed is never counted as zero while others start
+  and finish. Injected bug: the starts summed before the finishes.
 - `RangeFlag`: no sequence above an unresolved range applies before it.
   Injected bug: `Raise::AfterDraw` raises the flag after the range drew its
   sequence; `a_flag_raised_after_the_draw_is_detected` fails under `check_dfs`

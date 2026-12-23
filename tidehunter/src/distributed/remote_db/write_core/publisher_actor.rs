@@ -53,7 +53,7 @@ use crate::distributed::native_publication;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
-use crate::lock_metrics::ShardedCounter;
+use crate::lock_metrics::{SHARDS, ShardedCounter, shard};
 use arc_swap::ArcSwap;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
@@ -62,6 +62,7 @@ use std::sync::{Arc, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tidehunter_sync_core::CacheLine;
+use tidehunter_sync_core::owed::Owed;
 
 /// Control requests the actor keeps queued. A full inbox means the actor is
 /// behind a burst; the producer waits with its own deadline instead of growing
@@ -228,7 +229,8 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// Handoffs from the grant until the owning caller installed its batch's
     /// outcome (or gave the handoff up). `drain_and_stop` waits for this and
     /// `harvesters_in_flight`, so a caller inside its insert is never missed.
-    handoff_in_flight: CacheLine<AtomicUsize>,
+    /// Granted by a harvester, ended on the caller's thread.
+    handoffs: Owed,
     /// Published generations the tracker's cursor has crossed, written by
     /// `advance_cursor` only. The backlog is `published_seq` minus this. The
     /// coalescing wake fires only when the backlog reaches `cursor_wake_k`,
@@ -352,10 +354,9 @@ impl Drop for ExitGuard {
     }
 }
 
-/// RAII decrement of one quiescence count. Declared
-/// inside [`PublisherHandle::publish_one`], so every exit path — early
-/// returns and errors included — returns the count exactly once.
-struct HarvestGuard<'a>(&'a AtomicUsize);
+/// Ends one consumed handoff on every exit path of its caller, early returns
+/// and errors included.
+struct HandoffGuard<'a>(&'a Owed);
 
 /// RAII return of one `harvesters_in_flight` entry, on the thread that made it.
 struct HarvesterGuard<'a>(&'a ShardedCounter);
@@ -368,13 +369,9 @@ impl Drop for HarvesterGuard<'_> {
     }
 }
 
-impl Drop for HarvestGuard<'_> {
+impl Drop for HandoffGuard<'_> {
     fn drop(&mut self) {
-        // Release: the bounded quiescence wait in `drain_and_stop` loads
-        // Acquire, so observing zero orders after this harvester's last
-        // slot touch (rustguides #ed2df6, The Rustonomicon: atomic
-        // ordering hand-offs).
-        self.0.fetch_sub(1, Ordering::Release);
+        self.0.finish(shard());
     }
 }
 
@@ -631,7 +628,7 @@ impl PublisherHandle {
             fail_requested: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             harvesters_in_flight: ShardedCounter::new(),
-            handoff_in_flight: CacheLine(AtomicUsize::new(0)),
+            handoffs: Owed::new(SHARDS),
             crossed: CacheLine(AtomicU64::new(0)),
             cursor_wake_k: wake_k,
             park_state: CacheLine(AtomicUsize::new(PARK_STATE_LINGERING)),
@@ -654,7 +651,7 @@ impl PublisherHandle {
 
     #[cfg(test)]
     pub(super) fn handoffs_in_flight(&self) -> usize {
-        self.shared.handoff_in_flight.load(Ordering::Acquire)
+        self.shared.handoffs.count() as usize
     }
 
     #[cfg(test)]
@@ -921,7 +918,7 @@ impl PublisherHandle {
             if !data.handoff {
                 let slot = core.sequencer.slot(sequence);
                 data.handoff = true;
-                self.shared.handoff_in_flight.fetch_add(1, Ordering::AcqRel);
+                self.shared.handoffs.start(shard());
                 slot.turn_ready.store(true, Ordering::Release);
                 slot.done.notify_all();
             }
@@ -1300,7 +1297,7 @@ impl PublisherHandle {
                 if data.handoff {
                     data.handoff = false;
                     data.waiting = false;
-                    _handoff = Some(HarvestGuard(&self.shared.handoff_in_flight));
+                    _handoff = Some(HandoffGuard(&self.shared.handoffs));
                     slot.turn_ready.store(false, Ordering::Relaxed);
                     // Consume and claim in one hold, so no dispatcher applies
                     // the batch in between.
@@ -1397,7 +1394,7 @@ impl PublisherHandle {
             if data.handoff {
                 data.handoff = false;
                 data.waiting = false;
-                _handoff = Some(HarvestGuard(&self.shared.handoff_in_flight));
+                _handoff = Some(HandoffGuard(&self.shared.handoffs));
                 slot.turn_ready.store(false, Ordering::Relaxed);
                 if resolution == Some(Resolution::Durable) {
                     let claimed = self.claim_payload(core, sequence, &mut data, &mut apply_guard);
@@ -1844,11 +1841,11 @@ impl PublisherActor {
         if let Some(core) = self.core.upgrade() {
             let deadline = Instant::now() + core.stop_timeout();
             let expired = loop {
-                // Harvesters first: a harvester raises the handoff count
-                // before it releases its own, so this order never sees both
-                // zero while a handoff is owed.
+                // Harvesters first: a harvester starts the handoff before it
+                // releases its own count, so this order never sees both zero
+                // while a handoff is owed.
                 if self.shared.harvesters_in_flight.load(Ordering::Acquire) == 0
-                    && self.shared.handoff_in_flight.load(Ordering::Acquire) == 0
+                    && self.shared.handoffs.count() == 0
                 {
                     break false;
                 }
