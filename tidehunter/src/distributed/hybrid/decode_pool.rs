@@ -25,11 +25,14 @@
 //! callers, and its `Bytes` are slices of lane blocks lent outside the lane
 //! budget.
 //!
-//! A batch is split into at most one contiguous chunk per worker. A chunk
-//! writes only its own range, and the caller concatenates the chunks in order,
-//! so results publish in slot order whatever the completion order is. A chunk
-//! that fails a member returns an error for that member only; the caller
-//! attributes it to the slot that named the task.
+//! A batch is split into at most one contiguous chunk per worker plus one the
+//! caller decodes itself while the workers run theirs, so a batch of one member
+//! needs no handoff. A batch narrower than the pool starts at the next worker
+//! in turn, so small batches do not queue behind one worker. A chunk writes
+//! only its own range, and the caller concatenates the chunks in order, so
+//! results publish in slot order whatever the completion order is. A chunk that
+//! fails a member returns an error for that member only; the caller attributes
+//! it to the slot that named the task.
 //!
 //! A worker catches a panic in one chunk, records its payload on that chunk's
 //! batch and resumes the loop. The caller that owns the batch resumes the panic
@@ -115,6 +118,9 @@ pub(super) struct DecodePool {
     /// Empty when no worker could be spawned; the owner then decodes inline.
     senders: Vec<mpsc::SyncSender<Chunk>>,
     workers: Vec<JoinHandle<()>>,
+    /// First worker of the next batch narrower than the pool. A load-spreading
+    /// hint only, so `Relaxed`.
+    next_worker: AtomicUsize,
     /// Test-only hold on the worker loop, so a test can fill the queue and
     /// observe the `Wait` policy deterministically.
     #[cfg(test)]
@@ -157,6 +163,7 @@ impl DecodePool {
         Self {
             senders,
             workers: handles,
+            next_worker: AtomicUsize::new(0),
             #[cfg(test)]
             gate: Arc::new(DecodeGate::default()),
             #[cfg(test)]
@@ -178,18 +185,28 @@ impl DecodePool {
         desc: &KeySpaceDesc,
         tasks: Vec<DecodeTask>,
     ) -> (Vec<DecodeOutcome>, u64) {
-        // An empty pool (no worker could be spawned) or an empty batch decodes
-        // on the caller: the pool is a handoff, never a requirement of the read.
-        if self.senders.is_empty() || tasks.is_empty() {
+        let workers = self.senders.len();
+        let members = tasks.len();
+        // One chunk per worker and the caller's own, the last one.
+        let chunk_count = (workers + 1).min(members);
+        // An empty pool (no worker could be spawned) or a batch of at most one
+        // member decodes on the caller: the pool is a handoff, never a
+        // requirement of the read.
+        if workers == 0 || chunk_count <= 1 {
             return (decode_tasks(desc, &tasks), 0);
         }
-        let chunk_count = self.senders.len().min(tasks.len());
-        let members = tasks.len();
+        let handed_over = chunk_count - 1;
+        let first = if handed_over < workers {
+            self.next_worker.fetch_add(handed_over, Ordering::Relaxed)
+        } else {
+            0
+        };
         let batch = Arc::new(BatchCompletion::new(chunk_count));
         let mut tasks = tasks.into_iter();
-        for (part, sender) in self.senders.iter().take(chunk_count).enumerate() {
+        for part in 0..handed_over {
+            let sender = &self.senders[first.wrapping_add(part) % workers];
             // Contiguous ranges: chunk `part` takes its share of the remainder
-            // first, so every task is sent exactly once.
+            // first, so every task is taken exactly once.
             let len = members / chunk_count + usize::from(part < members % chunk_count);
             let chunk = Chunk {
                 desc: desc.clone(),
@@ -205,6 +222,10 @@ impl DecodePool {
         #[cfg(test)]
         // Release: publish this submission before the batch waits.
         self.submitted.fetch_add(1, Ordering::Release);
+        // A panic here unwinds the caller; the workers own their tasks and
+        // only fill the batch they share.
+        let own: Vec<DecodeTask> = tasks.collect();
+        batch.finish(handed_over, decode_tasks(desc, &own));
         let wait_ns = batch.wait_for_all();
         (batch.take_outcomes(), wait_ns)
     }
