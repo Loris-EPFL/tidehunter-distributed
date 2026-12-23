@@ -7,6 +7,7 @@ use super::owner_queue::OwnerQueue;
 use super::publisher_actor::ColdWaiterGuard;
 use super::range::DropScope;
 use super::sequencer::{Resolution, SlotPublication};
+use super::stream_room::Full;
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::reference_directory::ReferenceDirectory;
@@ -199,6 +200,7 @@ impl WriteCore {
         let result = self.publisher.wait_owning_caller(
             self,
             version,
+            &inputs[0],
             deadline,
             self.config.ack_spin(),
             self.publication_counters.as_deref(),
@@ -295,6 +297,8 @@ impl WriteCore {
         let version = self.publisher.wait_owning_caller(
             self,
             version,
+            // A relocated batch indexes nothing.
+            &[],
             queued.submitted + self.outcome_timeout,
             self.config.ack_spin(),
             self.publication_counters.as_deref(),
@@ -567,18 +571,24 @@ impl WriteCore {
     /// (relocation copies, cell drops) free space and keep a smaller reserve.
     fn owner_with_room(&self, owner: usize, cold: bool) -> Result<usize, LocalDbError> {
         let owners = self.clients.len();
+        let mut hit = Full::Bytes;
         (0..owners)
             .map(|step| (owner + step) % owners)
             .find(|&candidate| {
                 // Relaxed: a hint; the reserve covers a stale read.
                 let end = self.clients[candidate].granted_end.load(Ordering::Relaxed);
-                !self.room.full(candidate, end, cold)
+                match self.room.full(candidate, end, cold) {
+                    Some(limit) => {
+                        hit = limit;
+                        false
+                    }
+                    None => true,
+                }
             })
             .ok_or_else(|| {
                 let full = LocalDbError::with_kind(
                     std::io::ErrorKind::StorageFull,
-                    "every owner WAL stream is full; relocation frees files, a reopen starts \
-                     new streams",
+                    self.room.full_error(hit),
                 );
                 // A refused copy ends the relocation pass; it must not stop
                 // the database, which still serves reads.

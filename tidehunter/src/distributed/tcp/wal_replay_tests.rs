@@ -66,7 +66,7 @@ fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
         before
     );
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
-    client.fence_to(2).unwrap();
+    client.fence_to(2, Vec::new()).unwrap();
     let pool_dir = tempdir::TempDir::new("replay-pool").unwrap();
     let registry = crate::distributed::nvmeof::live_connect::LiveConnectionRegistry::open(
         &pool_dir.path().join("registry"),
@@ -156,7 +156,7 @@ impl PageSource {
                 .persist_wal_through(through)
                 .unwrap();
             writer.close_leased_extent(&mut Vec::new(), None).unwrap();
-            writer.fence_to(2).unwrap();
+            writer.fence_to(2, Vec::new()).unwrap();
             let live_config = writer
                 .live_config
                 .clone()
@@ -230,6 +230,7 @@ impl PageSource {
 fn open_archive(client: &mut Client, authority: u64) {
     let config = client.live_config.clone().expect("live config");
     let plan = crate::distributed::tcp::live_archive::ArchiveOpenPlan {
+        writer_subsystems: u64::MAX,
         geometry: crate::distributed::tcp::live_archive::archive_geometry(
             config.queue_geometry,
             config.archive_io_queues,
@@ -267,7 +268,7 @@ fn replay_page_waits_behind_a_running_exclusive_control() {
         let _ = entered_tx.send(());
         let _ = resume_rx.recv();
     }));
-    let fence = std::thread::spawn(move || fencer.fence_to(3));
+    let fence = std::thread::spawn(move || fencer.fence_to(3, Vec::new()));
     assert!(
         entered_rx.recv_timeout(PROGRESS_CAP).is_ok(),
         "the held fence never started, so no exclusive control owns the slot"
@@ -972,7 +973,7 @@ fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
         .writer
         .close_leased_extent(&mut Vec::new(), None)
         .unwrap();
-    source.writer.fence_to(3).unwrap();
+    source.writer.fence_to(3, Vec::new()).unwrap();
     let mut client = source.client();
     open_archive(&mut client, 3);
     let mut clients = [client];
@@ -999,6 +1000,7 @@ fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
         partition: PARTITION_SPILL,
         generation,
         replay_from: 0,
+        synced_end: 0,
     });
     let _hook = hooks::install(move |_| std::thread::sleep(APPLY));
     let mut transport = ReplayTransport {
@@ -1052,6 +1054,7 @@ fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
         partition: PARTITION_SPILL,
         generation: 1,
         replay_from: 0,
+        synced_end: 0,
     }];
     let live_streams = [(PARTITION_SPILL, 1)];
     let spills = Rc::new(RefCell::new(0usize));

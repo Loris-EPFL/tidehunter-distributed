@@ -42,6 +42,8 @@ mod storage_node;
 #[path = "control_tests.rs"]
 mod tests;
 
+/// Namespaces the deferred teardown removes per hold of the lifecycle gate.
+const ARCHIVE_TEARDOWN_STEP: usize = 64;
 const MAX_COMMANDS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 256 * 1024 * 1024;
 // See `Shared::flush` for the capacity bound.
@@ -554,17 +556,7 @@ impl Shared {
         report
             .into_synced()
             .map(|_| ())
-            .map_err(|error| TcpError::new(format!("log frontier flush failed: {error}")))?;
-        // An explicit flush also catches up a live root the syncer deferred. The
-        // catch-up publishes durable progress, so parked polls re-check.
-        {
-            for log in &logs {
-                log.persist_live_root()
-                    .map_err(|error| TcpError::new(format!("live root flush failed: {error}")))?;
-            }
-            self.progress.advanced();
-        }
-        Ok(())
+            .map_err(|error| TcpError::new(format!("log frontier flush failed: {error}")))
     }
 
     /// Called only by an exclusive, validated live fence after target revocation.
@@ -1528,9 +1520,8 @@ fn run(shared: &Shared) {
                         shared.trigger_file_preparation(&log);
                     }
                     // Adoption itself requests no per-frame sync. Extent close
-                    // requests the fragment-boundary sync and root install.
+                    // requests the fragment-boundary sync.
                     if adoption && closes_extent {
-                        log.note_live_frontier_request();
                         frontier.request_sync().map_err(TcpError::component)?;
                     }
                     Ok(reply)
@@ -1842,7 +1833,7 @@ fn run(shared: &Shared) {
             shared.progress.retire_parked();
         }
         let fenced_epoch = match &request {
-            Request::Fence { epoch } => Some(*epoch),
+            Request::Fence { epoch, .. } => Some(*epoch),
             _ => None,
         };
         let retirement_status_changed = matches!(
@@ -1974,15 +1965,24 @@ impl ControlContext {
         let worker_pending = pending.clone();
         match thread::Builder::new()
             .name("archive-revoker".into())
+            // The gates are released after each step, so a grant or a
+            // publication of the new epoch waits for one step at most.
             .spawn(move || {
-                let mut lifecycle = lifecycle.lock();
-                let mut inventory = inventory.lock();
-                let Some(target) = lifecycle.as_mut() else {
-                    return Ok(());
-                };
-                match inventory.released(|| target.revoke_archive_subsystems(&worker_pending)) {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err((worker_pending, TcpError::component(error))),
+                loop {
+                    let mut lifecycle = lifecycle.lock();
+                    let mut inventory = inventory.lock();
+                    let Some(target) = lifecycle.as_mut() else {
+                        return Ok(());
+                    };
+                    let step = inventory
+                        .released(|| target.teardown_step(&worker_pending, ARCHIVE_TEARDOWN_STEP));
+                    match step {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(error) => return Err((worker_pending, TcpError::component(error))),
+                    }
+                    drop(inventory);
+                    parking_lot::MutexGuard::unlock_fair(lifecycle);
                 }
             }) {
             Ok(handle) => self.archive_revoker.lock().push(handle),
@@ -2104,7 +2104,7 @@ impl ControlContext {
             let Some(target) = lifecycle.as_mut() else {
                 return Ok(());
             };
-            if let Err(error) = inventory.released(|| target.revoke_archive_subsystems(&failed)) {
+            if let Err(error) = inventory.released(|| target.revoke_subsystems(&failed)) {
                 self.failed_archive_revoke.lock().extend(failed);
                 return Err(TcpError::component(error));
             }
@@ -3128,7 +3128,7 @@ impl ControlContext {
             Request::Status { protocol, database } => Ok(Response::Status(StatusReply::Database(
                 self.session_status(protocol, database, limits)?,
             ))),
-            Request::Fence { epoch } => {
+            Request::Fence { epoch, starts } => {
                 #[cfg(test)]
                 {
                     let before_fence = self.before_fence.lock().take();
@@ -3148,6 +3148,7 @@ impl ControlContext {
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
+                        &starts,
                         _drain_log,
                     )?;
                     status.fence_prepare = Some(Box::new(
@@ -3169,6 +3170,7 @@ impl ControlContext {
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
+                        &starts,
                         false,
                         _drain_log,
                     )?;
@@ -3221,8 +3223,6 @@ impl ControlContext {
                     barriers: stats.persistence_barriers,
                     namespace_syncs: stats.namespace_syncs,
                     inventory_witnesses: stats.inventory_witnesses,
-                    live_frontier_file_syncs: stats.live_frontier_file_syncs,
-                    live_frontier_namespace_syncs: stats.live_frontier_namespace_syncs,
                     records: stats.registered_records,
                     metadata: stats.reference_metadata_bytes,
                 })

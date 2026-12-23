@@ -53,7 +53,8 @@ use super::loader::{
 use super::location::LocationTable;
 use super::position::VersionPosition;
 use super::region::{
-    HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront, max_region_cells,
+    HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront,
+    max_region_cells,
 };
 use super::snapshot::{self, StoredSnapshot};
 use crate::background_health::{BackgroundHealth, BackgroundThread};
@@ -138,6 +139,19 @@ pub(crate) struct PublishedMutation<'a> {
     /// trip. `None` for a `Delete`; a `Put` without it is refused, because an
     /// empty resident value would be served as data.
     pub(crate) value: Option<&'a Bytes>,
+}
+
+/// The `Bytes` the index keeps for `member`: the writer's own key when its
+/// mutation is at hand, as native keeps its caller's, and otherwise a copy, so
+/// that the index does not hold the batch encoding.
+fn index_key(member: &PublishedMutation<'_>, source: Option<&Mutation>) -> Bytes {
+    match source.and_then(Mutation::point_key) {
+        Some(key) => {
+            debug_assert_eq!(key.as_ref(), member.key, "source out of member order");
+            key.clone()
+        }
+        None => Bytes::copy_from_slice(member.key),
+    }
 }
 
 /// What the index answers for a key: a member position to fetch, or a value the
@@ -287,7 +301,33 @@ pub(crate) struct TableInner {
 }
 
 impl HybridTable {
-    /// Opens the index stack for a database whose owner streams are `partitions`.
+    /// [`Self::open_with_region`] over the control region stored in `dir`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_partitions(
+        dir: &Path,
+        shape: Arc<KeyShape>,
+        config: &HybridIndexConfig,
+        cuts: CutSources,
+        metrics: Arc<Metrics>,
+        partitions: &[u32],
+        retained_streams: &[(u32, u64)],
+    ) -> Result<Self, LocalDbError> {
+        let region = HybridRegionStore::read(&dir.join(CONTROL_REGION_FILE))?;
+        Self::open_with_region(
+            dir,
+            shape,
+            config,
+            cuts,
+            metrics,
+            partitions,
+            retained_streams,
+            region,
+        )
+    }
+
+    /// Opens the index stack for a database whose owner streams are
+    /// `partitions`, over the control region the caller read from `dir`.
     ///
     /// Order matters: the index WAL is mapped before the control region is
     /// trusted (the region names blobs by index-WAL position), the cells are
@@ -303,7 +343,7 @@ impl HybridTable {
     // The open parameters are independent configuration and recovery bindings;
     // bundling them into a one-use struct would not make the call clearer.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_with_partitions(
+    pub(crate) fn open_with_region(
         dir: &Path,
         shape: Arc<KeyShape>,
         config: &HybridIndexConfig,
@@ -311,6 +351,7 @@ impl HybridTable {
         metrics: Arc<Metrics>,
         partitions: &[u32],
         retained_streams: &[(u32, u64)],
+        region: Option<HybridControlRegion>,
     ) -> Result<Self, LocalDbError> {
         config.validate()?;
         for ks in shape.iter_ks() {
@@ -336,7 +377,7 @@ impl HybridTable {
         .map_err(|error| LocalDbError::new(format!("open index WAL: {error}")))?;
         let region_load_started = std::time::Instant::now();
         let (mut region_store, region) =
-            HybridRegionStore::open(dir.join(CONTROL_REGION_FILE), &shape)?;
+            HybridRegionStore::loaded(dir.join(CONTROL_REGION_FILE), &shape, region);
         if let Some(region) = &region {
             region.validate_bounds(MAX_REGION_STREAMS, max_region_cells(&shape))?;
         }
@@ -644,6 +685,42 @@ impl HybridTable {
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.snapshot_for_relocation_with(q, &[], &[], |_| Ok(true))
+    }
+}
+
+/// The byte targets of a relocation chunk as `(location ID, exclusive end)`,
+/// sorted, so each index entry is judged against its own stream by a binary
+/// search: offsets of different owner WALs have no shared order.
+pub(crate) struct RelocationTargets(Vec<(u32, u64)>);
+
+impl RelocationTargets {
+    /// Resolves `(partition, generation, exclusive byte end)` targets. A target
+    /// stream with no location row cannot hold any indexed position, so it
+    /// matches nothing and is skipped.
+    pub(crate) fn resolve(locations: &LocationTable, targets: &[(u32, u64, u64)]) -> Self {
+        Self::new(
+            targets
+                .iter()
+                .filter_map(|&(partition, generation, end)| {
+                    locations
+                        .location_id(partition, generation)
+                        .map(|id| (id, end))
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn new(mut targets: Vec<(u32, u64)>) -> Self {
+        targets.sort_unstable();
+        Self(targets)
+    }
+
+    /// Whether `position` lies below the exclusive target of its own stream.
+    pub(crate) fn below(&self, position: &VersionPosition) -> bool {
+        let entry = (position.location_id(), position.offset());
+        // The first target past the entry: of its stream, the entry is below.
+        let at = self.0.partition_point(|&target| target <= entry);
+        self.0.get(at).is_some_and(|&(id, _)| id == entry.0)
     }
 }
 
@@ -1337,25 +1414,10 @@ impl TableInner {
             RelocationApply::Repoint(updates) => (updates, false),
             RelocationApply::Drop => (&[][..], true),
         };
-        // Resolve each target stream to its location ID once per chunk; the
-        // per-entry comparison is then ID + offset with no table lookup.
-        // A target stream with no location row cannot hold any indexed
-        // position, so it matches nothing and is skipped.
-        let resolved_targets: Vec<(u32, u64)> = targets
-            .iter()
-            .filter_map(|&(partition, generation, end)| {
-                self.locations
-                    .location_id(partition, generation)
-                    .map(|id| (id, end))
-            })
-            .collect();
-        let below_target = |position: VersionPosition| {
-            let location_id = position.location_id();
-            let offset = position.offset();
-            resolved_targets
-                .iter()
-                .any(|&(target_id, end)| location_id == target_id && offset < end)
-        };
+        // Resolved once per chunk: the per-entry comparison needs no table
+        // lookup.
+        let resolved_targets = RelocationTargets::resolve(&self.locations, targets);
+        let below_target = |position: VersionPosition| resolved_targets.below(&position);
         let context = self.contexts.ks_context(ks);
         let loader = self.loader.as_ref();
         // `moved` is the highest version re-pointed or dropped.
@@ -1529,6 +1591,17 @@ impl TableInner {
         mutations: &[PublishedMutation<'_>],
         value_bytes: u64,
     ) -> Result<(), LocalDbError> {
+        self.insert_published_from(mutations, &[], value_bytes)
+    }
+
+    /// [`Self::insert_published`] with the writer's own mutation list, in the
+    /// order of `mutations`, or empty. See [`index_key`].
+    pub(crate) fn insert_published_from(
+        &self,
+        mutations: &[PublishedMutation<'_>],
+        source: &[Mutation],
+        value_bytes: u64,
+    ) -> Result<(), LocalDbError> {
         self.check_background_health()?;
         // Refuse a construction bug before the first member lands: a half
         // inserted batch would be visible at the applied cut.
@@ -1546,13 +1619,13 @@ impl TableInner {
             return Ok(());
         }
         if mutations.len() == 1 {
-            return self.insert_one(&mutations[0]);
+            return self.insert_one(&mutations[0], source.first());
         }
 
         let mut staged = Vec::with_capacity(mutations.len());
-        for mutation in mutations {
+        for (index, mutation) in mutations.iter().enumerate() {
             let context = self.contexts.ks_context(mutation.keyspace);
-            let key = Bytes::copy_from_slice(mutation.key);
+            let key = index_key(mutation, source.get(index));
             let reduced = context.ks_config.reduced_key_bytes(key.clone());
             let cell = context.ks_config.cell_id(&reduced);
             let mutex = context.ks_config.mutex_for_cell(&cell);
@@ -1685,9 +1758,13 @@ impl TableInner {
         Ok(())
     }
 
-    fn insert_one(&self, mutation: &PublishedMutation<'_>) -> Result<(), LocalDbError> {
+    fn insert_one(
+        &self,
+        mutation: &PublishedMutation<'_>,
+        source: Option<&Mutation>,
+    ) -> Result<(), LocalDbError> {
         let context = self.contexts.ks_context(mutation.keyspace);
-        let key = Bytes::copy_from_slice(mutation.key);
+        let key = index_key(mutation, source);
         let reduced = context.ks_config.reduced_key_bytes(key.clone());
         match (mutation.kind, mutation.value) {
             (RecordKind::Put, Some(value)) => {

@@ -4,8 +4,8 @@
 //! (paper §3.1/§5): writers finish in any order, and the *appended frontier* is the
 //! highest WAL offset below which every position is complete. One [`Syncer`] thread
 //! per owner WAL fsyncs up to the current appended frontier in a single call and then
-//! publishes the *synced frontier*. An acknowledgement needs only the appended
-//! frontier, as in native Tidehunter; it never waits for an fsync.
+//! publishes the *synced frontier*. A write confirmation does not wait here: it
+//! is the completion of the write itself, without fsync.
 //!
 //! Positions are WAL byte offsets. A range is `[start, end)`; frontiers are exclusive ends.
 //!
@@ -1082,10 +1082,10 @@ impl FlushReport {
 /// Request a sync on every owner, then wait for all of them against one shared deadline.
 ///
 /// Every owner's syncer starts before the first wait begins, so the fsyncs run in parallel
-/// and the total time is the slowest owner, not the sum. Each owner's flush covers every
-/// batch that owner acknowledged before `begin_flush` was called, so the call covers
-/// everything acknowledged before it started. A failing owner does not stop the others;
-/// the report holds one result per owner.
+/// and the total time is the slowest owner, not the sum. Each owner's flush covers
+/// everything in its appended frontier when `begin_flush` was called, so the call
+/// covers no write that is not yet published there. A failing owner does not stop the
+/// others; the report holds one result per owner.
 pub fn flush_all<T: FlushTarget>(owners: &[T], deadline: Option<Instant>) -> FlushReport {
     let tickets: Vec<_> = owners.iter().map(FlushTarget::begin_flush).collect();
     let owners = owners

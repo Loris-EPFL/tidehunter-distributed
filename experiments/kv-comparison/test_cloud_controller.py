@@ -3221,7 +3221,7 @@ class CommandSafetyTests(unittest.TestCase):
                 mock(controller.resource_accounting, "interval", return_value={})
                 mock(controller, "host_cpu_interval", return_value={})
                 if q0:
-                    b = {"owner_storage": {"available": True, "live_frontier_installs": 5},
+                    b = {"owner_storage": {"available": True},
                          "durable_cut": {"enabled": True, "epoch": 1, "nudges": 2}}
                     mock(controller.cloud_campaign, "qualify_live_nvme_route", return_value={"qualified": True})
                     mock(controller.cloud_campaign, "admit_live_write_contract")

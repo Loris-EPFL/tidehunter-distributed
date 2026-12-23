@@ -19,13 +19,13 @@ use super::hybrid::loader::CutLatch;
 use super::hybrid::loader::{CutSources, allocation_capacity};
 use super::hybrid::position::VersionPosition;
 use super::hybrid::read::{ValueReader, is_empty_value_position};
-use super::hybrid::region::StreamFront;
+use super::hybrid::region::{HybridRegionStore, StreamFront};
 use super::hybrid::replay::{ReplayTransport, replay_into};
 use super::hybrid::table::{HybridTable, ResolvedValue};
 use super::reference_directory::ReferenceDirectory;
 use super::storage::{
-    DurableBatch, PartitionConfig, PartitionStats, StaticInventory, WAL_REPLAY_WINDOW_BATCHES,
-    encode_metadata, install_metadata, read_metadata,
+    DurableBatch, PartitionConfig, PartitionStats, ScanStart, StaticInventory,
+    WAL_REPLAY_WINDOW_BATCHES, encode_metadata, install_metadata, read_metadata,
 };
 use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig};
 use super::tcp::{
@@ -34,6 +34,7 @@ use super::tcp::{
 };
 use super::types::{BatchVersion, MutationVersion};
 use super::write_timeline::{WriteTimeline, WriteTimelineSample, WriteTimelineStage, WriteWait};
+use crate::db::CONTROL_REGION_FILE;
 use crate::key_shape::{KeyShape, KeySpace};
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
@@ -1890,6 +1891,9 @@ impl RemoteDatabase {
         if matches!(interruption, Some(OpenInterruption::AfterReservation)) {
             return Err(LocalDbError::new("injected interruption after reservation"));
         }
+        // The stored fronts say where an owner may start scanning an unsealed
+        // stream and what that scan must reach; the table open reuses them.
+        let region = HybridRegionStore::read(&path.join(CONTROL_REGION_FILE))?;
         let fencing_started = Instant::now();
         // Fault injection retains a strict partial-fence boundary. Normal opens
         // fence all endpoints concurrently, after the inactive durable reservation.
@@ -1907,7 +1911,20 @@ impl RemoteDatabase {
         #[cfg(any(test, feature = "test-utils"))]
         let fence_count = fail_after_fences.unwrap_or(clients.len());
         let fenced = endpoint_map(&mut clients[..fence_count], |node, client| {
-            let status = client.fence_to(epoch).map_err(|error| {
+            let partition = config.endpoints[node].partition;
+            let starts = region
+                .iter()
+                .flat_map(|region| &region.streams)
+                .filter(|front| front.partition == partition)
+                .map(|front| {
+                    let start = ScanStart {
+                        replay_from: front.replay_from,
+                        synced_end: front.synced_end,
+                    };
+                    (front.generation, start)
+                })
+                .collect();
+            let status = client.fence_to(epoch, starts).map_err(|error| {
                 LocalDbError::with_kind(error.kind(), format!("fence: {error}"))
             })?;
             if !status.healthy
@@ -1918,7 +1935,6 @@ impl RemoteDatabase {
                     "node did not establish the complete fenced inventory",
                 ));
             }
-            let partition = config.endpoints[node].partition;
             // One frozen sweep of the complete ledger; no partial sweep is used.
             let entries = client
                 .inventory_sweep(status.incarnation, status.inventory_revision)
@@ -2042,6 +2058,11 @@ impl RemoteDatabase {
                 plan.geometry.io_queues, plan.geometry.queue_size, plan.geometry.poll_queues,
             );
         }
+        let controller_end = archive_plans.first().map_or(u64::MAX, |plan| {
+            plan.writer_subsystems
+                .saturating_mul(super::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
+                .saturating_mul(config.storage.wal_file_bytes)
+        });
         // A grant caches one subsystem: each archive shard, and each current
         // shard this generation can grow to. `read_grants_per_owner` is a
         // wish; a database that needs more gets it, within the allowance.
@@ -2146,7 +2167,7 @@ impl RemoteDatabase {
                         table_hook?;
                     }
                     let table_started = Instant::now();
-                    let table = HybridTable::open_with_partitions(
+                    let table = HybridTable::open_with_region(
                         &path,
                         Arc::new(shape.clone()),
                         &config.index,
@@ -2154,6 +2175,7 @@ impl RemoteDatabase {
                         metrics,
                         &partitions,
                         &retained_streams,
+                        region,
                     )?;
                     table.validate_partitions(&partitions)?;
                     Ok((table, elapsed(table_started)))
@@ -2226,6 +2248,7 @@ impl RemoteDatabase {
                             partition: *partition,
                             generation,
                             replay_from: 0,
+                            synced_end: 0,
                         }
                     }
                 };
@@ -2557,6 +2580,7 @@ impl RemoteDatabase {
             clients: workers,
             reads,
             read_cache,
+            controller_end,
             write_profile,
             write_timeline,
             live_pool,
@@ -3386,13 +3410,7 @@ impl RemoteDatabase {
             total.persistence_barriers += stats.persistence_barriers;
             total.namespace_syncs += stats.namespace_syncs;
             total.inventory_witnesses += stats.inventory_witnesses;
-            total.live_frontier_file_syncs += stats.live_frontier_file_syncs;
-            total.live_frontier_namespace_syncs += stats.live_frontier_namespace_syncs;
             total.wal_file_syncs += stats.wal_file_syncs;
-            total.live_frontier_requests += stats.live_frontier_requests;
-            total.live_frontier_installs += stats.live_frontier_installs;
-            total.live_frontier_bytes += stats.live_frontier_bytes;
-            total.live_frontier_deferred += stats.live_frontier_deferred;
             total.deferred_retirements += stats.deferred_retirements;
             total.registered_records += stats.registered_records;
             total.reference_metadata_bytes += stats.reference_metadata_bytes;

@@ -201,7 +201,15 @@ fn stale_authority_and_unknown_epoch_fail_and_a_sealed_stream_reports_its_seal()
     submit(&node, 2, poll(1, 7, 0, 0, false), &completed);
     assert!(receive(&completions, 2).is_err());
     append(&node, &config, 0);
-    submit(&node, 4, Request::Fence { epoch: 2 }, &completed);
+    submit(
+        &node,
+        4,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+        },
+        &completed,
+    );
     assert!(matches!(receive(&completions, 4), Ok(Response::Status(_))));
     submit(&node, 5, poll(1, 1, 0, 0, false), &completed);
     assert!(receive(&completions, 5).is_err());
@@ -232,7 +240,15 @@ fn parked_poll_wakes_on_a_sync_and_a_fence_answers_parked_polls() {
     assert_eq!(replies[&3].synced, Some(version(0)));
 
     submit(&node, 4, poll(1, 1, 1, WAIT_MS, false), &completed);
-    submit(&node, 5, Request::Fence { epoch: 2 }, &completed);
+    submit(
+        &node,
+        5,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+        },
+        &completed,
+    );
     let mut replies = HashMap::new();
     for _ in 0..2 {
         let completion = completions.recv_timeout(RECEIVE).unwrap();
@@ -254,7 +270,15 @@ fn hub_answers_polls_beyond_its_waiter_bound_at_once() {
     // Generation 0 never exceeds `after`, so only the poll beyond the bound replies.
     let first = completions.recv_timeout(RECEIVE).unwrap();
     assert_eq!(report(first.response).generation, 0);
-    submit(&node, polls + 1, Request::Fence { epoch: 2 }, &completed);
+    submit(
+        &node,
+        polls + 1,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+        },
+        &completed,
+    );
     let mut failed = 0;
     for _ in 0..MAX_WAITERS + 1 {
         let completion = completions.recv_timeout(RECEIVE).unwrap();
@@ -281,7 +305,15 @@ fn status_and_fence_report_the_owner_state() {
         database: Some(node.database()),
     };
     submit(&node, 1, status, &completed);
-    submit(&node, 2, Request::Fence { epoch: 1 }, &completed);
+    submit(
+        &node,
+        2,
+        Request::Fence {
+            epoch: 1,
+            starts: Vec::new(),
+        },
+        &completed,
+    );
     for id in 1..=2 {
         let Ok(Response::Status(StatusReply::Database(status))) = receive(&completions, id) else {
             panic!("expected a status reply")
@@ -354,7 +386,15 @@ fn failed_sync_is_unclean_until_the_owner_restarts() {
     assert!(!status.recovery_clean);
     // A lifecycle control still drains the flush queue: its barrier meets the
     // failed frontier and stops the owner.
-    submit(&node, 4, Request::Fence { epoch: 2 }, &completed);
+    submit(
+        &node,
+        4,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+        },
+        &completed,
+    );
     assert!(receive(&completions, 4).is_err());
     assert!(
         node.control_context
@@ -392,7 +432,7 @@ fn client_polls_over_a_dedicated_connection() {
     let shape = KeyShape::from_yaml(&config.shape_yaml).unwrap();
     let mut writer =
         Client::connect(&endpoint, &tls, timeout, config.partition.clone(), &shape).unwrap();
-    let status = writer.fence_to(1).unwrap();
+    let status = writer.fence_to(1, Vec::new()).unwrap();
     append(&node, &config, 0);
     // The nudge syncs the appended batch itself: it raises the barrier demand,
     // the serving round publishes it, and the reply covers the append.
