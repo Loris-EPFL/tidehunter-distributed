@@ -3312,7 +3312,8 @@ fn a_lost_acquire_resumes_the_write() {
 
 /// A definitive target connect rejection with no controller present is a
 /// transient break: the write resumes through the pool and rewrites the
-/// unadopted suffix byte-identically in both frame layouts.
+/// unadopted suffix byte-identically in the block layout. The packed layout
+/// refuses a data break.
 #[test]
 fn a_definitive_acquire_rejection_resumes_the_write() {
     use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
@@ -3320,107 +3321,105 @@ fn a_definitive_acquire_rejection_resumes_the_write() {
     use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
     use crate::distributed::nvmeof::live_pool::LiveControllerPool;
     use crate::distributed::remote_db::FramePacking;
-    for packing in [FramePacking::Off, FramePacking::Pack] {
-        let fixture = Fixture::new(64 * 1024);
-        let mut client = resumed_writer(&fixture);
-        client.set_frame_packing(packing);
-        let mut released = Vec::new();
-        submit(&mut client, &fixture, 0);
-        client
-            .drain_leased_flights(&mut released, None)
-            .expect("the first frame completes");
-        client
-            .settle_leased_extent(&mut released, None)
-            .expect("the owner adopts the first frame");
-        let (binding, segment) = {
-            let extent = client.live_leased.current.as_ref().expect("an open extent");
-            (
-                extent.lease.binding.clone(),
-                extent.lease.extent.segment.clone(),
-            )
-        };
-        let dir = tempdir::TempDir::new("w1-acquire-reject").expect("a private pool directory");
-        let registry =
-            LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire)
-                .expect("a fresh connection registry");
-        let pool = Arc::new(LiveControllerPool::new(registry, 2, 1).expect("a controller pool"));
-        let target = LiveConnectTarget {
-            nqn: binding.nqn.clone(),
-            uuid: binding.uuid,
-            nsid: binding.nsid,
-            bytes: binding.bytes,
-            block_size: binding.block_size,
-            address: binding.address.clone(),
-            service: binding.service,
-            transport: binding.transport,
-            geometry: client
-                .live_config
-                .as_ref()
-                .expect("a configured writer")
-                .queue_geometry,
-        };
-        pool.register_local_target(
-            &target,
-            LiveNamespaceAccess::ReadWrite,
-            segment.path.clone(),
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    client.set_frame_packing(FramePacking::Off);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the first frame completes");
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the first frame");
+    let (binding, segment) = {
+        let extent = client.live_leased.current.as_ref().expect("an open extent");
+        (
+            extent.lease.binding.clone(),
+            extent.lease.extent.segment.clone(),
         )
-        .expect("the fixture member");
-        client.set_live_pool(pool.clone());
-        client.live_write_local_fixture = false;
-        submit(&mut client, &fixture, 1);
-        client
-            .drain_leased_flights(&mut released, None)
-            .expect("the second frame completes");
-        let (start, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
-        let clean = owned_bytes(&client, start, cursor);
-        let retained = client.leased_test_retained().1 as u64;
-        if retained <= cursor {
-            tear_retained_tail(&client, cursor);
-        } else {
-            // A packed page write retains its whole page even when the frame
-            // ends inside it; zero the page at the extent start instead.
-            let extent = client.live_leased.current.as_ref().expect("an open extent");
-            let segment = extent.lease.extent.segment.bytes;
-            let path = extent.lease.extent.segment.path.clone();
-            write_extent_bytes(
-                &path,
-                extent.lease.extent.start,
-                segment,
-                &vec![0u8; retained as usize],
-            );
-        }
-        client.live_writer = None;
-        pool.fail_next_connect_rejected_for_test();
-        submit(&mut client, &fixture, 2);
-        client
-            .drain_leased_flights(&mut released, None)
-            .expect("the definitive acquire rejection is resumed");
-        client
-            .settle_leased_extent(&mut released, None)
-            .expect("the owner adopts the rewritten suffix");
-        let counts = counters(&fixture);
-        assert_eq!(counts.resume_attempts, 1, "one resume episode");
-        assert_eq!(
-            counts.resume_rewrites, 1,
-            "the unadopted frame is rewritten"
+    };
+    let dir = tempdir::TempDir::new("w1-acquire-reject").expect("a private pool directory");
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire)
+            .expect("a fresh connection registry");
+    let pool = Arc::new(LiveControllerPool::new(registry, 2, 1).expect("a controller pool"));
+    let target = LiveConnectTarget {
+        nqn: binding.nqn.clone(),
+        uuid: binding.uuid,
+        nsid: binding.nsid,
+        bytes: binding.bytes,
+        block_size: binding.block_size,
+        address: binding.address.clone(),
+        service: binding.service,
+        transport: binding.transport,
+        geometry: client
+            .live_config
+            .as_ref()
+            .expect("a configured writer")
+            .queue_geometry,
+    };
+    pool.register_local_target(
+        &target,
+        LiveNamespaceAccess::ReadWrite,
+        segment.path.clone(),
+    )
+    .expect("the fixture member");
+    client.set_live_pool(pool.clone());
+    client.live_write_local_fixture = false;
+    submit(&mut client, &fixture, 1);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the second frame completes");
+    let (start, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
+    let clean = owned_bytes(&client, start, cursor);
+    let retained = client.leased_test_retained().1 as u64;
+    if retained <= cursor {
+        tear_retained_tail(&client, cursor);
+    } else {
+        // A packed page write retains its whole page even when the frame
+        // ends inside it; zero the page at the extent start instead.
+        let extent = client.live_leased.current.as_ref().expect("an open extent");
+        let segment = extent.lease.extent.segment.bytes;
+        let path = extent.lease.extent.segment.path.clone();
+        write_extent_bytes(
+            &path,
+            extent.lease.extent.start,
+            segment,
+            &vec![0u8; retained as usize],
         );
-        assert_eq!(counts.resume_frames, 1, "exactly one frame was resent");
-        assert_eq!(counts.resume_refused, 0, "the resume was not refused");
-        assert!(
-            !client.live_write_failed,
-            "a resumed definitive acquire rejection never poisons the writer"
-        );
-        assert_eq!(
-            owned_bytes(&client, start, cursor),
-            clean,
-            "the rewritten suffix is byte-identical"
-        );
-        assert_released_read_back(&fixture, &released);
-        client.live_writer = None;
-        client.live_pool = None;
-        pool.shutdown(Instant::now() + PROGRESS_CAP)
-            .expect("the pooled lease is released");
     }
+    client.live_writer = None;
+    pool.fail_next_connect_rejected_for_test();
+    submit(&mut client, &fixture, 2);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the definitive acquire rejection is resumed");
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the rewritten suffix");
+    let counts = counters(&fixture);
+    assert_eq!(counts.resume_attempts, 1, "one resume episode");
+    assert_eq!(
+        counts.resume_rewrites, 1,
+        "the unadopted frame is rewritten"
+    );
+    assert_eq!(counts.resume_frames, 1, "exactly one frame was resent");
+    assert_eq!(counts.resume_refused, 0, "the resume was not refused");
+    assert!(
+        !client.live_write_failed,
+        "a resumed definitive acquire rejection never poisons the writer"
+    );
+    assert_eq!(
+        owned_bytes(&client, start, cursor),
+        clean,
+        "the rewritten suffix is byte-identical"
+    );
+    assert_released_read_back(&fixture, &released);
+    client.live_writer = None;
+    client.live_pool = None;
+    pool.shutdown(Instant::now() + PROGRESS_CAP)
+        .expect("the pooled lease is released");
 }
 
 /// The episode's ceiling is not the lease: a stamp renewed after the break
