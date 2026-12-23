@@ -126,6 +126,12 @@ fragment_bytes)`, before these sizes. Archived data takes controllers from the
 same budget, so the limit falls as the archive grows. To raise it, use a larger
 `wal_file_bytes` or fewer owners per RDMA device. TCP has no such limit.
 
+A reopen starts new streams, but the archive must still fit: each owner needs
+one archive controller per 1,024 archived files, and an open whose archive does
+not fit even with one queue each is refused with `live controller resource bound
+exhausted`. With 10 owners and the setup above, 11 archive controllers fit in
+all, so relocate or add RDMA devices before the archive grows past that.
+
 ## 4. Measurement: archive queue count on irdma
 
 Host setup: `z4m-highmem-16`, 16 vCPU, 32 Gb/s NIC, irdma RDMA, 5 owners,
