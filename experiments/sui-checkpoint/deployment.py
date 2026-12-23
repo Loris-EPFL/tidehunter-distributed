@@ -21,6 +21,9 @@ PAPER_WAL_FILE_BYTES = 10 * PAPER_FRAGMENT_BYTES
 # distributed batch and frame headers around it, fits one batch, one group and
 # one fragment.
 MAX_BATCH_BYTES = 128 * MIB + 4096
+# RemoteDatabaseConfig::MAX_PENDING_BYTES of the engine.
+MAX_PENDING_BYTES_LIMIT = 4000 * MIB
+DEFAULT_MAX_PENDING_BYTES = 256 * MIB
 MAX_GROUP_BYTES = MAX_BATCH_BYTES + 4096
 # Native takes up to 1,000,000 writes in a batch; the distributed format stops
 # one short of that.
@@ -200,7 +203,11 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             shard_cache=0, guest_root=None, write_profile_limit=0,
             owners=None, owner_transports=None, owner_wal='harness',
             live_nvme=None, live_transport=None, live_geometry=None, live_addresses=None,
-            memory_gauge_interval_secs=None):
+            memory_gauge_interval_secs=None, max_pending_bytes=None):
+    if max_pending_bytes is None:
+        max_pending_bytes = DEFAULT_MAX_PENDING_BYTES
+    if type(max_pending_bytes) is not int or not 1 <= max_pending_bytes <= MAX_PENDING_BYTES_LIMIT:
+        raise ValueError(f'max pending bytes must be an integer 1..{MAX_PENDING_BYTES_LIMIT}')
     if owner_wal not in ('harness', 'engine_default', 'paper'):
         raise ValueError('owner WAL layout must be harness, engine_default or paper')
     if type(write_profile_limit) is not int or not 0 <= write_profile_limit <= 65536:
@@ -321,7 +328,7 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             max_pending_reads=256, pending_read_bytes=64*MIB)
         database = dict(storage=storage, endpoints=endpoints, tls=client_tls,
             timeout=dict(secs=30, nanos=0),
-            max_pending_batches=128, max_pending_bytes=256*MIB,
+            max_pending_batches=128, max_pending_bytes=max_pending_bytes,
             write_profile_limit=write_profile_limit,
             read_cache_bytes=coordinator_cache,
             read_memory_allowance_bytes=read_allowance,
