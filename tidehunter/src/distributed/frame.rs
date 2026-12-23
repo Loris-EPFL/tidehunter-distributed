@@ -408,6 +408,8 @@ impl<'a> Frame<'a> {
 pub(crate) struct Batch<'a> {
     pub sequence: u64,
     pub kind: Kind,
+    /// Records in the batch.
+    pub count: u32,
     /// Offset of the batch header from the start of the frame.
     pub offset: usize,
     records: &'a [u8],
@@ -548,6 +550,7 @@ fn parse_batch(body: &[u8], at: usize) -> Option<(Batch<'_>, usize)> {
     let batch = Batch {
         sequence,
         kind,
+        count,
         offset: FRAME_HEADER_LEN + at,
         records: &rest[..len],
     };
