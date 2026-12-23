@@ -130,6 +130,7 @@ pub(crate) fn live_member_block_len(batch: &CompleteBatch) -> usize {
 }
 
 /// Validated batches of one frame, not yet encoded.
+#[derive(Clone)]
 pub(crate) struct LiveFrame {
     /// Shared with the slot that publishes them.
     batches: FrameBatches,
