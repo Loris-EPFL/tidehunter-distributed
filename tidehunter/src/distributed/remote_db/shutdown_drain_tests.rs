@@ -1,16 +1,108 @@
+//! Shutdown and the end of the write workers.
+//!
 //! Shutdown must drain an accepted asynchronous control reply before the
 //! session closes; without the drain the seal exchange fails behind the
 //! outstanding request and the owner sees a peer close with accepted work.
+//!
+//! A close that returns `Ok` has sealed its owners.
 
+use super::RemoteDatabase;
 use super::pipeline_tests::Fixture;
 use super::write_core::write::owner_pin::on_owner;
 use crate::distributed::codec::{CompleteBatch, Mutation};
+use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
+use crate::distributed::storage::LocalDbError;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::types::{BatchId, BatchVersion};
 use crate::distributed::write_timeline::WriteTimeline;
 use crate::key_shape::{KeySpace, KeyType};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+fn put(database: &RemoteDatabase, key: u32) -> Result<(), LocalDbError> {
+    on_owner(0, || {
+        database.write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: key.to_be_bytes().to_vec().into(),
+            value: vec![0; 32].into(),
+        }])
+    })
+    .map(|_| ())
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Closes `database` and runs `during` after the close stopped the publisher
+/// and the reads, and before it closes the writers and seals.
+fn close_around(database: &RemoteDatabase, during: impl FnOnce()) -> Result<(), LocalDbError> {
+    let (entered, paused) = mpsc::sync_channel(1);
+    let (resume, resumed) = mpsc::sync_channel(1);
+    database.core.test_hooks.lock().writer_close_pause = Some((entered, resumed));
+    std::thread::scope(|scope| {
+        let close = scope.spawn(|| database.shutdown());
+        paused
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the close reaches the writer close");
+        during();
+        resume.send(()).unwrap();
+        close.join().expect("the close thread panicked")
+    })
+}
+
+/// The pass of the snapshot thread fails when the close stopped the publisher
+/// under it. That is no failure of the database: the close still seals.
+#[test]
+fn a_snapshot_pass_broken_by_the_close_does_not_stop_the_seals() {
+    let fixture = shutdown_fixture();
+    let database = Arc::new(fixture.open());
+    put(&database, 0).unwrap();
+    close_around(&database, || {
+        // The real thread, due at its first check. It returns at the failed
+        // pass.
+        let config = SnapshotConfig {
+            written_bytes: u64::MAX,
+            interval: Duration::ZERO,
+            poll: Duration::from_millis(1),
+            polls_per_check: 1,
+        };
+        spawn_snapshot_thread(Arc::downgrade(&database), config)
+            .unwrap()
+            .join()
+            .unwrap();
+    })
+    .expect("the close is clean");
+    assert_eq!(
+        fixture.nodes[0].status().unwrap().active_epoch,
+        None,
+        "the owner is sealed"
+    );
+    database.shutdown().expect("no failure was recorded");
+}
+
+/// A failure that arrives after the close drained its writes skips the seals,
+/// so the close must report it.
+#[test]
+fn a_close_that_skips_the_seals_returns_the_failure() {
+    let fixture = shutdown_fixture();
+    let database = fixture.open();
+    put(&database, 0).unwrap();
+    let error = close_around(&database, || {
+        database.poison(&LocalDbError::new("injected late failure"));
+    })
+    .expect_err("the close skipped the seals");
+    assert!(error.message().contains("injected late failure"), "{error}");
+    assert!(
+        fixture.nodes[0].status().unwrap().active_epoch.is_some(),
+        "a failed database does not seal"
+    );
+}
 
 fn partition_batch(fixture: &Fixture, sequence: u64) -> CompleteBatch {
     let id = BatchId::of_version(

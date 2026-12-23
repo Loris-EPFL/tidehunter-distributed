@@ -262,6 +262,9 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub checkpoint_pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     /// Fails the shutdown snapshot before it stores anything.
     pub checkpoint_interruption: Option<usize>,
+    /// Parks a shutdown that stopped the publisher and the reads, before it
+    /// closes the writers: sends on the first, waits on the second.
+    pub writer_close_pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     /// Fails a relocation pass after its covering store and its callback-start
     /// adoption, before any physical pruning: the crash boundary between the
     /// durable relocation capture and the owner-file retirement.
