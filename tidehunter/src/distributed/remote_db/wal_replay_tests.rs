@@ -174,7 +174,8 @@ fn mirror(from: &std::path::Path, to: &std::path::Path) {
 
 #[test]
 fn wal_replay_reopen_fails_when_owner_log_ends_below_the_stored_front() {
-    // The sizes under which the stored front leaves offset zero, as in
+    // The stored front moves in coarse steps: with these sizes and this many
+    // batches it passes the older end, as in
     // `wal_replay_checkpointed_dataset_owner_restart_reads_all_keys`.
     let mut fixture = Fixture::new_with_config(
         8192,
@@ -187,6 +188,9 @@ fn wal_replay_reopen_fails_when_owner_log_ends_below_the_stored_front() {
     );
     let db = fixture.open();
     on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
+    // A store names no front above the owner's proven durable end, so each
+    // flush follows a certification of the writes before it.
+    db.core.flush_durable().unwrap();
     db.flush_index().unwrap();
     let older_end = db
         .core
@@ -195,11 +199,10 @@ fn wal_replay_reopen_fails_when_owner_log_ends_below_the_stored_front() {
     let root = fixture.owner_database_root(0).to_path_buf();
     let older = tempdir::TempDir::new("older-owner-root").unwrap();
     mirror(&root, older.path());
-    // Enough batches that the stored front moves past the older end: it
-    // advances by fragments, not by batches.
     for id in 2..2500u32 {
         on_owner(0, || db.write_batch(vec![checkpoint_put(id, 8)])).unwrap();
     }
+    db.core.flush_durable().unwrap();
     db.flush_index().unwrap();
     let front = db
         .core

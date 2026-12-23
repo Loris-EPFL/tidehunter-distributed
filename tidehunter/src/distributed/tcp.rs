@@ -329,6 +329,12 @@ pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
 /// record resolution, prelease, and an adoption that leases the next extent.
 /// `StorageNode::live_inline_export_stats` counts how often each one did.
 /// Other data requests do not use it.
+///
+/// A fence also drains every namespace of the epoch it seals. A write that
+/// still waits for its data from a lost controller holds that drain until the
+/// target tears the controller down: at its keep-alive expiry, at most twice
+/// the 5 s the coordinator requests (`live_connect::keep_alive_tmo`), well
+/// below this bound.
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_millis(34_500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
