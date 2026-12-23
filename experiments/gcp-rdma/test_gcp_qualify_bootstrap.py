@@ -222,6 +222,28 @@ class QualificationBootstrapTests(unittest.TestCase):
         with self.assertRaises(gcp_api.ApiError):
             bootstrap._wait(store, 'ready', time.time() + 10, {})
 
+    def test_bake_proof_admits_its_transient_unit(self):
+        import cloud_controller
+        import gcp_runtime
+        proof = {'executable': gcp_runtime.GUEST_PYTHON, 'yaml': '6.0.2', 'yaml_check': {'x': 1},
+                 'nofile': [524288, 524288], 'ibv_devinfo': None}
+        status = {'LimitNOFILE': '524288', 'LimitNOFILESoft': '524288', 'ActiveState': 'active',
+                  'SubState': 'exited', 'ExecMainStatus': '0', 'Result': 'success'}
+
+        def execute(argv, **kwargs):
+            for argument in argv:
+                if argument.startswith('--property=StandardOutput=file:'):
+                    Path(argument.split('file:', 1)[1]).write_text(json.dumps(proof))
+            return mock.Mock()
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(bootstrap, 'Path', side_effect=lambda _: Path(directory)), \
+                mock.patch.object(cloud_controller, 'environment', return_value={}), \
+                mock.patch.object(cloud_controller, 'unit_status', return_value=status), \
+                mock.patch('subprocess.run', side_effect=execute):
+            result = bootstrap.bake_proof(Path(directory), 'bench-0123456789abcdef')
+        self.assertEqual(result['process']['executable'], gcp_runtime.GUEST_PYTHON)
+
     def test_bake_rejects_preparation_manifest_hash(self):
         store = Store({'runs/run-1/preparation.json': b'{}'})
         with mock.patch.object(bootstrap, '_call', return_value='cp311'):

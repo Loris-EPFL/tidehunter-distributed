@@ -429,7 +429,8 @@ def bake_proof(package, run_id):
     sys.path.insert(0, str(root))
     data_root = Path('/mnt/tidehunter-qualification')
     data_root.mkdir(parents=True, exist_ok=True)
-    unit_config = {'prefix': run_id, 'repository_root': str(package / 'source'),
+    # No backends: the bake host is no RDMA owner; each fleet host is admitted with its spec.
+    unit_config = {'prefix': run_id, 'repository_root': str(package / 'source'), 'spec': {'backends': []},
                    'platform': {'name': 'gcp'}, 'fdb_library_dir': str(package / 'runtime/lib'),
                    'fleet': {'client_cpus': 1, 'server_cpus': 1,
                    'client_memory_mib': 256, 'server_memory_mib': 256, 'data_root': str(data_root)}}
