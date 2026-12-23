@@ -5,6 +5,9 @@
 //! Ignored by default: it needs root, `nvmet`, `nvmet-tcp`, `nvme-tcp`, a
 //! mounted configfs and a loopback listener. CI runs it in the kernel proof
 //! job. The fixture is a real configfs target, never the ordinary-file model.
+// nvmet is a Linux kernel target.
+#![cfg(target_os = "linux")]
+
 use super::live_connect::{
     ControllerAdoption, LiveConnectTarget, LiveConnectionRegistry, RegistryMode,
 };

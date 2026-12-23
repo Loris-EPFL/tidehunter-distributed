@@ -192,8 +192,7 @@ impl WriteCore {
         // A failed capture must fail the store, never shorten it: a region that
         // does not name a retained generation loses that stream's replay floor.
         let state = self.capture_publisher()?;
-        let retained =
-            super::super::fencing_generations::served_below(&state.manifest, self.epoch);
+        let retained = super::super::fencing_generations::served_below(&state.manifest, self.epoch);
         let mut streams = Vec::with_capacity(self.config.endpoints.len() * retained.len());
         for endpoint in &self.config.endpoints {
             for &generation in &retained {
