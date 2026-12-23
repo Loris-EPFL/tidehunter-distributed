@@ -762,7 +762,6 @@ pub(super) struct DirectReads {
     state: Arc<State>,
     owners: Arc<Box<[OwnerControl]>>,
     /// Each owner's control client, shared with its control thread.
-    #[cfg(test)]
     clients: Box<[Arc<Mutex<Client>>]>,
     io_timeouts: Box<[Option<Duration>]>,
     slab: Arc<RingSlab>,
@@ -828,8 +827,7 @@ impl DirectReads {
         let mut owners = Vec::with_capacity(owners_count);
         let mut actors = StartingActors::default();
         let mut io_timeouts = Vec::with_capacity(owners_count);
-        #[cfg(test)]
-        let mut test_clients = Vec::with_capacity(owners_count);
+        let mut clients = Vec::with_capacity(owners_count);
         let mut prepared: Vec<_> = startup
             .into_iter()
             .map(|OwnerStartup { client, owner_pins }| {
@@ -887,8 +885,7 @@ impl DirectReads {
             actors.mailboxes.push(Arc::clone(&mailbox));
             owners.push(owner_control);
             io_timeouts.push(io_timeout);
-            #[cfg(test)]
-            test_clients.push(Arc::clone(&client));
+            clients.push(Arc::clone(&client));
             let authority = Arc::clone(&state.serving_generation);
             let mailbox_for_thread = Arc::clone(&mailbox);
             let wait_for_thread = Arc::clone(&wait);
@@ -945,8 +942,7 @@ impl DirectReads {
         Ok(Self {
             state,
             owners,
-            #[cfg(test)]
-            clients: test_clients.into_boxed_slice(),
+            clients: clients.into_boxed_slice(),
             io_timeouts: io_timeouts.into_boxed_slice(),
             slab,
             reaper,
