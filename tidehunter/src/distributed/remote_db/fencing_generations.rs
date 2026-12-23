@@ -81,7 +81,8 @@ struct FormatProbe {
 /// Exact-era format is named as a removed mode: its checkpoint is not an index
 /// this engine can read.
 pub(super) fn read_authority_manifest(path: &Path) -> Result<AuthorityManifest, LocalDbError> {
-    let probe: FormatProbe = read_metadata(path).map_err(LocalDbError::component)?;
+    let payload = read_metadata_payload(path).map_err(LocalDbError::component)?;
+    let probe: FormatProbe = decode_metadata(&payload).map_err(LocalDbError::component)?;
     probe.mode.reject_legacy_mode(probe.format)?;
     if probe.format != AUTHORITY_FORMAT {
         if EXACT_ERA_FORMATS.contains(&probe.format) {
@@ -96,7 +97,7 @@ pub(super) fn read_authority_manifest(path: &Path) -> Result<AuthorityManifest, 
             probe.format
         )));
     }
-    read_metadata(path).map_err(LocalDbError::component)
+    decode_metadata(&payload).map_err(LocalDbError::component)
 }
 
 /// Manifest invariants: nonzero strictly ascending generations below

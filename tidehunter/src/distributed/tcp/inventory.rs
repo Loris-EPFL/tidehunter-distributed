@@ -366,6 +366,13 @@ pub struct NodeInventory {
     pub(super) inline_exports: LiveInlineExportStats,
     pub(super) live_bindings: BTreeMap<(u64, u64), LiveBinding>,
     live_archive: Option<archive::LiveArchiveState>,
+    /// The archive files the fence of an epoch listed for its report, until
+    /// the archive open of that epoch takes them. A removal of sealed files
+    /// drops the list.
+    pub(super) fenced_archive_files: Option<(
+        u64,
+        Vec<crate::distributed::nvmeof::live_storage::LiveWalSegment>,
+    )>,
     /// Old archive shard NQNs unpublished at the last archive open whose
     /// namespace teardown is deferred until after the new archive serves.
     pub(super) pending_archive_revoke: Vec<String>,
@@ -792,6 +799,7 @@ impl NodeInventory {
             inline_exports: LiveInlineExportStats::default(),
             live_bindings: BTreeMap::new(),
             live_archive: None,
+            fenced_archive_files: None,
             pending_archive_revoke: Vec::new(),
             write_geometry: None,
             #[cfg(test)]
@@ -929,14 +937,14 @@ impl NodeInventory {
     /// current-generation controller count and write geometry, owner NIC
     /// limits, and residual old attached controllers.
     pub(super) fn fence_prepare_report(
-        &self,
+        &mut self,
         slot: &mut LifecycleSlot,
         epoch: u64,
     ) -> Result<crate::distributed::tcp::live_wire::FencePrepareReport, TcpError> {
         let target = live_target(self, slot)?;
-        let archive_owner_files = self
-            .retained_archive_segments(epoch, target.as_deref())?
-            .len() as u64;
+        let archive_files = self.retained_archive_segments(epoch, target.as_deref())?;
+        let archive_owner_files = archive_files.len() as u64;
+        self.fenced_archive_files = Some((epoch, archive_files));
         let current_controllers = self.current_controller_count(epoch)?;
         Ok(crate::distributed::tcp::live_wire::FencePrepareReport {
             archive_owner_files,
@@ -1860,14 +1868,9 @@ fn recover_epoch(
 ) -> Result<Arc<PartitionLog>, TcpError> {
     let path = epoch_path(root, epoch);
     let expected = partition_at(template, epoch);
-    crate::distributed::storage::update_registration_shape(&path, &expected, shape)
-        .map_err(TcpError::component)?;
     let live = PartitionLog::is_live_path(&path).map_err(TcpError::component)?;
-    let log = PartitionLog::recover_from(&path, &expected, metrics, live, start)
+    let log = PartitionLog::recover_adopting(&path, &expected, Some(shape), metrics, live, start)
         .map_err(TcpError::component)?;
-    if crate::distributed::shape_compat::same_compatible(log.key_shape().as_ref(), shape).is_err() {
-        return Err(TcpError::new("node stream schema differs"));
-    }
     Ok(Arc::new(log.retain_local_authority(authority)))
 }
 fn partition_at(template: &PartitionConfig, epoch: u64) -> PartitionConfig {

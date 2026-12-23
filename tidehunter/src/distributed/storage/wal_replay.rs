@@ -1327,6 +1327,10 @@ impl PartitionLog {
             replay_decodes: AtomicU64::new(0),
             #[cfg(test)]
             scan_read_bytes: AtomicU64::new(0),
+            #[cfg(test)]
+            listing_scans: AtomicU64::new(0),
+            #[cfg(test)]
+            listing_stats: AtomicU64::new(0),
             frontier: std::sync::OnceLock::new(),
             sync_profile: Mutex::new(StorageWriteProfile::default()),
             persistence: Mutex::new(()),
