@@ -1182,46 +1182,26 @@ impl RemoteDatabaseConfig {
                 .map_err(LocalDbError::component)?;
         }
         self.validate_read_memory()?;
-        self.recovery_page_limit()?;
         Ok(())
     }
 
-    fn recovery_page_limit(&self) -> Result<usize, LocalDbError> {
-        if self
-            .storage
-            .group_limits
-            .max_encoded_bytes
-            .checked_mul(self.endpoints.len())
-            .is_none_or(|bytes| bytes > self.max_pending_bytes)
-        {
-            return Err(LocalDbError::new(
-                "pending byte budget is below one replay group per owner",
-            ));
-        }
-        let metadata = (self.storage.batch_limits.max_operations as usize)
-            .checked_mul(
-                std::mem::size_of::<Mutation>()
-                    + std::mem::size_of::<super::types::RecordDescriptor>(),
-            )
-            .ok_or_else(|| LocalDbError::new("recovery budget overflow"))?;
+    /// Batches one recovery page may carry: the pending byte budget spread over
+    /// one page per owner, at most 32 and at least one. Replay reads one
+    /// generation at a time, so it holds at most two pages per owner, and the
+    /// owner bounds the bytes of a page. A small budget slows recovery, it
+    /// never refuses it.
+    fn recovery_page_limit(&self) -> usize {
+        let metadata = (self.storage.batch_limits.max_operations as usize).saturating_mul(
+            std::mem::size_of::<Mutation>() + std::mem::size_of::<super::types::RecordDescriptor>(),
+        );
         let per_batch = self
             .storage
             .batch_limits
             .max_encoded_bytes
-            .checked_add(metadata)
-            .and_then(|n| n.checked_add(512))
-            .ok_or_else(|| LocalDbError::new("recovery budget overflow"))?;
-        let one_per_node = per_batch
-            .checked_mul(self.endpoints.len())
-            .filter(|n| *n > 0)
-            .ok_or_else(|| LocalDbError::new("recovery budget overflow"))?;
-        let limit = (self.max_pending_bytes / one_per_node).min(32);
-        if limit == 0 {
-            return Err(LocalDbError::new(
-                "recovery budget cannot hold one bounded batch per node",
-            ));
-        }
-        Ok(limit)
+            .saturating_add(metadata)
+            .saturating_add(512);
+        let one_per_node = per_batch.saturating_mul(self.endpoints.len().max(1));
+        (self.max_pending_bytes / one_per_node).clamp(1, 32)
     }
 }
 
@@ -2386,7 +2366,7 @@ impl RemoteDatabase {
         .unwrap_or(u64::MAX);
         let replay_started = Instant::now();
         let page_limit = config
-            .recovery_page_limit()?
+            .recovery_page_limit()
             .max(config.storage.group_limits.max_batches as usize);
         let report = {
             let mut transport = ReplayTransport {

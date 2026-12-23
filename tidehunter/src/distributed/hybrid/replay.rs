@@ -88,9 +88,7 @@ pub(crate) trait OwnerPages {
     ) -> Result<RecoveryPage, ReplaySourceError>;
 }
 
-/// One retained owner stream of a replay plan. The plan is sorted by
-/// `(partition, generation)` so every stream of one connection is served in
-/// version order: each generation's batches sort below the next generation's.
+/// One retained owner stream of a replay plan.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StreamStart {
     pub(crate) partition: u32,
@@ -116,6 +114,10 @@ pub(crate) fn replay_start(front: u64, fragment_bytes: u64) -> u64 {
 }
 
 /// The streams the loaded region replays, in merge order.
+///
+/// Merge order is `(generation, partition)`: every batch of one generation
+/// sorts below every batch of the next, so replay reads one generation at a
+/// time.
 ///
 /// A stored front outside `live_streams` belongs to a trim-pending or
 /// already-absent generation: dead by construction, so it is skipped and
@@ -150,7 +152,7 @@ pub(crate) fn stream_starts(
             from: replay_start(front.replay_from, fragment_bytes),
         });
     }
-    starts.sort_unstable_by_key(|stream| (stream.partition, stream.generation));
+    starts.sort_unstable_by_key(|stream| (stream.generation, stream.partition));
     Ok((starts, skipped_dead))
 }
 
@@ -167,7 +169,8 @@ pub(super) type ProducedPage = (u64, Result<RecoveryPage, ReplaySourceError>);
 /// one page per stream in the producer and one in the merge.
 const REPLAY_PAGE_WINDOW: usize = 0;
 
-/// [`OwnerPages`] served by one reader thread per retained stream.
+/// [`OwnerPages`] served by one reader thread per stream of the generation
+/// being replayed.
 ///
 /// The replay is a k-way merge of independent owner streams: a page read from
 /// one owner does not depend on any other stream, so reading them one at a time
@@ -177,55 +180,63 @@ const REPLAY_PAGE_WINDOW: usize = 0;
 /// window, and the merge drains every stream in version order, so no producer
 /// can wait for a stream the merge is not about to consume.
 ///
+/// The producers of a generation start at the merge's first request for one of
+/// its streams, so replay holds pages of one generation only: at most two per
+/// owner, however many generations are retained.
+///
 /// A partition may retain more than one fencing generation, and its one client
 /// serves all of them. The client is therefore behind a mutex, held only for
-/// one page read and never while a producer waits on its channel: a later
-/// generation's first page must be readable while an earlier generation's
-/// window is full, because the merge fills every stream before it drains any.
-struct PrefetchedPages {
-    /// `(partition, generation)` of each plan index, in plan order.
-    streams: Vec<(u32, u64)>,
-    /// That plan index's pages; `None` when no connection serves its partition.
+/// one page read and never while a producer waits on its channel.
+struct PrefetchedPages<'scope, 'env, 'client> {
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    /// `locks[i]` is the client of `partitions[i]`; a plan stream with no
+    /// client is left without a producer, and [`OwnerPages::read_page`]
+    /// refuses it with [`ReplaySourceError::UnknownPartition`].
+    locks: &'scope [Mutex<&'client mut Client>],
+    partitions: &'scope [u32],
+    /// The plan, in merge order.
+    starts: Vec<StreamStart>,
+    /// Plan indexes below this one have their producers started.
+    started: usize,
+    /// That plan index's pages; `None` before its generation starts and when
+    /// no connection serves its partition.
     pages: Vec<Option<Receiver<ProducedPage>>>,
     page_limit: usize,
+    authority_epoch: u64,
     control: Arc<RecoveryControl>,
 }
 
-impl PrefetchedPages {
-    /// Start one page producer per retained stream.
-    ///
-    /// `locks[i]` is the client of `partitions[i]`; a plan stream with no
-    /// client is left without a producer, and [`OwnerPages::read_page`] refuses
-    /// it with [`ReplaySourceError::UnknownPartition`] as the serial reader did.
-    fn spawn<'a, 'env>(
-        scope: &'a std::thread::Scope<'a, 'env>,
-        locks: &'a [Mutex<&'env mut Client>],
-        partitions: &[u32],
-        starts: &[StreamStart],
-        page_limit: usize,
-        authority_epoch: u64,
-        control: &Arc<RecoveryControl>,
-    ) -> Result<Self, LocalDbError> {
-        let mut pages: Vec<Option<Receiver<ProducedPage>>> =
-            (0..starts.len()).map(|_| None).collect();
-        for (index, start) in starts.iter().enumerate() {
-            let Some(client) = partitions
+impl PrefetchedPages<'_, '_, '_> {
+    /// Starts one page producer per stream of the next generation.
+    fn start_generation(&mut self) -> Result<(), ReplaySourceError> {
+        let Some(generation) = self.starts.get(self.started).map(|start| start.generation) else {
+            return Ok(());
+        };
+        while let Some(&stream) = self.starts.get(self.started) {
+            if stream.generation != generation {
+                break;
+            }
+            let index = self.started;
+            self.started += 1;
+            let locks = self.locks;
+            let Some(client) = self
+                .partitions
                 .iter()
-                .position(|served| *served == start.partition)
+                .position(|served| *served == stream.partition)
                 .and_then(|client| locks.get(client))
             else {
                 continue;
             };
             let (sender, receiver) = sync_channel(REPLAY_PAGE_WINDOW);
-            pages[index] = Some(receiver);
-            let stream = *start;
-            let control = Arc::clone(control);
+            self.pages[index] = Some(receiver);
+            let (page_limit, authority_epoch) = (self.page_limit, self.authority_epoch);
+            let control = Arc::clone(&self.control);
             std::thread::Builder::new()
                 .name(format!(
                     "th-replay-{}-{}",
                     stream.partition, stream.generation
                 ))
-                .spawn_scoped(scope, move || {
+                .spawn_scoped(self.scope, move || {
                     produce_stream(
                         client,
                         stream,
@@ -235,21 +246,18 @@ impl PrefetchedPages {
                         &control,
                     );
                 })
-                .map_err(LocalDbError::component)?;
+                .map_err(|error| {
+                    ReplaySourceError::Transport(TcpError::with_kind(
+                        error.kind(),
+                        format!("failed to start a replay producer: {error}"),
+                    ))
+                })?;
         }
-        Ok(Self {
-            streams: starts
-                .iter()
-                .map(|start| (start.partition, start.generation))
-                .collect(),
-            pages,
-            page_limit,
-            control: Arc::clone(control),
-        })
+        Ok(())
     }
 }
 
-impl OwnerPages for PrefetchedPages {
+impl OwnerPages for PrefetchedPages<'_, '_, '_> {
     fn read_page(
         &mut self,
         partition: u32,
@@ -259,14 +267,17 @@ impl OwnerPages for PrefetchedPages {
         _require_end: u64,
     ) -> Result<RecoveryPage, ReplaySourceError> {
         let index = self
-            .streams
+            .starts
             .iter()
-            .position(|stream| *stream == (partition, generation))
+            .position(|start| (start.partition, start.generation) == (partition, generation))
             .ok_or(ReplaySourceError::UnknownPartition(partition))?;
         if limit != self.page_limit {
             return Err(ReplaySourceError::InvalidPage(
                 "replay page limit changed between requests",
             ));
+        }
+        while index >= self.started {
+            self.start_generation()?;
         }
         let pages = self.pages[index]
             .as_ref()
@@ -778,7 +789,10 @@ pub(crate) struct HybridReplaySource<P: OwnerPages, K: FnMut(BatchVersion) -> bo
     /// The stored exclusive published floor: replay adds value bytes only for
     /// batches at or above this version. Fixed at construction.
     count_from: BatchVersion,
+    /// In merge order; the generations before `opened` are being merged or are
+    /// exhausted.
     streams: Vec<Stream>,
+    opened: usize,
     ready: BinaryHeap<Reverse<(BatchVersion, usize)>>,
     current: Option<BatchCursor>,
     /// Last merged version, for the cross-stream order check.
@@ -837,6 +851,7 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
             region_cut,
             count_from,
             streams,
+            opened: 0,
             ready: BinaryHeap::new(),
             current: None,
             last_merged: None,
@@ -846,13 +861,28 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                 ..ReplayOutcome::default()
             },
         };
-        // One page per stream bounds retained batches at `streams * page_limit`,
-        // the same bound the recovery pages this replaces already enforced.
-        for index in 0..source.streams.len() {
-            source.fill(index)?;
-            source.announce(index);
-        }
+        source.open_next_generation()?;
         Ok(source)
+    }
+
+    /// Reads the first page of every stream of the oldest generation not yet
+    /// opened. The merge needs the streams of one generation at a time, which
+    /// bounds retained batches at `owners * page_limit`.
+    fn open_next_generation(&mut self) -> Result<(), ReplaySourceError> {
+        let Some(generation) = self.streams.get(self.opened).map(|s| s.generation) else {
+            return Ok(());
+        };
+        while self
+            .streams
+            .get(self.opened)
+            .is_some_and(|stream| stream.generation == generation)
+        {
+            let index = self.opened;
+            self.opened += 1;
+            self.fill(index)?;
+            self.announce(index);
+        }
+        Ok(())
     }
 
     /// Read pages until the stream has a batch or its owner reports no further
@@ -919,7 +949,11 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
     fn pop_batch(&mut self) -> Result<Option<BatchCursor>, ReplaySourceError> {
         loop {
             let Some(Reverse((version, index))) = self.ready.pop() else {
-                return Ok(None);
+                if self.opened == self.streams.len() {
+                    return Ok(None);
+                }
+                self.open_next_generation()?;
+                continue;
             };
             if self.last_merged.is_some_and(|last| last >= version) {
                 return Err(ReplaySourceError::InvalidPage(
@@ -1071,15 +1105,17 @@ pub(crate) fn replay_into(
     let locks: Vec<Mutex<&mut Client>> = clients.iter_mut().map(Mutex::new).collect();
     let control = Arc::new(RecoveryControl::new(recovery_timeout));
     std::thread::scope(|scope| {
-        let pages = PrefetchedPages::spawn(
+        let pages = PrefetchedPages {
             scope,
-            &locks,
+            locks: &locks,
             partitions,
-            &starts,
+            pages: starts.iter().map(|_| None).collect(),
+            starts,
+            started: 0,
             page_limit,
             authority_epoch,
-            &control,
-        )?;
+            control: Arc::clone(&control),
+        };
         replay_pages(
             table,
             pages,
