@@ -474,7 +474,8 @@ fn leased_worker_clean_shutdown_closes_owner_allocation_guard() {
     // A second real allocation succeeds only if the first guard was released.
     let mut next = fixture.client();
     let extent = next.lease_live_extent(1).unwrap();
-    assert_eq!(extent.extent.start, 16384);
+    // The close also released the unused pre-leased fragment.
+    assert_eq!(extent.extent.start, 32768);
     // Acquire observes the worker's fatal-outcome publication, if any.
     assert!(!failure.load(Ordering::Acquire));
 }

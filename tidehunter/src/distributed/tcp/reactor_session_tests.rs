@@ -76,6 +76,8 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
                 2,
             )
             .unwrap();
+        // Harvest the successor request, so that the control slot is free.
+        client.wait_leased_control(&mut Vec::new(), None).unwrap();
         let (entered, release) = fixture.node.control.pause_next_stream_request();
         let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
         let parked = Request::DurableProgress {
