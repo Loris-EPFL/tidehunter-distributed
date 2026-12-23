@@ -26,6 +26,17 @@ mod retirement;
 
 pub use file_maintenance::FileMaintenanceStats;
 
+/// What may still be written to the file of a live binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BindingAccess {
+    /// The namespace accepts writes.
+    Writable,
+    /// Write-protected. A write the target admitted before may still run.
+    Protected,
+    /// No write is left: exported read-only, or settled by a fence.
+    ReadOnly,
+}
+
 pub(super) const MANIFEST: &str = "tcp-node-inventory-v1";
 pub(super) const LIVE_TARGET_CONFIG: &str = "tcp-node-live-target-v1";
 /// Durable identities of archive retirements whose cleanup the owner must
@@ -223,7 +234,7 @@ type LiveTarget = super::super::nvmeof::live_target::LiveTargetManager;
 type LiveBinding = (
     super::super::nvmeof::live_storage::LiveWalSegment,
     super::super::nvmeof::live_storage::LiveTargetBinding,
-    bool,
+    BindingAccess,
 );
 
 fn live_file(
@@ -352,14 +363,7 @@ pub struct NodeInventory {
     // Changed only under this inventory's lock, when an export's binding is
     // installed.
     pub(super) inline_exports: LiveInlineExportStats,
-    pub(super) live_bindings: BTreeMap<
-        (u64, u64),
-        (
-            super::super::nvmeof::live_storage::LiveWalSegment,
-            super::super::nvmeof::live_storage::LiveTargetBinding,
-            bool,
-        ),
-    >,
+    pub(super) live_bindings: BTreeMap<(u64, u64), LiveBinding>,
     live_archive: Option<archive::LiveArchiveState>,
     /// Old archive shard NQNs unpublished at the last archive open whose
     /// namespace teardown is deferred until after the new archive serves.
@@ -1324,7 +1328,9 @@ impl NodeInventory {
     )> {
         self.live_bindings
             .iter()
-            .map(|(key, (_, binding, writable))| (*key, binding.clone(), *writable))
+            .map(|(key, (_, binding, access))| {
+                (*key, binding.clone(), *access == BindingAccess::Writable)
+            })
             .collect()
     }
 
@@ -1336,7 +1342,7 @@ impl NodeInventory {
     ) -> Option<(super::super::nvmeof::live_storage::LiveTargetBinding, bool)> {
         self.live_bindings
             .get(&key)
-            .map(|(_, binding, writable)| (binding.clone(), *writable))
+            .map(|(_, binding, access)| (binding.clone(), *access == BindingAccess::Writable))
     }
 
     /// Count one export that `kind` created inline.
@@ -1362,8 +1368,8 @@ impl NodeInventory {
     ) -> Result<(super::super::nvmeof::live_storage::LiveTargetBinding, bool), TcpError> {
         use super::super::nvmeof::live_storage::wal_export_name;
         let key = (segment.epoch, segment.file_index);
-        if let Some((existing, binding, writable)) = inventory.live_bindings.get(&key) {
-            if existing != segment || (!readonly && !writable) {
+        if let Some((existing, binding, access)) = inventory.live_bindings.get(&key) {
+            if existing != segment || (!readonly && *access != BindingAccess::Writable) {
                 return Err(TcpError::new("live segment identity or access changed"));
             }
             return Ok((binding.clone(), false));
@@ -1382,35 +1388,56 @@ impl NodeInventory {
             .released(|| target.export_permanent(&name, file, readonly))
             .map_err(TcpError::component)?;
         export_span.end_at(segment.file_index);
+        let access = if readonly {
+            BindingAccess::ReadOnly
+        } else {
+            BindingAccess::Writable
+        };
         inventory
             .live_bindings
-            .insert(key, (segment.clone(), binding.clone(), !readonly));
+            .insert(key, (segment.clone(), binding.clone(), access));
         Ok((binding, true))
     }
 
     /// Stop every write to the files of `epoch` before its log is scanned:
-    /// write-protect the writable bindings, then drain every binding of the
-    /// epoch, also one that a lease lapse already protected. A write the target
-    /// admitted before the protection would otherwise land behind the scan.
-    /// Exports stay alive and readable. Same gate contract and failure state
-    /// as `protect_live_targets`.
+    /// write-protect the writable bindings, then drain the protected ones whose
+    /// file is still in use, also one that a lease lapse protected. A write the
+    /// target admitted before the protection would otherwise land behind the
+    /// scan. A file the allocator passed has no such write, so the number of
+    /// drains does not grow with the data written
+    /// (`PartitionLog::live_file_passed`). Exports stay alive and readable.
+    /// Same gate contract and failure state as `protect_live_targets`.
     fn fence_live_targets<H: InventoryAccess>(
         inventory: &mut H,
         target: &mut LiveTarget,
         epoch: u64,
     ) -> Result<(), TcpError> {
         Self::protect_live_targets(inventory, target, epoch)?;
-        let bindings: Vec<_> = inventory
+        let log = inventory.logs.get(&epoch).cloned();
+        let protected: Vec<_> = inventory
             .live_bindings
             .iter()
-            .filter(|((binding_epoch, _), _)| *binding_epoch == epoch)
-            .map(|(_, (_, binding, _))| binding.clone())
+            .filter(|((binding_epoch, _), (_, _, access))| {
+                *binding_epoch == epoch && *access == BindingAccess::Protected
+            })
+            .map(|((_, file), (_, binding, _))| (*file, binding.clone()))
             .collect();
-        let result = inventory.released(|| target.drain(&bindings));
-        if result.is_err() {
+        let result = inventory.released(|| {
+            let in_use = protected
+                .iter()
+                .filter(|(file, _)| !log.as_ref().is_some_and(|log| log.live_file_passed(*file)));
+            target.drain(in_use.map(|(_, binding)| binding))
+        });
+        if let Err(error) = result {
             inventory.set_healthy(false);
+            return Err(TcpError::component(error));
         }
-        result.map_err(TcpError::component)
+        for ((binding_epoch, _), (_, _, access)) in &mut inventory.live_bindings {
+            if *binding_epoch == epoch && *access == BindingAccess::Protected {
+                *access = BindingAccess::ReadOnly;
+            }
+        }
+        Ok(())
     }
 
     /// Write-protect every writable binding of `epoch` and mark it read-only.
@@ -1428,8 +1455,8 @@ impl NodeInventory {
             inventory
                 .live_bindings
                 .iter()
-                .filter(|((binding_epoch, _), (_, _, writable))| {
-                    *binding_epoch == epoch && *writable
+                .filter(|((binding_epoch, _), (_, _, access))| {
+                    *binding_epoch == epoch && *access == BindingAccess::Writable
                 })
                 .map(|(key, (_, binding, _))| (*key, binding.clone()))
                 .collect()
@@ -1444,8 +1471,8 @@ impl NodeInventory {
             return Err(TcpError::component(error));
         }
         for (key, _) in keys {
-            if let Some((_, binding, writable)) = inventory.live_bindings.get_mut(&key) {
-                *writable = false;
+            if let Some((_, binding, access)) = inventory.live_bindings.get_mut(&key) {
+                *access = BindingAccess::Protected;
                 binding.readonly = true;
             }
         }
@@ -1644,9 +1671,6 @@ impl NodeInventory {
         epoch: u64,
     ) -> Result<super::super::nvmeof::LiveTargetStats, TcpError> {
         inventory.ensure_healthy()?;
-        // Shutdown ends every read route: no later retirement depends on these
-        // counters, so a zombie coordinator's pins must not block it.
-        inventory.release_all_pins("shutdown");
         if !inventory
             .manifest
             .epochs
@@ -1657,6 +1681,9 @@ impl NodeInventory {
                 "live target shutdown requires latest sealed authority",
             ));
         }
+        // Shutdown ends every read route: no later retirement depends on these
+        // counters, so a zombie coordinator's pins must not block it.
+        inventory.release_all_pins("shutdown");
         Self::finish_target_shutdown(inventory, target)
     }
 

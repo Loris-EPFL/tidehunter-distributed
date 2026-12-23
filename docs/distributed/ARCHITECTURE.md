@@ -74,6 +74,32 @@ copies. A crash between stripes keeps the completed stripes stored and retired.
 value-batch commit pool, while the hybrid's value-commit parallelism is one
 worker per owner, so the coordinator sets it to 0 in `to_native_config`.
 
+### One path per WAL subsystem
+
+Rule for every coordinator host:
+
+- Set `nvme_core.multipath=N`, or make sure that only the coordinator connects
+  to the WAL subsystems.
+- Do not connect to a WAL subsystem by hand (this includes autoconnect and
+  `nvme-stas`), and do not reset one of its controllers.
+
+The kernel can send an in-flight write again and report success. The
+coordinator then sees no error and does not fail-stop:
+
+- With multipath, a failed write moves to another controller of the same
+  subsystem, whatever its host NQN.
+- A controller reset sends the in-flight writes again on the new connection,
+  with or without multipath.
+
+The target can still execute the first copy later. The packed layout writes a
+page again as frames are added, and the extent tail marker can share that page,
+so a late copy can remove confirmed frames. A block frame is written once, so
+its late copy is identical.
+
+The coordinator does not make a second controller itself: one pool per database
+holds one controller per NQN, and before a connect it removes every controller
+it recorded for that NQN, also one still being deleted.
+
 ## 3. Acknowledgement contract
 
 Distributed Tidehunter has one acknowledgement contract: native Tidehunter
@@ -355,17 +381,22 @@ no degraded mode.
 - **Owner inventory:** partition high-water, generation seals and file
   inventory pages (`tcp/inventory.rs`).
 - **Drain at fence and seal:** after write protection the owner disables and
-  enables each namespace of the epoch it seals, so every command the target had
-  admitted ends before the recovery scan. A host still attached to that
+  enables each namespace still in use of the epoch it seals, so every command
+  the target had admitted ends before the recovery scan. A host still attached to that
   subsystem may see the block device removed and added again. The new
   coordinator opens no namespace before every owner answered the fence: only
   then does it build the archive exports (new NQNs), replay and attach its read
-  files. A drain waits for a write that still waits for its data until that
-  controller is torn down, at most twice the 5 s keep-alive; the fence request
-  waits `LIFECYCLE_TIMEOUT` (34.5 s) and retries once. The drain costs one
-  disable and enable per exported file of the epoch. With thousands of files
-  this can pass the request deadline (not measured); the owner still finishes
-  the fence.
+  files. A drain waits for the writes the target admitted. For a lost host that
+  sends nothing, the target ends that wait at keep-alive expiry, at most twice
+  the 5 s keep-alive. No such bound holds while the host's keep-alives continue
+  and one I/O queue stalls, while a write is blocked on the owner's disk, or for
+  a controller whose keep-alive was raised to 60..=255 s for its delete. The
+  fence request waits `LIFECYCLE_TIMEOUT` (34.5 s) and retries once; a timeout
+  does not stop the drain, the owner goes on with the fence. Only files still in
+  use are drained: the allocator has passed every other file, so no write into
+  it is left. A drain is one disable and enable, so their number does not grow
+  with the data written. Write protection still costs one admin command per
+  exported writable file.
 - **Export revoke/drain and retirement:** a live file retires only when it has
   no lease and no retained reference. The allocator must also be past the file
   (`storage/{file_seal,file_retirement,retired_files}.rs`).

@@ -70,8 +70,8 @@ impl NodeInventory {
             let file = row.file_start / bytes;
             row.read_pins = exact.then(|| leases.get(&file).copied().unwrap_or(0));
             row.target_access = match self.live_bindings.get(&(source_generation, file)) {
-                Some((_, _, true)) => TargetAccess::Writable,
-                Some((_, _, false)) => TargetAccess::ReadOnly,
+                Some((_, _, BindingAccess::Writable)) => TargetAccess::Writable,
+                Some(_) => TargetAccess::ReadOnly,
                 None => TargetAccess::None,
             };
         }

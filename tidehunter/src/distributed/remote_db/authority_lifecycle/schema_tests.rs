@@ -4,7 +4,6 @@ use super::{AuthorityStep, drop_tx, read_authority_manifest, set_step_hook};
 use crate::Decision;
 use crate::db::DbError;
 use crate::distributed::codec::Mutation;
-use crate::distributed::durability::DurableCutConfig;
 use crate::distributed::remote_db::{MANIFEST, OpenInterruption, RemoteDatabase};
 use crate::distributed::sui::Db;
 use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
@@ -366,12 +365,7 @@ fn client_crash_and_reopen_with_appended_table_keeps_confirmed_write() {
         128,
         initial.clone(),
         2,
-        |config| {
-            config.durable_cut = DurableCutConfig {
-                lag_ms: 3_600_000,
-                ..DurableCutConfig::default()
-            };
-        },
+        |_| {},
         |_| {},
     );
     let db = RemoteDatabase::open_local_live_fixture(
