@@ -62,9 +62,10 @@ reads for that long, but not the other owners' own rings.
 
 A controller with `q` I/O queues, `p` poll queues and queue size `s` costs
 `q + p + 1` QPs and `(q + p + 1) x s` MRs. The open charges, for each owner,
-its current controllers plus one spare, one archive controller per 1,024
-archived files and the old controllers still attached; and one reconnect
-controller (`tcp/live_archive.rs`, `nvmeof/target_accounting.rs`). The irdma
+its current controllers plus one spare and one archive controller per 1,024
+archived files; and one reconnect controller (`tcp/live_archive.rs`,
+`nvmeof/target_accounting.rs`). The controllers of the previous open are
+deleted before the plan. The irdma
 limit used is 16,383 MRs and 2,044 QPs. When the plan does not fit, the open
 lowers the archive I/O queues and logs `live archive budget gate reduced
 io_queues from <a> to <b>`; if one queue does not fit, the open fails.
