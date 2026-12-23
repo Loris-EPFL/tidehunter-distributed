@@ -448,43 +448,6 @@ fn empty_owner_identity_map_preserves_manifest_bytes() {
     drop(db);
 }
 
-#[cfg(all(target_os = "linux", feature = "test-utils"))]
-#[test]
-fn benchmark_owner_lookup_uses_authoritative_reference_and_reports_absence() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let key = 11u32.to_be_bytes();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(11, 1)])
-        .unwrap();
-    db.drain().unwrap();
-    let partition = db
-        .partition_for_key_for_benchmark(KeySpace(0), &key)
-        .unwrap()
-        .unwrap();
-    assert!(fixture.config.storage.partitions.contains(&partition));
-    assert_eq!(
-        db.partition_for_key_for_benchmark(KeySpace(0), &12u32.to_be_bytes())
-            .unwrap(),
-        None
-    );
-
-    db.write_batch(
-        fixture.operation(1, 2),
-        vec![Mutation::Delete {
-            keyspace: KeySpace(0),
-            key: key.to_vec().into(),
-        }],
-    )
-    .unwrap();
-    db.drain().unwrap();
-    assert_eq!(
-        db.partition_for_key_for_benchmark(KeySpace(0), &key)
-            .unwrap(),
-        None
-    );
-    db.shutdown().unwrap();
-}
-
 #[test]
 fn checkpoint_restores_overwrite_delete_tail_and_original_retry_receipts() {
     let fixture = Fixture::new();
@@ -735,7 +698,7 @@ fn submit_many_answers_retries_and_deduplicates_the_window() {
 }
 
 #[test]
-fn unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained() {
+fn unchanged_checkpoint_is_a_noop_and_shutdown_joins_the_workers() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let operation = fixture.operation(0, 200);
@@ -756,9 +719,6 @@ fn unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained() {
     assert_eq!(db.storage_stats().unwrap().persistence_barriers, barriers);
     assert_eq!(db.write_batch(operation, vec![mutation]).unwrap(), version);
     db.shutdown().unwrap();
-    let closed = db.shutdown_stats();
-    assert!(closed.seal_ns > 0);
-    assert!(closed.join_ns > 0);
     assert!(db.core.stopped.load(std::sync::atomic::Ordering::Acquire));
     assert!(
         db.core
@@ -773,7 +733,6 @@ fn unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained() {
         "shutdown of an unchanged database stores no root"
     );
     db.shutdown().unwrap();
-    assert_eq!(db.shutdown_stats().join_ns, closed.join_ns);
 }
 
 #[test]

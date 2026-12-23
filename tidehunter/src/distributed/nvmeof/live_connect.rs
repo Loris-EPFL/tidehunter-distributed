@@ -1448,15 +1448,6 @@ impl LiveController {
             .set(observed)
             .map_err(|_| invalid("controller queue geometry recorded twice"))
     }
-    /// Set and read back namespace write protection on the owned controller.
-    /// This is a point-in-time guard under the trusted-initiator assumption.
-    pub fn set_read_only(&mut self, nsid: u32, deadline: Instant) -> io::Result<()> {
-        if nsid != self.resolver.target.nsid {
-            return Err(invalid("namespace id mismatch"));
-        }
-        let uuid = self.resolver.target.uuid;
-        self.set_read_only_admin(nsid, uuid, deadline)
-    }
     /// Write-protect another namespace of the same subsystem. The namespace is
     /// identified through this controller's admin queue, never through the
     /// namespace block device: the kernel may group several host controllers

@@ -93,9 +93,10 @@
 //! <https://arxiv.org/abs/2305.01516v3> (F2, §7)
 //! <https://github.com/microsoft/garnet/blob/v1.0.82/libs/storage/Tsavorite/cs/src/core/Index/Tsavorite/Implementation/ReadCache.cs>
 
-use crate::distributed::shard_lock::{ShardLockStats, ShardMutex, StableHasher};
+use crate::distributed::shard_lock::StableHasher;
 use crate::distributed::types::MutationVersion;
 use minibytes::Bytes;
+use parking_lot::{Mutex, MutexGuard};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
 use std::mem::size_of;
@@ -311,22 +312,6 @@ impl ReadCacheStats {
         self.per_keyspace_counters_bytes += other.per_keyspace_counters_bytes;
         self.entries += other.entries;
     }
-}
-
-/// Load of one cache shard.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ReadCacheShardLoad {
-    pub entries: usize,
-    pub hits: u64,
-    pub misses: u64,
-    /// Table mutex wait and sampled hold time. Zero for a disabled cache.
-    pub locks: ShardLockStats,
-}
-
-/// Per-shard load, so a hot shard is visible.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ReadCacheShardStats {
-    pub shards: Vec<ReadCacheShardLoad>,
 }
 
 #[derive(Default)]
@@ -927,9 +912,22 @@ fn detach(bytes: &Bytes) -> Bytes {
     }
 }
 
+/// One shard, a cache line apart from its neighbours.
+#[repr(align(64))]
 struct CacheShard {
-    table: ShardMutex<CacheTable>,
+    table: Mutex<CacheTable>,
     counters: Arc<ShardCounters>,
+    /// Table locks taken through [`Self::lock`].
+    #[cfg(test)]
+    locks: std::sync::atomic::AtomicUsize,
+}
+
+impl CacheShard {
+    fn lock(&self) -> MutexGuard<'_, CacheTable> {
+        #[cfg(test)]
+        self.locks.fetch_add(1, Ordering::Relaxed);
+        self.table.lock()
+    }
 }
 
 /// The sharded cache. See the module documentation for the concurrency model.
@@ -980,12 +978,14 @@ impl ReadCache {
             .map(|_| {
                 let counters = Arc::new(ShardCounters::new());
                 CacheShard {
-                    table: ShardMutex::new(CacheTable::with_counters(
+                    table: Mutex::new(CacheTable::with_counters(
                         shard_budget_bytes,
                         policy,
                         Arc::clone(&counters),
                     )),
                     counters,
+                    #[cfg(test)]
+                    locks: std::sync::atomic::AtomicUsize::new(0),
                 }
             })
             .collect();
@@ -1025,7 +1025,7 @@ impl ReadCache {
             return None;
         }
         let key = CacheKey { identity, keyspace };
-        self.shards[self.route(identity)].table.lock().get(&key)
+        self.shards[self.route(identity)].lock().get(&key)
     }
 
     /// Prepare a fill with the value bytes the read path just verified. Takes
@@ -1077,7 +1077,7 @@ impl ReadCache {
                 if entry.value.len() > COPY_UNDER_LOCK_BYTES {
                     // Copy a large value outside the lock, and only when the
                     // table would admit it now; insertion decides again.
-                    let refused = shard.table.lock().admit(&entry).is_none();
+                    let refused = shard.lock().admit(&entry).is_none();
                     if refused {
                         bump(&shard.counters.bypass_admission);
                         return false;
@@ -1085,7 +1085,7 @@ impl ReadCache {
                     entry.value = detach(&entry.value);
                     entry.detached = true;
                 }
-                shard.table.lock().insert(entry)
+                shard.lock().insert(entry)
             }
             rejected => {
                 shard.counters.record_rejection(&rejected);
@@ -1124,26 +1124,11 @@ impl ReadCache {
         total
     }
 
-    pub(super) fn shard_stats(&self) -> ReadCacheShardStats {
-        ReadCacheShardStats {
-            shards: self
-                .shards
-                .iter()
-                .map(|shard| ReadCacheShardLoad {
-                    entries: shard.counters.entries.load(Ordering::Relaxed),
-                    hits: load(&shard.counters.hits),
-                    misses: load(&shard.counters.misses),
-                    locks: shard.table.stats(),
-                })
-                .collect(),
-        }
-    }
-
     /// Install a placement policy on an empty cache. Rare; locks each shard in
     /// turn and never holds two.
     pub(super) fn configure_policy(&self, policy: ReadCachePolicy) {
         for shard in self.shards.iter() {
-            shard.table.lock().configure_policy(policy);
+            shard.lock().configure_policy(policy);
         }
     }
 
@@ -1163,8 +1148,7 @@ impl ReadCache {
             return;
         }
         for shard in self.shards.iter() {
-            // A walk of every slot: its hold counts even when uncontended.
-            let mut table = shard.table.lock().timed();
+            let mut table = shard.lock();
             for slot in 0..table.slots.len() {
                 let evict = table.slots[slot].as_ref().is_some_and(|entry| {
                     entry.key.keyspace == keyspace.0 && entry.key.identity.batch < version
@@ -1180,7 +1164,7 @@ impl ReadCache {
     /// locks each shard in turn and never holds two.
     pub(super) fn clear(&self) {
         for shard in self.shards.iter() {
-            let mut table = shard.table.lock();
+            let mut table = shard.lock();
             shard.counters.reset();
             let policy = table.policy;
             *table = CacheTable::with_counters(

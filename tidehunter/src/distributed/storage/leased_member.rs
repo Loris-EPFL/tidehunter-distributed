@@ -189,6 +189,7 @@ impl PartitionLog {
 /// `descriptor.offset`/`len` are relative to that payload and include the
 /// member's own 8-byte header. The result is therefore the exact bytes a hybrid
 /// position names, so both read paths transfer the same range.
+#[cfg(test)]
 pub(crate) fn member_address_of_reference(
     reference: &ValueRecordReference,
 ) -> Result<PhysicalValueAddress, StorageError> {

@@ -1163,7 +1163,6 @@ fn lost_append_response_blocks_cached_reads_and_reopen_recovers_uncertain_group(
     let hits = db.read_cache_stats().hits;
     assert!(db.get(KeySpace(0), &0u32.to_be_bytes()).is_err());
     assert_eq!(db.read_cache_stats().hits, hits);
-    assert!(db.get_profiled(KeySpace(0), &0u32.to_be_bytes()).is_err());
     assert!(db.submit(operation, vec![put(2, 3)]).is_err());
     assert!(db.shutdown().is_err());
     drop(db);
@@ -1222,7 +1221,6 @@ fn observed_stale_epoch_read_stops_authority_before_any_later_cache_hit() {
     assert!(db.core.ensure_healthy().is_err());
     let hits = db.read_cache_stats().hits;
     assert!(db.get(KeySpace(0), &0u32.to_be_bytes()).is_err());
-    assert!(db.get_profiled(KeySpace(0), &0u32.to_be_bytes()).is_err());
     assert_eq!(db.read_cache_stats().hits, hits);
     assert!(db.shutdown().is_err());
 }

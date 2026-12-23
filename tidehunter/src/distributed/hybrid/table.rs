@@ -1086,10 +1086,9 @@ impl TableInner {
     /// A keyspace with a value cache (`value_cache_size`) can answer from the
     /// native per-cell LRU instead of a position; callers that read values use
     /// [`Self::get_value`], which carries both answers. This method is for the
-    /// index-position callers of the test suites and the benchmark evidence
-    /// hooks, and reports the LRU answer as an error rather than a wrong
-    /// position.
-    #[cfg(any(test, feature = "test-utils"))]
+    /// index-position callers of the test suites, and reports the LRU answer as
+    /// an error rather than a wrong position.
+    #[cfg(test)]
     pub(crate) fn get(
         &self,
         ks: KeySpace,

@@ -105,15 +105,9 @@ pub(crate) mod read_cache;
 mod transports;
 pub use pending_read::ReadProfileMonitor;
 use pending_read::ReadService;
-pub use read_cache::{
-    KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheShardLoad, ReadCacheShardStats,
-    ReadCacheStats,
-};
+pub use read_cache::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
 use read_cache::{ReadCache, ReadCachePolicy};
-mod snapshots;
-pub use snapshots::{RemoteReadProfile, ShutdownStats};
 
-pub const BACKEND_ID: &str = "tidehunter-tcp-rf1";
 const MANIFEST: &str = "tcp-database-authority-v1";
 /// Resolved settings written at the end of a successful distributed open.
 const EFFECTIVE_SETTINGS_FILE: &str = "effective-settings.json";
@@ -1512,30 +1506,6 @@ impl RemoteDatabase {
         self.poison(error);
     }
 
-    /// Resolve the authoritative owner of a key for benchmark evidence.
-    ///
-    /// The caller must have drained the database and prevent concurrent writes
-    /// until this observation is complete. The owner comes from the key's index
-    /// position at the publication watermark; absence or a tombstone returns
-    /// `None`. No transport or cache lock is held.
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub fn partition_for_key_for_benchmark(
-        &self,
-        keyspace: KeySpace,
-        full_key: &[u8],
-    ) -> Result<Option<u32>, LocalDbError> {
-        self.ensure_healthy()?;
-        let table = &self.core.table;
-        Ok(table
-            .get(keyspace, full_key, table.current())?
-            .and_then(|position| {
-                table
-                    .locations()
-                    .resolve(position.location_id())
-                    .map(|entry| entry.partition)
-            }))
-    }
-
     pub fn open(
         path: &Path,
         shape: &KeyShape,
@@ -2617,26 +2587,6 @@ impl RemoteDatabase {
         Ok(database)
     }
 
-    pub fn backend_id(&self) -> &'static str {
-        match &self.core.config.tls.transport {
-            super::tcp::Transport::Tcp => BACKEND_ID,
-            super::tcp::Transport::TcpTrusted => "tidehunter-tcp-trusted-rf1",
-            super::tcp::Transport::Ofi { fabric, security } => match (&fabric.backend, security) {
-                (super::tcp::FabricBackend::Verbs, super::tcp::FabricSecurity::MutualTls) => {
-                    "tidehunter-ofi-verbs-mutual-tls-rf1"
-                }
-                (super::tcp::FabricBackend::Verbs, super::tcp::FabricSecurity::Trusted) => {
-                    "tidehunter-ofi-verbs-trusted-rf1"
-                }
-                (super::tcp::FabricBackend::SoftwareTcp, super::tcp::FabricSecurity::MutualTls) => {
-                    "tidehunter-ofi-software-tcp-mutual-tls-rf1"
-                }
-                (super::tcp::FabricBackend::SoftwareTcp, super::tcp::FabricSecurity::Trusted) => {
-                    "tidehunter-ofi-software-tcp-trusted-rf1"
-                }
-            },
-        }
-    }
     pub fn epoch(&self) -> u64 {
         self.core.epoch
     }
@@ -3121,37 +3071,6 @@ impl RemoteDatabase {
         self.get_at_cut(ks, key, self.core.table.live_cut(), true)
     }
 
-    /// The scalar read with its two stage clocks. Benchmark callers must keep
-    /// these samples separate from ordinary gets. A resident value reports its
-    /// index time only: it fetched nothing.
-    pub fn get_profiled(
-        &mut self,
-        ks: KeySpace,
-        key: &[u8],
-    ) -> Result<(Option<Bytes>, RemoteReadProfile), LocalDbError> {
-        self.ensure_healthy()?;
-        let cut = self.core.table.live_cut();
-        let started = Instant::now();
-        let resolved = self.core.table.get_value(ks, key, cut)?;
-        let index_ns = elapsed(started);
-        let hits = self.reader.cache_hits();
-        let started = Instant::now();
-        let remote = matches!(resolved, Some(ResolvedValue::Position(_)));
-        let value = match resolved {
-            Some(resolved) => self.read_value(ks, key, cut, resolved, true)?,
-            None => None,
-        };
-        self.ensure_healthy()?;
-        let profile = RemoteReadProfile {
-            index_ns,
-            wait_ns: elapsed(started),
-            cache_hits: self.reader.cache_hits() - hits,
-            cache_misses: u64::from(remote).saturating_sub(self.reader.cache_hits() - hits),
-            ..RemoteReadProfile::default()
-        };
-        Ok((value, profile))
-    }
-
     pub fn get_many(
         &mut self,
         ks: KeySpace,
@@ -3196,20 +3115,8 @@ impl RemoteDatabase {
     pub fn finish_write_profile(&self) -> Result<(), LocalDbError> {
         self.core.finish_write_profile()
     }
-    pub fn shutdown_stats(&self) -> ShutdownStats {
-        self.core.stats.shutdown()
-    }
     pub fn read_cache_stats(&self) -> ReadCacheStats {
         self.core.read_cache.stats()
-    }
-    /// Per-shard load of the coordinator read cache.
-    pub fn read_cache_shard_stats(&self) -> ReadCacheShardStats {
-        self.core.read_cache.shard_stats()
-    }
-    pub fn per_keyspace_read_cache_stats(
-        &self,
-    ) -> [PerKeyspaceReadCacheStats; KEYSPACE_COUNTER_COUNT] {
-        self.core.read_cache.per_keyspace_stats()
     }
     /// Enable private Sui checkpoint cache policy using live shape names.
     pub(super) fn configure_sui_read_cache(&mut self) {
@@ -3220,33 +3127,6 @@ impl RemoteDatabase {
     /// Discard derivative cache contents without changing index/WAL state.
     pub fn clear_read_cache(&mut self) {
         self.core.read_cache.clear();
-    }
-
-    /// Outside measured operations: drain first so all node clocks cover a
-    /// complete interval. Node sums can overlap and are not elapsed wall time.
-    /// # Errors
-    /// Returns pending-write, connection or remote diagnostic errors.
-    pub fn connection_profiles(
-        &mut self,
-        enabled: bool,
-        reset: bool,
-    ) -> Result<Vec<(u32, super::tcp::ConnectionProfile)>, LocalDbError> {
-        self.ensure_healthy()?;
-        self.core.reads.ensure_idle()?;
-        self.drain()?;
-        let read_profiles = self.core.reads.profiles(enabled, reset)?;
-        self.core
-            .clients
-            .iter()
-            .zip(&self.core.config.endpoints)
-            .zip(read_profiles)
-            .map(|((client, endpoint), reads)| {
-                let mut profile =
-                    client.control(move |client| client.connection_profile(enabled, reset))?;
-                profile.add(reads);
-                Ok((endpoint.partition, profile))
-            })
-            .collect()
     }
 
     #[cfg(all(target_os = "linux", feature = "test-utils"))]
@@ -3322,11 +3202,6 @@ impl RemoteDatabase {
             total.reference_metadata_bytes += stats.reference_metadata_bytes;
         }
         Ok(total)
-    }
-
-    /// Owner persistence counters of each owner, in endpoint order.
-    pub fn storage_stats_by_partition(&self) -> Result<Vec<(u32, PartitionStats)>, LocalDbError> {
-        self.owner_storage_stats().collect()
     }
 
     fn owner_storage_stats(
@@ -3831,6 +3706,7 @@ impl ClientWorker {
         }
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "test-utils")))]
     fn control<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,

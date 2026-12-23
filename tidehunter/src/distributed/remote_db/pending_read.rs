@@ -568,14 +568,6 @@ impl ReadService {
         (parked, resume)
     }
 
-    pub(super) fn profiles(
-        &self,
-        enabled: bool,
-        reset: bool,
-    ) -> Result<Vec<super::super::tcp::ConnectionProfile>, LocalDbError> {
-        self.direct.profiles(enabled, reset)
-    }
-
     pub(super) fn stop(&self) -> Result<(), LocalDbError> {
         let direct_result = self.direct.stop();
         if self.state.failed.load(Ordering::Acquire) {

@@ -226,22 +226,6 @@ impl LiveControllerLease {
         );
     }
 
-    pub fn open_namespace(&self) -> io::Result<LiveNamespace> {
-        #[cfg(any(test, feature = "test-utils"))]
-        if self.local_fixture {
-            let mut namespace = LiveNamespace::open_local_file(
-                &self.binding.namespace_path,
-                self.binding.bytes,
-                self.binding.block_size,
-                self.binding.access,
-            )?;
-            namespace.controller_lease = Some(self.pin.clone());
-            return Ok(namespace);
-        }
-        let mut namespace = LiveNamespace::open(&self.binding)?;
-        namespace.controller_lease = Some(self.pin.clone());
-        Ok(namespace)
-    }
     /// Forget a cached member handle after a read on it failed: the next
     /// [`Self::namespace`] opens the device again.
     pub(crate) fn forget_namespace(&self, failed: &Arc<LiveNamespace>) {
@@ -1001,7 +985,8 @@ impl LiveControllerPool {
 
     /// Must run on a bounded setup worker, never the reactor. Existing in-flight
     /// requests for this exact target wait for the one shared connection.
-    pub fn get_or_connect(
+    #[cfg(test)]
+    pub(crate) fn get_or_connect(
         &self,
         target: &LiveConnectTarget,
         host_nqn: &str,

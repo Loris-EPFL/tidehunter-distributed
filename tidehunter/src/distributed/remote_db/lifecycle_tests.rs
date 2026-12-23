@@ -426,11 +426,17 @@ fn missing_batch_drops_later_disjoint_acknowledged_batches() {
 #[test]
 fn public_diagnostic_controls_wait_for_pending_control() {
     #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    let cases = 4;
+    let cases = 3;
     #[cfg(not(all(target_os = "linux", feature = "test-utils")))]
-    let cases = 2;
+    let cases = 1;
     for case in 0..cases {
         let fixture = Fixture::new();
+        // The benchmark controls take `&mut self` and exist in Linux
+        // `test-utils` builds only.
+        #[cfg_attr(
+            not(all(target_os = "linux", feature = "test-utils")),
+            allow(unused_mut)
+        )]
         let mut db = fixture.open();
         db.write_batch(fixture.operation(0, 73), vec![put(1)])
             .unwrap();
@@ -451,11 +457,10 @@ fn public_diagnostic_controls_wait_for_pending_control() {
             let _ = started.send(());
             let outcome = match case {
                 0 => db.storage_stats().map(|_| ()),
-                1 => db.connection_profiles(true, true).map(|_| ()),
                 #[cfg(all(target_os = "linux", feature = "test-utils"))]
-                2 => db.read_evidence_for_benchmark(false).map(|_| ()),
+                1 => db.read_evidence_for_benchmark(false).map(|_| ()),
                 #[cfg(all(target_os = "linux", feature = "test-utils"))]
-                3 => db.process_resources_for_benchmark().map(|_| ()),
+                2 => db.process_resources_for_benchmark().map(|_| ()),
                 _ => unreachable!(),
             };
             let _ = finished.send((db, outcome));
@@ -468,14 +473,11 @@ fn public_diagnostic_controls_wait_for_pending_control() {
             "a later diagnostic control passed the parked control (case {case})"
         );
         gate.send(()).unwrap();
-        let (mut db, outcome) = result
+        let (db, outcome) = result
             .recv_timeout(PROGRESS_CAP)
             .expect("the diagnostic control completes once the parked control returns");
         owner.join().unwrap();
         outcome.unwrap();
-        if case == 1 {
-            db.connection_profiles(false, false).unwrap();
-        }
         db.shutdown().unwrap();
     }
 }

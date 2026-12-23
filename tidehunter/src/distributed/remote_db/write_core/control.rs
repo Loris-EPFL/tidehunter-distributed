@@ -1,5 +1,5 @@
 use super::super::{
-    AuthorityWriteStats, LocalDbError, LocalDbStats, PipelineStats, WriteProfileSnapshot, elapsed,
+    AuthorityWriteStats, LocalDbError, LocalDbStats, PipelineStats, WriteProfileSnapshot,
     failure_context, receive,
 };
 use super::completion::DrainStop;
@@ -541,7 +541,6 @@ impl WriteCore {
             )?;
             return self.shutdown_result();
         };
-        let started = Instant::now();
         let deadline = Instant::now() + self.stop_timeout();
         let mut result;
         // Retirement advances only on tracker passes (the cursor crossings
@@ -570,10 +569,6 @@ impl WriteCore {
                 break;
             }
         }
-        self.stats
-            .shutdown_drain_ns
-            .store(elapsed(started), Ordering::Relaxed);
-        let started = Instant::now();
         #[cfg(test)]
         let skip_checkpoint = std::mem::take(&mut self.test_hooks.lock().skip_shutdown_checkpoint);
         #[cfg(not(test))]
@@ -605,9 +600,6 @@ impl WriteCore {
                 self.snapshot_table().map(|_| self.retire_left_files())
             };
         }
-        self.stats
-            .shutdown_checkpoint_ns
-            .store(elapsed(started), Ordering::Relaxed);
         // Stop the publication actor after the checkpoint captured its
         // frontier: its drain publishes anything the shutdown drain left
         // durable, fails every leftover floor waiter and joins the thread. The
@@ -618,15 +610,11 @@ impl WriteCore {
         if let Some(cut) = self.durable_cut.get() {
             cut.stop();
         }
-        let started = Instant::now();
         if let Err(error) = self.reads.stop()
             && result.is_ok()
         {
             result = Err(error);
         }
-        self.stats
-            .shutdown_join_ns
-            .store(elapsed(started), Ordering::Relaxed);
         if self.reads.failed() && result.is_ok() {
             result = Err(LocalDbError::new(
                 "asynchronous read failed before shutdown",
@@ -701,7 +689,6 @@ impl WriteCore {
                 combine_error(&mut result, LocalDbError::component(error));
             }
         }
-        let started = Instant::now();
         // A fail-stopped database never seals: its exports stay for recovery
         // and a sealed marker from a file of unknown content would launder the
         // truncation that recovery must report. `shutdown_result` reports the
@@ -718,24 +705,17 @@ impl WriteCore {
                 }
             }
         }
-        self.stats
-            .shutdown_seal_ns
-            .store(elapsed(started), Ordering::Relaxed);
         if result.is_ok() {
             result = after_seal(self);
         }
         if let Err(error) = &result {
             self.fail(LocalDbError::new(error.message()));
         }
-        let started = Instant::now();
         for worker in &self.clients {
             if let Err(error) = worker.stop() {
                 combine_error(&mut result, error);
             }
         }
-        self.stats
-            .shutdown_join_ns
-            .fetch_add(elapsed(started), Ordering::Relaxed);
         // Release publishes completed joins before another shutdown returns.
         self.stopped.store(true, Ordering::Release);
         self.admission.notify_lifecycle();

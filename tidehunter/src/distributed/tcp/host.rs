@@ -184,12 +184,6 @@ pub(crate) enum HostStep {
 #[cfg(test)]
 pub(crate) type StepHook = Arc<dyn Fn(HostStep) -> Result<(), TcpError> + Send + Sync>;
 
-/// Test harnesses: runs on every database the host opens (provision setup
-/// and restart recovery), after its durability configuration is applied and
-/// before it is routed. Per-database test settings and owner fault injection only.
-#[cfg(any(test, feature = "test-utils"))]
-pub type DatabaseOpenHook = Arc<dyn Fn(&Arc<StorageNode>) -> Result<(), TcpError> + Send + Sync>;
-
 /// State shared by the host handle, its sessions and its lifecycle actor.
 pub(super) struct HostCore {
     root: PathBuf,
@@ -213,8 +207,6 @@ pub(super) struct HostCore {
     fixture_configfs: Option<PathBuf>,
     #[cfg(test)]
     step_hook: Mutex<Option<StepHook>>,
-    #[cfg(any(test, feature = "test-utils"))]
-    open_hook: Option<DatabaseOpenHook>,
 }
 
 /// A database-bound host session holds one lease until its loop returns.
@@ -376,10 +368,6 @@ impl HostCore {
         if let Some(config) = &self.r1_events {
             node.enable_r1_events(config)?;
         }
-        #[cfg(any(test, feature = "test-utils"))]
-        if let Some(hook) = &self.open_hook {
-            hook(&node)?;
-        }
         Ok(node)
     }
 
@@ -500,26 +488,6 @@ impl OwnerHost {
             r1_events,
             #[cfg(any(test, feature = "test-utils"))]
             None,
-            #[cfg(any(test, feature = "test-utils"))]
-            None,
-        )
-    }
-
-    /// Test harnesses: open with a [`DatabaseOpenHook`] that runs on every
-    /// database this host opens, including the Ready ones recovered here.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn open_with_database_hook(
-        config: OwnerHostConfig,
-        metrics: Arc<Metrics>,
-        hook: DatabaseOpenHook,
-    ) -> Result<Arc<Self>, TcpError> {
-        Self::open_inner(
-            config,
-            metrics,
-            None,
-            #[cfg(any(test, feature = "test-utils"))]
-            None,
-            Some(hook),
         )
     }
 
@@ -532,7 +500,7 @@ impl OwnerHost {
         metrics: Arc<Metrics>,
         configfs: PathBuf,
     ) -> Result<Arc<Self>, TcpError> {
-        Self::open_inner(config, metrics, None, Some(configfs), None)
+        Self::open_inner(config, metrics, None, Some(configfs))
     }
 
     fn open_inner(
@@ -540,7 +508,6 @@ impl OwnerHost {
         metrics: Arc<Metrics>,
         r1_events: Option<crate::distributed::r1_events::R1EventConfig>,
         #[cfg(any(test, feature = "test-utils"))] fixture_configfs: Option<PathBuf>,
-        #[cfg(any(test, feature = "test-utils"))] open_hook: Option<DatabaseOpenHook>,
     ) -> Result<Arc<Self>, TcpError> {
         if let Some(error) = super::super::sys::route_unavailable() {
             return Err(TcpError::new(error));
@@ -571,8 +538,6 @@ impl OwnerHost {
             fixture_configfs,
             #[cfg(test)]
             step_hook: Mutex::new(None),
-            #[cfg(any(test, feature = "test-utils"))]
-            open_hook,
         });
         for entry in &catalog.entries {
             if entry.state == catalog::HostState::Ready {

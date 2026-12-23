@@ -46,8 +46,6 @@ mod progress_wait;
 pub(crate) use progress_wait::WakeFd;
 #[cfg(test)]
 mod progress_wait_tests;
-#[cfg(any(test, feature = "test-utils"))]
-pub use host::DatabaseOpenHook;
 pub(crate) use host::identity as host_identity;
 pub use host::{
     DatabaseLiveTarget, DatabaseProvisionSpec, HostDurabilityDefaults, HostStatus, LiveTargetPool,
@@ -1564,7 +1562,8 @@ impl StorageNode {
 
     /// Owner-process R1 seal/retirement counters and the grant-path gate
     /// waits they must not cause. Not part of the wire protocol.
-    pub fn file_maintenance_stats(&self) -> FileMaintenanceStats {
+    #[cfg(test)]
+    pub(crate) fn file_maintenance_stats(&self) -> FileMaintenanceStats {
         self.inventory.lock().file_maintenance
     }
 
@@ -1622,22 +1621,9 @@ impl StorageNode {
     pub(crate) fn bench_live_grant_profiles(&self) -> serde_json::Value {
         self.control.grant_profiles()
     }
-    /// Install the ordinary-file live target fixture before serving any requests.
-    /// This exercises the protocol, not a kernel NVMe target.
-    #[cfg(feature = "test-utils")]
-    pub fn set_live_target_fixture(
-        &self,
-        config: super::nvmeof::LiveTargetConfig,
-        configfs: std::path::PathBuf,
-    ) -> Result<(), TcpError> {
-        self.install_live_target(
-            super::nvmeof::live_target::LiveTargetManager::open_fixture(config, configfs)
-                .map_err(TcpError::component)?,
-        )
-    }
     /// Install a live target manager after open: the gate owns the manager and
     /// the inventory records that one is installed.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     pub(crate) fn install_live_target(
         &self,
         target: super::nvmeof::live_target::LiveTargetManager,
@@ -2125,10 +2111,6 @@ impl Client {
         )
     }
 
-    /// The node's authenticated policy, adopted by ordinary read/control drivers.
-    pub fn polling_policy(&self) -> PollingPolicy {
-        self.polling
-    }
     /// Outstanding leased transport groups, distinct from worker-local queued
     /// groups.
     #[cfg(test)]
@@ -2308,7 +2290,8 @@ impl Client {
     /// Whether this client retains a locally usable session, not a live peer
     /// health probe. A broken client returns `None`: its underlying session may
     /// have been aborted or merely marked unusable, so absence is not proven.
-    pub fn session_present(&self) -> Option<bool> {
+    #[cfg(test)]
+    pub(crate) fn session_present(&self) -> Option<bool> {
         (!self.broken).then_some(true)
     }
 
