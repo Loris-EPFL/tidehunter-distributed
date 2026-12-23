@@ -3928,7 +3928,7 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "adoption_frontier_samples",
         "control_adoption_waits",
         "control_adoption_wait_ns",
-        // Always-on lock evidence: every class is a required delta field.
+        // Lock evidence: every class is a required delta field.
         // It is present in a boundary snapshot of this binary in every run.
         "lock_index_row_acquisitions",
         "lock_index_row_contended",
@@ -4029,7 +4029,7 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "adoption_frontier_samples",
         "control_adoption_waits",
         "control_adoption_wait_ns",
-        // Always-on lock evidence: every class is a required delta field.
+        // Lock evidence: every class is a required delta field.
         // It is present in a boundary snapshot of this binary in every run.
         "lock_index_row_acquisitions",
         "lock_index_row_contended",

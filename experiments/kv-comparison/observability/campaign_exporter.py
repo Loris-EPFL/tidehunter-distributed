@@ -105,7 +105,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "control_adoption_waits", "control_adoption_wait_ns",
     # Read controller loss: the verified-lost read resumes (monotonic event count).
     "read_controller_resumes",
-    # Always-on lock evidence (kv-research `lock_metrics.rs` delta block):
+    # Lock evidence of the armed profiles (kv-research `lock_metrics.rs` delta block):
     # acquisitions, contended acquisitions, their blocking wait and the sampled
     # hold of every instrumented lock class. Extra, not required: an artifact
     # recorded before the classes existed stays readable.
