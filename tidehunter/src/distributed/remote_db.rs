@@ -105,7 +105,7 @@ use write_core::worker_group::{GroupDrain, WorkerPolicy, take_ready_group};
 pub(crate) mod read_cache;
 mod transports;
 pub use pending_read::ReadProfileMonitor;
-use pending_read::ReadService;
+use pending_read::{PositionHashBuilder, ReadService};
 pub use read_cache::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
 use read_cache::{ReadCache, ReadCachePolicy};
 
@@ -2452,7 +2452,7 @@ impl RemoteDatabase {
         if matches!(interruption, Some(OpenInterruption::AfterServed)) {
             return Err(LocalDbError::new("injected interruption after served"));
         }
-        let partition_indexes: HashMap<u32, usize> = config
+        let partition_indexes: HashMap<u32, usize, PositionHashBuilder> = config
             .endpoints
             .iter()
             .enumerate()

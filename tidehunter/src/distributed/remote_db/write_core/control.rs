@@ -8,6 +8,7 @@ use super::publisher_actor::{CaptureView, ColdWaiterGuard, ControlMsg};
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::region::OlderStream;
 use crate::distributed::types::BatchVersion;
+use crate::lock_metrics::{self, EvidenceSource};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -347,6 +348,7 @@ impl WriteCore {
             return Err(LocalDbError::new("write profile limit exceeds 65536"));
         }
         self.drain()?;
+        lock_metrics::arm(EvidenceSource::WriteProfile, limit != 0);
         *self.write_profile.lock() = WriteProfileSnapshot {
             limit_per_connection: limit,
             expected_connections: self.clients.len(),
@@ -372,6 +374,7 @@ impl WriteCore {
         if let Some(metrics) = &self.live_metrics {
             metrics.arm_write_stages(0);
         }
+        lock_metrics::arm(EvidenceSource::WriteProfile, false);
         if self.write_profile.lock().limit_per_connection == 0 {
             return Ok(());
         }

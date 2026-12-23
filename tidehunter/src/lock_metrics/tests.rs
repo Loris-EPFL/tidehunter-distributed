@@ -2,7 +2,8 @@
 //!
 //! The counters are process-global and the test binary runs its tests in
 //! parallel, so every assertion here is monotonic or ratio-based: another test
-//! can only add to a class, never make a busy acquisition look free.
+//! can only add to a class, never make a busy acquisition look free. The test
+//! of the disarmed state runs in a process of its own.
 
 use super::*;
 use std::sync::Barrier;
@@ -10,6 +11,64 @@ use std::time::{Duration, Instant};
 
 fn counts(class: LockClass) -> [u64; LOCK_PARTS] {
     snapshot().values(class)
+}
+
+/// Locks count only while armed, by either profile.
+#[test]
+fn lock_evidence_counts_only_while_a_profile_is_armed() {
+    // Other tests arm the evidence, so the check runs alone in a child process.
+    const CHILD: &str = "TIDEHUNTER_LOCK_EVIDENCE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "lock_metrics::tests::lock_evidence_counts_only_while_a_profile_is_armed",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let class = LockClass::SuiWriteGate;
+    let mutex = Mutex::new(0u8);
+    let rwlock = RwLock::new(0u8);
+    let rows = EvidenceShardedMutex::from_parallel_iterator(rayon::iter::once(0u8));
+    let metrics = crate::metrics::Metrics::new();
+    let take_each = || {
+        drop(mutex_lock(class, &mutex));
+        drop(mutex_lock_parking(class, &mutex));
+        drop(rwlock_read(class, &rwlock));
+        drop(rwlock_write(class, &rwlock));
+        drop(rows.lock(
+            0,
+            &metrics.large_table_contention.with_label_values(&["test"]),
+        ));
+    };
+    let taken = || {
+        [
+            counts(class)[0],
+            counts(LockClass::HybridRows)[0],
+            counts(class)[4],
+        ]
+    };
+
+    take_each();
+    assert_eq!(taken(), [0, 0, 0], "disarmed locks record nothing");
+    arm(EvidenceSource::WriteProfile, true);
+    arm(EvidenceSource::ReadProfile, true);
+    arm(EvidenceSource::WriteProfile, false);
+    take_each();
+    let armed = taken();
+    assert_eq!(armed[..2], [4, 1], "one armed source is enough to count");
+    arm(EvidenceSource::ReadProfile, false);
+    take_each();
+    assert_eq!(taken(), armed, "the last disarm stops the counting");
 }
 
 /// One acquisition that must block: the caller holds the mutex, a second
@@ -56,6 +115,7 @@ fn forced_contention(class: LockClass, lock: &Mutex<u8>) {
 /// one hold of the contended slow path.
 #[test]
 fn every_class_records_a_contended_acquisition() {
+    arm(EvidenceSource::Test, true);
     for class in LockClass::ALL {
         let before = counts(class);
         let lock = Mutex::new(0u8);
@@ -185,6 +245,7 @@ fn hold_sampling_follows_the_class_stride() {
 /// forced waiter.
 #[test]
 fn two_threads_at_a_barrier_record_both_sides() {
+    arm(EvidenceSource::Test, true);
     let class = LockClass::AdmissionBudget;
     let before = counts(class);
     let lock = Mutex::new(0u8);

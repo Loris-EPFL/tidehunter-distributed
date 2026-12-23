@@ -1056,9 +1056,7 @@ impl LiveTargetManager {
             self.stats.readonly_commission_successes =
                 self.stats.readonly_commission_successes.saturating_add(1);
         }
-        for file in &files {
-            self.write_sealed(file)?;
-        }
+        self.write_sealed_all(&files)?;
         self.sealed_directory.sync_all()?;
         for (binding, file) in bindings.iter().zip(files) {
             self.exports.push(Export {
@@ -1329,14 +1327,17 @@ impl LiveTargetManager {
                 return Err(error);
             }
         }
-        for binding in bindings {
-            let export = self
-                .exports
-                .iter()
-                .find(|export| export.binding == *binding)
-                .ok_or_else(|| invalid("unknown target binding"))?;
-            self.write_sealed(&export.file)?;
-        }
+        let files = bindings
+            .iter()
+            .map(|binding| {
+                self.exports
+                    .iter()
+                    .find(|export| export.binding == *binding)
+                    .map(|export| &export.file)
+                    .ok_or_else(|| invalid("unknown target binding"))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        self.write_sealed_all(files)?;
         self.sealed_directory.sync_all()?;
         for binding in bindings {
             if let Some(export) = self
@@ -1370,13 +1371,15 @@ impl LiveTargetManager {
             .collect();
         let result = bindings
             .iter()
-            .try_for_each(|binding| {
-                let export = files
+            .map(|binding| {
+                files
                     .get(&(binding.nqn.as_str(), binding.nsid))
                     .filter(|export| export.binding == *binding)
-                    .ok_or_else(|| invalid("unknown target binding"))?;
-                self.write_sealed(&export.file)
+                    .map(|export| &export.file)
+                    .ok_or_else(|| invalid("unknown target binding"))
             })
+            .collect::<io::Result<Vec<_>>>()
+            .and_then(|marked| self.write_sealed_all(marked))
             .and_then(|()| self.sealed_directory.sync_all());
         drop(files);
         if result.is_err() {
@@ -1885,11 +1888,61 @@ impl LiveTargetManager {
     /// The caller syncs `sealed_directory` once after its marker batch and
     /// before it retires the matching exports.
     fn write_sealed(&self, identity: &LiveFileIdentity) -> io::Result<()> {
+        let Some((output, temp, destination)) = self.stage_sealed(identity)? else {
+            return Ok(());
+        };
+        let result = output
+            .sync_all()
+            .and_then(|()| publish_marker(&temp, &destination));
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+
+    /// `write_sealed` for many files with one filesystem sync, not one per
+    /// marker. The sync also writes back other dirty data of that filesystem.
+    /// The caller syncs the marker directory afterwards.
+    fn write_sealed_all<'a>(
+        &self,
+        identities: impl IntoIterator<Item = &'a LiveFileIdentity>,
+    ) -> io::Result<()> {
+        let mut staged = Vec::new();
+        let result = identities
+            .into_iter()
+            .try_for_each(|identity| {
+                if let Some((_, temp, destination)) = self.stage_sealed(identity)? {
+                    staged.push((temp, destination));
+                }
+                Ok(())
+            })
+            .and_then(|()| sync_staged(&self.sealed_directory, &staged))
+            // A marker gets its name only once its content is durable.
+            .and_then(|()| {
+                staged
+                    .iter()
+                    .try_for_each(|(temp, destination)| publish_marker(temp, destination))
+            });
+        if result.is_err() {
+            for (temp, _) in &staged {
+                let _ = fs::remove_file(temp);
+            }
+        }
+        result
+    }
+
+    /// Writes the marker of `identity` under a temporary name, not yet synced,
+    /// and returns it with that name and the marker's name; `None` when the
+    /// marker exists already.
+    fn stage_sealed(
+        &self,
+        identity: &LiveFileIdentity,
+    ) -> io::Result<Option<(File, PathBuf, PathBuf)>> {
         if let Some(old) = self.sealed_file(&identity.path)? {
             // A preceding process may have published the marker but died
             // before its directory barrier; the caller's barrier covers it.
             return if old == *identity {
-                Ok(())
+                Ok(None)
             } else {
                 Err(invalid("sealed WAL path identity changed"))
             };
@@ -1905,23 +1958,20 @@ impl LiveTargetManager {
         if data.len() + 4 > 65536 {
             return Err(invalid("sealed WAL marker too large"));
         }
-        let result = (|| {
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&temp)?;
-            output.write_all(&crc32fast::hash(&data).to_le_bytes())?;
-            output.write_all(&data)?;
-            output.sync_all()?;
-            fs::hard_link(&temp, &destination)?;
-            fs::remove_file(&temp)
-        })();
-        if result.is_err() {
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temp)?;
+        let written = output
+            .write_all(&crc32fast::hash(&data).to_le_bytes())
+            .and_then(|()| output.write_all(&data));
+        if let Err(error) = written {
             let _ = fs::remove_file(&temp);
+            return Err(error);
         }
-        result
+        Ok(Some((output, temp, destination)))
     }
 
     /// After owner GC has revoked every namespace, drained all read pins, and
@@ -2154,6 +2204,36 @@ fn create_target_id(
             Err(error)
         }
     }
+}
+
+/// Gives a staged, durable marker its name.
+fn publish_marker(temp: &Path, destination: &Path) -> io::Result<()> {
+    fs::hard_link(temp, destination)?;
+    fs::remove_file(temp)
+}
+
+/// Makes the content of every staged marker durable with one call.
+#[cfg(target_os = "linux")]
+fn sync_staged(directory: &File, staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    if staged.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: syncfs takes only a descriptor and reads no memory of this
+    // process; `directory` keeps that descriptor open for the call.
+    if unsafe { libc::syncfs(directory.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Makes the content of every staged marker durable, one file at a time where
+/// there is no `syncfs`.
+#[cfg(not(target_os = "linux"))]
+fn sync_staged(_: &File, staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    staged
+        .iter()
+        .try_for_each(|(temp, _)| File::open(temp)?.sync_all())
 }
 
 fn open_sealed_directory(path: &Path, fixture: bool) -> io::Result<File> {

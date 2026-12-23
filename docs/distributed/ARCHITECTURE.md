@@ -395,11 +395,13 @@ no degraded mode.
   drain, the owner goes on with the fence. Only files still in
   use are write-protected and drained, so this cost does not grow with the data
   written. The allocator has passed every other file: it only gets its sealed
-  marker, and its export stays writable until the archive open of the new
-  coordinator removes it, before `ArchiveReady`. A coordinator that was fenced
-  without knowing it cannot harm such a file: its extents there are closed, the
-  files it could still write are protected and drained, and its control
-  requests fail the epoch check, so it gets no new extent.
+  marker (all markers with one filesystem sync), and its export stays writable
+  until the archive open of the new coordinator removes it, before
+  `ArchiveReady`. A coordinator that was fenced without knowing it cannot harm
+  such a file: its extents there are closed and the files it could still write
+  are protected and drained. It gets no new extent: after a fence its control
+  requests fail the epoch check, and after a lease lapse, in the same epoch, it
+  stops itself, because every resume step checks the lease again.
 - **Export revoke/drain and retirement:** a live file retires only when it has
   no lease and no retained reference. The allocator must also be past the file
   (`storage/{file_seal,file_retirement,retired_files}.rs`).

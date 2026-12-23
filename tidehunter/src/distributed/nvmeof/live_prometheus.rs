@@ -991,7 +991,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Namespace resolutions that fell back from kernel uevents to bounded sysfs rescans",
         ),
     ]);
-    // Always-on lock evidence of the whole process: one row per class and part,
+    // Lock evidence of the whole process: one row per class and part,
     // named exactly as the JSON delta fields, so a scrape and an artifact rank
     // the same locks.
     lock_metrics::visit(&s.locks, &mut |name, value| {

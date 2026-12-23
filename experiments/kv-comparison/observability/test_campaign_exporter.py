@@ -659,6 +659,19 @@ class CaseIdentityTests(unittest.TestCase):
         self.assertIn('stage="delivery_ns"} 9e-09', text)
         self.assertNotIn('stage="controller_connect_ns"', text)
 
+    def test_lock_evidence_without_an_armed_profile_is_not_exported_as_zero(self):
+        counters = dict.fromkeys(campaign.live_nvmeof_expected_counters(), 0)
+        counters.update(lock_index_row_acquisitions=0, lock_index_row_contended=0)
+        evidence = {"available": True, "counters": counters}
+        text = campaign.live_nvmeof_metrics(evidence, {})
+        self.assertNotIn('counter="lock_', text)
+        self.assertIn("kv_live_nvmeof_events", text)
+        # An armed cell exports every class, also one that saw no contention.
+        counters["lock_index_row_acquisitions"] = 5
+        text = campaign.live_nvmeof_metrics(evidence, {})
+        self.assertIn('counter="lock_index_row_acquisitions"} 5', text)
+        self.assertIn('counter="lock_index_row_contended"} 0', text)
+
     def test_live_write_profile_fields_and_shared_clocks_match_rust_contract(self):
         expected = json.loads(Path(__file__).with_name("live_nvmeof_write_profile_fields.json").read_text())
         self.assertEqual(sorted(campaign.LIVE_NVME_WRITE_COUNTERS), expected)
