@@ -1362,6 +1362,8 @@ impl PartitionLog {
             #[cfg(test)]
             fail_namespace_persist: AtomicBool::new(false),
             #[cfg(test)]
+            unready_grants: AtomicBool::new(false),
+            #[cfg(test)]
             live_pause: Mutex::new(None),
             #[cfg(test)]
             fail_after_live_publish: AtomicBool::new(false),

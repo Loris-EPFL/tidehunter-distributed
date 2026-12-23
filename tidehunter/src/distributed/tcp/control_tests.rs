@@ -2918,11 +2918,13 @@ pub(super) mod live_fencing {
         shutdown(&node, 2);
     }
     #[test]
-    fn leased_pregrant_persistence_does_not_hold_inventory_ownership() {
+    fn leased_pregrant_preparation_does_not_hold_inventory_ownership() {
         let temp = tempdir::TempDir::new("live-lease-unlocked-inventory").unwrap();
         let (_config, node) = open_live(temp.path());
         let log = node.log_for_test(1);
-        let (entered, resume) = log.pause_next_persist();
+        log.set_unready_grants();
+        let (entered, resume) =
+            log.pause_live(crate::distributed::storage::LivePausePoint::LeasePreparingFile);
         let (completed, completions) = mpsc::sync_channel(1);
         assert!(
             command(
@@ -2936,7 +2938,7 @@ pub(super) mod live_fencing {
         );
         entered.recv_timeout(PROGRESS_CAP).unwrap();
         // The lookup worker owns the capacity-one reply; dropping either end
-        // unblocks shutdown. It must finish before pre-grant I/O is released.
+        // unblocks shutdown. It must finish before the preparation is released.
         let (sent, received) = mpsc::sync_channel(1);
         let lookup = node.clone();
         let reader = thread::spawn(move || {
@@ -2970,7 +2972,11 @@ pub(super) mod live_fencing {
         let temp = tempdir::TempDir::new("live-exclusive-lease").unwrap();
         let (config, node) = open_live(temp.path());
         let log = node.log_for_test(1);
-        let (entered, resume) = log.pause_next_persist();
+        // Hold the first lease before it reserves; the second lease then waits
+        // for persistence and finds the first extent open.
+        log.set_unready_grants();
+        let (entered, resume) =
+            log.pause_live(crate::distributed::storage::LivePausePoint::LeasePreparingFile);
         let (completed, completions) = mpsc::sync_channel(1);
         assert!(
             command(

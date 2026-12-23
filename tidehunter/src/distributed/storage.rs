@@ -675,6 +675,9 @@ pub struct PartitionLog {
     failed_appended_persist: AtomicBool,
     #[cfg(test)]
     fail_namespace_persist: AtomicBool,
+    // Every grant prepares its file, so a test can hold a lease there.
+    #[cfg(test)]
+    unready_grants: AtomicBool,
     // Test handshake owner: the selected live operation; capacity one in each
     // direction, blocking send/recv, dropping either peer unblocks shutdown.
     #[cfg(test)]
@@ -852,6 +855,8 @@ impl PartitionLog {
             failed_appended_persist: AtomicBool::new(false),
             #[cfg(test)]
             fail_namespace_persist: AtomicBool::new(false),
+            #[cfg(test)]
+            unready_grants: AtomicBool::new(false),
             #[cfg(test)]
             live_pause: Mutex::new(None),
             #[cfg(test)]
@@ -1493,7 +1498,10 @@ impl PartitionLog {
             .external_file_preparer();
         // Preallocation gates the grant; the mapper never fills native
         // fragments.
-        Ok((start..end, preparer.is_ready(file)))
+        let ready = preparer.is_ready(file);
+        #[cfg(test)]
+        let ready = ready && !self.unready_grants.load(Ordering::Relaxed);
+        Ok((start..end, ready))
     }
 
     /// Reserve/install atomically under state. Any uncertain reservation leaves
@@ -4039,6 +4047,11 @@ impl PartitionLog {
     #[cfg(test)]
     pub(crate) fn fail_next_position_persist(&self, phase: u8) {
         self.fail_wal_root.store(phase, Ordering::Release);
+    }
+    #[cfg(test)]
+    pub(crate) fn set_unready_grants(&self) {
+        // Relaxed: a test calls this before it sends the lease commands.
+        self.unready_grants.store(true, Ordering::Relaxed);
     }
     #[cfg(test)]
     pub(crate) fn fail_next_namespace_persist(&self) {
