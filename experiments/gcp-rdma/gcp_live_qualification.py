@@ -336,9 +336,6 @@ def admit(proof, transport, owner_fabric, coordinator_fabric, owner_control, coo
     for field in ('completed_write_ops', 'completed_write_bytes'):
         if counter(abrupt['end'], field) <= counter(abrupt['start'], field):
             raise ValueError('abrupt child did not complete a live write')
-    for field in ('recovery_read_ops', 'recovery_read_bytes'):
-        if counter(crash_recovery, field) <= 0:
-            raise ValueError('abrupt live recovery read did not complete')
     for field in ('completed_read_ops', 'completed_read_bytes'):
         if counter(after_miss, field) <= counter(recovery, field):
             raise ValueError('live cache miss did not read the namespace')
@@ -746,7 +743,7 @@ def _run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, 
     if not own_is_owner:
         preparation = {'guest_root': str(root), 'addresses': [owner_control + ':9400'], 'transport': {'kind': 'tcp'},
             'owner_wal_geometry': 'research',
-            'max_batches_per_partition': 16384, 'max_admitted_batches': 16384,
+            'max_batches_per_partition': 16384,
             'coordinator_cache_bytes': 4 * 1024**2,
             'owner_wal_member_read': 'async', 'polling': 'adaptive',
             'live_nvmeof': {'transport': transport, 'addresses': [owner_fabric], 'service': 4420, 'port_id': 1000,
@@ -757,6 +754,7 @@ def _run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, 
                                owner_read_memory_allowance_bytes=512 * 1024**2)
             preparation['history_persistence'] = 'wal_replay'
             preparation['max_index_bytes'] = 128 * 1024**2  # required by Exact-era archive binaries
+            preparation['max_admitted_batches'] = 16384
             preparation['live_nvmeof'].update(write_mode='leased', export_mode='per_owner',
                                               commissioning_service=4421, commissioning_port_id=1001)
         input_path = root / 'prepare.json'

@@ -1608,7 +1608,7 @@ S3 resources, inspect IAM's concrete `ResourceSpecificResults`, not the grouped
 Exercise a real five-owner local TCP client using the generated cloud options
 before sealing a release. `--validate-config` admits the outer typed schema;
 it does not open the distributed authority. In particular, the authority's
-`max_admitted_batches` limit is **1,000,000**, not 1,048,576. External preparation
+`max_batches_per_partition` limit is **1,000,000**, not 1,048,576. External preparation
 rejects values above that engine bound before emitting launch files. Host
 startup and stop use bounded five-worker barriers outside measurement; the
 client starts only after all five startup proofs, and teardown joins all five

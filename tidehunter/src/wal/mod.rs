@@ -749,7 +749,7 @@ impl Wal {
         Ok(range)
     }
 
-    #[cfg(feature = "experimental-distributed")]
+    #[cfg(all(test, feature = "experimental-distributed"))]
     pub(crate) fn plan_record_payload_range(
         &self,
         parent: WalPosition,

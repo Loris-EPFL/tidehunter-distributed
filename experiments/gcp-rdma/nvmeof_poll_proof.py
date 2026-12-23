@@ -220,7 +220,6 @@ def prepare_tier(binary, args, tier, poll_queues, index):
         "transport": {"kind": "tcp"},
         "owner_wal_geometry": "research",
         "max_batches_per_partition": 16384,
-        "max_admitted_batches": 16384,
         "coordinator_cache_bytes": 4 * 1024 * 1024,
         "owner_wal_member_read": "async",
         "polling": "adaptive",

@@ -164,11 +164,8 @@ pub(crate) fn encoded_len(batches: &[BatchSource<'_>]) -> usize {
     })
 }
 
-/// Where the records of each batch go in the frame of `batches`, for a writer
-/// that copies them there itself and then calls [`seal`].
-pub(crate) fn records_offsets<'a>(
-    batches: &'a [BatchSource<'_>],
-) -> impl Iterator<Item = usize> + 'a {
+/// Where the records of each batch go in the frame of `batches`.
+fn records_offsets<'a>(batches: &'a [BatchSource<'_>]) -> impl Iterator<Item = usize> + 'a {
     batches.iter().scan(FRAME_HEADER_LEN, |at, batch| {
         let records = *at + BATCH_HEADER_LEN;
         *at = (records + batch.records.len()).next_multiple_of(ALIGN);
@@ -232,28 +229,6 @@ pub(crate) fn encode_range(
         at = end;
     }
     Ok(())
-}
-
-/// [`encode`] for an `out` that already holds every batch's records at
-/// [`records_offsets`]: writes the headers, the padding and the CRC. It fails
-/// if the record headers in `out` are not the ones in memory, as after a
-/// missing or wrong copy. It does not hash the entries.
-pub(crate) fn seal(
-    stream: &Stream,
-    offset: u64,
-    batches: &[BatchSource<'_>],
-    out: &mut [u8],
-) -> Result<usize, FrameError> {
-    let len = check_frame(offset, batches, out.len())?;
-    let copied = records_offsets(batches)
-        .zip(batches)
-        .all(|(at, batch)| records_match(&out[at..at + batch.records.len()], batch.headers));
-    if !copied {
-        return Err(FrameError::Malformed);
-    }
-    write_headers(stream, offset, batches, &mut out[..len]);
-    debug_check(&out[..len], stream, offset);
-    Ok(len)
 }
 
 fn debug_check(frame: &[u8], stream: &Stream, offset: u64) {
@@ -408,6 +383,8 @@ impl<'a> Frame<'a> {
 pub(crate) struct Batch<'a> {
     pub sequence: u64,
     pub kind: Kind,
+    /// Records in the batch.
+    pub count: u32,
     /// Offset of the batch header from the start of the frame.
     pub offset: usize,
     records: &'a [u8],
@@ -548,6 +525,7 @@ fn parse_batch(body: &[u8], at: usize) -> Option<(Batch<'_>, usize)> {
     let batch = Batch {
         sequence,
         kind,
+        count,
         offset: FRAME_HEADER_LEN + at,
         records: &rest[..len],
     };

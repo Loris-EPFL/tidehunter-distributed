@@ -203,7 +203,7 @@ then records the seal; a failed sync poisons the stream
 
 ## 6. Control plane
 
-- Wire protocol **53** (`tcp.rs` `PROTOCOL`). A peer with another protocol or
+- The wire protocol has one number (`tcp.rs` `PROTOCOL`). A peer with another protocol or
   transport mode is refused; rebuild all processes together. Request and
   response tags are frozen (`tcp/wire_tag_tests.rs`).
 - Every control request has one deadline: the data timeout, or at least 34.5 s

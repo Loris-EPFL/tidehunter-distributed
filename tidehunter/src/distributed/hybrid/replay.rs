@@ -40,7 +40,7 @@ use super::region::StreamFront;
 use super::table::HybridTable;
 use crate::CellId;
 use crate::db::WalEntry;
-use crate::distributed::codec::{CompleteBatch, Mutation};
+use crate::distributed::codec::{Mutation, ReplayBatch};
 use crate::distributed::storage::{LocalDbError, aligned_replay_start};
 use crate::distributed::tcp::{Client, RecoveryControl, RecoveryPage, RecoveryStage, TcpError};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
@@ -51,12 +51,6 @@ use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-/// `[len u32][entry CRC u32]` in front of every member frame of a batch payload.
-/// `RecordDescriptor::offset` points at it, so the member's own bytes start
-/// `MEMBER_HEADER_LEN` later. Mirrors the codec's private constant of the same
-/// name; the two must change together.
-const MEMBER_HEADER_LEN: usize = 8;
 
 /// Everything replay needs from the coordinator's owner connections.
 ///
@@ -568,7 +562,7 @@ pub(crate) struct ReplayOutcome {
 pub(crate) struct ReplayReport {
     /// Batches the index received.
     pub(crate) tail_batches: u64,
-    /// Sum of `CompleteBatch::encoded().len()` over the indexed batches: the
+    /// Sum of the encoded lengths of the indexed batches: the
     /// canonical batch payload bytes, not owner WAL bytes (which include
     /// framing, padding and retired extents).
     pub(crate) tail_bytes: u64,
@@ -609,7 +603,7 @@ struct Stream {
     /// Next page cursor; `None` once the owner reported no further page.
     cursor: Option<usize>,
     /// Batches of the pages read so far, not yet merged.
-    batches: VecDeque<(CompleteBatch, PhysicalValueAddress)>,
+    batches: VecDeque<(BatchVersion, ReplayBatch, PhysicalValueAddress)>,
     /// Last version accepted from this stream. A non-increasing version is
     /// corruption: a batch lives on exactly one owner.
     last: Option<BatchVersion>,
@@ -619,11 +613,11 @@ struct Stream {
 
 /// A batch whose frames are being handed to the replay driver.
 struct BatchCursor {
-    batch: CompleteBatch,
+    /// Point members; empty for a range clear.
+    members: Vec<(RecordDescriptor, Mutation)>,
     version: BatchVersion,
     address: PhysicalValueAddress,
     location_id: u32,
-    descriptors: Vec<RecordDescriptor>,
     /// `Some` for the singleton `DropCells` member, which has no descriptor.
     range: Option<(KeySpace, CellId, CellId)>,
     /// The leading `BatchStart` (or the range member) has been yielded.
@@ -633,47 +627,21 @@ struct BatchCursor {
 
 impl BatchCursor {
     fn new(
-        batch: CompleteBatch,
+        version: BatchVersion,
+        members: Vec<(RecordDescriptor, Mutation)>,
+        range: Option<(KeySpace, CellId, CellId)>,
         address: PhysicalValueAddress,
         location_id: u32,
-    ) -> Result<Self, ReplaySourceError> {
-        let descriptors = batch.record_descriptors().to_vec();
-        let range = batch
-            .drop_cells()
-            .map(|(keyspace, first, last)| (keyspace, first.clone(), last.clone()));
-        if range.is_none() {
-            if descriptors.len() != batch.mutations().len() {
-                return Err(ReplaySourceError::InvalidPage(
-                    "batch descriptors do not match its members",
-                ));
-            }
-            // The batch came from an owner page, so the framing is peer data:
-            // every member range must lie inside the payload before a position
-            // is derived from it. A range outside would otherwise produce a
-            // zero CRC that looks like the "not a member" sentinel.
-            let payload = batch.encoded().len();
-            for descriptor in &descriptors {
-                let start = descriptor.offset as usize;
-                let end = start.checked_add(descriptor.len as usize).ok_or(
-                    ReplaySourceError::InvalidPage("member frame outside the batch payload"),
-                )?;
-                if (descriptor.len as usize) < MEMBER_HEADER_LEN || start > end || end > payload {
-                    return Err(ReplaySourceError::InvalidPage(
-                        "member frame outside the batch payload",
-                    ));
-                }
-            }
-        }
-        Ok(Self {
-            version: batch.version(),
-            batch,
+    ) -> Self {
+        Self {
+            members,
+            version,
             address,
             location_id,
-            descriptors,
             range,
             started: false,
             next_member: 0,
-        })
+        }
     }
 
     /// The position that sorts at member 0 of this batch: before every later
@@ -707,31 +675,16 @@ impl BatchCursor {
             self.started = true;
             return Ok(Some(ReplayFrame::BatchStart {
                 position: self.batch_start()?,
-                count: u32::try_from(self.batch.mutations().len()).map_err(|_| {
+                count: u32::try_from(self.members.len()).map_err(|_| {
                     ReplaySourceError::InvalidPage("batch member count exceeds the frame count")
                 })?,
             }));
         }
         let index = self.next_member;
-        // Every member was yielded: the batch is exhausted. (Asking past the
-        // last member is the normal end of a batch, not a malformed page; the
-        // descriptor count was validated against the mutation count at `new`.)
-        if index >= self.descriptors.len() {
+        // Every member was yielded: the batch is exhausted.
+        let Some((descriptor, mutation)) = self.members.get(index) else {
             return Ok(None);
-        }
-        let descriptor = self
-            .descriptors
-            .get(index)
-            .ok_or(ReplaySourceError::InvalidPage(
-                "member index outside the batch descriptors",
-            ))?;
-        let mutation = self
-            .batch
-            .mutations()
-            .get(index)
-            .ok_or(ReplaySourceError::InvalidPage(
-                "member index outside the batch mutations",
-            ))?;
+        };
         let operation_index = u32::try_from(index).map_err(|_| {
             ReplaySourceError::InvalidPage("member index exceeds the position encoding")
         })?;
@@ -905,7 +858,7 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
             }
             let stream = &mut self.streams[index];
             for (batch, durable) in page.batches {
-                let version = batch.version();
+                let version = durable.appended().version();
                 if version.epoch != generation {
                     return Err(ReplaySourceError::InvalidPage(
                         "batch belongs to another fencing generation",
@@ -919,15 +872,15 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                 stream.last = Some(version);
                 stream
                     .batches
-                    .push_back((batch, durable.appended().address()));
+                    .push_back((version, batch, durable.appended().address()));
             }
             stream.cursor = page.next;
         }
     }
 
     fn announce(&mut self, index: usize) {
-        if let Some((batch, _)) = self.streams[index].batches.front() {
-            self.ready.push(Reverse((batch.version(), index)));
+        if let Some((version, ..)) = self.streams[index].batches.front() {
+            self.ready.push(Reverse((*version, index)));
         }
     }
 
@@ -948,7 +901,7 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                 ));
             }
             self.last_merged = Some(version);
-            let Some((batch, address)) = self.streams[index].batches.pop_front() else {
+            let Some((version, batch, address)) = self.streams[index].batches.pop_front() else {
                 return Err(ReplaySourceError::InvalidPage("queued batch disappeared"));
             };
             self.fill(index)?;
@@ -962,32 +915,38 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                 self.outcome.discarded += 1;
                 continue;
             }
-            if batch.is_relocated() {
-                if version >= self.count_from {
-                    self.outcome.tail_value_bytes = self
-                        .outcome
-                        .tail_value_bytes
-                        .saturating_add(u64::from(address.len));
+            let (members, range) = match batch {
+                ReplayBatch::Points(members) => (members, None),
+                ReplayBatch::DropCells(keyspace, first, last) => {
+                    (Vec::new(), Some((keyspace, first, last)))
                 }
-                // A relocation copy is a durable owner batch that consumed an
-                // allocator version and was never published. Its members are
-                // older values copied to a new place, so inserting them would
-                // let the copy at `vR` override a user write `vu < vR` of the
-                // same key after a crash (native replay avoids this by skipping
-                // relocated records). Nothing is inserted, but the version is a
-                // processed no-op, so `applied` advances past it and the
-                // consistent prefix is not stalled behind a batch no one reads.
-                //
-                // Skipping never leaves an index entry pointing at a retired
-                // file: a re-point reaches disk only through a store that flushed
-                // the re-pointed cells, and relocation adopts starts and retires
-                // files only after such a store covers its scan cut. So when the
-                // copy is the live location of a key, the stored blob already
-                // names it, and when it is not, the original extent still exists.
-                self.outcome.relocated_skipped += 1;
-                self.outcome.applied = Some(version);
-                continue;
-            }
+                ReplayBatch::Relocated => {
+                    if version >= self.count_from {
+                        self.outcome.tail_value_bytes = self
+                            .outcome
+                            .tail_value_bytes
+                            .saturating_add(u64::from(address.len));
+                    }
+                    // A relocation copy is a durable owner batch that consumed an
+                    // allocator version and was never published. Its members are
+                    // older values copied to a new place, so inserting them would
+                    // let the copy at `vR` override a user write `vu < vR` of the
+                    // same key after a crash (native replay avoids this by skipping
+                    // relocated records). Nothing is inserted, but the version is a
+                    // processed no-op, so `applied` advances past it and the
+                    // consistent prefix is not stalled behind a batch no one reads.
+                    //
+                    // Skipping never leaves an index entry pointing at a retired
+                    // file: a re-point reaches disk only through a store that flushed
+                    // the re-pointed cells, and relocation adopts starts and retires
+                    // files only after such a store covers its scan cut. So when the
+                    // copy is the live location of a key, the stored blob already
+                    // names it, and when it is not, the original extent still exists.
+                    self.outcome.relocated_skipped += 1;
+                    self.outcome.applied = Some(version);
+                    continue;
+                }
+            };
             if version < self.region_cut {
                 // Read again for one of these reasons: the stream's front is
                 // only a lower bound (floored to a fragment, the dropped floor
@@ -1002,10 +961,12 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                 continue;
             }
             return Ok(Some(BatchCursor::new(
-                batch,
+                version,
+                members,
+                range,
                 address,
                 self.streams[index].location_id,
-            )?));
+            )));
         }
     }
 }
@@ -1026,7 +987,7 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> ReplaySource<VersionPosition
                 self.outcome.tail_bytes = self
                     .outcome
                     .tail_bytes
-                    .saturating_add(cursor.batch.encoded().len() as u64);
+                    .saturating_add(u64::from(cursor.address.len));
                 // A range clear adds no value bytes live, so it adds none here;
                 // a point batch at or above the stored published floor adds the
                 // same member-frame length publication counted.
