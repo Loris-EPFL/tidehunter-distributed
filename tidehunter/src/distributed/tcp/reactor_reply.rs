@@ -159,6 +159,29 @@ request_kind_codes! {
     Request::WaitLiveArchiveRetirementStatus { .. } => (61, "wait_live_archive_retirement_status"),
 }
 
+/// Bytes a request reserves in its session and in the owner queue until its
+/// reply left: its frame or the largest reply it can produce, whichever is
+/// larger. A reply of one record reserves the recycled output buffer, which it
+/// may be written into; every other reply may fill a frame.
+pub(super) fn request_charge(
+    request: &Request,
+    frame_bytes: usize,
+    max_frame_bytes: usize,
+) -> usize {
+    let reply = match request {
+        Request::LeaseLiveExtent { .. }
+        | Request::PreleaseLiveExtent { .. }
+        | Request::AdoptLiveExtent { .. }
+        | Request::DurableProgress { .. }
+        | Request::RenewCoordinatorLease { .. }
+        | Request::SessionProbe { .. }
+        | Request::ReleaseLiveEpochPin { .. }
+        | Request::Seal { .. } => max_frame_bytes.min(super::SPARE_OUTPUT_BYTES),
+        _ => max_frame_bytes,
+    };
+    frame_bytes.max(reply).saturating_add(512)
+}
+
 pub(super) fn queue_response(
     pending: &mut HashMap<u64, ServerPending>,
     id: u64,
