@@ -48,7 +48,7 @@ impl IndexPosition for TestPosition {
     type Cut = TestCut;
     type Tagged = TaggedWalPosition;
     type Rows<V: Send> = crate::primitives::sharded_mutex::ShardedMutex<V>;
-    type Extra = crate::wal::position::CadenceEntryExtra;
+    type Extra = crate::wal::position::CadenceEntryExtra<TestCut>;
     type RequestCut = ();
     const SEPARATE_CADENCE: bool = true;
 
@@ -259,7 +259,7 @@ impl IndexPosition for LogicalPosition {
     type Cut = TestCut;
     type Tagged = LogicalTagged;
     type Rows<V: Send> = crate::primitives::sharded_mutex::ShardedMutex<V>;
-    type Extra = crate::wal::position::CadenceEntryExtra;
+    type Extra = crate::wal::position::CadenceEntryExtra<TestCut>;
     type RequestCut = TestCut;
     const SEPARATE_CADENCE: bool = true;
     const REQUEST_CUT: bool = true;
