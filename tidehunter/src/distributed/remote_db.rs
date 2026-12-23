@@ -43,8 +43,8 @@ use minibytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-pub(crate) use std::collections::VecDeque;
 use std::borrow::Cow;
+pub(crate) use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::Path;
@@ -3177,11 +3177,12 @@ impl RemoteDatabase {
                             slots.reserve(page.len());
                         }
                         slots.push(results.len());
-                        let row_key = Bytes::copy_from_slice(if descriptor.need_check_index_key() {
-                            &reduced
-                        } else {
-                            key
-                        });
+                        let row_key =
+                            Bytes::copy_from_slice(if descriptor.need_check_index_key() {
+                                &reduced
+                            } else {
+                                key
+                            });
                         reduced_keys.push(match reduced {
                             Cow::Owned(hashed) => hashed.into(),
                             // Fixed and variable-length keys are their own
