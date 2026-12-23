@@ -37,7 +37,9 @@ use std::time::{Duration, Instant};
 const REGISTRATION: &str = "partition-registration-v5";
 const OLD_REGISTRATION: &str = "partition-registration-v4";
 const SEAL: &str = "partition-seal-v5";
-const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+/// Bound of one metadata file. The largest is the authority manifest at the
+/// stream bound: about 8 MiB.
+const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const LIVE_REGISTRATION: &str = "partition-live-nvmeof-v1";
 const LIVE_FRONTIER: &str = "partition-live-frontier-v1";
 /// Exclusive end of the 45-bit stream offset space: a frame must end below
