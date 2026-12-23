@@ -897,6 +897,12 @@ fn a_repeated_plain_lease_never_grants_a_second_extent() {
     ));
     assert!(log.state.lock().open_live_extent.is_none());
     assert_eq!(position(), granted_position);
+    // A log that grants nothing says why, also to a repeat.
+    log.state.lock().poison = Some(WriterPoison::Fatal);
+    assert!(matches!(
+        log.lease_live_extent_or_repeated(authority(&config), request),
+        Err(StorageError::Poisoned)
+    ));
 }
 
 #[test]
