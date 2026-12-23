@@ -66,7 +66,17 @@ impl Owed {
     pub fn finish(&self, shard: usize) {
         // Release: pairs with the Acquire in `count`, so a reader that counts
         // this finish also counts the start, which happens before it.
-        self.shard(shard).finished.fetch_add(1, Ordering::Release);
+        self.finish_with(shard, Ordering::Release);
+    }
+
+    /// Model-only weakened finish: the negative control of the Loom model.
+    #[cfg(all(test, feature = "loom"))]
+    fn finish_relaxed(&self, shard: usize) {
+        self.finish_with(shard, Ordering::Relaxed);
+    }
+
+    fn finish_with(&self, shard: usize, order: Ordering) {
+        self.shard(shard).finished.fetch_add(1, order);
     }
 
     /// The items owed. Zero: every item started before this call is finished.
@@ -101,6 +111,8 @@ impl Owed {
     }
 }
 
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests;
 #[cfg(all(test, feature = "shuttle"))]
 mod model_tests;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "loom"))))]

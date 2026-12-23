@@ -48,7 +48,8 @@ only by model tests, and excluded together with `shuttle` by a
 - `src/range_flag/model_tests.rs`: the shuttle models.
 - `src/owed.rs`: `Owed`, a sharded count of items that one thread starts and
   another finishes; the publisher's stop waits on it for handoffs.
-  `src/owed/tests.rs` (also under Miri) and `src/owed/model_tests.rs`.
+  `src/owed/tests.rs` (also under Miri), `src/owed/model_tests.rs` (shuttle)
+  and `src/owed/loom_tests.rs`.
 
 ## Models
 
