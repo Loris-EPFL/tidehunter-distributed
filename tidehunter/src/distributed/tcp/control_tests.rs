@@ -806,9 +806,7 @@ pub(super) mod live_fencing {
     /// Lease the first live extent and return its whole WAL file.
     #[cfg(target_os = "linux")]
     fn leased_wal_file(node: &StorageNode) -> (fs::File, u64) {
-        let Response::LiveLeased(leased) =
-            extent_exchange(node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
+        let Response::LiveLeased(leased) = extent_exchange(node, Request::lease(1)) else {
             panic!("expected lease")
         };
         let segment = &leased.extent.segment;
@@ -886,9 +884,7 @@ pub(super) mod live_fencing {
     fn prepared_permanent_export_is_reused_and_identity_checked() {
         let temp = tempdir::TempDir::new("prepared-permanent").unwrap();
         let (_, node) = open_live(temp.path());
-        let Response::LiveLeased(first) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
+        let Response::LiveLeased(first) = extent_exchange(&node, Request::lease(1)) else {
             panic!("lease")
         };
         let log = node.inventory.lock().active(1).unwrap();
@@ -941,7 +937,9 @@ pub(super) mod live_fencing {
             .control_context
             .lease_live_published(
                 1,
-                Some(first.extent.token),
+                LiveGrant::Prelease {
+                    after: first.extent.token,
+                },
                 inventory::InlineExport::Prelease,
             )
             .unwrap();
@@ -967,7 +965,13 @@ pub(super) mod live_fencing {
         }
         let third = node
             .control_context
-            .lease_live_published(1, None, inventory::InlineExport::Lease)
+            .lease_live_published(
+                1,
+                LiveGrant::Lease {
+                    request: rand::random(),
+                },
+                inventory::InlineExport::Lease,
+            )
             .unwrap();
         assert_eq!(third.extent.segment.file_index, 1);
         assert_eq!(third.binding, binding);
@@ -988,7 +992,7 @@ pub(super) mod live_fencing {
         for seal in [false, true] {
             let temp = tempdir::TempDir::new("prepared-retirement").unwrap();
             let (_, node) = open_live(temp.path());
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 });
+            extent_exchange(&node, Request::lease(1));
             let log = node.inventory.lock().active(1).unwrap();
             wait_prepared(&log, 1);
             let owned = node
@@ -1146,7 +1150,7 @@ pub(super) mod live_fencing {
         });
         let leasing = {
             let node = node.clone();
-            thread::spawn(move || extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 }))
+            thread::spawn(move || extent_exchange(&node, Request::lease(1)))
         };
         paused.recv_timeout(PROGRESS_CAP).unwrap();
         // The export holds the lifecycle gate across its journal sync...
@@ -1250,9 +1254,7 @@ pub(super) mod live_fencing {
         let log = node.inventory.lock().active(1).unwrap();
         let (preparing, resume) =
             log.pause_live(crate::distributed::storage::LivePausePoint::PrepareBeforePublish);
-        let Response::LiveLeased(leased) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
+        let Response::LiveLeased(leased) = extent_exchange(&node, Request::lease(1)) else {
             panic!("expected lease")
         };
         preparing.recv_timeout(PROGRESS_CAP).unwrap();
@@ -1322,9 +1324,7 @@ pub(super) mod live_fencing {
         {
             let temp = tempdir::TempDir::new("open-live-exports").unwrap();
             let (_, node) = open_live(temp.path());
-            let Response::LiveLeased(leased) =
-                extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-            else {
+            let Response::LiveLeased(leased) = extent_exchange(&node, Request::lease(1)) else {
                 panic!("expected lease")
             };
             let permanent = true;
@@ -1361,8 +1361,7 @@ pub(super) mod live_fencing {
                     ) else {
                         panic!("expected close")
                     };
-                    let Response::LiveLeased(next) =
-                        extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+                    let Response::LiveLeased(next) = extent_exchange(&node, Request::lease(1))
                     else {
                         panic!("expected next lease")
                     };
@@ -1400,7 +1399,7 @@ pub(super) mod live_fencing {
     fn prepared_namespace_is_not_advertised_as_a_granted_file() {
         let temp = tempdir::TempDir::new("prepared-export-info").unwrap();
         let (_, node) = open_live(temp.path());
-        extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 });
+        extent_exchange(&node, Request::lease(1));
         let log = node.inventory.lock().active(1).unwrap();
         wait_prepared(&log, 1);
         let Response::LiveExports(info) =
@@ -1434,9 +1433,7 @@ pub(super) mod live_fencing {
             assert!(matches!(fence(&node, 2).unwrap(), Response::Status(_)));
             let log = node.log_for_test(2);
             wait_prepared(&log, 1);
-            let Response::LiveLeased(leased) =
-                extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
-            else {
+            let Response::LiveLeased(leased) = extent_exchange(&node, Request::lease(2)) else {
                 panic!("expected lease")
             };
             assert_eq!(leased.extent.segment.file_index, 0);
@@ -1496,9 +1493,7 @@ pub(super) mod live_fencing {
         {
             let temp = tempdir::TempDir::new("exports-during-adoption").unwrap();
             let (config, node) = open_live(temp.path());
-            let Response::LiveLeased(leased) =
-                extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-            else {
+            let Response::LiveLeased(leased) = extent_exchange(&node, Request::lease(1)) else {
                 panic!("expected leased extent")
             };
             let frame = live_frame(&node, &config, batch(&config, 1, 0), leased.extent.start);
@@ -1883,9 +1878,7 @@ pub(super) mod live_fencing {
     }
 
     fn lease(node: &StorageNode, epoch: u64) -> LiveLeased {
-        let Response::LiveLeased(leased) =
-            extent_exchange(node, Request::LeaseLiveExtent { epoch })
-        else {
+        let Response::LiveLeased(leased) = extent_exchange(node, Request::lease(epoch)) else {
             panic!("expected lease")
         };
         leased
@@ -1935,9 +1928,7 @@ pub(super) mod live_fencing {
         config: &NodeConfig,
         extents: usize,
     ) -> LiveWalSegment {
-        let Response::LiveLeased(mut leased) =
-            extent_exchange(node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
+        let Response::LiveLeased(mut leased) = extent_exchange(node, Request::lease(1)) else {
             panic!("expected leased extent")
         };
         let first = leased.extent.segment.clone();
@@ -1973,9 +1964,7 @@ pub(super) mod live_fencing {
                 panic!("expected adopted history")
             };
             if sequence + 1 < extents {
-                let Response::LiveLeased(next) =
-                    extent_exchange(node, Request::LeaseLiveExtent { epoch: 1 })
-                else {
+                let Response::LiveLeased(next) = extent_exchange(node, Request::lease(1)) else {
                     panic!("expected next lease")
                 };
                 leased = next;
@@ -2183,9 +2172,7 @@ pub(super) mod live_fencing {
                 panic!("expected adopted history")
             };
             if extent_index == 0 {
-                let Response::LiveLeased(next) =
-                    extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-                else {
+                let Response::LiveLeased(next) = extent_exchange(&node, Request::lease(1)) else {
                     panic!("expected next lease")
                 };
                 leased = next;
@@ -2478,11 +2465,11 @@ pub(super) mod live_fencing {
             let temp = tempdir::TempDir::new("live-extent-control").unwrap();
             let (config, node) = open_live(temp.path());
             let (completed, completions) = mpsc::sync_channel(1);
-            let request = Request::LeaseLiveExtent { epoch: 1 };
+            let request = Request::lease(1);
             assert!(is_stream_request(&request));
             let encoded = wire_codec(HARD_FRAME_LIMIT).serialize(&request).unwrap();
             let request: Request = wire_codec(HARD_FRAME_LIMIT).deserialize(&encoded).unwrap();
-            assert!(matches!(request, Request::LeaseLiveExtent { epoch: 1 }));
+            assert!(matches!(request, Request::LeaseLiveExtent { epoch: 1, .. }));
             assert!(command(&node, 1, request, 4096, &completed).is_ok());
             let response = receive(&completions, 1).response.unwrap();
             let encoded = wire_codec(HARD_FRAME_LIMIT).serialize(&response).unwrap();
@@ -2565,9 +2552,7 @@ pub(super) mod live_fencing {
     fn leased_native_adoptions_defer_explicit_sync_until_extent_close() {
         let temp = tempdir::TempDir::new("live-native-adoption-policy").unwrap();
         let (config, node) = open_live(temp.path());
-        let Response::LiveLeased(leased) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
+        let Response::LiveLeased(leased) = extent_exchange(&node, Request::lease(1)) else {
             panic!("expected native extent")
         };
         let log = node.log_for_test(1);
@@ -2667,9 +2652,7 @@ pub(super) mod live_fencing {
         {
             let temp = tempdir::TempDir::new("live-fence-adoption-round").unwrap();
             let (config, node) = open_live(temp.path());
-            let Response::LiveLeased(leased) =
-                extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-            else {
+            let Response::LiveLeased(leased) = extent_exchange(&node, Request::lease(1)) else {
                 panic!("expected leased extent")
             };
             let frame = live_frame(&node, &config, batch(&config, 1, 0), leased.extent.start);
@@ -2788,9 +2771,7 @@ pub(super) mod live_fencing {
     fn leased_fence_recovers_only_after_revocation_and_never_regrants_old_generation() {
         let temp = tempdir::TempDir::new("live-extent-fence").unwrap();
         let (config, node) = open_live(temp.path());
-        let Response::LiveLeased(old) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
+        let Response::LiveLeased(old) = extent_exchange(&node, Request::lease(1)) else {
             panic!("expected first extent")
         };
         let frame = live_frame(&node, &config, batch(&config, 1, 0), old.extent.start);
@@ -2804,9 +2785,7 @@ pub(super) mod live_fencing {
             panic!("expected fenced authority")
         };
         assert_eq!(status.active_epoch, Some(2));
-        let Response::LiveLeased(next) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
-        else {
+        let Response::LiveLeased(next) = extent_exchange(&node, Request::lease(2)) else {
             panic!("expected new epoch extent")
         };
         assert_ne!(
@@ -2826,16 +2805,7 @@ pub(super) mod live_fencing {
         let (entered, resume) =
             log.pause_live(crate::distributed::storage::LivePausePoint::LeasePreparingFile);
         let (completed, completions) = mpsc::sync_channel(1);
-        assert!(
-            command(
-                &node,
-                1,
-                Request::LeaseLiveExtent { epoch: 1 },
-                4096,
-                &completed
-            )
-            .is_ok()
-        );
+        assert!(command(&node, 1, Request::lease(1), 4096, &completed).is_ok());
         entered.recv_timeout(PROGRESS_CAP).unwrap();
         // The lookup worker owns the capacity-one reply; dropping either end
         // unblocks shutdown. It must finish before the preparation is released.
@@ -2878,28 +2848,10 @@ pub(super) mod live_fencing {
         let (entered, resume) =
             log.pause_live(crate::distributed::storage::LivePausePoint::LeasePreparingFile);
         let (completed, completions) = mpsc::sync_channel(1);
-        assert!(
-            command(
-                &node,
-                101,
-                Request::LeaseLiveExtent { epoch: 1 },
-                4096,
-                &completed
-            )
-            .is_ok()
-        );
+        assert!(command(&node, 101, Request::lease(1), 4096, &completed).is_ok());
         entered.recv_timeout(PROGRESS_CAP).unwrap();
         let (second_done, second_result) = mpsc::sync_channel(1);
-        assert!(
-            command(
-                &node,
-                102,
-                Request::LeaseLiveExtent { epoch: 1 },
-                4096,
-                &second_done
-            )
-            .is_ok()
-        );
+        assert!(command(&node, 102, Request::lease(1), 4096, &second_done).is_ok());
         assert!(matches!(
             second_result.try_recv(),
             Err(mpsc::TryRecvError::Empty)
@@ -2936,9 +2888,7 @@ pub(super) mod live_fencing {
         ) else {
             panic!("expected close")
         };
-        let Response::LiveLeased(next) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
+        let Response::LiveLeased(next) = extent_exchange(&node, Request::lease(1)) else {
             panic!("expected current writer's next extent")
         };
         assert_eq!(next.extent.start, first.extent.end);
@@ -3007,9 +2957,7 @@ pub(super) mod live_fencing {
             let node = open();
             node.set_durability(DurabilityConfig::default()).unwrap();
             fence(&node, 1).unwrap();
-            let Response::LiveLeased(leased) =
-                extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-            else {
+            let Response::LiveLeased(leased) = extent_exchange(&node, Request::lease(1)) else {
                 panic!("expected the first extent")
             };
             let frame = live_frame(&node, &config, batch(&config, 1, 0), leased.extent.start);
@@ -3066,8 +3014,7 @@ pub(super) mod live_fencing {
     fn a_refused_stale_shutdown_releases_no_pin() {
         let temp = tempdir::TempDir::new("live-stale-shutdown").unwrap();
         let (_config, node) = open_live(temp.path());
-        let Response::LiveLeased(_) = extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
+        let Response::LiveLeased(_) = extent_exchange(&node, Request::lease(1)) else {
             panic!("expected the first extent")
         };
         fence(&node, 2).unwrap();
@@ -3092,9 +3039,7 @@ pub(super) mod live_fencing {
         for lapsed in [false, true] {
             let temp = tempdir::TempDir::new("live-drain-bound").unwrap();
             let (config, node) = open_live(temp.path());
-            let Response::LiveLeased(_) =
-                extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-            else {
+            let Response::LiveLeased(_) = extent_exchange(&node, Request::lease(1)) else {
                 panic!("expected the first extent")
             };
             node.stop_file_preparers_for_test();
@@ -3157,9 +3102,7 @@ pub(super) mod live_fencing {
     fn leased_lost_reply_recovery_fences_an_unreported_written_prefix() {
         let temp = tempdir::TempDir::new("live-lost-lease-reply").unwrap();
         let (config, node) = open_live(temp.path());
-        let Response::LiveLeased(granted) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
+        let Response::LiveLeased(granted) = extent_exchange(&node, Request::lease(1)) else {
             panic!("expected the sole extent")
         };
         // The fault harness retains the write address only. There is no lease
@@ -3204,9 +3147,7 @@ pub(super) mod live_fencing {
             );
         }
         drop(recovered);
-        let Response::LiveLeased(next) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
-        else {
+        let Response::LiveLeased(next) = extent_exchange(&node, Request::lease(2)) else {
             panic!("expected a new stream, never a repeated old grant")
         };
         assert_ne!(next.extent.segment.generation, segment.generation);
@@ -3220,7 +3161,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 59);
+    assert_eq!(PROTOCOL, 60);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -3335,8 +3276,7 @@ fn release_live_epoch_pin_takes_no_owner_wide_flush_barrier() {
 fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
     let temp = tempdir::TempDir::new("archive-open-barrier").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(leased) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    let Response::LiveLeased(leased) = live_fencing::extent_exchange(&node, Request::lease(1))
     else {
         panic!("expected live lease");
     };
@@ -3434,9 +3374,7 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
 fn consecutive_archive_opens_replace_previous_archive() {
     let temp = tempdir::TempDir::new("archive-consecutive-opens").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
@@ -3566,9 +3504,7 @@ fn seal_stages_next_archive_shard_unpublished_and_open_reuses_it() {
     use std::os::unix::fs::MetadataExt;
     let temp = tempdir::TempDir::new("archive-stage-reuse").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected lease");
     };
     assert!(matches!(
@@ -3637,9 +3573,7 @@ fn seal_stages_next_archive_shard_unpublished_and_open_reuses_it() {
 fn staged_archive_epoch_mismatch_falls_back_to_full_build() {
     let temp = tempdir::TempDir::new("archive-stage-epoch").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected lease");
     };
     assert!(matches!(
@@ -3706,9 +3640,7 @@ fn staged_archive_epoch_mismatch_falls_back_to_full_build() {
 fn staged_archive_set_mismatch_falls_back_to_full_build() {
     let temp = tempdir::TempDir::new("archive-stage-set").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected lease");
     };
     assert!(matches!(
@@ -3766,9 +3698,7 @@ fn staged_archive_set_mismatch_falls_back_to_full_build() {
 fn staging_failure_does_not_quarantine_the_owner() {
     let temp = tempdir::TempDir::new("archive-stage-failure").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected lease");
     };
     assert!(matches!(
@@ -3822,9 +3752,7 @@ fn staging_failure_does_not_quarantine_the_owner() {
 fn failed_deferred_teardown_refuses_retirement_and_retries() {
     let temp = tempdir::TempDir::new("archive-retire-fail").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected lease");
     };
     assert!(matches!(
@@ -3912,9 +3840,7 @@ fn failed_deferred_teardown_refuses_retirement_and_retries() {
 fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
     let temp = tempdir::TempDir::new("archive-open-back-to-back").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected lease");
     };
     assert!(matches!(
@@ -3999,9 +3925,7 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
 fn open_archive_waits_for_stager_and_keeps_current_shard_published() {
     let temp = tempdir::TempDir::new("archive-open-stager-race").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected lease");
     };
     let (entered_tx, entered_rx) = mpsc::sync_channel(1);
@@ -4081,8 +4005,7 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
     let setup = |temp: &tempdir::TempDir| {
         let (_, node) = live_fencing::open_live(temp.path());
-        let Response::LiveLeased(_) =
-            live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1))
         else {
             panic!("expected live lease");
         };
@@ -4200,8 +4123,7 @@ fn status_reports_the_unsynced_bytes_of_the_active_stream() {
     let temp = tempdir::TempDir::new("status-unsynced").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
     assert_eq!(node.status().unwrap().unsynced_wal_bytes, 0);
-    let Response::LiveLeased(leased) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    let Response::LiveLeased(leased) = live_fencing::extent_exchange(&node, Request::lease(1))
     else {
         panic!("expected live lease");
     };
@@ -4226,8 +4148,7 @@ fn status_reports_the_unsynced_bytes_of_the_active_stream() {
 fn a_failed_deferred_teardown_is_retried_and_counted() {
     let temp = tempdir::TempDir::new("archive-teardown-retry").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(leased) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    let Response::LiveLeased(leased) = live_fencing::extent_exchange(&node, Request::lease(1))
     else {
         panic!("expected live lease");
     };
@@ -4327,9 +4248,7 @@ fn fence_on_a_non_live_owner_reports_zero_controllers() {
 fn fence_prepare_report_carries_archive_and_budget_fields() {
     let temp = tempdir::TempDir::new("archive-fence-report").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     let Response::Status(StatusReply::Database(status)) = live_fencing::extent_exchange(
@@ -4458,9 +4377,7 @@ fn budget_refusal_keeps_its_typed_class_across_the_wire() {
 fn archive_open_refuses_budget_exhaustion_before_configfs() {
     let temp = tempdir::TempDir::new("archive-budget").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     let Response::Status(_) = live_fencing::extent_exchange(
@@ -4521,8 +4438,7 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
 fn zombie_controller_cannot_write_after_fence_and_archive() {
     let temp = tempdir::TempDir::new("archive-zombie-write").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(leased) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    let Response::LiveLeased(leased) = live_fencing::extent_exchange(&node, Request::lease(1))
     else {
         panic!("expected live lease");
     };
@@ -4607,8 +4523,7 @@ fn zombie_controller_cannot_write_after_fence_and_archive() {
 fn archive_open_refuses_a_marked_truncated_sealed_file() {
     let temp = tempdir::TempDir::new("archive-marked-truncated").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(leased) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    let Response::LiveLeased(leased) = live_fencing::extent_exchange(&node, Request::lease(1))
     else {
         panic!("expected live lease");
     };
@@ -4661,8 +4576,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
     let steps = {
         let temp = tempdir::TempDir::new("archive-crash-count").unwrap();
         let (config, node) = live_fencing::open_live(temp.path());
-        let Response::LiveLeased(_) =
-            live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1))
         else {
             panic!("expected live lease");
         };
@@ -4742,8 +4656,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
     for step in 0..steps {
         let temp = tempdir::TempDir::new("archive-crash").unwrap();
         let (config, node) = live_fencing::open_live(temp.path());
-        let Response::LiveLeased(_) =
-            live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1))
         else {
             panic!("expected live lease");
         };
@@ -4866,9 +4779,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
 fn a_fence_and_its_archive_open_list_and_stat_each_retained_file_once() {
     let temp = tempdir::TempDir::new("archive-one-listing").unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     node.stop_file_preparers_for_test();
@@ -4931,9 +4842,7 @@ fn a_fence_and_its_archive_open_list_and_stat_each_retained_file_once() {
 fn a_retirement_after_the_fence_drops_its_listing() {
     let temp = tempdir::TempDir::new("archive-listing-retired").unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     node.stop_file_preparers_for_test();
@@ -4989,9 +4898,7 @@ fn a_retirement_after_the_fence_drops_its_listing() {
 fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
     let temp = tempdir::TempDir::new("archive-multi-shard").unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     // The test rewrites WAL files: the preparer of the lease must not export
@@ -5068,9 +4975,7 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
 fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() {
     let temp = tempdir::TempDir::new("archive-retirement").unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     let Response::Status(_) = live_fencing::extent_exchange(
@@ -5245,9 +5150,7 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
 fn archive_retirement_carryover_survives_coordinator_restart() {
     let temp = tempdir::TempDir::new("archive-retirement-carryover").unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     let Response::Status(_) = live_fencing::extent_exchange(
@@ -5306,9 +5209,7 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
         panic!("expected archive retirement accepted");
     };
     assert!(accepted.durable_root, "the durable root must be installed");
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(2)) else {
         panic!("expected epoch-2 lease");
     };
     node.stop_file_preparers_for_test();
@@ -5400,9 +5301,7 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
 fn archive_retirement_owner_restart_completes_cleanup() {
     let temp = tempdir::TempDir::new("archive-retirement-owner-restart").unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     let Response::Status(_) = live_fencing::extent_exchange(
@@ -5461,9 +5360,7 @@ fn archive_retirement_owner_restart_completes_cleanup() {
         panic!("expected archive retirement accepted");
     };
     assert!(accepted.durable_root, "the durable root must be installed");
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(2)) else {
         panic!("expected epoch-2 lease");
     };
     node.stop_file_preparers_for_test();
@@ -5548,9 +5445,7 @@ fn archive_retirement_fixture(
 ) {
     let temp = tempdir::TempDir::new(name).unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     let Response::Status(_) = live_fencing::extent_exchange(
@@ -5936,9 +5831,7 @@ fn archive_retirement_ack_is_idempotent_after_cleanup() {
 fn archive_retirement_tears_down_multiple_shards() {
     let temp = tempdir::TempDir::new("archive-retire-multi-shard").unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     // The test rewrites WAL files: the preparer of the lease must not export
@@ -6080,9 +5973,7 @@ fn archive_retirement_tears_down_multiple_shards() {
 fn archive_retirement_ack_deduplicates_identities() {
     let temp = tempdir::TempDir::new("archive-retire-ack-dedup").unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     // The test rewrites WAL files: the preparer of the lease must not export
@@ -6257,9 +6148,7 @@ fn archive_retirement_ack_refuses_never_archived_identity() {
 fn archive_retirement_post_restart_stale_requests_return_not_found() {
     let temp = tempdir::TempDir::new("archive-retire-post-restart-not-found").unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
         panic!("expected live lease");
     };
     let Response::Status(_) = live_fencing::extent_exchange(
@@ -6318,9 +6207,7 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
         panic!("expected archive retirement accepted");
     };
     assert!(accepted.durable_root, "the durable root must be installed");
-    let Response::LiveLeased(_) =
-        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
-    else {
+    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(2)) else {
         panic!("expected epoch-2 lease");
     };
     node.stop_file_preparers_for_test();
@@ -6690,7 +6577,13 @@ fn concurrent_prelease_sessions_share_one_reservation() {
     drop(log);
     let first = node
         .control_context
-        .lease_live_published(1, None, inventory::InlineExport::Lease)
+        .lease_live_published(
+            1,
+            LiveGrant::Lease {
+                request: rand::random(),
+            },
+            inventory::InlineExport::Lease,
+        )
         .expect("the open extent is granted");
     let log = node.inventory.lock().active(1).expect("the active log");
     let (entered, resume) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
@@ -6699,13 +6592,21 @@ fn concurrent_prelease_sessions_share_one_reservation() {
         let context = &node.control_context;
         let token = first.extent.token;
         let worker = scope.spawn(move || {
-            context.lease_live_published(1, Some(token), inventory::InlineExport::Prelease)
+            context.lease_live_published(
+                1,
+                LiveGrant::Prelease { after: token },
+                inventory::InlineExport::Prelease,
+            )
         });
         entered
             .recv_timeout(PROGRESS_CAP)
             .expect("the first prelease waits in the cold persistence path");
         let second = context
-            .lease_live_published(1, Some(token), inventory::InlineExport::Prelease)
+            .lease_live_published(
+                1,
+                LiveGrant::Prelease { after: token },
+                inventory::InlineExport::Prelease,
+            )
             .expect("the concurrent prelease answers the existing reservation");
         resume.send(()).expect("release the first prelease");
         let first_reply = worker

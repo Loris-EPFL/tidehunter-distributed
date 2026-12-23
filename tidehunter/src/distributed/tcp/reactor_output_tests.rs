@@ -847,7 +847,7 @@ fn owner_timeline_maximal_record_fits_minimum_wire_frame() {
 #[test]
 fn a_request_with_a_small_reply_reserves_less_than_a_frame() {
     let max = super::super::HARD_FRAME_LIMIT;
-    let lease = Request::LeaseLiveExtent { epoch: 1 };
+    let lease = Request::lease(1);
     assert_eq!(request_charge(&lease, 64, max), SPARE_OUTPUT_BYTES + 512);
     // A reply that can fill a frame reserves one.
     assert_eq!(request_charge(&Request::Stats, 64, max), max + 512);

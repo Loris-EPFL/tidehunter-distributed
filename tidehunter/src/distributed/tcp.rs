@@ -194,7 +194,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// the owner timeline records (payloads change in place).
 /// 59 removes the OFI transport: its mode ids, its counters in the statistics
 /// and profile replies and the owner transport counters of PartitionStats.
-const PROTOCOL: u32 = 59;
+/// 60 adds the request identity to LeaseLiveExtent, so a repeat of a plain
+/// lease whose reply was lost grants nothing (payload change in place).
+const PROTOCOL: u32 = 60;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -975,8 +977,9 @@ enum Request {
     LiveTargetStats,
     /// Tag 16.
     ShutdownLiveTarget { epoch: u64 },
-    /// Tag 17.
-    LeaseLiveExtent { epoch: u64 },
+    /// Tag 17. `request` names one lease call: its repeat is answered with the
+    /// extent the first one granted.
+    LeaseLiveExtent { epoch: u64, request: [u8; 16] },
     /// Tag 18.
     AdoptLiveExtent {
         epoch: u64,
@@ -1119,6 +1122,15 @@ enum Request {
     },
 }
 impl Request {
+    /// A plain lease of a new call.
+    #[cfg(test)]
+    pub(crate) fn lease(epoch: u64) -> Self {
+        Self::LeaseLiveExtent {
+            epoch,
+            request: rand::random(),
+        }
+    }
+
     /// Startup/recovery negotiation, durable epoch/retirement maintenance and
     /// live export creation have a different contract from data-path control
     /// messages. A data-path control must not extend its caller's data SLA.

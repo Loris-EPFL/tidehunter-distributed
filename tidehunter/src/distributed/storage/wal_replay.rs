@@ -1163,6 +1163,7 @@ impl PartitionLog {
             busy_events: Mutex::new(BusyEvents::default()),
             state: Mutex::new(State {
                 open_live_extent: None,
+                plain_lease: None,
                 next_live_extent: None,
                 last_live_adoption: None,
                 live,

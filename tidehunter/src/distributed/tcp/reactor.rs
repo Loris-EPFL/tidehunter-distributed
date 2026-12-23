@@ -824,7 +824,7 @@ impl Client {
                 target.epoch = *epoch;
                 target.extent = Some(*after);
             }
-            Request::LeaseLiveExtent { epoch } => {
+            Request::LeaseLiveExtent { epoch, .. } => {
                 target.kind = "lease";
                 target.epoch = *epoch;
             }

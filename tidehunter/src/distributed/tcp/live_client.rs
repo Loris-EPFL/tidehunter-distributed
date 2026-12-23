@@ -1626,6 +1626,12 @@ pub(super) struct LeasedWriter {
     /// The prelease reply [`Self::drop_prelease_reply`] discarded.
     #[cfg(test)]
     lost_prelease: Option<super::LiveLeased>,
+    /// Discard the next plain lease reply, as a session break loses it.
+    #[cfg(test)]
+    drop_lease_reply: bool,
+    /// The reply [`Self::drop_lease_reply`] discarded.
+    #[cfg(test)]
+    lost_lease: Option<super::LiveLeased>,
     /// Value-WAL allocations of submitted batches, oldest first, when the hybrid
     /// index writer has enabled recording.
     ///
@@ -4663,8 +4669,20 @@ impl super::Client {
                 counters.record_metadata_request();
                 counters.record_lease_exchange();
             }
+            // One identity for the call: the retry after a lost reply gets the
+            // extent the owner already granted.
+            let request: [u8; 16] = rand::random();
             let leased = self.leased_step(BreakKind::Session, "lease_extent", |client| {
-                client.lease_live_extent(epoch)
+                let leased = client.lease_live_extent_as(epoch, request)?;
+                #[cfg(test)]
+                if std::mem::take(&mut client.live_leased.drop_lease_reply) {
+                    client.live_leased.lost_lease = Some(leased);
+                    return Err(super::TcpError::with_kind(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "injected lost lease reply",
+                    ));
+                }
+                Ok(leased)
             })?;
             self.leased_step(BreakKind::Session, "install_extent", |client| {
                 client.install_leased_extent(leased.clone())
@@ -5101,6 +5119,12 @@ impl super::Client {
     /// client never records it, as a session break before the reply does.
     pub(crate) fn leased_test_drop_next_prelease_reply(&mut self) {
         self.live_leased.drop_prelease_reply = true;
+    }
+    pub(crate) fn leased_test_drop_next_lease_reply(&mut self) {
+        self.live_leased.drop_lease_reply = true;
+    }
+    pub(crate) fn leased_test_lost_lease(&mut self) -> Option<super::LiveLeased> {
+        self.live_leased.lost_lease.take()
     }
     /// The prelease reply a test lost, if one was lost.
     pub(crate) fn leased_test_lost_prelease(&self) -> Option<super::LiveLeased> {

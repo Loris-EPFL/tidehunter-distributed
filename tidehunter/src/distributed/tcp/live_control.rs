@@ -480,7 +480,16 @@ impl Client {
     /// Validate extent authority and geometry. The caller must compare `tier`
     /// with its required write policy before issuing any namespace write.
     pub fn lease_live_extent(&mut self, epoch: u64) -> Result<LiveLeased, TcpError> {
-        match self.request(Request::LeaseLiveExtent { epoch })? {
+        self.lease_live_extent_as(epoch, rand::random())
+    }
+
+    /// Lease as the call `request`, which a retry after a lost reply repeats.
+    pub(crate) fn lease_live_extent_as(
+        &mut self,
+        epoch: u64,
+        request: [u8; 16],
+    ) -> Result<LiveLeased, TcpError> {
+        match self.request(Request::LeaseLiveExtent { epoch, request })? {
             Response::LiveLeased(leased) if self.valid_live_extent(&leased, epoch) => Ok(leased),
             response => self.wrong_variant(
                 "LeaseLiveExtent",

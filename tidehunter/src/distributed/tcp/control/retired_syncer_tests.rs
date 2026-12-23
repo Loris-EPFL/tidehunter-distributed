@@ -16,9 +16,7 @@ fn retiring_the_syncer_adopts_a_written_frame_before_the_seal_and_fence() {
     for seal in [false, true] {
         let temp = tempdir::TempDir::new("live-retired-syncer-adoption").unwrap();
         let (config, node) = open_live(temp.path());
-        let Response::LiveLeased(granted) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
+        let Response::LiveLeased(granted) = extent_exchange(&node, Request::lease(1)) else {
             panic!("expected the sole extent")
         };
         let start = granted.extent.start;

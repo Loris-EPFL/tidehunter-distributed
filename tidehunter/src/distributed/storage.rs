@@ -454,6 +454,9 @@ struct State {
     // This must drop before writer: the tracker can be waiting for this pin.
     open_live_extent: Option<OpenLiveExtent>,
     next_live_extent: Option<OpenLiveExtent>,
+    /// The last plain lease request this log granted, with its extent's token.
+    /// A repeat of that request never grants a second extent.
+    plain_lease: Option<([u8; 16], [u8; 16])>,
     last_live_adoption: Option<super::nvmeof::live_storage::LiveAdoption>,
     live: bool,
     lifecycle: Lifecycle,
@@ -805,6 +808,7 @@ impl PartitionLog {
             state: Mutex::new(State {
                 open_live_extent: None,
                 next_live_extent: None,
+                plain_lease: None,
                 last_live_adoption: None,
                 live: false,
                 lifecycle: Lifecycle::Running,
@@ -1136,8 +1140,26 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.lease_live_extent_impl(authority, None, false)
+        self.lease_live_extent_impl(authority, None, false, None)
             .map(|(extent, profile, _)| (extent, profile))
+    }
+
+    /// Grant as [`Self::lease_live_extent`], or answer a repeat of `request`
+    /// with the extent it already granted while nothing of it is adopted. The
+    /// returned flag is true only when this call created the grant.
+    pub(crate) fn lease_live_extent_or_repeated(
+        &self,
+        authority: RequestAuthority,
+        request: [u8; 16],
+    ) -> Result<
+        (
+            super::nvmeof::live_storage::LiveWriteExtent,
+            super::tcp::LeaseProfile,
+            bool,
+        ),
+        StorageError,
+    > {
+        self.lease_live_extent_impl(authority, None, false, Some(request))
     }
 
     pub fn prelease_live_extent(
@@ -1151,7 +1173,7 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.lease_live_extent_impl(authority, Some(after), false)
+        self.lease_live_extent_impl(authority, Some(after), false, None)
             .map(|(extent, profile, _)| (extent, profile))
     }
 
@@ -1170,7 +1192,62 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.lease_live_extent_impl(authority, Some(after), true)
+        self.lease_live_extent_impl(authority, Some(after), true, None)
+    }
+
+    /// The answer to a repeated request, without a grant: the reservation of a
+    /// repeated prelease, or the extent a repeated plain lease already has.
+    /// A plain lease whose extent is no longer open and unused is refused.
+    /// `None` sends the caller to the grant path.
+    #[allow(clippy::type_complexity)]
+    fn repeated_grant_locked(
+        &self,
+        state: &State,
+        authority: RequestAuthority,
+        after: Option<[u8; 16]>,
+        allow_repeated: bool,
+        request: Option<[u8; 16]>,
+    ) -> Option<
+        Result<
+            (
+                super::nvmeof::live_storage::LiveWriteExtent,
+                super::tcp::LeaseProfile,
+                bool,
+            ),
+            StorageError,
+        >,
+    > {
+        if let Some(after) = after {
+            if !allow_repeated {
+                return None;
+            }
+            return self
+                .repeated_prelease_locked(state, authority, after)
+                .map(|(extent, profile)| Ok((extent, profile, false)));
+        }
+        let (granted, token) = state.plain_lease?;
+        if request != Some(granted) {
+            return None;
+        }
+        let usable = authority.epoch == self.config().inventory.epoch
+            && state.poison.is_none()
+            && !state.sealed
+            && !state.is_sealing()
+            && state.live;
+        // The request's only writer retries it before it binds a queue, so an
+        // extent with nothing adopted has no write of it in flight either.
+        let answer = state.open_live_extent.as_ref().filter(|open| {
+            usable
+                && open.extent.token == token
+                && !open.closing
+                && open.adoption.adopted_end == open.extent.start
+        });
+        Some(match answer {
+            Some(open) => Ok((open.extent.clone(), open.lease, false)),
+            None => Err(StorageError::Invalid(
+                "live lease request was already granted",
+            )),
+        })
     }
 
     /// The reservation a *repeated* prelease already holds, when the request is
@@ -1321,6 +1398,7 @@ impl PartitionLog {
         authority: RequestAuthority,
         after: Option<[u8; 16]>,
         allow_repeated: bool,
+        request: Option<[u8; 16]>,
     ) -> Result<
         (
             super::nvmeof::live_storage::LiveWriteExtent,
@@ -1332,11 +1410,10 @@ impl PartitionLog {
         #[cfg(test)]
         let state_started = Instant::now();
         let mut state = self.state.lock();
-        if allow_repeated
-            && let Some(after) = after
-            && let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+        if let Some(answer) =
+            self.repeated_grant_locked(&state, authority, after, allow_repeated, request)
         {
-            return Ok((extent, profile, false));
+            return answer;
         }
         #[cfg(test)]
         let initial_state_wait_ns = duration_ns(state_started.elapsed());
@@ -1360,7 +1437,7 @@ impl PartitionLog {
                 0,
             );
             let (extent, profile) =
-                self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
+                self.reserve_live_extent_grant(&mut state, range, after.is_some(), request)?;
             lease_grant_span.end_at(extent.start);
             return Ok((extent, profile, true));
         }
@@ -1375,11 +1452,10 @@ impl PartitionLog {
         #[cfg(test)]
         let state_started = Instant::now();
         let mut state = self.state.lock();
-        if allow_repeated
-            && let Some(after) = after
-            && let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+        if let Some(answer) =
+            self.repeated_grant_locked(&state, authority, after, allow_repeated, request)
         {
-            return Ok((extent, profile, false));
+            return answer;
         }
         #[cfg(test)]
         {
@@ -1412,12 +1488,10 @@ impl PartitionLog {
                 .ensure(file)
                 .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
             state = self.state.lock();
-            if allow_repeated
-                && let Some(after) = after
-                && let Some((extent, profile)) =
-                    self.repeated_prelease_locked(&state, authority, after)
+            if let Some(answer) =
+                self.repeated_grant_locked(&state, authority, after, allow_repeated, request)
             {
-                return Ok((extent, profile, false));
+                return answer;
             }
             range = self.validate_live_extent_grant(&state, authority, after)?.0;
         }
@@ -1429,7 +1503,7 @@ impl PartitionLog {
             0,
         );
         let (extent, profile) =
-            self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
+            self.reserve_live_extent_grant(&mut state, range, after.is_some(), request)?;
         lease_grant_span.end_at(extent.start);
         Ok((extent, profile, true))
     }
@@ -1497,7 +1571,8 @@ impl PartitionLog {
                 return Err(StorageError::Invalid("live extent already preleased"));
             }
         } else if state.open_live_extent.is_some() || state.next_live_extent.is_some() {
-            // A lost reply requires fencing/recovery, never a second grant.
+            // Never a second grant: a repeat of the same request is answered
+            // before this check.
             return Err(StorageError::Invalid("live extent already open"));
         }
         let start = state
@@ -1544,6 +1619,7 @@ impl PartitionLog {
         state: &mut State,
         range: std::ops::Range<u64>,
         prelease: bool,
+        request: Option<[u8; 16]>,
     ) -> Result<
         (
             super::nvmeof::live_storage::LiveWriteExtent,
@@ -1624,6 +1700,9 @@ impl PartitionLog {
         };
         let profile = open.lease;
         state.prepared_file = state.prepared_file.max(Some(file));
+        if let Some(request) = request {
+            state.plain_lease = Some((request, extent.token));
+        }
         if prelease {
             state.next_live_extent = Some(open);
         } else {

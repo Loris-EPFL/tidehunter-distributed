@@ -106,6 +106,13 @@ pub(super) type ControlLogSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 pub(super) type ArchiveRevokeResult = Result<(), (Vec<String>, TcpError)>;
 pub(super) type ArchiveRevokerHandle = JoinHandle<ArchiveRevokeResult>;
 
+/// The extent grant a request asks for, with what makes its repeat the same
+/// grant.
+pub(super) enum LiveGrant {
+    Lease { request: [u8; 16] },
+    Prelease { after: [u8; 16] },
+}
+
 pub(super) struct ControlContext {
     pub(super) partition: PartitionConfig,
     pub(super) inventory: Arc<Mutex<NodeInventory>>,
@@ -1462,7 +1469,7 @@ fn run(shared: &Shared) {
                     shared.context.pause_adopt_for_test(kind);
                 }
                 let epoch = match &request {
-                    Request::LeaseLiveExtent { epoch }
+                    Request::LeaseLiveExtent { epoch, .. }
                     | Request::PreleaseLiveExtent { epoch, .. }
                     | Request::AdoptLiveExtent { epoch, .. } => *epoch,
                     _ => unreachable!("matched live extent request"),
@@ -2411,7 +2418,7 @@ impl ControlContext {
     pub(super) fn lease_live_published(
         &self,
         epoch: u64,
-        after: Option<[u8; 16]>,
+        grant: LiveGrant,
         kind: super::inventory::InlineExport,
     ) -> Result<LiveLeased, TcpError> {
         #[cfg(test)]
@@ -2420,21 +2427,17 @@ impl ControlContext {
         #[cfg(test)]
         let lookup_inventory_wait_ns =
             lookup_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        // A prelease whose reply was lost is answered with the reservation it
-        // already made: the same grant, no second allocation and no second
-        // grant event. The repeat check and the grant share the owner's state
-        // lock, so two sessions cannot both pass the check before one grants.
-        let (extent, mut profile, granted) = match after {
-            Some(after) => log
-                .prelease_live_extent_or_repeated(RequestAuthority { epoch }, after)
-                .map_err(|error| self.map_lease_error(error))?,
-            None => {
-                let (extent, profile) = log
-                    .lease_live_extent(RequestAuthority { epoch })
-                    .map_err(|error| self.map_lease_error(error))?;
-                (extent, profile, true)
-            }
-        };
+        // A prelease or plain lease whose reply was lost is answered with the
+        // reservation it already made: the same grant, no second allocation and
+        // no second grant event. The repeat check and the grant share the
+        // owner's state lock, so two sessions cannot both pass the check before
+        // one grants.
+        let authority = RequestAuthority { epoch };
+        let (extent, mut profile, granted) = match grant {
+            LiveGrant::Lease { request } => log.lease_live_extent_or_repeated(authority, request),
+            LiveGrant::Prelease { after } => log.prelease_live_extent_or_repeated(authority, after),
+        }
+        .map_err(|error| self.map_lease_error(error))?;
         let publish_started = Instant::now();
         // Prepared file: answer from its published binding with only the
         // inventory mutex. No reap, no target work, no lifecycle gate, so a
@@ -2560,11 +2563,19 @@ impl ControlContext {
             ));
         }
         match request {
-            Request::LeaseLiveExtent { epoch } => self
-                .lease_live_published(epoch, None, super::inventory::InlineExport::Lease)
+            Request::LeaseLiveExtent { epoch, request } => self
+                .lease_live_published(
+                    epoch,
+                    LiveGrant::Lease { request },
+                    super::inventory::InlineExport::Lease,
+                )
                 .map(Response::LiveLeased),
             Request::PreleaseLiveExtent { epoch, after } => self
-                .lease_live_published(epoch, Some(after), super::inventory::InlineExport::Prelease)
+                .lease_live_published(
+                    epoch,
+                    LiveGrant::Prelease { after },
+                    super::inventory::InlineExport::Prelease,
+                )
                 .map(Response::LiveLeased),
             Request::AdoptLiveExtent {
                 epoch,

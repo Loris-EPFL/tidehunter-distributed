@@ -100,7 +100,7 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
         // Absent epoch: a real error reply proves admission through BOTH
         // schedulers without creating a new allocation or altering the log.
         let request = match variant {
-            0 => Request::LeaseLiveExtent { epoch: 2 },
+            0 => Request::lease(2),
             1 => Request::PreleaseLiveExtent {
                 epoch: 2,
                 after: [0; 16],
@@ -182,9 +182,7 @@ fn lease_triggers_file_preparation_and_fence_joins_its_worker() {
         let log = fixture.node.log_for_test(1);
         let pause = paused.then(|| log.pause_live(LivePausePoint::PrepareBeforePublish));
         assert!(matches!(
-            client
-                .request(Request::LeaseLiveExtent { epoch: 1 })
-                .unwrap(),
+            client.request(Request::lease(1)).unwrap(),
             Response::LiveLeased(_)
         ));
         if let Some((entered, _)) = &pause {

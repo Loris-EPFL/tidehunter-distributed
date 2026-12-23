@@ -119,7 +119,7 @@ it.
 
 | Break | Result |
 |---|---|
-| Control session lost, or a write deadline passed | Resumed: the coordinator reconnects and asks how far each extent is adopted. No frame is written again |
+| Control session lost, or a write deadline passed | Resumed: the coordinator reconnects and asks how far each extent is adopted. No frame is written again. A lease or prelease whose reply was lost is repeated, and the owner answers with the extent it already granted |
 | Data queue could not be opened, no write outstanding | Resumed |
 | Data path lost under an open write queue (a failed or cancelled device write, or a lost controller, which reads share) | The database stops: a late older page image could erase a confirmed frame. Reopen |
 

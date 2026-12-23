@@ -2049,6 +2049,33 @@ fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
     assert_big_confirmed(&fixture, &released, count + 1);
 }
 
+/// A plain lease whose reply is lost is retried as the same request: the owner
+/// answers with the extent it already granted, so the first write goes on.
+#[test]
+fn lost_lease_reply_is_answered_with_the_same_extent() {
+    let fixture = Fixture::new(16384);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    client.leased_test_drop_next_lease_reply();
+    submit_big(&mut client, &fixture, &mut released, 0);
+    let lost = client
+        .leased_test_lost_lease()
+        .expect("the lease reply was lost");
+    let current = client.live_leased.current.as_ref().expect("an open extent");
+    assert_eq!(
+        current.lease.extent, lost.extent,
+        "the write uses the extent the lost reply named"
+    );
+    let counts = counters(&fixture);
+    assert_eq!(counts.resume_attempts, 1, "one resume attempt");
+    assert_eq!(counts.resume_refused, 0, "the repeat is not a refusal");
+    assert!(!client.live_write_failed);
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the frame");
+    assert_big_confirmed(&fixture, &released, 1);
+}
+
 /// A prelease whose reply is lost repeats the same grant: the next grant of the
 /// successor extent is answered with the reservation the owner already holds,
 /// so the switch continues writing into it instead of fail-stopping, and no

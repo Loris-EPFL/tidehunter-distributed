@@ -865,6 +865,40 @@ fn power_loss_of_an_unsynced_newest_file_recovers_the_synced_prefix() {
     }
 }
 
+/// A repeat of a plain lease request answers with the extent it granted and
+/// takes nothing. Another request is refused, and so is a repeat that arrives
+/// after the extent closed, which would otherwise grant an extent nobody knows.
+#[test]
+fn a_repeated_plain_lease_never_grants_a_second_extent() {
+    let (_temp, config, log) = fixture();
+    let position = || log.state.lock().writer.as_ref().unwrap().position();
+    let request = [7; 16];
+    let (first, _, granted) = log
+        .lease_live_extent_or_repeated(authority(&config), request)
+        .unwrap();
+    assert!(granted);
+    let granted_position = position();
+    let (repeat, _, granted) = log
+        .lease_live_extent_or_repeated(authority(&config), request)
+        .unwrap();
+    assert!(!granted);
+    assert_eq!(repeat, first);
+    assert_eq!(position(), granted_position);
+    assert!(matches!(
+        log.lease_live_extent_or_repeated(authority(&config), [8; 16]),
+        Err(StorageError::Invalid("live extent already open"))
+    ));
+    close_for_preparation(&log, &config, &first, 0);
+    assert!(matches!(
+        log.lease_live_extent_or_repeated(authority(&config), request),
+        Err(StorageError::Invalid(
+            "live lease request was already granted"
+        ))
+    ));
+    assert!(log.state.lock().open_live_extent.is_none());
+    assert_eq!(position(), granted_position);
+}
+
 #[test]
 fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
     let (_temp, config, log) = fixture();
