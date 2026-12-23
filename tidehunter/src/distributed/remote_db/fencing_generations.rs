@@ -326,17 +326,16 @@ pub(super) fn maintain(
             crash,
         )?;
     }
-    let candidates: Vec<u64> = {
+    let candidates = {
         let manifest = core
             .publisher
             .request(|reply| super::write_core::publisher_actor::ControlMsg::Manifest { reply })?;
         retained_below(&manifest, core.epoch)
-            .into_iter()
-            .map(|(generation, _)| generation)
-            .collect()
     };
-    for generation in candidates {
-        if !coordinator_eligible(core, generation) {
+    for (generation, aborted) in candidates {
+        // An aborted reservation holds no data (`seed_positions` proved it at
+        // this open) and has no stream to prove unused.
+        if !aborted && !coordinator_eligible(core, generation) {
             continue;
         }
         if !owners_ready(core, generation)? {
