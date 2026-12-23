@@ -2496,6 +2496,12 @@ fn run_reaper(shared: &ReaperShared) {
                 }
                 Err(_) => {}
             }
+            // With only entries the kernel never took left, no completion can
+            // arrive: drop them now instead of keeping them to the drain bound.
+            if job.ring.abandon_unsubmitted() {
+                finish_job(shared, job);
+                continue;
+            }
             if Instant::now() >= job.drain_deadline && job.ring.outstanding() > 0 {
                 abort_reaper(
                     shared,

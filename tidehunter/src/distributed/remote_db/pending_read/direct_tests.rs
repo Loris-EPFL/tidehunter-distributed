@@ -875,6 +875,40 @@ fn entries_taken_before_a_failed_enter_wait_in_the_reaper() {
 }
 
 #[test]
+fn entries_never_sent_leave_the_reaper_with_the_sent_ones() {
+    // Two owners: one entry is taken, the other is refused for good.
+    let case = MultiOwnerCase::new(2, 1);
+    let read = || {
+        case.reads
+            .read_members_before(&case.positions, Instant::now() + WAIT, None)
+    };
+    read().expect("warm the grants");
+    case.reads.direct.arm_next_ring_for_test(|ring| {
+        ring.take_then_fail_enter(1, libc::EIO);
+        ring.refuse_enters(libc::EIO);
+    });
+    read().expect_err("the failed enter fails the read");
+    // Well before the 30 s drain bound, which would stop the process.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while case.reads.state.retained_requests() > 0
+        || case.reads.direct_checked_out_rings_for_test() > 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the reaper releases the ring: {} requests retained",
+            case.reads.state.retained_requests()
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        read().expect("the next read serves"),
+        case.frames,
+        "both owners serve again"
+    );
+    case.reads.stop().expect("nothing is left in flight");
+}
+
+#[test]
 fn direct_resolve_replaces_a_broken_control_session() {
     let case = Case::new(1);
     case.reads.direct.break_control_session_for_test(0);
