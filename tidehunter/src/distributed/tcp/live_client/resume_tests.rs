@@ -3339,9 +3339,8 @@ fn a_definitive_acquire_rejection_resumes_the_write() {
         )
     };
     let dir = tempdir::TempDir::new("w1-acquire-reject").expect("a private pool directory");
-    let registry =
-        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire)
-            .expect("a fresh connection registry");
+    let registry = LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire)
+        .expect("a fresh connection registry");
     let pool = Arc::new(LiveControllerPool::new(registry, 2, 1).expect("a controller pool"));
     let target = LiveConnectTarget {
         nqn: binding.nqn.clone(),
