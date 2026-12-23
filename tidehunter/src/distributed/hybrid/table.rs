@@ -92,6 +92,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
+use std::time::Duration;
 use tidehunter_sync_core::pending::{DirtyFlag, DirtyQueue};
 
 /// The live-read cut of `native` visibility: above every real version, in
@@ -239,6 +240,8 @@ pub(crate) struct TableInner {
     /// opener (native `Db::pending_promotion_threads`). `len()` is the shard
     /// count publication hashes against.
     pending_promotion_threads: Box<[OnceLock<thread::Thread>]>,
+    /// The flat-promotion thread, registered by the opener.
+    flat_promotion_thread: OnceLock<thread::Thread>,
     /// Per-keyspace offset of its first mutex in `pending_flags`.
     pending_flag_offsets: Box<[usize]>,
     /// Hybrid-owned dirty flags, one per `(keyspace, mutex)`.
@@ -502,6 +505,7 @@ impl HybridTable {
             pending_promotion_threads: (0..config.num_pending_promotion_threads.max(1))
                 .map(|_| OnceLock::new())
                 .collect(),
+            flat_promotion_thread: OnceLock::new(),
             pending_flag_offsets: pending_flag_offsets.into_boxed_slice(),
             pending_flags,
             pending_queues,
@@ -543,6 +547,17 @@ impl HybridTable {
                 .map_err(|_| LocalDbError::new("pending-promotion thread registered twice"))?;
         }
         Ok(Self { inner })
+    }
+
+    /// Starts the flat-promotion thread. The opener calls it after recovery, as
+    /// native `Db::open` does: a pass can request an async flush of a cell, and
+    /// the replay spill flushes that cell itself and asserts that none runs.
+    pub(crate) fn start_flat_promotion(&self) -> Result<(), LocalDbError> {
+        let handle = start_flat_promotion_job(Arc::downgrade(&self.inner))?;
+        self.inner
+            .flat_promotion_thread
+            .set(handle.thread().clone())
+            .map_err(|_| LocalDbError::new("flat-promotion thread registered twice"))
     }
 
     /// Opens an index-only table (no owner streams), for unit tests.
@@ -951,6 +966,11 @@ impl TableInner {
     /// A promotion error is fatal: the worker calls `BackgroundHealth::record_error`,
     /// so `check_background_health` refuses every later mutation and snapshot. The
     /// database has stopped and a requeue is not needed.
+    /// Whether [`HybridTable::start_flat_promotion`] ran.
+    pub(super) fn flat_promotion_started(&self) -> bool {
+        self.flat_promotion_thread.get().is_some()
+    }
+
     fn promote_dirty_queue(&self, shard_idx: usize, num_shards: usize) -> Result<(), LocalDbError> {
         self.table.fp.fp_promote_dirty_pending();
         debug_assert_eq!(num_shards, self.pending_queues.len());
@@ -1956,7 +1976,61 @@ impl Drop for TableInner {
                 thread.unpark();
             }
         }
+        if let Some(thread) = self.flat_promotion_thread.get() {
+            thread.unpark();
+        }
     }
+}
+
+/// Cadence of the flat promotion, as native `Db::start_flat_promotion_job`.
+const FLAT_PROMOTION_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Starts the thread that compacts the BTree overlays of loaded cells into
+/// their flat arrays every [`FLAT_PROMOTION_INTERVAL`], running native
+/// `LargeTable::promote_flat_job`. It is also native's catch-all for a pending
+/// entry no promotion wake applied.
+///
+/// The job moves only positions below `last_processed`, at most the applied
+/// prefix, so no older write can reach a cell after a newer one went flat. A
+/// latch can lower `last_processed` below an earlier pass; entries already flat
+/// stay: a flush writes them, its completion keeps the ones at or above its own
+/// frontier, a checkpoint samples the published floor, which is above every
+/// earlier pass, and a relocation re-points only the entry it read.
+fn start_flat_promotion_job(
+    table: std::sync::Weak<TableInner>,
+) -> Result<thread::JoinHandle<()>, LocalDbError> {
+    let health = Arc::clone(
+        &table
+            .upgrade()
+            .ok_or_else(|| LocalDbError::new("table dropped before its workers started"))?
+            .health,
+    );
+    thread::Builder::new()
+        .name("flat-promotion".to_owned())
+        .spawn(move || {
+            health.run(BackgroundThread::FlatPromotion, || {
+                loop {
+                    thread::park_timeout(FLAT_PROMOTION_INTERVAL);
+                    let Some(table) = table.upgrade() else { break };
+                    let _timer = table
+                        .metrics
+                        .flat_promotion_job_time_mcs
+                        .clone()
+                        .mcs_timer();
+                    if let Err(error) = table.table.promote_flat_job(&*table) {
+                        let failure = DbError::Io(std::io::Error::new(
+                            error.kind(),
+                            error.message().to_owned(),
+                        ));
+                        table
+                            .health
+                            .record_error(BackgroundThread::FlatPromotion, &failure);
+                        eprintln!("Error in hybrid flat promotion job: {error:?}");
+                    }
+                }
+            });
+        })
+        .map_err(|error| LocalDbError::new(format!("start flat-promotion thread: {error}")))
 }
 
 /// Starts the event-driven promotion thread of one mutex shard (native

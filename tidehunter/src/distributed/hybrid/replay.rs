@@ -1116,6 +1116,11 @@ pub(crate) fn replay_pages<P: OwnerPages>(
         table.locations(),
     )
     .map_err(LocalDbError::component)?;
+    // A spill flushes cells itself, so no job that requests a flush may run.
+    debug_assert!(
+        !table.flat_promotion_started(),
+        "flat promotion started before replay finished"
+    );
     let replay_started = std::time::Instant::now();
     let mut spill_stats = crate::wal_replay::ReplaySpillStats::default();
     let outcome = crate::wal_replay::replay_wal::<_, _, _, true>(

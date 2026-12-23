@@ -2804,6 +2804,7 @@ impl RemoteDatabase {
             &settings_shape,
             &owner_statuses,
         )?;
+        database.core.table.start_flat_promotion()?;
         if let Some(guard) = &mut live_open_guard {
             guard.disarm();
         }
