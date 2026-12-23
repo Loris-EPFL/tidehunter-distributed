@@ -107,7 +107,7 @@ impl Mutation {
     }
 
     /// Length of [`Self::native_entry`], without cloning the key and value.
-    fn native_len(&self) -> usize {
+    pub(crate) fn native_len(&self) -> usize {
         match self {
             Self::Put { key, value, .. } => WalEntry::record_len(key, value),
             Self::Delete { key, .. } => WalEntry::remove_len(key),
