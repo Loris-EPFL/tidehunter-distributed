@@ -252,7 +252,8 @@ TWO_TIER_WRITE_CEILING = 3_000_000   # 10 s x 100k writes/s x 3
 # Sui checkpoints are prepared with the largest batch the shared kv-research
 # owner layout admits: its live prep fixes the group bound at 4 MiB - 8
 # (`backends/tidehunter.rs:388-391`), so storage.rs:154-157 admits at most this
-# batch byte bound. The Sui deployment bound is 8 MiB encoded; the measured
+# batch byte bound. The Sui deployment admits larger batches
+# (`sui-checkpoint/deployment.py`); the measured
 # batches are 256 x 1 KiB (about 278 KiB encoded), far below either bound, so the
 # bound changes only admission and recovery sizing, not the measured work.
 SUI_CHECKPOINT_BATCH_LIMITS = {
@@ -308,9 +309,8 @@ TWO_TIER_CELL_SERIES = [
                            'get_many': 0, 'put_batch': 0},
                    'measurement_seconds': TWO_TIER_BOUND_SECONDS,
                    'measurement_operations': TWO_TIER_READ_CEILING}},
-    # Checkpoint-shaped put_batch: 256 x 1 KiB, Sui deployment batch limits
-    # (max_operations 65,536 / max_encoded_bytes 8,388,608; local://WriteResearch.md
-    # section 1 lines 38-40 cite the Sui deployment config).
+    # Checkpoint-shaped put_batch: 256 x 1 KiB under SUI_CHECKPOINT_BATCH_LIMITS,
+    # the kv-research bound and not the Sui deployment limits.
     *[{'profiles': ['write-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
        'repeat': 0, 'tiers': ['synchronous', 'native'],
        'suffix': 'sui-checkpoint-batch256-c' + str(c),
