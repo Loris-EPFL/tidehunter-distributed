@@ -1118,7 +1118,6 @@ fn submit_many_window_keeps_admission_order() {
 #[test]
 fn failed_later_segment_fail_stops_with_uncertain_prefix() {
     let mut fixture = Fixture::new_with_capacity(4);
-    fixture.config.max_admitted_batches = 64;
     fixture.config.max_pending_batches = 64;
     let db = fixture.open();
     // Every batch goes to one partition with a four-batch fresh directory, so
@@ -1263,7 +1262,7 @@ fn owner_grant(owner: usize, batches: usize) -> WriteGrant {
     }
 }
 
-fn reserve_now(admission: &Arc<Admission>, grant: WriteGrant) -> Option<WriteCredit> {
+fn reserve_now(admission: &Arc<Admission>, grant: WriteGrant) -> Option<WriteCredit<'_>> {
     admission.reserve_grant(grant, false, || Ok(())).ok()
 }
 

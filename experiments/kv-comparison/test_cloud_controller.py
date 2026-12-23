@@ -3782,13 +3782,13 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         self.ready = Path(self.directory.name) / "ready"
         self.launch = {
             "ready_file": str(self.ready), "listen": "10.0.0.3:9400", "launch_nonce": "nonce-3",
-            "durability": {"max_unsynced_age_ms": None, "max_pending_completions": 8},
+            "durability": {"max_pending_completions": 8},
             "node": {"partition": {"partition": 3, "inventory": {"database": list(range(16))}}}}
 
     def receipt(self, **changes):
         value = {"partition": 3, "database": list(range(16)), "address": "10.0.0.3:9400",
                  "launch_nonce": "nonce-3", "pid": 10, "boot_id": "boot", "started_unix_ns": 100,
-                 "durability": {"max_unsynced_age_ms": None, "max_pending_completions": 8}}
+                 "durability": {"max_pending_completions": 8}}
         return {**value, **changes}
 
     def publish(self, value):
@@ -3801,7 +3801,7 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         foreign = (
             self.receipt(partition=2), self.receipt(database=[0] * 16),
             self.receipt(address="10.0.0.9:9400"), self.receipt(launch_nonce="old"),
-            self.receipt(durability={"max_unsynced_age_ms": 1, "max_pending_completions": 8}),
+            self.receipt(durability={"max_pending_completions": 9}),
             {k: v for k, v in self.receipt().items() if k != "boot_id"},
             {**self.receipt(), "extra": 1}, {}, {"durability": {}})
         for value in foreign:

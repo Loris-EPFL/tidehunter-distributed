@@ -19,7 +19,7 @@ import yaml
 import deployment
 
 CONFIG_FIELDS = {'root', 'databases'}
-DATABASE_FIELDS = {'storage', 'endpoints', 'tls', 'timeout', 'max_admitted_batches',
+DATABASE_FIELDS = {'storage', 'endpoints', 'tls', 'timeout',
                    'max_pending_batches', 'max_pending_bytes',
                    'write_profile_limit', 'read_cache_bytes', 'read_memory_allowance_bytes',
                    'max_pending_reads', 'max_pending_read_bytes', 'live_nvme'}
@@ -97,7 +97,6 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
                 self.assertEqual(host['live_target_pool']['address'], node['host'])
                 self.assertEqual(host['wal_member_read_policy'], 'async')
                 self.assertEqual(host['durability'], {
-                    'max_unsynced_age_ms': None,
                     'max_pending_completions': deployment.OWNER_MAX_PENDING_COMPLETIONS})
                 self.assertEqual(launch['tls']['transport'], canonical)
                 self.assertEqual(node['owner_identity'],
@@ -324,8 +323,7 @@ class RemovedModesAreAbsent(unittest.TestCase):
                 if isinstance(value, dict):
                     self.assertFalse(REMOVED & set(value))
                     if isinstance(value.get('durability'), dict):
-                        self.assertEqual(set(value['durability']),
-                                         {'max_unsynced_age_ms', 'max_pending_completions'})
+                        self.assertEqual(set(value['durability']), {'max_pending_completions'})
                     for item in value.values():
                         walk(item)
                 elif isinstance(value, list):

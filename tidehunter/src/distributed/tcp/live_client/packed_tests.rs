@@ -1,4 +1,3 @@
-use super::leased_lanes::LeasedLanes;
 use super::leased_tests::Fixture;
 use super::{HeldWrite, LeasedSubmit, PackedPages, PackedPendingWrite};
 use crate::crc::CrcFrame;
@@ -273,7 +272,6 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
 /// completions and page geometry instead of waiting for the device.
 struct ScriptedPages {
     pages: PackedPages,
-    lanes: LeasedLanes,
     shape: crate::key_shape::KeyShape,
     stream: crate::distributed::frame::Stream,
     fixture: Fixture,
@@ -288,7 +286,6 @@ impl ScriptedPages {
         pages.reset([1; 16], 0);
         Self {
             pages,
-            lanes: LeasedLanes::default(),
             shape,
             stream: log_stream(&fixture.config.partition),
             fixture,
@@ -310,9 +307,8 @@ impl ScriptedPages {
     fn push(&mut self, sequence: u64) -> (u64, u64) {
         let frame = self.frame(sequence);
         let start = self.appended;
-        let mut assembly = self.lanes.dispatch(&frame);
         self.pages
-            .append(start, &frame, &mut self.lanes, &mut assembly, &self.stream)
+            .append(start, &frame, &self.stream)
             .expect("append");
         self.appended += frame.len() as u64;
         (start, self.appended)
@@ -336,21 +332,260 @@ impl ScriptedPages {
         )
         .expect("exact frame");
         let start = self.appended;
-        let mut assembly = self.lanes.dispatch(&frame);
         self.pages
-            .append(start, &frame, &mut self.lanes, &mut assembly, &self.stream)
+            .append(start, &frame, &self.stream)
             .expect("append");
         self.appended += frame.len() as u64;
         (start, self.appended)
     }
+
+    /// Issue the next page write of at most `max_write` bytes into `disk`, as
+    /// the flush does into the queue's buffer.
+    fn flush_into(&mut self, disk: &mut Vec<u8>, id: u64, max_write: u64) {
+        let Some((base, end)) = self.pages.flush_range(2, max_write) else {
+            return;
+        };
+        let (from, to) = (base as usize, end as usize);
+        disk.resize(disk.len().max(to), 0);
+        let mut pages = vec![0xaa; to - from];
+        self.pages.write_into(base, &mut pages).expect("page write");
+        disk[from..to].copy_from_slice(&pages);
+        self.pages
+            .inflight
+            .push(scripted_write(id, base, end, self.appended.min(end)));
+    }
+
+    fn complete(&mut self, id: u64) {
+        self.pages.complete(id).expect("in flight");
+        self.pages.trim_to(self.pages.written_end).expect("trim");
+    }
 }
 
-/// The pages the device gets for `[base, base + len)`: the buffered bytes and
-/// zeros after them, as a page write copies them.
+/// Frames above the lane limit stay out of the page buffer. Page writes smaller
+/// than a frame, completed out of order, leave the exact bytes of the appended
+/// frames, shared pages included.
+#[test]
+fn held_frames_reach_the_pages_as_appended() {
+    let mut scripted = ScriptedPages::new(Fixture::large_values(256 * 1024));
+    let max_write = 20 * page_end();
+    let values = [
+        100_000, 10, 70_000, 200_000, 10, 10, 66_000, 66_000, 10, 100_000,
+    ];
+    let mut expected = Vec::new();
+    let mut disk = Vec::new();
+    let mut id = 0;
+    for (sequence, &value) in values.iter().cycle().take(60).enumerate() {
+        let batch = scripted.fixture.value_batch(sequence as u64 + 1, value);
+        let frame = crate::distributed::group::LiveFrame::new(
+            &scripted.shape,
+            vec![batch.clone()],
+            scripted.fixture.config.partition.batch_limits,
+            scripted.fixture.config.partition.group_limits,
+        )
+        .expect("exact frame");
+        let mut bytes = vec![0; frame.len()];
+        frame
+            .encode_into(&scripted.stream, expected.len() as u64, &mut bytes)
+            .expect("encode");
+        expected.extend(bytes);
+        scripted.push_batch(batch);
+        // Writes start and complete at different rates, out of order too.
+        if sequence % 3 != 1 {
+            id += 1;
+            scripted.flush_into(&mut disk, id, max_write);
+        }
+        if sequence % 4 == 2 {
+            let done = match sequence % 8 {
+                2 => scripted.pages.inflight.last(),
+                _ => scripted.pages.inflight.first(),
+            };
+            if let Some(done) = done.map(|write| write.id) {
+                scripted.complete(done);
+            }
+        }
+    }
+    for _ in 0..1000 {
+        id += 1;
+        scripted.flush_into(&mut disk, id, max_write);
+        if let Some(done) = scripted.pages.inflight.first().map(|write| write.id) {
+            scripted.complete(done);
+        } else if scripted.pages.written_end == scripted.appended {
+            break;
+        }
+    }
+    assert_eq!(scripted.pages.written_end, scripted.appended);
+    assert!(scripted.pages.held.is_empty(), "a written frame is let go");
+    assert_eq!(disk[..expected.len()], expected[..]);
+    assert!(disk[expected.len()..].iter().all(|byte| *byte == 0));
+    assert!(
+        scripted.pages.buffer.len() < 66_000,
+        "a large frame went through the page buffer"
+    );
+}
+
+/// A large frame that starts in the page an in-flight write ends in does not
+/// wait for it: its pages above that one are written beside it.
+#[test]
+fn a_held_frame_writes_its_free_pages_beside_an_in_flight_write() {
+    let mut scripted = ScriptedPages::new(Fixture::large_values(256 * 1024));
+    let max_write = 64 * page_end();
+    let mut disk = Vec::new();
+    let first = scripted.push_batch(scripted.fixture.value_batch(1, 100_000));
+    scripted.flush_into(&mut disk, 1, max_write);
+    let second = scripted.push_batch(scripted.fixture.value_batch(2, 100_000));
+    scripted.flush_into(&mut disk, 2, max_write);
+    let writes: Vec<_> = scripted
+        .pages
+        .inflight
+        .iter()
+        .map(|write| (write.start, write.end))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            (0, packed::page_ceil(first.1)),
+            (packed::page_ceil(first.1), packed::page_ceil(second.1)),
+        ]
+    );
+}
+
+/// Each page write of a large frame has its own window: the frame is not late
+/// while its latest write is on time.
+#[test]
+fn a_frame_of_several_writes_takes_the_deadline_of_the_latest() {
+    let fixture = Fixture::large_values(256 * 1024);
+    let mut client = fixture.writer();
+    let timeline = WriteTimeline::default();
+    // Opens the queue with its whole budget, before the writes are made small.
+    client
+        .submit_and_drain_leased_group(1, vec![fixture.value_batch(1, 10)], &timeline, 2)
+        .expect("warm frame");
+    client
+        .live_config
+        .as_mut()
+        .expect("live config")
+        .max_inflight_bytes = 64 * 1024;
+    assert!(matches!(
+        client
+            .submit_leased_group(
+                1,
+                vec![fixture.value_batch(2, 200_000)],
+                &timeline,
+                2,
+                true,
+                false
+            )
+            .expect("submit"),
+        LeasedSubmit::Submitted(_)
+    ));
+    // The first write's window is spent when the next write starts.
+    let spent = std::time::Instant::now();
+    for slot in client.live_leased.slots.iter_mut() {
+        slot.deadline = spent;
+    }
+    client.flush_packed_page().expect("second page write");
+    assert_eq!(client.live_leased.packed.inflight.len(), 2);
+    let mut released = Vec::new();
+    client
+        .progress_leased_flights(&mut released, Some(&timeline))
+        .expect("the frame is on time");
+    client
+        .drain_leased_flights(&mut released, Some(&timeline))
+        .expect("drain");
+    assert_eq!(released.len(), 1);
+}
+
+/// A large frame is on the owner once its own write lands, whether or not the
+/// frame after it in its last page was written too.
+#[test]
+fn a_stop_before_the_shared_page_rewrite_keeps_the_large_frame() {
+    let timeline = WriteTimeline::default();
+    let fixture = Fixture::large_values(256 * 1024);
+    let large = fixture.value_batch(1, 100_000);
+    let small = fixture.value_batch(2, 10);
+    for drained in [false, true] {
+        let fixture = Fixture::large_values(256 * 1024);
+        let mut client = fixture.writer();
+        for (batch, queue_empty) in [(large.clone(), true), (small.clone(), false)] {
+            assert!(matches!(
+                client
+                    .submit_leased_group(1, vec![batch], &timeline, 2, queue_empty, false)
+                    .expect("submit"),
+                LeasedSubmit::Submitted(_)
+            ));
+        }
+        let extent = &client
+            .live_leased
+            .current
+            .as_ref()
+            .expect("a leased extent")
+            .lease
+            .extent;
+        let (path, start) = (extent.segment.path.clone(), extent.start);
+        let offset = start % extent.segment.bytes;
+        if drained {
+            client
+                .drain_leased_flights(&mut Vec::new(), None)
+                .expect("drain");
+        }
+        // The queue retires its writes before the client is gone.
+        drop(client);
+        let mut bytes = vec![0u8; 32 * page_end() as usize];
+        std::fs::File::open(path)
+            .expect("open the owner WAL file")
+            .read_exact_at(&mut bytes, offset)
+            .expect("read the extent");
+        let scan = packed::scan(
+            |at, out| {
+                let local = (at - start) as usize;
+                out.copy_from_slice(&bytes[local..local + out.len()]);
+                Ok(())
+            },
+            start,
+            start + bytes.len() as u64,
+            start + bytes.len() as u64,
+            512 * 1024,
+            usize::MAX,
+        )
+        .expect("scan");
+        let batches: Vec<minibytes::Bytes> = scan
+            .frames
+            .iter()
+            .map(|placed| {
+                let at = (placed.start - start) as usize;
+                let batch =
+                    decode_large(&fixture, placed.start, &bytes[at..at + placed.len as usize]);
+                batch.encoded().clone()
+            })
+            .collect();
+        let expected = if drained {
+            vec![large.encoded().clone(), small.encoded().clone()]
+        } else {
+            vec![large.encoded().clone()]
+        };
+        assert_eq!(batches, expected, "drained: {drained}");
+    }
+}
+
+/// The one batch of the frame at `offset` of a large-value fixture's log.
+fn decode_large(fixture: &Fixture, offset: u64, frame: &[u8]) -> CompleteBatch {
+    let group = CompleteGroup::decode(
+        &crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape"),
+        &log_stream(&fixture.config.partition),
+        offset,
+        minibytes::Bytes::copy_from_slice(frame),
+        fixture.config.partition.batch_limits,
+        fixture.config.partition.group_limits,
+    )
+    .expect("packed frame decodes");
+    assert_eq!(group.batches().len(), 1);
+    group.batches()[0].clone()
+}
+
+/// The pages the device gets for `[base, base + len)`.
 fn page_write(pages: &PackedPages, base: u64, len: usize) -> Vec<u8> {
-    let held = pages.buffered(base, len).expect("buffered page");
-    let mut out = vec![0u8; len];
-    out[..held.len()].copy_from_slice(held);
+    let mut out = vec![0xaa; len];
+    pages.write_into(base, &mut out).expect("buffered page");
     out
 }
 
@@ -371,7 +606,7 @@ fn packed_append_over_stale_bytes_writes_the_same_pages() {
         let mut expected = Vec::new();
         // The buffer's first byte, in extent offsets.
         for base in [0, PAGE] {
-            scripted.pages.trim_to(base as u64);
+            scripted.pages.trim_to(base as u64).expect("trim");
             while expected.len() < base + PAGE + 512 {
                 let frame = scripted.frame(sequence);
                 let mut bytes = vec![0; frame.len()];

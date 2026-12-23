@@ -446,8 +446,7 @@ class ScopeTests(unittest.TestCase):
                 "trusted_coordinator_id": [125] * 32,
                 "wal_member_read_policy": "async",
                 "wal_prewrite": False,
-                "durability": {"max_unsynced_age_ms": None,
-                               "max_pending_completions": 4096},
+                "durability": {"max_pending_completions": 4096},
             },
             "tls": {"transport": {"kind": "tcp"},
                     "ca": str(parent / "tls" / "ca.der"),
@@ -461,8 +460,7 @@ class ScopeTests(unittest.TestCase):
             "ready_file": str(parent / "ready"),
             "stop_file": str(parent / "stop"),
             "r1_events": None,
-            "durability": {"tier": "synchronous", "max_unsynced_age_ms": None,
-                           "max_pending_completions": 4096},
+            "durability": {"tier": "synchronous", "max_pending_completions": 4096},
             "launch_nonce": "ab" * 16,
         }
 

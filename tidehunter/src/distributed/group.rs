@@ -130,6 +130,7 @@ pub(crate) fn live_member_block_len(batch: &CompleteBatch) -> usize {
 }
 
 /// Validated batches of one frame, not yet encoded.
+#[derive(Clone)]
 pub(crate) struct LiveFrame {
     /// Shared with the slot that publishes them.
     batches: FrameBatches,
@@ -195,20 +196,16 @@ impl LiveFrame {
         Ok(())
     }
 
-    /// Finish a frame whose batches are already in place at
-    /// [`Self::batch_offsets`]: the headers, the padding and the CRC. A copy
-    /// lane copies one batch away from the ordering thread; this is the only
-    /// part of [`Self::encode_into`] that must still run there.
-    pub(crate) fn seal_prefilled(
+    /// Fill `out` with bytes `from..from + out.len()` of the frame at `offset`
+    /// of `stream`.
+    pub(crate) fn encode_range_into(
         &self,
         stream: &Stream,
         offset: u64,
-        frame: &mut [u8],
+        from: usize,
+        out: &mut [u8],
     ) -> Result<(), GroupError> {
-        if frame.len() != self.len {
-            return Err(GroupError::InvalidFormat);
-        }
-        frame::seal(stream, offset, &sources(&self.batches), frame)?;
+        frame::encode_range(stream, offset, &sources(&self.batches), from, out)?;
         Ok(())
     }
 

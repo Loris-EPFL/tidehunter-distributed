@@ -46,7 +46,6 @@ fn shutdown_fixture() -> Fixture {
             config.storage.wal_file_bytes = 32768;
             config.storage.max_reference_metadata_bytes = 64 * 1024 * 1024;
             config.timeout = Duration::from_secs(5);
-            config.max_admitted_batches = 16;
             config.max_pending_batches = 16;
             config.max_pending_bytes = 4 * 1024 * 1024;
             config.owner_append_occupancy = 1;

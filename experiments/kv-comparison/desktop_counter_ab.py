@@ -234,7 +234,6 @@ def local_prepare_input(job, *, guest_root, address, service):
         "transport": {"kind": "tcp"},
         "owner_wal_geometry": job.get("owner_wal_geometry", "research"),
         "max_batches_per_partition": 16384,
-        "max_admitted_batches": 16384,
         "coordinator_cache_bytes": job.get("coordinator_cache_bytes", 0),
         "owner_wal_member_read": "async",
         "polling": "adaptive",

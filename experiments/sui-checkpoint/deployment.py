@@ -303,8 +303,7 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
                 live_target_pool=live_target_pool(
                     live_host, live_transport, partition, number),
                 wal_member_read_policy='async', wal_prewrite=True,
-                durability=dict(max_unsynced_age_ms=None,
-                                max_pending_completions=OWNER_MAX_PENDING_COMPLETIONS))
+                durability=dict(max_pending_completions=OWNER_MAX_PENDING_COMPLETIONS))
             if is_trusted(owner_transports[partition]):
                 # The trusted transports carry no client CA, so the owner names
                 # the one coordinator principal it admits.
@@ -333,7 +332,7 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             owners=owners, cache_bytes=coordinator_cache,
             max_pending_reads=256, pending_read_bytes=64*MIB)
         database = dict(storage=storage, endpoints=endpoints, tls=client_tls,
-            timeout=dict(secs=30, nanos=0), max_admitted_batches=storage['max_batches_per_partition'],
+            timeout=dict(secs=30, nanos=0),
             max_pending_batches=128, max_pending_bytes=256*MIB,
             write_profile_limit=write_profile_limit,
             read_cache_bytes=coordinator_cache,

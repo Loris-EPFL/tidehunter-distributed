@@ -731,6 +731,7 @@ pub(super) mod live_fencing {
     use super::*;
     use crate::distributed::group::CompleteGroup;
     use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+    use crate::distributed::nvmeof::live_storage::LiveWalSegment;
     use crate::distributed::nvmeof::live_target::{LiveFileIdentity, LiveTargetManager};
     use crate::distributed::nvmeof::{LiveTargetConfig, NvmeofTransport};
     use std::os::unix::fs::FileExt;
@@ -1941,12 +1942,13 @@ pub(super) mod live_fencing {
         node: &StorageNode,
         config: &NodeConfig,
         extents: usize,
-    ) -> u64 {
+    ) -> LiveWalSegment {
         let Response::LiveLeased(mut leased) =
             extent_exchange(node, Request::LeaseLiveExtent { epoch: 1 })
         else {
             panic!("expected leased extent")
         };
+        let first = leased.extent.segment.clone();
         for sequence in 0..extents {
             let frame = live_frame(
                 node,
@@ -1987,9 +1989,8 @@ pub(super) mod live_fencing {
                 leased = next;
             }
         }
-        let end = node.inventory.lock().active(1).unwrap().appended_frontier();
         fence_prepared(node, 2);
-        end
+        first
     }
 
     /// Exports the owner holds for a fenced epoch's first file, which the
@@ -2003,51 +2004,6 @@ pub(super) mod live_fencing {
         fence(node, epoch).unwrap();
         let log = node.log_for_test(epoch);
         wait_prepared(&log, 1);
-    }
-
-    fn history_page(
-        node: &StorageNode,
-        config: &NodeConfig,
-        from: u64,
-        end: u64,
-        sequence: u64,
-    ) -> live_wire::LiveRecoveryWire {
-        let Response::LiveRecovery(page) = extent_exchange(
-            node,
-            Request::ReplayLiveWal {
-                authority_epoch: 2,
-                source_epoch: 1,
-                from,
-                limit: 1,
-                require_end: end,
-            },
-        ) else {
-            panic!("expected WAL history page")
-        };
-        assert_eq!(page.entries.len(), 1);
-        let entry = &page.entries[0];
-        assert!(entry.binding.permanent);
-        let mut bytes = vec![0; entry.len as usize];
-        fs::File::open(&entry.segment.path)
-            .unwrap()
-            .read_exact_at(&mut bytes, entry.offset)
-            .unwrap();
-        assert_eq!(&bytes[..], batch(config, 1, sequence).encoded().as_ref());
-        page
-    }
-
-    fn release_history_page(node: &StorageNode, page: &live_wire::LiveRecoveryWire) {
-        assert!(matches!(
-            extent_exchange(
-                node,
-                Request::ReleaseLiveEpochPin {
-                    epoch: 2,
-                    token: page.epoch_pin_token,
-                },
-            ),
-            Response::NvmeofEpochReleased
-        ));
-        assert!(node.inventory.lock().live_pins.is_empty());
     }
 
     fn target_stats(node: &StorageNode) -> crate::distributed::nvmeof::LiveTargetStats {
@@ -2168,36 +2124,6 @@ pub(super) mod live_fencing {
         shutdown(&node, 4);
     }
 
-    #[test]
-    fn history_pages_reuse_retained_exports() {
-        {
-            let temp = tempdir::TempDir::new("retained-history-pages").unwrap();
-            let (config, node) = open_live(temp.path());
-            let end = leased_history(&node, &config, 2);
-            // The fence that sealed the stream write-protects its exports and
-            // keeps them for the life of their files.
-            assert!(target_stats(&node).owned_namespace_count > 0);
-            let first = history_page(&node, &config, 0, end, 0);
-            let exposed = target_stats(&node).namespaces_exposed;
-            release_history_page(&node, &first);
-            assert!(target_stats(&node).owned_namespace_count > 0);
-            let second = history_page(&node, &config, first.next.unwrap() as u64, end, 1);
-            assert_eq!(first.entries[0].segment, second.entries[0].segment);
-            assert!(
-                first.entries[0].binding == second.entries[0].binding,
-                "the sealed page reused a different export binding"
-            );
-            assert_eq!(target_stats(&node).namespaces_exposed, exposed);
-            release_history_page(&node, &second);
-            // A higher-epoch fence write-protects the sealed exports; they
-            // remain readable until their files are retired or the owner shuts
-            // down. The fenced epoch adds only its own prepared first file.
-            fence_prepared(&node, 3);
-            assert!(target_stats(&node).owned_namespace_count > 0);
-            shutdown(&node, 3);
-        }
-    }
-
     /// The packed layout's extent tail must not stop the owner's replay page.
     ///
     /// The rehearsal's cycle-1 open failed with `replay source failed: owner
@@ -2284,7 +2210,7 @@ pub(super) mod live_fencing {
             Request::ReplayLiveWal {
                 authority_epoch: 2,
                 source_epoch: 1,
-                from: 0,
+                from: live_wire::ReplayCursor::at(0),
                 limit: 16,
                 require_end: end,
             },
@@ -2292,7 +2218,7 @@ pub(super) mod live_fencing {
             panic!("expected WAL history page")
         };
         let versions: Vec<u64> = page
-            .entries
+            .batches
             .iter()
             .map(|entry| entry.receipt.version.sequence)
             .collect();
@@ -2301,8 +2227,7 @@ pub(super) mod live_fencing {
             vec![0, 1, 2, 3],
             "the history page crosses the packed tail and returns both extents' frames"
         );
-        assert_eq!(page.next, None, "the page covers the whole stream");
-        release_history_page(&node, &page);
+        assert!(page.next.is_none(), "the page covers the whole stream");
         shutdown(&node, 2);
     }
 
@@ -2311,10 +2236,7 @@ pub(super) mod live_fencing {
         for lifecycle in ["seal", "retire", "final"] {
             let temp = tempdir::TempDir::new("retained-history-lifecycle").unwrap();
             let (config, node) = open_live(temp.path());
-            let end = leased_history(&node, &config, 1);
-            let page = history_page(&node, &config, 0, end, 0);
-            let segment = &page.entries[0].segment;
-            release_history_page(&node, &page);
+            let segment = &leased_history(&node, &config, 1);
             assert!(target_stats(&node).owned_namespace_count > 0);
             node.with_lifecycle(|inventory, slot| {
                 let target = slot.as_mut().unwrap();
@@ -3307,7 +3229,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 53);
+    assert_eq!(PROTOCOL, 55);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -4189,14 +4111,17 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
         node.stop_file_preparers_for_test();
         node
     };
-    // Count the configfs steps of a successful open on a twin node.
+    // Count the configfs steps a successful open takes before its reply, on a
+    // twin node; the deferred teardown runs after it.
     let twin_temp = tempdir::TempDir::new("archive-retry-twin").unwrap();
     let twin = setup(&twin_temp);
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count_hook = {
         let count = count.clone();
         Box::new(move |_| {
-            count.fetch_add(1, Ordering::Relaxed);
+            if thread::current().name() != Some("archive-revoker") {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(())
         })
     };
@@ -4216,13 +4141,17 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     assert!(total_steps > 0);
     live_fencing::shutdown(&twin, 2);
 
-    // Fail the last configfs step of the sweep, then retry the same epoch.
+    // Fail the last of them, the removal of an old port link, which the reply
+    // waits for: the open is refused. Then retry the same epoch.
     let temp = tempdir::TempDir::new("archive-retry").unwrap();
     let node = setup(&temp);
     let fail_step = total_steps - 1;
     let fail_hook = {
         let mut seen = 0usize;
         Box::new(move |_| {
+            if thread::current().name() == Some("archive-revoker") {
+                return Ok(());
+            }
             let current = seen;
             seen += 1;
             if current == fail_step {
@@ -4263,6 +4192,71 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     assert_eq!(ready.map_revision, twin_ready.map_revision);
     assert_eq!(ready.archive_shards, twin_ready.archive_shards);
     assert_eq!(ready.entry_count, twin_ready.entry_count);
+    live_fencing::shutdown(&node, 2);
+}
+
+/// The teardown of old subsystems runs after ArchiveReady: a failure there does
+/// not fail the open, is retried, and shows in the target's error count.
+#[test]
+fn a_failed_deferred_teardown_is_retried_and_counted() {
+    let temp = tempdir::TempDir::new("archive-teardown-retry").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path());
+    let Response::LiveLeased(leased) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(
+            &node,
+            Request::Fence {
+                epoch: 2,
+                starts: Vec::new()
+            }
+        ),
+        Response::Status(_)
+    ));
+    node.stop_file_preparers_for_test();
+    let errors = node
+        .with_live_target(|target| target.stats())
+        .unwrap()
+        .errors;
+    node.with_live_target(|target| {
+        let mut failed = false;
+        target.set_configfs_hook(Box::new(move |_| {
+            if !failed && thread::current().name() == Some("archive-revoker") {
+                failed = true;
+                return Err(io::Error::other("injected teardown failure"));
+            }
+            Ok(())
+        }));
+    });
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    assert!(matches!(
+        live_fencing::extent_exchange(
+            &node,
+            Request::OpenLiveArchive {
+                epoch: 2,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        ),
+        Response::LiveArchiveReady(_)
+    ));
+    node.join_archive_revoker_for_test()
+        .expect("the retry finishes the teardown");
+    let old = temp
+        .path()
+        .join("configfs/subsystems")
+        .join(&leased.binding.nqn);
+    assert!(!old.exists(), "the old subsystem was not torn down");
+    assert_eq!(
+        node.with_live_target(|target| target.stats())
+            .unwrap()
+            .errors,
+        errors + 1
+    );
     live_fencing::shutdown(&node, 2);
 }
 

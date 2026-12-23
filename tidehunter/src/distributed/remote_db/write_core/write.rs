@@ -75,7 +75,7 @@ struct QueuedWindow<'a> {
     /// When the batches were queued for their owner; the caller's outcome
     /// deadline runs from here.
     submitted: Instant,
-    _credit: WriteCredit,
+    _credit: WriteCredit<'a>,
 }
 
 impl Drop for QueuedWindow<'_> {
@@ -225,8 +225,9 @@ impl WriteCore {
         if let (Some(started), Some(counters)) = (ack_started, staged) {
             counters.record_timing(LiveTimingStage::LeasedPutAck, elapsed(started), 1);
         }
-        // No queued routing/value handle retains caller backing after bind.
-        // Release even arbitrarily large source allocations before returning.
+        // Publication keeps no large caller buffer: the index and the value
+        // cache keep a key or value `Bytes` of the caller only when its buffer
+        // is at most 128 bytes larger (`into_owned`). Release the inputs.
         drop(inputs);
         self.stats
             .storage_wait_ns
@@ -320,6 +321,7 @@ impl WriteCore {
         Ok((version, address, batch))
     }
 
+    #[cfg(test)]
     pub(in crate::distributed::remote_db) fn submit(
         self: &Arc<Self>,
         mutations: Vec<Mutation>,
@@ -352,6 +354,7 @@ impl WriteCore {
     /// credit. An error in a later segment leaves the earlier segments
     /// admitted: it carries the window's first allocated version as
     /// `uncertain_version` (an uncertain prefix, as admission pressure did).
+    #[cfg(test)]
     pub(in crate::distributed::remote_db) fn submit_many(
         self: &Arc<Self>,
         inputs: &[Vec<Mutation>],

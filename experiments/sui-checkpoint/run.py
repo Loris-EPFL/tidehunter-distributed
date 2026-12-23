@@ -1145,9 +1145,9 @@ def reopen_fence_state(before, after):
     the fence's own first file and adopt the exports already held by the live
     owners.
 
-    A replay-created export is not observable at this build: the fence snapshot
+    An export created during open is not observable at this build: the fence snapshot
     is taken before the tail replay, and the owner's inline export statistics
-    (`LiveInlineExportStats.resolve`/`replay`) are not exported as metrics. D26
+    (`LiveInlineExportStats.resolve`) are not exported as metrics. D26
     itself is proven by `clean_restart_replays_only_the_tail_and_creates_no_export`
     in `tidehunter/src/distributed/remote_db/open_tests.rs`.
     """

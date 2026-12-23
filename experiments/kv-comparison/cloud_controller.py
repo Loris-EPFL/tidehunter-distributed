@@ -1489,7 +1489,7 @@ def confirm_owner_durability(proof, index, nonce):
     receipt = proof.get("durability_receipt")
     durability = receipt.get("durability") if isinstance(receipt, dict) else None
     if (not isinstance(durability, dict)
-            or set(durability) != {"max_unsynced_age_ms", "max_pending_completions"}
+            or set(durability) != {"max_pending_completions"}
             or receipt.get("partition") != index or receipt.get("launch_nonce") != nonce):
         raise SafetyError(f"owner {index} did not confirm its durability receipt for launch")
     return receipt
@@ -2806,13 +2806,14 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
             # directory keeps at most 1024 batches resident whatever the bound,
             # so the clamp changes admission only, not retained history.
             "max_batches_per_partition": min(MAX_ADMITTED_BATCHES, max(16384, storage_batches)),
-            "max_admitted_batches": MAX_ADMITTED_BATCHES,
             "coordinator_cache_bytes": job["coordinator_cache_bytes"],
             "owner_wal_member_read": "async",
             "polling": polling, "owner_wal_geometry": job.get("owner_wal_geometry", "research"),
             # PM QoS zero-latency request (L2): coordinator remote.yaml and every
             # owner launch file carry the same planned flag.
             "cpu_dma_latency": job.get("cpu_dma_latency", False)}
+    if binary_seal is not None:
+        prep["max_admitted_batches"] = MAX_ADMITTED_BATCHES  # required by archive binaries
     if "owner_wal_file_bytes" in job:
         prep["owner_wal_file_bytes"] = job["owner_wal_file_bytes"]
     limits = job.get("batch_limits")
@@ -5963,7 +5964,7 @@ class Controller:
             receipt = row.get("durability_receipt")
             if (not cloud_campaign.owner_receipt_is_fresh(previous, receipt)
                     or not isinstance(receipt.get("durability"), dict)
-                    or set(receipt["durability"]) != {"max_unsynced_age_ms", "max_pending_completions"}
+                    or set(receipt["durability"]) != {"max_pending_completions"}
                     or receipt["partition"] != index):
                 raise SafetyError(f"owner {index} did not publish a fresh receipt after restart")
             fresh.append((path, receipt))
