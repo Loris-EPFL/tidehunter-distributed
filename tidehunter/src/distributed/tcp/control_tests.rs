@@ -4391,6 +4391,9 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected live lease");
         };
+        // The test rewrites WAL files: the preparer of the lease must not
+        // export one of them meanwhile.
+        node.stop_file_preparers_for_test();
         let epoch_dir = config.root.join("epoch_0000000000000001");
         let file_bytes = config.partition.wal_file_bytes as usize;
         fs::write(
@@ -4457,6 +4460,9 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected live lease");
         };
+        // The test rewrites WAL files: the preparer of the lease must not
+        // export one of them meanwhile.
+        node.stop_file_preparers_for_test();
         let epoch_dir = config.root.join("epoch_0000000000000001");
         let file_bytes = config.partition.wal_file_bytes as usize;
         fs::write(
@@ -4561,6 +4567,9 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
     else {
         panic!("expected live lease");
     };
+    // The test rewrites WAL files: the preparer of the lease must not export
+    // one of them meanwhile.
+    node.stop_file_preparers_for_test();
     let epoch_dir = config.root.join("epoch_0000000000000001");
     let file_bytes = config.partition.wal_file_bytes as usize;
     for index in 0..1025u64 {
@@ -5457,6 +5466,9 @@ fn archive_retirement_tears_down_multiple_shards() {
     else {
         panic!("expected live lease");
     };
+    // The test rewrites WAL files: the preparer of the lease must not export
+    // one of them meanwhile.
+    node.stop_file_preparers_for_test();
     let epoch_dir = config.root.join("epoch_0000000000000001");
     let file_bytes = config.partition.wal_file_bytes as usize;
     for index in 0..1025u64 {
@@ -5592,6 +5604,9 @@ fn archive_retirement_ack_deduplicates_identities() {
     else {
         panic!("expected live lease");
     };
+    // The test rewrites WAL files: the preparer of the lease must not export
+    // one of them meanwhile.
+    node.stop_file_preparers_for_test();
     let epoch_dir = config.root.join("epoch_0000000000000001");
     let file_bytes = config.partition.wal_file_bytes as usize;
     fs::write(
