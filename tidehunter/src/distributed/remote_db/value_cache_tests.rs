@@ -19,6 +19,7 @@
 //! reads, the iterator and the range drop.
 
 use super::pipeline_tests::Fixture;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::codec::Mutation;
@@ -32,6 +33,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 /// 4-byte keys over 16 uniform cells (one cell per 4-bit prefix), with a native
 /// per-cell value cache of `cache` entries. `cache = 0` is native's "no cache".
@@ -386,11 +388,6 @@ fn an_unloaded_cell_serves_its_resident_value() {
     db.write_batch(vec![put(&key(1), 1)]).expect("write");
     db.drain().expect("drain");
     db.core.wait_settled().expect("settled");
-    // The durable-cut record of this fixture lags the published prefix; the
-    // native flush frontier is `min(durable, applied)`, so advance the durable
-    // front to the write to let one pass cover it (as the record itself would).
-    db.core.table.cuts().set_durable(db.core.table.current());
-
     db.flush_index()
         .expect("flush the dirty cell into an index blob");
     let cell = fixture.shape.ks(ks).cell_id(&key(1));
@@ -463,9 +460,6 @@ fn a_batch_of_unloaded_cells_answers_from_the_cache() {
     let core = db.remote_for_test().write_core();
     core.wait_settled().expect("settled");
     let table = db.remote_for_test().hybrid_table();
-    // The fixture's durable-cut record lags the published prefix, and the
-    // native flush frontier is `min(durable, applied)`.
-    table.cuts().set_durable(table.current());
     core.flush_index()
         .expect("flush the dirty cell into an index blob");
     for cell in [1u32, 2] {
@@ -525,8 +519,7 @@ fn a_mixed_batch_fetches_each_owner_once_for_the_misses_only() {
     let ks = KeySpace(0);
     let db = open(&fixture);
     for cell in 0..4u32 {
-        db.insert(ks, key(cell), vec![cell as u8; 8])
-            .expect("write");
+        on_owner(cell % 2, || db.insert(ks, key(cell), vec![cell as u8; 8])).expect("write");
     }
     db.wait_for_background_threads_to_finish()
         .expect("shut down before the reopen");
@@ -811,36 +804,117 @@ fn a_dead_owner_is_waited_for_once_per_multi_get() {
     }
     let db = open(&slot_fixture);
     let reader = &db.remote_for_test().reader;
+    let owners = owners_of(&db, &keys);
+    // The first keys of each page are read before the owner dies, twice so that
+    // the read cache admits them.
+    let cached = |index: usize| index % 256 < 8;
+    for index in (0..keys.len()).filter(|&index| cached(index)) {
+        for _ in 0..2 {
+            db.get(ks, &keys[index]).expect("warm the read cache");
+        }
+    }
+    let hits = reader.cache_hits();
+    db.get(ks, &keys[0]).expect("read a warm key");
+    assert_eq!(
+        reader.cache_hits(),
+        hits + 1,
+        "the read cache holds the key"
+    );
     reader.set_dead_owner_for_test(Some(1));
     let values = db.multi_get(ks, &keys);
     assert_eq!(
         reader.dead_owner_batches_for_test(),
         1,
-        "later pages do not ask the dead owner"
+        "neither the retry nor later pages ask the dead owner"
     );
     reader.set_dead_owner_for_test(None);
-    assert!(
-        values[..256].iter().all(Result::is_err),
-        "the page that met the deadline fails as a whole"
-    );
-    let later = &values[256..];
-    assert!(
-        later.iter().any(Result::is_err),
-        "keys of the dead owner fail on later pages"
-    );
-    for (index, value) in later.iter().enumerate() {
-        if let Ok(value) = value {
+    for (index, value) in values.iter().enumerate() {
+        if owners[index] == 1 && !cached(index) {
+            assert!(value.is_err(), "key {index} needed the dead owner");
+        } else {
             assert_eq!(
-                value.as_deref(),
-                Some([((index + 256) % 251) as u8; 8].as_slice()),
-                "a key of the other owner keeps its value"
+                value
+                    .as_ref()
+                    .unwrap_or_else(|error| panic!(
+                        "key {index} of owner {} is cached or of the live owner: {error:?}",
+                        owners[index]
+                    ))
+                    .as_deref(),
+                Some([(index % 251) as u8; 8].as_slice()),
+                "key {index}"
             );
         }
     }
-    assert!(
-        later.iter().any(Result::is_ok),
-        "the other owner keeps serving later pages"
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// The owner of each key's value, from the index. Call it before the keys are
+/// read: a cached value names no owner.
+fn owners_of(db: &Db, keys: &[Vec<u8>]) -> Vec<usize> {
+    let remote = db.remote_for_test();
+    let table = remote.hybrid_table();
+    let cut = table.live_cut();
+    keys.iter()
+        .map(|key| {
+            let resolved = table.resolve_value(KeySpace(0), key, cut).expect("index");
+            let Some(ResolvedValue::Position(position)) = resolved else {
+                panic!("a loaded value instead of a position");
+            };
+            remote
+                .reader
+                .owner_to_fetch(KeySpace(0), position, false)
+                .expect("not cached yet")
+        })
+        .collect()
+}
+
+#[test]
+fn a_wait_for_the_rings_of_one_owner_fails_only_its_keys() {
+    let slot_fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("remote-cache-owner-rings").expect("scratch directory"),
+        2,
+        128,
+        cached_shape(0),
+        2,
+        |config| config.timeout = Duration::from_secs(2),
+        |_| {},
     );
+    let ks = KeySpace(0);
+    // Three pages over all cells, so both owners hold some of each.
+    let keys: Vec<Vec<u8>> = (0..768u32)
+        .map(|index| (index.reverse_bits()).to_be_bytes().to_vec())
+        .collect();
+    {
+        let db = open(&slot_fixture);
+        for (index, key) in keys.iter().enumerate() {
+            db.insert(ks, key.clone(), vec![(index % 251) as u8; 8])
+                .expect("write");
+        }
+        db.wait_for_background_threads_to_finish()
+            .expect("shut down before the reopen");
+    }
+    let db = open(&slot_fixture);
+    let reader = &db.remote_for_test().reader;
+    let owners = owners_of(&db, &keys);
+    // Reads of owner 0 that do not end hold every ring it may claim: a page
+    // with its keys times out waiting, and the deadline names no owner.
+    let held = reader.service_for_test().hold_rings_for_test(0);
+    let values = db.multi_get(ks, &keys);
+    drop(held);
+    for (index, value) in values.iter().enumerate() {
+        if owners[index] == 0 {
+            assert!(value.is_err(), "key {index} needed a ring of owner 0");
+        } else {
+            assert_eq!(
+                value
+                    .as_ref()
+                    .expect("owner 1 reads over its own rings")
+                    .as_deref(),
+                Some([(index % 251) as u8; 8].as_slice()),
+                "key {index}"
+            );
+        }
+    }
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
@@ -940,9 +1014,10 @@ fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_its_keys() {
         );
     }
 
-    // (d) The cut batch has the same rule.
+    // (d) The cut batch has the same rule. The write filled the read cache: its
+    // values answer past a page deadline, and without them both keys fail.
     let cut_fixture = fixture("remote-cache-batch-fallback-cut", cached_shape(0));
-    let cut_db = cut_fixture.open();
+    let mut cut_db = cut_fixture.open();
     cut_db
         .write_batch(vec![put(&key(1), 1), put(&key(2), 2)])
         .expect("write");
@@ -951,6 +1026,17 @@ fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_its_keys() {
     cut_db
         .reader
         .set_read_many_fault_for_test(Some(io::ErrorKind::TimedOut));
+    let outcome = cut_db
+        .get_many_at_cut(ks, &[key(1), key(2)], cut, None, false)
+        .expect("a page deadline leaves the call answered");
+    for (slot, cell) in [1u8, 2].into_iter().enumerate() {
+        assert_eq!(
+            outcome[slot].as_ref().unwrap().as_deref(),
+            Some([cell; 8].as_slice()),
+            "the read cache answers cut slot {slot}",
+        );
+    }
+    cut_db.clear_read_cache();
     let outcome = cut_db
         .get_many_at_cut(ks, &[key(1), key(2)], cut, None, false)
         .expect("a page deadline leaves the call answered");

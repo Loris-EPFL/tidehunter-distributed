@@ -7,7 +7,6 @@ use super::RemoteDatabase;
 use super::pipeline_tests::Fixture;
 use super::write_core::write::owner_pin::on_owner;
 use crate::distributed::codec::Mutation;
-use crate::distributed::durability::DurableCutConfig;
 use crate::distributed::tcp::HeldWrite;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use minibytes::Bytes;
@@ -32,11 +31,6 @@ fn two_owners() -> Fixture {
             // One write command per frame, so a test can withhold one frame's
             // completion.
             config.frame_packing = Some(FramePacking::Off);
-            // No lag poll during a test: only the flush makes the cut advance.
-            config.durable_cut = DurableCutConfig {
-                lag_ms: 60_000,
-                ..DurableCutConfig::default()
-            };
         },
         |_| {},
     )
