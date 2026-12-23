@@ -106,7 +106,6 @@ fn cell_levels(
 
 struct ShardedFixture {
     table: HybridTable,
-    cuts: CutSources,
     ks: KeySpace,
     cell: CellId,
     shards: Vec<(Vec<u8>, IndexShard)>,
@@ -133,7 +132,7 @@ impl ShardedFixture {
             dir.path(),
             sharded_shape(),
             &config,
-            cuts.clone(),
+            cuts,
             Metrics::new(),
             &[0],
         )
@@ -158,8 +157,7 @@ impl ShardedFixture {
         }
         let head = version(u64::from(SHARDED_KEYS) + 1);
         table.advance_applied(head);
-        cuts.set_durable(head);
-        let stored = rebuild_control_region(&table, true, Some(head), &[], &[])
+        let stored = rebuild_control_region(&table, true, Some(head), &[], &[], || Ok(true))
             .expect("promote and unload sharded cell");
         assert!(stored.stored, "initial promotion must store a region");
 
@@ -183,7 +181,6 @@ impl ShardedFixture {
         let shards: Vec<(Vec<u8>, IndexShard)> = shard_map.into_iter().collect();
         Self {
             table,
-            cuts,
             ks,
             cell,
             shards,
@@ -330,7 +327,6 @@ fn sharded_cell_relocation_caches_shards_for_unsorted_updates_and_skips_l0_and_o
         )
         .expect("publish L0 overwrite");
     fixture.table.advance_applied(version(overwrite_seq + 1));
-    fixture.cuts.set_durable(version(overwrite_seq + 1));
 
     let old_s1_a = fixture.expected_position(s1_a);
     let old_s1_b = fixture.expected_position(s1_b);

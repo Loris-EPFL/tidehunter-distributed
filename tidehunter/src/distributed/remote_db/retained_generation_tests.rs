@@ -41,15 +41,6 @@ pub(super) const VALUE: usize = 8 * KIB as usize;
 /// About 2.4 MiB of 8 KiB values: more than two whole 1 MiB files, so a pass
 /// has a complete file to reclaim.
 pub(super) const WRITES: u64 = 300;
-/// Quiet but reactive: the owner pollers sample their nudge flag every quarter
-/// lag, so the lag must be short against the wait's production bound
-/// (`8 x lag + timeout`, capped at 120 s) for the wait's own request to be
-/// served. The timer nudge (a lag after the first unsynced receipt) is not what
-/// the tests rely on: they assert on the wait's `targeted_syncs`.
-const QUIET_LAG_MS: u64 = 10_000;
-/// The longest durable-cut lag the configuration accepts (one hour): the
-/// coordinator never asks the owner for a sync on its own while a test runs.
-const IDLE_LAG_MS: u64 = 3_600_000;
 /// Bound of every coordinator and owner operation of the fixture. It only
 /// turns a stuck operation into a failure; no test relies on it expiring.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -108,10 +99,6 @@ pub(super) fn fixture_eager() -> Fixture {
             // These fixtures expect budget-independent pass progress, as
             // before the production default moved to native's 5%.
             config.index.relocation_max_reclaim_pct = 100;
-            config.durable_cut = DurableCutConfig {
-                lag_ms: QUIET_LAG_MS,
-                ..DurableCutConfig::default()
-            };
             config.storage.batch_limits = BatchLimits {
                 max_operations: 32,
                 max_encoded_bytes: 64 * KIB as usize,
@@ -1321,7 +1308,6 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     use std::os::unix::fs::FileExt;
 
     let mut fixture = fixture_eager();
-    fixture.config.durable_cut.lag_ms = IDLE_LAG_MS;
     let db = fixture.open();
     let generation = db.epoch();
     let ks = KeySpace(0);
@@ -1508,9 +1494,6 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     );
     file.sync_all().unwrap();
     drop(file);
-    // The hour-long lag only kept the suffix unsynced before the crash. The
-    // reopened coordinator needs a reactive durable cut for its relocation passes.
-    fixture.config.durable_cut.lag_ms = QUIET_LAG_MS;
     fixture.restart_owners().unwrap();
     // Checked before the coordinator opens: an owner scan that resumed behind
     // the invalid frame would also break the coordinator's replay, and the

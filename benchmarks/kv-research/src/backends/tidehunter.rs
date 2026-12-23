@@ -991,7 +991,6 @@ async fn open_with_shape_and_index(
                 options.max_batches_per_partition,
                 options.batch_limits,
                 LocalFixtureTuning {
-                    durable_cut: options.durable_cut,
                     geometry: options.local_geometry,
                     index: options.index,
                 },
@@ -1284,7 +1283,6 @@ async fn open_with_shape_and_index(
     });
     effective_configuration["durability_tier"] =
         serde_json::json!(options.durability_tier.as_str());
-    effective_configuration["durable_cut"] = serde_json::to_value(options.durable_cut)?;
     effective_configuration["durability"] = durability_receipt;
     effective_configuration["live_write"] = live_write_evidence.clone();
     effective_configuration["durability"]["live_write"] = live_write_evidence;
@@ -1310,7 +1308,6 @@ async fn open_with_shape_and_index(
 /// Coordinator and owner WAL tuning of the local ordinary-file fixture.
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 struct LocalFixtureTuning {
-    durable_cut: Option<tidehunter::distributed::durability::DurableCutConfig>,
     geometry: Option<LocalGeometry>,
     index: Option<FixtureIndexGeometry>,
 }
@@ -1343,7 +1340,6 @@ fn open_local_fixture(
         None => fresh_owners(u32::try_from(owner_count)?)?,
     };
     let LocalFixtureTuning {
-        durable_cut,
         geometry,
         index,
     } = tuning;
@@ -1355,7 +1351,6 @@ fn open_local_fixture(
         fragment_bytes: geometry.fragment_bytes,
         wal_file_bytes: geometry.wal_file_bytes,
         max_admitted_batches: max_batches,
-        durable_cut,
         index,
     }
     .spec(root, addresses);

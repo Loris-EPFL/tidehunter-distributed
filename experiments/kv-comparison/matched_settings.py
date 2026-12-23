@@ -82,7 +82,7 @@ REMOTE_CONFIG_FIELDS = (
     "read_grants_per_owner", "cpu_dma_latency",
     "max_pending_reads", "max_pending_read_bytes", "write_profile_limit",
     "coordinator_lease_ms", "resume_transient_writes", "live_nvme",
-    "durable_cut", "frame_packing", "index",
+    "frame_packing", "index",
 )
 
 SHARED_INDEX_DESCRIPTIONS = {

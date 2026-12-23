@@ -32,38 +32,6 @@ fn manifest(db: &RemoteDatabase) -> AuthorityManifest {
         .unwrap()
 }
 
-/// Waits until the persisted durable cut covers `version` and the index
-/// table's durable cut has advanced past it.
-///
-/// Native owners acknowledge before sync, so a native flush stores only the
-/// durable prefix (A25). The wait is the production relocation wait
-/// (`DurableCut::wait_through`): it nudges the owners and parks on the cut
-/// actor's advance notification, so it follows observed progress and never a
-/// sleep. The actor stores the persisted cut and wakes that wait before it
-/// advances the table's durable cut, so the wait alone does not order the two.
-/// The actor sends its persist event after the table advance; the event
-/// channel, armed before the wait, is the signal that closes the gap.
-fn await_durable(db: &RemoteDatabase, version: BatchVersion) {
-    let cut = db
-        .core
-        .durable_cut
-        .get()
-        .expect("a tracked native epoch has a durable cut");
-    let persisted = cut.persisted_events();
-    let next = version.sequence + 1;
-    cut.wait_through(next, Duration::from_secs(30), Duration::from_millis(20))
-        .expect("the owner syncs the acknowledged batch");
-    let covered = BatchVersion {
-        epoch: version.epoch,
-        sequence: next,
-    };
-    while db.core.table.cuts().durable() < covered {
-        persisted
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the cut actor publishes the durable cut it persisted");
-    }
-}
-
 /// Config and named error of the off-Linux open tests. Those tests compile and
 /// run only off Linux; on this Linux workstation they are checked by
 /// `cargo check --tests --target x86_64-apple-darwin` and never executed.
@@ -1277,9 +1245,9 @@ fn pre_generation_authority_manifest_is_rejected_without_rewrite() {
 
 #[test]
 fn native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled() {
-    // Native owners acknowledge before sync. A stored control region is headed
-    // at the lowest cell frontier and never names a cut above the durable cut
-    // (A25), so it cannot cover a batch whose owner has not synced.
+    // Native owners acknowledge before sync. The store waits for every batch
+    // allocated before it, so no stored region covers a batch whose owner has
+    // not synced, and it stores once the owner synced.
     let fixture = Fixture::new();
     let db = fixture.open();
     let epoch = db.epoch();
@@ -1322,16 +1290,9 @@ fn native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled() {
         "the stored region covered the batch before its owner synced"
     );
     assert!(still_unsynced, "the owner had already synced the batch");
-    // After the owner synced, the persisted durable cut covers the batch and
-    // the stored region never names a cut above it.
-    await_durable(&db, version);
     assert!(
-        db.core.table.cuts().durable() > version,
-        "the durable cut must cover the synced batch"
-    );
-    assert!(
-        db.core.table.stored_cut() <= db.core.table.cuts().durable(),
-        "the stored region must not name a cut above the durable cut"
+        stored.cut > version && db.durable_cut_stats().persisted_next > version.sequence,
+        "the store covers the batch once its owner synced: {stored:?}"
     );
     // The owner reports its synced prefix through the strict live root: the
     // durable cut can cover the batch only after the root covers it.

@@ -116,7 +116,6 @@ pub(super) fn coordinator_config(
         coordinator_lease_ms: 30_000,
         resume_transient_writes: true,
         live_nvme: live_config(),
-        durable_cut: Default::default(),
         frame_packing: Default::default(),
         index: Default::default(),
     }

@@ -9,9 +9,6 @@ use crate::distributed::tcp::HeldWrite;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::KeyType;
 
-/// No nudge can fire during a test: the cut moves only by flush or report.
-const QUIET_LAG_MS: u64 = 3_600_000;
-
 /// Simulates an owner power loss that keeps only bytes below `synced`: zeroes
 /// the rest of the epoch's first WAL file, like dropped dirty pages of a
 /// preallocated file. Every test that uses it writes into one file.
@@ -37,8 +34,8 @@ fn lose_wal_bytes_above(fixture: &Fixture, owner: usize, epoch: u64, synced: u64
 /// least one 4 KiB block, so with the default 4 KiB fragments every write
 /// fills its extent and the extent close requests a sync. Here a frame stays
 /// far below a fragment: no close, no new WAL file, so after the first lease
-/// only a nudge or an explicit flush syncs the owner.
-fn wide_fixture(owners: usize, durable_cut: DurableCutConfig) -> Fixture {
+/// only a store or an explicit flush syncs the owner.
+fn wide_fixture(owners: usize) -> Fixture {
     Fixture::new_with_root(
         tempdir::TempDir::new("durable-cut").unwrap(),
         owners,
@@ -46,19 +43,11 @@ fn wide_fixture(owners: usize, durable_cut: DurableCutConfig) -> Fixture {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.durable_cut = durable_cut;
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
         },
         |_| {},
     )
-}
-
-fn quiet() -> DurableCutConfig {
-    DurableCutConfig {
-        lag_ms: QUIET_LAG_MS,
-        ..DurableCutConfig::default()
-    }
 }
 
 fn put(key: u32, value: u8) -> Mutation {
@@ -82,15 +71,12 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<u8> {
 /// still in the surviving prefix.
 #[test]
 fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
-    let mut fixture = wide_fixture(1, quiet());
+    let mut fixture = wide_fixture(1);
     let db = fixture.open();
     let epoch = db.epoch();
-    let baseline = db
-        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
         .unwrap();
-    db.core
-        .await_copies_durable(baseline, &std::sync::atomic::AtomicBool::new(false))
-        .expect("sync the baseline batch");
+    db.core.flush_durable().expect("sync the baseline batch");
     let log = fixture.nodes[0].log_for_test(epoch);
     let durable_end = log.durable_progress().synced_end;
     let ks = fixture.shape.iter_ks().next().expect("one keyspace");
@@ -120,9 +106,9 @@ fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
         "premise: the drop frame is above the synced end"
     );
     log.fail_next_persist();
-    // The pass must defer and sync through the drop floor. The injected owner
-    // failure turns that sync into an error and leaves the previous region
-    // untouched; the defective path stores the cleared cells here.
+    // The store waits for the owners before it stores the clear. The injected
+    // owner failure turns that wait into an error and leaves the previous
+    // region untouched; the defective path stores the cleared cells here.
     let _ = db.core.snapshot_table();
     drop(log);
     super::tests::fail_stop_without_checkpoint(db);
@@ -149,7 +135,6 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.durable_cut = quiet();
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
         },
@@ -157,12 +142,8 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
     );
     let db = fixture.open();
     let epoch = db.epoch();
-    let baseline = db
-        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
         .unwrap();
-    db.core
-        .await_copies_durable(baseline, &std::sync::atomic::AtomicBool::new(false))
-        .expect("sync the baseline batch");
     db.core.flush_index().expect("store the initial region");
     let ks = fixture.shape.iter_ks().next().expect("one keyspace");
     let cell = ks.cell_id(&10u32.to_be_bytes());
@@ -196,13 +177,9 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
         !deferred.stored,
         "a timed-out owner sync must not store the pass: {deferred:?}"
     );
-    assert_eq!(
-        deferred.deferred_sync,
-        Some(BatchVersion {
-            epoch: dropped.epoch,
-            sequence: dropped.sequence.saturating_add(1),
-        }),
-        "the deferred pass reports the drop floor"
+    assert!(
+        db.core.table.stored_cut() <= dropped,
+        "the stored region must not cover the unsynced drop"
     );
     assert!(
         entered.try_recv().is_ok(),
@@ -339,7 +316,7 @@ fn recovered_epoch(stats: &RecoveryStats, epoch: u64) -> RecoveredCut {
 #[test]
 fn lost_owner_tail_stops_at_the_first_missing_batch() {
     for lost in [0usize, 1] {
-        let mut fixture = wide_fixture(2, quiet());
+        let mut fixture = wide_fixture(2);
         let db = fixture.open();
         let epoch = db.epoch();
         let v0 = db
@@ -402,7 +379,7 @@ fn lost_owner_tail_stops_at_the_first_missing_batch() {
 /// the other owners are dropped and the one prefix is recorded.
 #[test]
 fn a_missing_batch_drops_later_batches_on_several_owners() {
-    let mut fixture = wide_fixture(3, quiet());
+    let mut fixture = wide_fixture(3);
     let db = fixture.open();
     let epoch = db.epoch();
     db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
@@ -450,7 +427,7 @@ fn a_missing_batch_drops_later_batches_on_several_owners() {
 /// frame; a later valid frame on the same owner is not replayed.
 #[test]
 fn same_owner_middle_frame_gap_stops_at_the_missing_batch() {
-    let mut fixture = wide_fixture(1, quiet());
+    let mut fixture = wide_fixture(1);
     let db = fixture.open();
     let epoch = db.epoch();
     db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
@@ -501,7 +478,7 @@ struct EpochChain {
 /// a longer prior epoch-1 end (`claim_first`), the crash image after a prior
 /// open whose epoch-1 tail is missing from the WAL.
 fn epoch_chain(empty_first: bool, claim_first: u64) -> EpochChain {
-    let fixture = wide_fixture(2, quiet());
+    let fixture = wide_fixture(2);
     let db = fixture.open();
     let first = db.epoch();
     if !empty_first {
@@ -678,7 +655,7 @@ fn crash_during_recovery_repeats_the_same_prefix() {
 
 #[test]
 fn a_range_drop_above_the_first_missing_batch_does_not_apply() {
-    let mut fixture = wide_fixture(2, quiet());
+    let mut fixture = wide_fixture(2);
     let db = fixture.open();
     let epoch = db.epoch();
     db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
@@ -781,7 +758,7 @@ fn lose_tail_after_a_stored_region(
 /// serves one prefix, and no stored head refuses it.
 #[test]
 fn two_lost_tails_over_two_opens_keep_one_prefix() {
-    let mut fixture = wide_fixture(2, quiet());
+    let mut fixture = wide_fixture(2);
     let db = fixture.open();
     let first = db.epoch();
     lose_tail_after_a_stored_region(&mut fixture, db, 1, [1, 2, 3]);
@@ -810,7 +787,7 @@ fn a_crash_at_any_open_step_after_a_lost_tail_keeps_the_same_prefix() {
         OpenInterruption::AfterCutRecord,
         OpenInterruption::AfterServed,
     ] {
-        let mut fixture = wide_fixture(2, quiet());
+        let mut fixture = wide_fixture(2);
         let db = fixture.open();
         let first = db.epoch();
         lose_tail_after_a_stored_region(&mut fixture, db, 1, [1, 2, 3]);
@@ -844,7 +821,6 @@ fn stored_index_above_the_recovered_end_refuses_the_open() {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.durable_cut = quiet();
             config.index.snapshot_unload_threshold = u64::MAX;
             config.index.snapshot_written_bytes = u64::MAX;
             config.storage.fragment_bytes = 64 * 1024;
@@ -896,7 +872,7 @@ fn stored_index_above_the_recovered_end_refuses_the_open() {
 
 #[test]
 fn several_clients_in_sequence_share_the_recovered_prefix() {
-    let mut fixture = wide_fixture(2, quiet());
+    let mut fixture = wide_fixture(2);
     let first = {
         let db = fixture.open();
         let epoch = db.epoch();
@@ -1061,7 +1037,6 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.durable_cut = quiet();
             config.index.snapshot_unload_threshold = 0;
             config.index.snapshot_written_bytes = u64::MAX;
             config.index.unload_jitter_pct = 0;
@@ -1076,15 +1051,11 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
     let mut db = fixture.open();
     let mut observed = Vec::new();
     for phase in 0..4u32 {
-        let first = db
-            .write_batch(
-                fixture.operation(0, u64::from(phase) * 2 + 1),
-                vec![put_value(phase * 2 + 1, (phase + 1) as u8)],
-            )
-            .unwrap();
-        db.core
-            .await_copies_durable(first, &std::sync::atomic::AtomicBool::new(false))
-            .expect("sync the first batch");
+        db.write_batch(
+            fixture.operation(0, u64::from(phase) * 2 + 1),
+            vec![put_value(phase * 2 + 1, (phase + 1) as u8)],
+        )
+        .unwrap();
         db.core.flush_index().expect("store the region pair");
         db.write_batch(
             fixture.operation(0, u64::from(phase) * 2 + 2),
@@ -1109,55 +1080,26 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
     db.shutdown().unwrap();
 }
 
-/// Owner 1 never receives a batch and stays idle; owner 0 lags until the actor
-/// nudges it. The nudge is the only sync trigger here (Native, frames far
-/// below a fragment), so the paused sync proves it, and the cut moves past the
-/// idle owner once the sync completes.
-///
-/// Leased route: the first write of the epoch takes owner 0's first lease,
-/// whose WAL file and directory-entry durability step is the same owner
-/// persist hook. A warm-up write therefore takes that lease and is itself
-/// carried by a nudge before the hook is armed; the measured write then uses
-/// the open extent, so the hook can only catch the nudge's sync.
+/// As native, writes alone ask no owner to sync: only a control-region store or
+/// an explicit flush does, and an idle owner does not pin the cut then.
 #[test]
-fn lagging_owner_is_nudged_and_idle_owner_does_not_pin_the_cut() {
-    let fixture = wide_fixture(
-        2,
-        DurableCutConfig {
-            lag_ms: 20,
-            ..DurableCutConfig::default()
-        },
-    );
+fn writes_without_a_store_or_flush_ask_no_owner_to_sync() {
+    let fixture = wide_fixture(2);
     let db = fixture.open();
-    let cut = db.core.durable_cut.get().unwrap();
-    let persisted = cut.persisted_events();
-    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
-    // Parallel publication advances the published floor only on tracker
-    // passes, and the durable cut is the minimum of that floor and the
-    // synced ends: settle so the crossing feeds the cut before the event
-    // is observed.
+    for sequence in 1..=8 {
+        db.write_batch(fixture.operation(0, sequence), vec![put(1, sequence as u8)])
+            .unwrap();
+    }
     db.core.wait_settled().unwrap();
-    assert_eq!(persisted.recv_timeout(PROGRESS_CAP).unwrap(), 1);
-    let warm = db.durable_cut_stats();
-    assert_eq!(warm.persisted_next, 1);
-    assert!(warm.nudges >= 1);
-    let (entered, resume) = fixture.nodes[0]
-        .log_for_test(db.epoch())
-        .pause_next_persist();
-    db.write_batch(fixture.operation(0, 2), vec![put(2, 2)])
-        .unwrap();
-    entered.recv_timeout(PROGRESS_CAP).unwrap();
-    assert!(persisted.try_recv().is_err(), "cut moved before the sync");
-    assert!(db.durable_cut_stats().nudges > warm.nudges);
-    resume.send(()).unwrap();
-    // The resumed sync lifts the synced ends; settle so the second
-    // batch's floor crossing feeds the cut as well.
-    db.core.wait_settled().unwrap();
-    assert_eq!(persisted.recv_timeout(PROGRESS_CAP).unwrap(), 2);
-    let stats = db.durable_cut_stats();
-    assert_eq!(stats.persisted_next, 2);
-    assert!(stats.reports > warm.reports);
+    // An age bound of the order of the removed 1 s default would have asked by
+    // now; a slow machine can only let a regression pass, never fail this.
+    std::thread::sleep(Duration::from_millis(1_200));
+    let idle = db.durable_cut_stats();
+    assert_eq!((idle.targeted_syncs, idle.nudges, idle.reports), (0, 0, 0));
+    db.core.flush_durable().unwrap();
+    let flushed = db.durable_cut_stats();
+    assert_eq!(flushed.persisted_next, 8, "{flushed:?}");
+    assert_eq!(db.core.durable_cut_owner_nudges(1), 0, "owner 1 is idle");
     db.shutdown().unwrap();
 }
 
@@ -1277,7 +1219,7 @@ fn native_sharding_option_controls_hybrid_promotion_and_reopen() {
 /// until the persist resumes.
 #[test]
 fn flush_waits_for_owner_sync_before_returning() {
-    let fixture = wide_fixture(1, quiet());
+    let fixture = wide_fixture(1);
     let db = fixture.open();
     let epoch = db.epoch();
     db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
@@ -1366,7 +1308,7 @@ fn flush_waits_for_owner_sync_before_returning() {
 /// and does not issue a nudge to an owner whose receipts are already synced.
 #[test]
 fn flush_nudges_only_the_lagging_owner() {
-    let fixture = wide_fixture(2, quiet());
+    let fixture = wide_fixture(2);
     let db = fixture.open();
     let epoch = db.epoch();
     db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
@@ -1435,7 +1377,6 @@ fn flush_waiting_when_the_cut_stops_returns_the_stopped_error() {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.durable_cut = quiet();
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
         },
@@ -1489,7 +1430,6 @@ fn flush_times_out_with_a_wedged_owner() {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.durable_cut = quiet();
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
             config.timeout = Duration::from_secs(20);
@@ -1545,7 +1485,7 @@ fn flush_times_out_with_a_wedged_owner() {
 /// typed durable-cut failure, not a timeout.
 #[test]
 fn flush_reports_a_terminal_owner_failure() {
-    let mut fixture = wide_fixture(1, quiet());
+    let mut fixture = wide_fixture(1);
     let db = fixture.open();
     let epoch = db.epoch();
     db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
@@ -1574,7 +1514,7 @@ fn flush_reports_a_terminal_owner_failure() {
 /// the exact synced prefix with no index entry pointing into missing data.
 #[test]
 fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
-    let mut fixture = wide_fixture(1, quiet());
+    let mut fixture = wide_fixture(1);
     let db = fixture.open();
     let epoch = db.epoch();
     db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
@@ -1725,7 +1665,7 @@ fn wait_frames_written(db: &RemoteDatabase, owner: usize, before: u64, frames: u
 /// loses the front frame: recovery keeps the contiguous valid prefix only.
 #[test]
 fn confirmed_frame_above_a_missing_held_frame_is_not_recovered() {
-    let mut fixture = wide_fixture(2, quiet());
+    let mut fixture = wide_fixture(2);
     fixture.config.frame_packing = Some(FramePacking::Off);
     let mut db = fixture.open();
     let epoch = db.epoch();

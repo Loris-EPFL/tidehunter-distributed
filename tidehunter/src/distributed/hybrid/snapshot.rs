@@ -10,27 +10,23 @@
 //! * the **stale-cell threshold** and the **root trigger** are value-byte
 //!   distances (`snapshot_unload_threshold`, `snapshot_written_bytes`) exactly
 //!   as native, taken from the monotone published-byte counter (I2b);
-//! * the **value WAL fsync** becomes a release-mode proof that the region head
-//!   is at or below the Version B durable cut. Native syncs because its
-//!   `last_processed` is an in-process frontier with no durable record; the
-//!   hybrid's cut covers only owner-synced batches, so every position the
-//!   stored region names is already owner-synced. A head above the cut is a
-//!   Version B defect: the pass stores nothing and reports `Invalid`, which is
-//!   the fail-closed behaviour native's `expect` provides.
+//! * the **value WAL fsync** becomes the durability gate: the store waits until
+//!   every version allocated before it is synced on its owner, so every
+//!   position the region and its blobs name is owner-synced.
 //!
 //! Ordering that must not be rearranged:
 //!
 //! 1. a cut latch is pinned across both passes, so promotion cannot walk past
-//!    the head this pass will prove (native's flush frontier cannot pass
+//!    the head this pass stores (native's flush frontier cannot pass
 //!    `last_processed` for the same reason);
 //! 2. both passes run unconditionally, so a stalled cut still force-flushes
 //!    stale cells, relocates and collects garbage exactly as native does;
 //! 3. the cut the region names is native's `replay_from` — the minimum
 //!    `last_processed` over the snapshot's non-empty cells, capped at the head —
 //!    not the head itself: a dirty cell that was not flushed is replayed from
-//!    its own frontier instead of being lost. The cut is proved durable and the
-//!    owner views are drained at it **after** the snapshot, because the
-//!    per-cell frontiers the snapshot captured are what the region will name;
+//!    its own frontier instead of being lost. The owners are synced and their
+//!    views drained at it **after** the snapshot, because the per-cell
+//!    frontiers the snapshot captured are what the region will name;
 //! 4. only the region store and the unlink are conditional on the cut having
 //!    advanced. Without a new region on disk, deleting a file the previous
 //!    region names would break recovery.
@@ -200,10 +196,6 @@ pub(crate) struct StoredSnapshot {
     /// serving stream with no stored row for its current generation contributes
     /// 0, because a new generation replays from its start.
     pub(crate) replay_from: u64,
-    /// A `DropCells` clear included in the captured cells requires this
-    /// version to be durable before the region may be stored. The pass stored
-    /// nothing; the caller syncs owners through this version and retries.
-    pub(crate) deferred_sync: Option<BatchVersion>,
 }
 
 /// One native snapshot pass over the hybrid index.
@@ -213,21 +205,27 @@ pub(crate) struct StoredSnapshot {
 /// that is no longer serving keeps the replay floor retirement and trim need.
 /// `durable_ends` holds, per owner partition, the proven durable byte end of
 /// its serving stream; the pass reads it when it takes the fronts.
+///
+/// `durable` is the store's durability gate, native's value WAL sync before the
+/// region. A pass that will store calls it after pass 2 captured every cell:
+/// `Ok(true)` once every version allocated by then is synced on its owner,
+/// `Ok(false)` when the pass must store nothing. No latch or region lock is
+/// held while it runs.
 pub(crate) fn rebuild_control_region(
     table: &HybridTable,
     force_store: bool,
     promotion_cut: Option<BatchVersion>,
     older: &[OlderStream],
     durable_ends: &[(u32, &AtomicU64)],
+    durable: impl FnOnce() -> Result<bool, LocalDbError>,
 ) -> Result<StoredSnapshot, LocalDbError> {
     // One pass at a time (see `TableInner::pass`): the stored cut and the head
     // below are read under it, so no other pass can store between this pass
     // choosing its head and storing it.
     let _single_flight = table.pass_lock().lock();
     let stored = table.stored_cut();
-    // The head this pass stores at. It is `min(durable, applied, lowest held
-    // latch)` raised to the stored head, so it never moves back and never
-    // exceeds the durable cut. Pinning the clamp at exactly this value keeps the
+    // The head this pass stores at. It is `min(applied, lowest held latch)`
+    // raised to the stored head, so it never moves back. Pinning the clamp at exactly this value keeps the
     // two cuts from being compared: every cell frontier the snapshot captures is
     // at or below the pin, whatever `last_processed()` reports before or after.
     let head = table.stored_target();
@@ -259,12 +257,10 @@ pub(crate) fn rebuild_control_region(
             forced: false,
             promotion_cut: flush_frontier,
             replay_from: stored_serving_replay_from(table),
-            deferred_sync: None,
         });
     }
     // Pin the clamp across both passes. Without it the frontier advances while
-    // the pass runs, and the region would name flushed cells above the head this
-    // pass proves durable. The pin is released when it drops at the end.
+    // the pass runs, and the region would name flushed cells above its head.
     let latch = table.pin_cut(head);
 
     let large_table = table.large_table();
@@ -304,13 +300,13 @@ pub(crate) fn rebuild_control_region(
     );
 
     // Pass 2: force-relocate low-occupancy files, wait for them, snapshot.
-    let mut region = table.region().lock();
+    let region = table.region().lock();
     let _timer = table
         .metrics()
         .rebuild_control_region_time_mcs
         .clone()
         .mcs_timer();
-    let _snapshot_timer = table.metrics().snapshot_lock_time_mcs.clone().mcs_timer();
+    let snapshot_timer = table.metrics().snapshot_lock_time_mcs.clone().mcs_timer();
     let snapshot = large_table.relocate_and_snapshot(loader, &relocate_files);
     // Read the DropCells floor after the snapshot captured every cell under its
     // row lock. A clear the capture saw released that row lock after raising
@@ -392,7 +388,6 @@ pub(crate) fn rebuild_control_region(
                 region.stream_fronts(),
                 &table.stream_fronts(),
             ),
-            deferred_sync: None,
         });
     }
     if !force_store && cut <= stored {
@@ -419,14 +414,25 @@ pub(crate) fn rebuild_control_region(
             forced: false,
             promotion_cut: stored,
             replay_from: matched_serving_replay_from(region.stream_fronts(), &serving),
-            deferred_sync: None,
         });
     }
-    // A DropCells clear included in the captured cells must be durable on the
-    // owners before the region can store it. Defer without storing or unlinking
-    // so the caller can sync through `stored_head` and retry outside every
-    // snapshot lock.
-    if stored_head > table.durable_cut() {
+    // A forced pass whose cut did move is an ordinary store: the re-pointed
+    // cells were flushed anyway, and the new cut is what the region must name.
+    let forced_same_cut = force_store && cut == stored;
+    // What the caller sees as the promotion frontier: the cut on the ordinary
+    // path, the relocation clamp on a same-cut forced store.
+    let stored_promotion = if forced_same_cut { flush_frontier } else { cut };
+    // Native syncs the value WAL here. Every position the region and its blobs
+    // name (entries, relocation copies, the drop floor) was allocated before the
+    // passes above captured it, so a version sampled inside the gate is above
+    // all of them. Only this pass holder drains the streams or writes the
+    // region, and the captured data does not change, so the latch and the
+    // region lock are free while the owners sync.
+    drop(snapshot_timer);
+    drop(region);
+    drop(latch);
+    if !durable()? {
+        let region = table.region().lock();
         return Ok(StoredSnapshot {
             cut: stored,
             stored: false,
@@ -436,22 +442,9 @@ pub(crate) fn rebuild_control_region(
                 region.stream_fronts(),
                 &table.stream_fronts(),
             ),
-            deferred_sync: Some(stored_head),
         });
     }
-    // A forced pass whose cut did move is an ordinary store: the re-pointed
-    // cells were flushed anyway, and the new cut is what the region must name.
-    let forced_same_cut = force_store && cut == stored;
-    // What the caller sees as the promotion frontier: the cut on the ordinary
-    // path, the relocation clamp on a same-cut forced store.
-    let stored_promotion = if forced_same_cut { flush_frontier } else { cut };
-    // Native fsyncs the value WAL here; the persisted durable cut is the proof.
-    // The blobs this pass wrote were flushed at `flush_frontier` (the head on
-    // the ordinary path, the relocation clamp on the forced one), which can be
-    // above `cut`, so that is the frontier proved, not the cut. A frontier above
-    // the durable cut is a Version B defect and must fail closed, before the
-    // store, so no region ever names an unproven position.
-    loader.ensure_durable_target(flush_frontier.max(stored_head))?;
+    let mut region = table.region().lock();
     #[cfg(test)]
     if let Some(error) = injected(SnapshotBoundary::AfterDurableTarget) {
         return Err(error);
@@ -505,14 +498,12 @@ pub(crate) fn rebuild_control_region(
     next_region.validate_bounds(MAX_REGION_STREAMS, max_region_cells(table.shape()))?;
     region.store(next_region)?;
     index_writer.delete_files(to_delete)?;
-    drop(latch);
     Ok(StoredSnapshot {
         cut,
         stored: true,
         forced: forced_same_cut,
         promotion_cut: stored_promotion,
         replay_from,
-        deferred_sync: None,
     })
 }
 
@@ -611,7 +602,7 @@ fn region_rows(
 pub(crate) enum SnapshotBoundary {
     /// Pass-1 flushes completed; nothing stored.
     AfterFlush,
-    /// The region head is at or below the durable cut; nothing stored.
+    /// The owners synced every version the store names; nothing stored.
     AfterDurableTarget,
     /// Owner allocation views drained to the head; nothing stored.
     AfterDrain,

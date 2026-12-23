@@ -56,7 +56,6 @@ struct Cached {
     _dir: tempdir::TempDir,
     table: HybridTable,
     metrics: Arc<Metrics>,
-    cuts: CutSources,
 }
 
 impl Cached {
@@ -76,7 +75,7 @@ impl Cached {
             dir.path(),
             shape,
             &HybridIndexConfig::default(),
-            cuts.clone(),
+            cuts,
             metrics.clone(),
             &[0],
         )
@@ -85,7 +84,6 @@ impl Cached {
             _dir: dir,
             table,
             metrics,
-            cuts,
         }
     }
 
@@ -140,8 +138,7 @@ impl Cached {
     /// Forces one snapshot pass that flushes every dirty cell and unloads it,
     /// leaving the published value only in the native per-cell LRU.
     fn flush_to_unloaded(&self, cut: BatchVersion) {
-        self.cuts.set_durable(cut);
-        rebuild_control_region(&self.table, true, Some(cut), &[], &[]).expect("forced flush");
+        rebuild_control_region(&self.table, true, Some(cut), &[], &[], || Ok(true)).expect("forced flush");
     }
 
     /// The value the LRU holds for `key`, failing the test when the index names

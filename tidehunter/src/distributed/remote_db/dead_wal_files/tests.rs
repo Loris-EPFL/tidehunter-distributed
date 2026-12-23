@@ -283,7 +283,10 @@ fn after_the_first_store_every_retained_generation_has_a_watermark() {
     // flushes every dirty cell and writes a region for this process.
     let pass = db
         .core
-        .snapshot_table_for_relocation(<BatchVersion as IndexCut>::NONE)
+        .snapshot_table_for_relocation(
+            <BatchVersion as IndexCut>::NONE,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
         .expect("this process's first store");
     assert!(pass.stored, "premise: the pass stored a region");
     let fronts = db.core.table.stored_fronts();

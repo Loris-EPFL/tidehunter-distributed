@@ -6,19 +6,15 @@
 //! Native Tidehunter derives its index frontier from local `WalGuard`s: every
 //! position below `WalTracker::last_processed` is in the index. A remote
 //! append never touches the coordinator's value WAL, so the hybrid tracks the
-//! same fact with three independent cut fronts (plan invariant I2):
+//! same fact with independent cut fronts (plan invariant I2):
 //!
-//! * [`CutFront`] — the Version B durable cut: every batch below it is owner
-//!   synced.
 //! * [`AppliedFront`] — the contiguous index-applied cut, advanced only after
 //!   every member of the batch below it has been inserted into `LargeTable`.
 //! * [`PublishedFront`] — the publication watermark (`current`).
 //!
-//! The flush target is `min(durable, applied, lowest held latch)`. The durable
-//! cut alone is not sufficient: Version B's prefix advances on owner fsyncs,
-//! possibly before the index has inserted every batch at or below it, so
-//! flushing at the durable cut would persist a replay point above versions the
-//! index never applied.
+//! The flush target is `min(applied, lowest held latch)`, as native flushes
+//! whatever the index applied. Owner durability gates only the control-region
+//! store (see `snapshot::rebuild_control_region`).
 //!
 //! The fronts are lock-free for readers: each is a seqlock over the 16 B cut
 //! pair (two `AtomicU64`s plus a sequence marker and a writer flag). `Loader::last_processed` runs at
@@ -355,7 +351,7 @@ macro_rules! cut_front {
 }
 
 cut_front! {
-    /// Version B durable cut: every batch below it is owner synced.
+    /// A monotone cut, such as the `DropCells` floor.
     CutFront
 }
 cut_front! {
@@ -518,7 +514,6 @@ impl ValueBytes {
 /// the flusher and the snapshot pass.
 #[derive(Clone, Debug)]
 pub(crate) struct CutSources {
-    durable: Arc<CutFront>,
     applied: Arc<AppliedFront>,
     published: Arc<PublishedFront>,
     latches: Arc<CutLatches>,
@@ -533,7 +528,6 @@ impl CutSources {
         debug_assert!(epoch != 0, "epoch 0 is the reserved NONE cut");
         let start = BatchVersion { epoch, sequence: 0 };
         Self {
-            durable: Arc::new(CutFront::new(start)),
             applied: Arc::new(AppliedFront::new(start)),
             published: Arc::new(PublishedFront::new(start)),
             latches: CutLatches::new(),
@@ -545,11 +539,6 @@ impl CutSources {
     /// The serving fencing generation this open runs under.
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch
-    }
-
-    /// Version B durable cut (cold paths: the durable-cut actor and open).
-    pub(crate) fn set_durable(&self, cut: BatchVersion) {
-        self.durable.advance(cut);
     }
 
     /// Contiguous index-applied cut (cold path: publication completion).
@@ -580,10 +569,6 @@ impl CutSources {
         self.latches.pin(cut, self.bytes.get())
     }
 
-    pub(crate) fn durable(&self) -> BatchVersion {
-        self.durable.get()
-    }
-
     pub(crate) fn applied(&self) -> BatchVersion {
         self.applied.get()
     }
@@ -602,25 +587,24 @@ impl CutSources {
     }
 
     /// Cold combined read of the flush frontier and the value-byte position to
-    /// stamp with it: `min(durable, applied, lowest held latch)` and, when that
+    /// stamp with it: `min(applied, lowest held latch)` and, when that
     /// cut is the held latch, the byte counter captured when the latch was
     /// pinned. One consistent latch snapshot; hot `last_processed()` stays
     /// lock-free.
     ///
     /// Approximation (I2b): a version cut has no intrinsic byte position. A
     /// latch's pin byte count is the published counter at pin time, so it can
-    /// include published bytes above the cut while a durable/publication cut
-    /// lags; when no latch clamps the composed cut the live counter is used.
-    /// The over-stamp is bounded by the publication/durable lag at pin time
-    /// and must be included in the resident-memory bound.
+    /// include published bytes above the cut while the applied cut lags; when
+    /// no latch clamps the composed cut the live counter is used. The
+    /// over-stamp is bounded by the publication lag at pin time and must be
+    /// included in the resident-memory bound.
     pub(crate) fn last_processed_with_bytes(&self) -> (BatchVersion, u64) {
-        let durable = self.durable();
         let applied = self.applied();
         // Match the Dekker ordering of `CutLatches::min_held`/`publish_min`:
         // the latch read below must not be reordered before the front loads.
         std::sync::atomic::fence(Ordering::SeqCst);
         let held = self.latches.min_held_with_bytes();
-        let cut = compose_last_processed(durable, applied, held.map(|(cut, _)| cut));
+        let cut = compose_last_processed(applied, held.map(|(cut, _)| cut));
         let bytes = match held {
             Some((held_cut, held_bytes)) if held_cut == cut => held_bytes,
             _ => self.bytes.get(),
@@ -633,35 +617,28 @@ impl CutSources {
     }
 }
 
-/// `min(durable, applied, lowest held latch)` (plan invariant I2/I6).
+/// `min(applied, lowest held latch)` (plan invariant I2/I6).
 pub(crate) fn compose_last_processed(
-    durable: BatchVersion,
     applied: BatchVersion,
     held: Option<BatchVersion>,
 ) -> BatchVersion {
-    let mut cut = durable.min(applied);
-    if let Some(held) = held {
-        cut = cut.min(held);
-    }
-    cut
+    held.map_or(applied, |held| applied.min(held))
 }
 
 /// The monotone stored target (Amendment 9).
 ///
-/// The stored target is `max(previous, min(durable, applied, lowest held
+/// The stored target is `max(previous, min(applied, lowest held
 /// latch))`, where `previous` is the cut the stored control region names
 /// (`HybridTable::stored_cut`), not the head of the live index: a held
-/// checkpoint taken below the region cut, or a replayed durable cut that is
-/// still behind, must never lower what the last snapshot already persisted. An
-/// unchanged target makes the store a no-op (the previous region and
-/// `replay_from` are kept).
+/// checkpoint taken below the region cut must never lower what the last
+/// snapshot already persisted. An unchanged target makes the store a no-op
+/// (the previous region and `replay_from` are kept).
 pub(crate) fn next_stored_target(
     previous: BatchVersion,
-    durable: BatchVersion,
     applied: BatchVersion,
     held: Option<BatchVersion>,
 ) -> BatchVersion {
-    previous.max(compose_last_processed(durable, applied, held))
+    previous.max(compose_last_processed(applied, held))
 }
 
 /// `WalError` implements `Debug` only; render it with the failing operation.
@@ -744,27 +721,6 @@ impl HybridLoader {
         for position in dropped {
             cache.remove(*position);
         }
-    }
-
-    /// Release check: every batch below `cut` is owner synced.
-    ///
-    /// Version B establishes the durable cut before publication acknowledges
-    /// the tier, and the snapshot performs no owner RPC. A cut above the
-    /// durable front therefore means the caller asked to persist a version the
-    /// owners have not synced; report it as an invalid request (the leased
-    /// engine's receipt path records the outcome; this check never retries).
-    pub(crate) fn ensure_durable_target(&self, cut: BatchVersion) -> Result<(), LocalDbError> {
-        let durable = self.cuts.durable();
-        if cut <= durable {
-            return Ok(());
-        }
-        Err(LocalDbError::with_kind(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "flush target {cut:?} is above the durable cut {durable:?}: \
-                 the owners have not synced every batch below the target"
-            ),
-        ))
     }
 
     pub(crate) fn index_wal(&self) -> &Arc<Wal> {
@@ -1015,12 +971,11 @@ impl Loader for HybridLoader {
     /// below what the stored region already names, and a snapshot must not
     /// lower its `replay_from` below that.
     fn snapshot_replay_bound(&self) -> BatchVersion {
-        self.cuts.durable().min(self.cuts.applied())
+        self.cuts.applied()
     }
 
     fn last_processed(&self) -> BatchVersion {
         compose_last_processed(
-            self.cuts.durable(),
             self.cuts.applied(),
             self.cuts.lowest_held(),
         )
