@@ -72,6 +72,9 @@ const MAX_START_RETRIES: u8 = 2;
 const MAX_RETIRE_RACES: u32 = 64;
 /// Bounded control-actor resolve rounds for one cold command.
 const MAX_RESOLVE_ROUNDS: u32 = 16;
+/// Resolves a control actor handles before it publishes the snapshot again,
+/// while more are queued.
+const RESOLVE_PUBLISH_BATCH: u32 = 64;
 /// Control mailbox slots beyond the admitted read bound for quiesce/evict
 /// commands. The mailbox total is `max_pending_reads + CONTROL_SLACK`.
 const CONTROL_SLACK: usize = 16;
@@ -184,6 +187,8 @@ struct MailboxState {
 
 /// Bounded command mailbox for one owner control actor. Senders never
 /// allocate queue nodes; a full mailbox waits on its deadline and retries.
+/// Lock order: the actor peeks `state` while it holds its client lock; no
+/// path takes a client lock while it holds `state`.
 struct Mailbox {
     state: Mutex<MailboxState>,
     capacity: usize,
@@ -205,6 +210,14 @@ impl Mailbox {
             }),
             capacity,
         }
+    }
+
+    /// Whether the actor's next command is a resolve.
+    fn next_is_resolve(&self) -> bool {
+        matches!(
+            self.state.lock().queue.front(),
+            Some(ControlCommand::Resolve { .. })
+        )
     }
 
     fn send(&self, command: ControlCommand, deadline: Instant) -> Result<(), ControlSendError> {
@@ -777,57 +790,50 @@ impl DirectReads {
         let mut control_threads = Vec::with_capacity(owners_count);
         let mut io_timeouts = Vec::with_capacity(owners_count);
         let mut profile_clients = Vec::with_capacity(owners_count);
-        for (node, OwnerStartup { client, owner_pins }) in startup.into_iter().enumerate() {
+        let mut prepared: Vec<_> = startup
+            .into_iter()
+            .map(|OwnerStartup { client, owner_pins }| {
+                let mut cache = LiveReadCache::for_control();
+                let (counters, io_timeout, connect_timeout_ms) = {
+                    let client_guard = client.lock();
+                    let (counters, io_timeout, _pool, connect_timeout_ms, _metrics) =
+                        client_guard.read_context();
+                    (counters, io_timeout, connect_timeout_ms)
+                };
+                cache.set_read_context(counters, connect_timeout_ms);
+                cache.set_wal_file_bytes(wal_file_bytes);
+                cache.set_grant_capacity(grant_capacity);
+                cache.set_owner_pins(Arc::clone(&owner_pins));
+                cache.set_authority_handle(Arc::clone(&state.serving_generation));
+                (client, owner_pins, cache, io_timeout, connect_timeout_ms)
+            })
+            .collect();
+        // Owners connect in parallel: the open waits for the slowest one, not
+        // for their sum.
+        thread::scope(|scope| {
+            let state = &*state;
+            let mut handles = Vec::with_capacity(owners_count);
+            for (client, _, cache, ..) in &mut prepared {
+                let handle = thread::Builder::new()
+                    .name("wal-read-prefetch".into())
+                    .spawn_scoped(scope, move || prefetch_owner(state, epoch, client, cache))
+                    .map_err(LocalDbError::component)?;
+                handles.push(handle);
+            }
+            handles.into_iter().try_for_each(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        })?;
+        for (node, (client, owner_pins, cache, io_timeout, connect_timeout_ms)) in
+            prepared.into_iter().enumerate()
+        {
             let snapshot = Arc::new(ArcSwap::from_pointee(GrantSnapshot::default()));
             let session = Arc::new(AtomicU64::new(0));
             let retire_pending = Arc::new(AtomicBool::new(false));
             let wait = Arc::new(WaitNotify::new());
             let mailbox = Arc::new(Mailbox::new(mailbox_capacity));
-            let mut cache = LiveReadCache::for_control();
-            let (counters, io_timeout, connect_timeout_ms) = {
-                let client_guard = client.lock();
-                let (counters, io_timeout, _pool, connect_timeout_ms, _metrics) =
-                    client_guard.read_context();
-                (counters, io_timeout, connect_timeout_ms)
-            };
-            cache.set_read_context(counters, connect_timeout_ms);
-            cache.set_wal_file_bytes(wal_file_bytes);
-            cache.set_grant_capacity(grant_capacity);
-            cache.set_owner_pins(Arc::clone(&owner_pins));
-            cache.set_authority_handle(Arc::clone(&state.serving_generation));
-            {
-                let mut client_guard = client.lock();
-                if client_guard.live_nvme_configured() {
-                    let exports = client_guard.open_live_exports(epoch);
-                    if exports.is_err() {
-                        state
-                            .diagnostics
-                            .live_exports_prefetch_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    if client_guard.has_archive_plan() {
-                        client_guard
-                            .open_live_archive(epoch)
-                            .map_err(transport_error)?;
-                    }
-                    let connect_deadline =
-                        Instant::now() + Duration::from_millis(cache.connect_timeout_ms());
-                    if exports.is_ok() {
-                        cache.prefetch_current_grants(&mut client_guard, epoch, connect_deadline);
-                    }
-                    if client_guard.has_archive_plan() {
-                        cache
-                            .prefetch_archive_grants(&mut client_guard, epoch, connect_deadline)
-                            .map_err(transport_error)?;
-                    }
-                    if exports.is_ok() {
-                        state
-                            .diagnostics
-                            .live_exports_prefetched
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
             let owner_control = OwnerControl {
                 mailbox: Arc::clone(&mailbox),
                 snapshot: Arc::clone(&snapshot),
@@ -2167,6 +2173,8 @@ fn run_owner_control(
     connect_timeout_ms: u64,
     state: &State,
 ) {
+    // Resolves handled since the snapshot was last published.
+    let mut unpublished = 0;
     loop {
         service_retire(
             &mut cache,
@@ -2248,13 +2256,22 @@ fn run_owner_control(
                         }
                     }
                 }
-                publish_snapshot(
-                    &cache,
-                    &client_guard,
-                    authority.load(Ordering::Acquire),
-                    &snapshot,
-                    &session,
-                );
+                // A publication copies every attached file, so a run of queued
+                // resolves shares one. The caller takes its slot from the reply.
+                unpublished += 1;
+                if unpublished >= RESOLVE_PUBLISH_BATCH
+                    || client_guard.read_session() != session.load(Ordering::Acquire)
+                    || !mailbox.next_is_resolve()
+                {
+                    publish_snapshot(
+                        &cache,
+                        &client_guard,
+                        authority.load(Ordering::Acquire),
+                        &snapshot,
+                        &session,
+                    );
+                    unpublished = 0;
+                }
                 wait.notify_all();
                 drop(client_guard);
                 let _ = reply.try_send(response);
@@ -2360,6 +2377,48 @@ fn service_retire(
         publish_snapshot(cache, &client_guard, authority, snapshot, session);
         wait.notify_all();
     }
+}
+
+/// Opens the exports and connects the controllers and namespaces that one
+/// owner has at open, so that no read pays for them.
+fn prefetch_owner(
+    state: &State,
+    epoch: u64,
+    client: &Mutex<Client>,
+    cache: &mut LiveReadCache,
+) -> Result<(), LocalDbError> {
+    let mut client_guard = client.lock();
+    if !client_guard.live_nvme_configured() {
+        return Ok(());
+    }
+    let exports = client_guard.open_live_exports(epoch);
+    if exports.is_err() {
+        state
+            .diagnostics
+            .live_exports_prefetch_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if client_guard.has_archive_plan() {
+        client_guard
+            .open_live_archive(epoch)
+            .map_err(transport_error)?;
+    }
+    let connect_deadline = Instant::now() + Duration::from_millis(cache.connect_timeout_ms());
+    if exports.is_ok() {
+        cache.prefetch_current_grants(&mut client_guard, epoch, connect_deadline);
+    }
+    if client_guard.has_archive_plan() {
+        cache
+            .prefetch_archive_grants(&mut client_guard, epoch, connect_deadline)
+            .map_err(transport_error)?;
+    }
+    if exports.is_ok() {
+        state
+            .diagnostics
+            .live_exports_prefetched
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 fn publish_snapshot(
