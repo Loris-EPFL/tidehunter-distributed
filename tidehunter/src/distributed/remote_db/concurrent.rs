@@ -229,7 +229,8 @@ impl Admission {
         let owners = database.clients.len();
         let bounds = WriteBounds::new(&database.config, owners);
         let max_bytes = database.config.max_pending_bytes;
-        // Config validation keeps both far below the ledger's packed words.
+        // Config validation keeps both far below the ledger's packed words:
+        // 23 bits of requests above 40 bits of bytes.
         assert!(
             bounds.unfinished < MAX_PACKED_HIGH && max_bytes < u32::MAX as usize,
             "admission bounds exceed the ledger: {} writes, {max_bytes} bytes",

@@ -69,6 +69,11 @@ version and may still be published; repeating the call writes a second batch.
   `max_pending_bytes - max_pending_bytes / owners`.
 - A single write larger than the byte budget is admitted alone, when no byte is
   held; nothing else is admitted until it returns.
+- `max_pending_bytes` is at most 4,000 MiB
+  (`RemoteDatabaseConfig::MAX_PENDING_BYTES`). The coordinator holds about that
+  much memory for pending writes, one relocation chunk may take as much (else
+  `relocation_batch_max_bytes`), and each owner stream stops
+  `4 x (max_pending_bytes + fragment_bytes)` before its limit.
 - The counters are atomics. A mutex is taken only when a caller waits. Waiters
   are served in arrival order; `admission_timeout` bounds the wait, else the
   outcome timeout (`remote_db.rs` `effective_admission_timeout`).
