@@ -37,7 +37,7 @@ use crate::wal::position::IndexCut;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -45,11 +45,6 @@ use std::sync::Arc;
 const HEADER_LEN: usize = 12;
 /// Native sentinel ("this is a versioned control region, not V1 bincode").
 const SENTINEL: u64 = u64::MAX;
-
-/// Upper bound on a V4 control-region file. A native snapshot of Sui's
-/// keyspaces is kilobytes; the bound only stops a corrupt length from driving a
-/// large allocation before deserialization fails.
-const MAX_CONTROL_REGION_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Upper bound on the owner streams one control region (and the coordinator's
 /// position and callback-start tables) may name.
@@ -325,44 +320,17 @@ impl HybridRegionStore {
     /// (native `verify_shape` plus the snapshot extension for newly declared
     /// keyspaces) before trusting the snapshot; [`Self::open`] does it.
     pub(crate) fn read(path: &Path) -> Result<Option<HybridControlRegion>, LocalDbError> {
-        let mut file = match fs::File::open(path) {
-            Ok(file) => file,
+        // No size limit, as native: the file is one this engine stored.
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(LocalDbError::new(format!(
-                    "failed to open control region {}: {error}",
+                    "failed to read control region {}: {error}",
                     path.display()
                 )));
             }
         };
-        let len = file
-            .metadata()
-            .map_err(|error| {
-                LocalDbError::new(format!(
-                    "failed to stat control region {}: {error}",
-                    path.display()
-                ))
-            })?
-            .len();
-        if len > MAX_CONTROL_REGION_BYTES {
-            return Err(LocalDbError::new(format!(
-                "control region {} is {len} bytes, above the {MAX_CONTROL_REGION_BYTES}-byte limit",
-                path.display()
-            )));
-        }
-        let capacity = usize::try_from(len).map_err(|_| {
-            LocalDbError::new(format!(
-                "control region {} length {len} does not fit in memory",
-                path.display()
-            ))
-        })?;
-        let mut bytes = Vec::with_capacity(capacity);
-        file.read_to_end(&mut bytes).map_err(|error| {
-            LocalDbError::new(format!(
-                "failed to read control region {}: {error}",
-                path.display()
-            ))
-        })?;
         if bytes.len() < HEADER_LEN {
             return Err(LocalDbError::new(format!(
                 "control region {} is {} bytes, shorter than the {HEADER_LEN}-byte header",
