@@ -95,6 +95,9 @@ struct QueuedWindow<'a> {
     core: &'a WriteCore,
     versions: SmallVec<[BatchVersion; 1]>,
     owned: SmallVec<[u64; 1]>,
+    /// The batch of a relocation copy, whose one caller reads the member
+    /// positions from it.
+    relocated: Option<Arc<CompleteBatch>>,
     _credit: WriteCredit,
 }
 
@@ -303,7 +306,8 @@ impl WriteCore {
     }
 
     /// Submits one batch of relocated copies and waits for its publication,
-    /// returning its version and the owner address of its batch frame.
+    /// returning its version, the owner address of its batch frame and the
+    /// batch as written.
     ///
     /// The batch takes an allocator version and publishes in order like any
     /// other, so the cut cells advance over it, but it inserts nothing into the
@@ -314,9 +318,9 @@ impl WriteCore {
         self: &Arc<Self>,
         operation: [u8; 16],
         mutations: Vec<Mutation>,
-    ) -> Result<(BatchVersion, PhysicalValueAddress), LocalDbError> {
+    ) -> Result<(BatchVersion, PhysicalValueAddress, Arc<CompleteBatch>), LocalDbError> {
         let inputs = [(operation, mutations)];
-        let queued =
+        let mut queued =
             self.enqueue_window(&inputs, true, true, None, WindowKind::Relocated, false)?;
         let version = *queued
             .versions
@@ -344,7 +348,11 @@ impl WriteCore {
         // re-point after a fail-stop.
         self.ensure_healthy()
             .map_err(|error| LocalDbError::unknown(version, error))?;
-        Ok((version, address))
+        let batch = queued
+            .relocated
+            .take()
+            .ok_or_else(|| LocalDbError::unknown(version, "relocation copy lost its batch"))?;
+        Ok((version, address, batch))
     }
 
     pub(in crate::distributed::remote_db) fn submit(
@@ -801,6 +809,7 @@ impl WriteCore {
                 core: self,
                 versions: SmallVec::with_capacity(requests),
                 owned: SmallVec::with_capacity(plans.len()),
+                relocated: None,
                 _credit: credit,
             };
             // A retry must be validated against its owner before any allocation;
@@ -1133,6 +1142,9 @@ impl WriteCore {
                         LocalDbError::new("encoded allocation lost its publication payload")
                     })?;
                     let batch = Arc::clone(&publication.batch);
+                    if batch.is_relocated() {
+                        queued.relocated = Some(Arc::clone(&batch));
+                    }
                     let slot = self.sequencer.slot(allocation.sequence);
                     {
                         let mut data = slot.data.lock();

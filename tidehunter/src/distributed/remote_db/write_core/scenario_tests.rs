@@ -2860,10 +2860,11 @@ fn write_relocated_caller_applies_and_returns_address() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    let (written, address) = core
+    let (written, address, batch) = core
         .write_relocated(fixture.operation(0, 1), vec![put(1, 1)])
         .unwrap();
     assert_eq!(written, version(&core, 0));
+    assert!(batch.is_relocated() && batch.version() == written);
     assert_eq!(core.sequencer.resolution(0), Some(Resolution::Published));
     assert!(address.len > 0, "relocation returned its owner address");
     assert_eq!(
