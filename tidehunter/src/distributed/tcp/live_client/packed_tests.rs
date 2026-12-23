@@ -36,19 +36,10 @@ fn read_extent(client: &Client) -> (Vec<u8>, u64, u64) {
 
 /// Decode the frame the scan placed at `offset` of the fixture's log.
 fn decode_frame(fixture: &Fixture, offset: u64, frame: &[u8]) -> CompleteGroup {
-    CompleteGroup::decode(
-        &crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape"),
+    CompleteGroup::accept(
         &log_stream(&fixture.config.partition),
         offset,
         minibytes::Bytes::copy_from_slice(frame),
-        crate::distributed::codec::BatchLimits {
-            max_operations: 16,
-            max_encoded_bytes: 128 * 1024,
-        },
-        crate::distributed::group::GroupLimits {
-            max_batches: 8,
-            max_encoded_bytes: 512 * 1024,
-        },
     )
     .expect("packed frame decodes")
 }
@@ -573,13 +564,10 @@ fn a_stop_before_the_shared_page_rewrite_keeps_the_large_frame() {
 
 /// The one batch of the frame at `offset` of a large-value fixture's log.
 fn decode_large(fixture: &Fixture, offset: u64, frame: &[u8]) -> CompleteBatch {
-    let group = CompleteGroup::decode(
-        &crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape"),
+    let group = CompleteGroup::accept(
         &log_stream(&fixture.config.partition),
         offset,
         minibytes::Bytes::copy_from_slice(frame),
-        fixture.config.partition.batch_limits,
-        fixture.config.partition.group_limits,
     )
     .expect("packed frame decodes");
     assert_eq!(group.batches().len(), 1);
