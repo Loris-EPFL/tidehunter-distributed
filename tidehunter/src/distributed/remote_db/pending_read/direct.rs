@@ -24,7 +24,7 @@ use super::{
     transport_error,
 };
 use crate::distributed::nvmeof::live_io::{
-    LiveIo, LiveIoError, LiveIoResult, LiveIoStats, LiveSubmitOutcome,
+    LiveIo, LiveIoError, LiveIoResult, LiveIoStats, LiveSubmitOutcome, MAX_MERGE_MEMBERS,
 };
 use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounters, LiveNvmeMetrics};
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
@@ -57,18 +57,59 @@ use tidehunter_sync_core::read::ActiveCalls;
 const READ_RING_ENTRIES: usize = 256;
 /// Block bytes of the largest member: its frame plus alignment padding.
 const MAX_MEMBER_BLOCK_BYTES: usize = crate::distributed::tcp::HARD_FRAME_LIMIT + 3 * 4096;
-
-/// Block bytes of one member at `offset` of its file: whole blocks around it
-/// plus the plan slack of its buffer. The ring merges touching members, so
-/// their sum bounds the plan.
-fn block_bytes(offset: u64, len: u32) -> usize {
-    let block = u64::from(LIVE_BLOCK_SIZE);
-    let aligned = (offset % block + u64::from(len)).next_multiple_of(block);
-    usize::try_from(aligned).map_or(usize::MAX, |aligned| {
-        aligned.saturating_add(block as usize - 1)
-    })
-}
 const LIVE_BLOCK_SIZE: u32 = 4096;
+
+/// Block bytes the call holds per owner, as the ring plans them: members of
+/// one file whose blocks touch share one buffer, up to `MAX_MERGE_MEMBERS`
+/// of them and `max_read` bytes, and each buffer has the plan slack.
+fn held_bytes(
+    unique: &[(usize, PhysicalValueAddress)],
+    wal_file_bytes: u64,
+    max_read: u64,
+) -> Result<SmallVec<[OwnerBytes; 2]>, LocalDbError> {
+    let block = u64::from(LIVE_BLOCK_SIZE);
+    // `(owner, generation, partition, file, start, end)` of each member.
+    let mut spans = SmallVec::<[(usize, u64, u32, u64, u64, u64); 1]>::with_capacity(unique.len());
+    for &(node, position) in unique {
+        check_frame_bound(&position)?;
+        let offset = position.offset % wal_file_bytes;
+        let end = (offset + u64::from(position.len)).next_multiple_of(block);
+        let file = position.offset / wal_file_bytes;
+        let start = offset - offset % block;
+        spans.push((
+            node,
+            position.segment_generation,
+            position.partition,
+            file,
+            start,
+            end,
+        ));
+    }
+    spans.sort_unstable();
+    let mut held = SmallVec::<[OwnerBytes; 2]>::new();
+    let mut spans = spans.into_iter().peekable();
+    while let Some((node, generation, partition, file, start, mut end)) = spans.next() {
+        let mut members = 1;
+        while let Some(&(.., next_end)) = spans.peek().filter(|next| {
+            (next.0, next.1, next.2, next.3) == (node, generation, partition, file)
+                && next.4 <= end
+                && members < MAX_MERGE_MEMBERS
+                && next.5.max(end) - start <= max_read
+        }) {
+            end = end.max(next_end);
+            members += 1;
+            spans.next();
+        }
+        let bytes = usize::try_from(end - start)
+            .unwrap_or(usize::MAX)
+            .saturating_add(LIVE_BLOCK_SIZE as usize - 1);
+        match held.iter_mut().find(|(owner, _)| *owner == node) {
+            Some((_, total)) => *total = total.saturating_add(bytes),
+            None => held.push((node, bytes)),
+        }
+    }
+    Ok(held)
+}
 /// The existing fail-stop bound from `live_io.rs`; the reaper never frees a
 /// buffer before its terminal CQE.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1326,32 +1367,32 @@ impl DirectReads {
         if self.wal_file_bytes == 0 {
             return Err(LocalDbError::new("live WAL file size is not set"));
         }
-        // Block bytes the call holds per owner, an upper bound of its plan.
-        let mut held = SmallVec::<[OwnerBytes; 2]>::new();
-        for &(node, position) in &unique {
-            check_frame_bound(&position)?;
-            let bytes = block_bytes(position.offset % self.wal_file_bytes, position.len);
-            match held.iter_mut().find(|(owner, _)| *owner == node) {
-                Some((_, total)) => *total = total.saturating_add(bytes),
-                None => held.push((node, bytes)),
-            }
-        }
+        let max_read = self.slab.max_bytes.max(MAX_MEMBER_BLOCK_BYTES) - LIVE_BLOCK_SIZE as usize;
+        let mut held = held_bytes(&unique, self.wal_file_bytes, max_read as u64)?;
         let total = held
             .iter()
             .fold(0usize, |total, &(_, bytes)| total.saturating_add(bytes));
         let owners_touched = held.len();
         let one_owner = (owners_touched == 1).then(|| held[0].0);
         let (free, limit) = byte_limits(budget, self.slab.pool.slots());
-        // A page above the gate splits; one member above it runs there alone,
-        // as native reads a value of any size.
-        if total > free && total > limit && unique.len() > 1 {
+        // The ring of the call holds its share; only the rest comes from the
+        // gate. A page above the gate splits; one member above it runs there
+        // alone, as native reads a value of any size.
+        let mut share = free;
+        for (_, bytes) in &mut held {
+            let own = share.min(*bytes);
+            *bytes -= own;
+            share -= own;
+        }
+        held.retain(|&mut (_, bytes)| bytes > 0);
+        if total.saturating_sub(free) > limit && unique.len() > 1 {
             return Err(LocalDbError::new(SPLIT));
         }
         // Taken before any ring, and kept across retries.
-        let mut hold = if total > free {
-            Some(self.state.hold_bytes(held, limit, deadline)?)
-        } else {
+        let mut hold = if held.is_empty() {
             None
+        } else {
+            Some(self.state.hold_bytes(held, limit, deadline)?)
         };
 
         let mut controller_losses = 0u8;
@@ -2200,43 +2241,8 @@ impl Drop for StartingActors {
     }
 }
 
-/// Fails a construction on this thread after some actors started.
 #[cfg(test)]
-pub(super) mod fail_start {
-    use super::{Arc, Client, LocalDbError, Mutex};
-    use std::cell::RefCell;
-    use std::sync::Weak;
-
-    /// The owner to fail at, and the control clients taken until then.
-    type Armed = Option<(usize, Vec<Weak<Mutex<Client>>>)>;
-
-    std::thread_local! {
-        static ARMED: RefCell<Armed> = const { RefCell::new(None) };
-    }
-
-    /// Fail at owner `node`.
-    pub(in super::super) fn arm(node: usize) {
-        ARMED.set(Some((node, Vec::new())));
-    }
-
-    /// The control clients the failed construction had taken.
-    pub(in super::super) fn clients() -> Vec<Weak<Mutex<Client>>> {
-        ARMED.take().map_or_else(Vec::new, |(_, clients)| clients)
-    }
-
-    pub(super) fn check(node: usize, client: &Arc<Mutex<Client>>) -> Result<(), LocalDbError> {
-        ARMED.with_borrow_mut(|armed| match armed {
-            Some((fail_at, clients)) => {
-                clients.push(Arc::downgrade(client));
-                if node == *fail_at {
-                    return Err(LocalDbError::new("injected construction failure"));
-                }
-                Ok(())
-            }
-            None => Ok(()),
-        })
-    }
-}
+pub(super) mod fail_start;
 
 /// Grant and retirement service of one owner control actor.
 #[allow(

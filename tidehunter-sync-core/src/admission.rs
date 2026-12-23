@@ -2,7 +2,7 @@
 //! hold.
 //!
 //! Each ring holds up to a fixed number of bytes without asking. A read with
-//! more block bytes takes all of them from one [`ByteGate`] before it claims a
+//! more block bytes takes the rest from one [`ByteGate`] before it claims a
 //! ring, and never waits for bytes while it holds a ring.
 //!
 //! [`RingPools`] splits the slots into a shared pool and a reserve per owner,

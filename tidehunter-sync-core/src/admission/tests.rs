@@ -10,8 +10,9 @@ fn later() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
 
-/// Poll step of a wait for a queued waiter. A spinning poll would advance
-/// Miri's clock past the deadlines of tests that run beside this one.
+/// Poll step of a wait for a queued waiter. Miri interprets every thread on one
+/// host thread and reads the host clock here, so a spinning poll takes time
+/// from the deadlines of tests that run beside this one.
 const POLL: Duration = Duration::from_millis(1);
 
 /// Start a waiter for `bytes` and return once it is queued.
