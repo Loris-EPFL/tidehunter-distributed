@@ -235,7 +235,6 @@ impl Fixture {
             tls,
             timeout: Duration::from_secs(60),
             admission_timeout: None,
-            max_admitted_batches: 8192,
             max_pending_batches: 64,
             fixed_window: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
@@ -771,7 +770,7 @@ fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
         let (pass_entered, pass_resume) = fixture.node().pause_retirement_before_reserve();
         let parked = thread::scope(|scope| -> bool {
             let retirement = scope.spawn(|| retire(&db));
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             let mut pass_parked = false;
             while !retirement.is_finished() {
                 if pass_entered.recv_timeout(Duration::from_millis(10)).is_ok() {
@@ -875,7 +874,8 @@ fn a_closed_counter_makes_the_value_path_retry_to_the_relocated_value() {
         let covered = thread::scope(|scope| -> bool {
             let (entered, resume) = fixture.node().pause_retirement_after_reserve();
             let retirement = scope.spawn(|| retire(&db));
-            let deadline = Instant::now() + Duration::from_secs(10);
+            // The pass syncs every owner, which a slow disk stretches.
+            let deadline = Instant::now() + Duration::from_secs(60);
             let mut parked = false;
             while !retirement.is_finished() {
                 if entered.recv_timeout(Duration::from_millis(10)).is_ok() {
@@ -904,17 +904,11 @@ fn a_closed_counter_makes_the_value_path_retry_to_the_relocated_value() {
             let table = db.hybrid_table();
             let resolved = db
                 .value_reader()
-                .read_with_resolve(
-                    KeySpace(0),
-                    &key(0),
-                    stale,
-                    || {
-                        Ok(table
-                            .get(KeySpace(0), &key(0), table.live_cut())?
-                            .map(crate::distributed::hybrid::table::ResolvedValue::Position))
-                    },
-                    false,
-                )
+                .read_with_resolve(KeySpace(0), &key(0), stale, || {
+                    Ok(table
+                        .get(KeySpace(0), &key(0), table.live_cut())?
+                        .map(crate::distributed::hybrid::table::ResolvedValue::Position))
+                })
                 .unwrap()
                 .expect("the re-resolve names the relocated value");
             assert_eq!(

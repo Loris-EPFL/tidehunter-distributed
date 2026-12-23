@@ -69,7 +69,6 @@ pub(super) enum InlineExport {
     Lease,
     Prelease,
     Resolve,
-    Replay,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum EpochState {
@@ -1336,7 +1335,6 @@ impl NodeInventory {
             InlineExport::Lease => &mut stats.lease,
             InlineExport::Prelease => &mut stats.prelease,
             InlineExport::Resolve => &mut stats.resolve,
-            InlineExport::Replay => &mut stats.replay,
         };
         *count = count.saturating_add(1);
     }

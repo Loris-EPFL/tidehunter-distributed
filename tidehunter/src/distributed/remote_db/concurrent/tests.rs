@@ -1017,6 +1017,7 @@ fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
 #[test]
 fn sui_timing_visitors_export_authority_split_counters() {
     use crate::distributed::sui::Db;
+    crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
     let fixture = Fixture::new();
     let db = Db::open_remote_local_fixture(
         &fixture.temp.path().join("authority"),
@@ -1060,6 +1061,7 @@ fn sui_timing_visitors_export_authority_split_counters() {
 
 #[test]
 fn authority_split_counters_cover_single_and_multiple_batch_windows() {
+    crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
     for batches in [1, 4] {
         let fixture = scalar_window_fixture();
         let original = fixture.open();
@@ -1095,6 +1097,7 @@ fn authority_split_counters_cover_single_and_multiple_batch_windows() {
 
 #[test]
 fn submit_many_window_keeps_admission_order() {
+    crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
     let mut fixture = scalar_window_fixture();
     // One owner's share holds the whole window of one owner.
     fixture.config.max_pending_batches = 80;
@@ -1118,7 +1121,6 @@ fn submit_many_window_keeps_admission_order() {
 #[test]
 fn failed_later_segment_fail_stops_with_uncertain_prefix() {
     let mut fixture = Fixture::new_with_capacity(4);
-    fixture.config.max_admitted_batches = 64;
     fixture.config.max_pending_batches = 64;
     let db = fixture.open();
     // Every batch goes to one partition with a four-batch fresh directory, so

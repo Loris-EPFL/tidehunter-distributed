@@ -8,9 +8,7 @@
 // nvmet is a Linux kernel target.
 #![cfg(target_os = "linux")]
 
-use super::live_connect::{
-    ControllerAdoption, LiveConnectTarget, LiveConnectionRegistry, RegistryMode,
-};
+use super::live_connect::{LiveConnectTarget, LiveConnectionRegistry, RegistryMode};
 #[cfg(target_os = "linux")]
 use super::live_connect::{
     LiveController, delete_keep_alive_tmo, get_keep_alive_timer, set_keep_alive_timer_for_test,
@@ -115,9 +113,7 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
             LiveNamespaceAccess::ReadWrite,
             // An admin-only proof owns no namespace I/O; never adopt another
             // process's controller.
-            ControllerAdoption::Fresh {
-                owner_incarnation: None,
-            },
+            Some([1; 16]),
             deadline,
         )
         .expect("connect a remote controller");
@@ -181,9 +177,7 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
             &config.host_nqn,
             rand::random::<[u8; 16]>(),
             LiveNamespaceAccess::ReadShared,
-            ControllerAdoption::Fresh {
-                owner_incarnation: None,
-            },
+            Some([2; 16]),
             Instant::now() + Duration::from_secs(20),
         )
         .expect("connect after the drain");
@@ -363,9 +357,7 @@ fn many_namespace_fixture(
             &config.host_nqn,
             rand::random::<[u8; 16]>(),
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Fresh {
-                owner_incarnation: None,
-            },
+            Some([3; 16]),
             connect_deadline,
         )
         .expect("connect a remote controller");

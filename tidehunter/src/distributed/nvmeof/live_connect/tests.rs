@@ -1947,9 +1947,7 @@ fn kept_adopt_intents_count_against_the_pool_budget_before_a_fresh_connect() {
         ADOPT_HOST,
         ADOPT_HOST_ID,
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("a fresh connect must not exceed the device budget"),
@@ -2197,9 +2195,7 @@ fn partial_shutdown_with_busy_entry_preserves_seeded_intent() {
                 ADOPT_HOST,
                 ADOPT_HOST_ID,
                 LiveNamespaceAccess::ReadWrite,
-                ControllerAdoption::Adopt {
-                    owner_incarnation: None,
-                },
+                None,
                 deadline,
             )
             .unwrap();
@@ -2514,7 +2510,7 @@ fn recovery_adopts_only_an_intent_from_the_same_owner_incarnation() {
     // No intent at all: nothing a recovery may adopt.
     assert!(
         !registry
-            .recovery_may_adopt(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
+            .intent_matches_owner(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
             .unwrap(),
         "a registry without an intent has nothing to adopt"
     );
@@ -2526,7 +2522,7 @@ fn recovery_adopts_only_an_intent_from_the_same_owner_incarnation() {
     let matching = registry.reserve(&matching_intent).unwrap();
     assert!(
         registry
-            .recovery_may_adopt(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
+            .intent_matches_owner(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
             .unwrap(),
         "the intent records this owner incarnation"
     );
@@ -2568,7 +2564,7 @@ fn recovery_adopts_only_an_intent_from_the_same_owner_incarnation() {
     );
     assert!(
         !registry
-            .recovery_may_adopt(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
+            .intent_matches_owner(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
             .unwrap(),
         "a different owner incarnation is not adoptable"
     );
@@ -2597,7 +2593,7 @@ fn recovery_adopts_only_an_intent_from_the_same_owner_incarnation() {
     );
     assert!(
         !registry
-            .recovery_may_adopt(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
+            .intent_matches_owner(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
             .unwrap(),
         "an intent without an owner incarnation is unknown"
     );

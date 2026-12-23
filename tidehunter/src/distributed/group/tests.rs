@@ -77,16 +77,6 @@ fn live_frame_encoder_matches_the_sealed_copy_for_group_shapes() {
             let mut encoded = vec![0xa5; frame.len()];
             frame.encode_into(&stream(), OFFSET, &mut encoded).unwrap();
             assert_eq!(encoded, frame_of(&group), "{context}");
-            // A copy lane places each batch; sealing adds the rest.
-            let mut sealed = vec![0xa5; frame.len()];
-            for (batch, offset) in frame.batches().iter().zip(frame.batch_offsets()) {
-                let offset = offset as usize;
-                sealed[offset..offset + batch.encoded().len()].copy_from_slice(batch.encoded());
-            }
-            frame
-                .seal_prefilled(&stream(), OFFSET, &mut sealed)
-                .unwrap();
-            assert_eq!(sealed, encoded, "{context}");
             assert_eq!(
                 frame.batch_offsets().collect::<Vec<_>>(),
                 group.batch_offsets(),

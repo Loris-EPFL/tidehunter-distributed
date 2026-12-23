@@ -30,7 +30,7 @@
 //! being reclaimed, so it is intended for short-lived reads"). The watermark
 //! is the two stored terms alone. A read through a checkpoint whose frame a
 //! pass reclaimed answers as native answers for an unreachable position:
-//! absent (`hybrid::read` maps the retired member to `None` on a latched view).
+//! absent (`hybrid::read`, below the stream's retired start).
 //!
 //! Nothing here is fatal for the authority: a failed or refused request made
 //! no coordinator state change, and a later retirement re-pages the owner.

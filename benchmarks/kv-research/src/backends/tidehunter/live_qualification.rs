@@ -2244,8 +2244,25 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     let crash_reopened =
         sui::Db::open_remote(&input.coordinator_path, shape.clone(), remote.clone())
             .map_err(native_error)?;
-    let crash_recovery = stats(&crash_reopened)?;
     progress.mark("abrupt_recovery_open_complete", Some(&crash_reopened));
+    // Replay reads no value, so the reopen connects a namespace at its first
+    // read. Read every row and write once before counting the controllers.
+    let crash_ks = crash_reopened.ks("root");
+    read_expected(&crash_reopened, crash_ks, &keys[3], None)?;
+    read_expected(&crash_reopened, crash_ks, &keys[5], Some(&values[5]))?;
+    read_expected(&crash_reopened, crash_ks, &keys[2], Some(&values[4]))?;
+    read_expected_live(&crash_reopened, crash_ks, &before_key, &before_value)?;
+    read_expected_live(&crash_reopened, crash_ks, &after_key, &after_value)?;
+    read_expected(&crash_reopened, crash_ks, &delete_key, None)?;
+    read_expected(&crash_reopened, crash_ks, &keys[0], Some(&values[0]))?;
+    // Reads never open a leased writer queue, so one live write after the
+    // abrupt reopen installs the writer route that the drop check compares.
+    let recovered_key = key_bytes(&input.namespace, 23, 2);
+    let recovered_value = value_bytes(&input.namespace, 31, 2, 65536, 1.0);
+    crash_reopened
+        .insert(crash_ks, recovered_key, recovered_value)
+        .map_err(native_error)?;
+    let crash_recovery = stats(&crash_reopened)?;
     let recovery_controllers = controller_identities(&crash_recovery)?;
     check(
         !recovery_controllers.is_empty(),
@@ -2320,32 +2337,16 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         ),
     )?;
     verify_fences(&crash_recovery, partitions)?;
+    let replayed = crash_reopened
+        .remote_recovery_stats()
+        .ok_or("reopen recovery statistics unavailable")?;
     check(
-        count(&crash_recovery, "recovery_read_ops")? > 0
-            && count(&crash_recovery, "recovery_read_bytes")? > 0
-            && count(&crash_recovery, "errors")? == 0,
-        "abrupt reopen did not prove live payload recovery",
+        replayed.tail_batches > 0,
+        "abrupt reopen did not replay the acknowledged tail",
     )?;
     verify_routes(&crash_recovery, &input.expected_route)?;
-    let crash_ks = crash_reopened.ks("root");
-    read_expected(&crash_reopened, crash_ks, &keys[3], None)?;
-    read_expected(&crash_reopened, crash_ks, &keys[5], Some(&values[5]))?;
-    read_expected(&crash_reopened, crash_ks, &keys[2], Some(&values[4]))?;
-    read_expected_live(&crash_reopened, crash_ks, &before_key, &before_value)?;
-    read_expected_live(&crash_reopened, crash_ks, &after_key, &after_value)?;
-    read_expected(&crash_reopened, crash_ks, &delete_key, None)?;
-    read_expected(&crash_reopened, crash_ks, &keys[0], Some(&values[0]))?;
-    // Reads never open a leased writer queue, so one live write after the
-    // abrupt reopen installs the writer route that the drop check compares.
-    let recovered_key = key_bytes(&input.namespace, 23, 2);
-    let recovered_value = value_bytes(&input.namespace, 31, 2, 65536, 1.0);
-    crash_reopened
-        .insert(crash_ks, recovered_key, recovered_value)
-        .map_err(native_error)?;
-    let after_crash_reads = stats(&crash_reopened)?;
-    verify_routes(&after_crash_reads, &input.expected_route)?;
     check(
-        count(&after_crash_reads, "errors")? == 0,
+        count(&crash_recovery, "errors")? == 0,
         "crash-reopened live reads failed",
     )?;
     progress.mark("abrupt_recovery_checks_complete", Some(&crash_reopened));
@@ -2361,7 +2362,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         remote,
         &shape,
         first_database,
-        &after_crash_reads,
+        &crash_recovery,
         &mut progress,
     )?;
     progress.mark("target_shutdown", None);
@@ -2390,7 +2391,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
                 "created": created,
             },
         },
-        "after_crash_reads": after_crash_reads, "target_reuse": target_reuse,
+        "target_reuse": target_reuse,
         "target_shutdown": target_shutdown,
         "controller_loss": controller_loss,
         "controller_loss_requested": input.controller_loss,

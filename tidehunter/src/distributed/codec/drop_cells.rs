@@ -13,7 +13,7 @@ use super::{CodecError, Cursor, Mutation};
 use crate::cell::CellId;
 use crate::key_shape::{CELL_PREFIX_LENGTH, KeyShape, KeySpace, KeyType};
 
-const TAG: u8 = 6;
+pub(super) const TAG: u8 = 6;
 
 /// Validate an inclusive cell range against the storage shape: known live
 /// keyspace with fixed-length index keys, cells of that keyspace's cell type

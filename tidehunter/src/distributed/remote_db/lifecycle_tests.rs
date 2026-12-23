@@ -53,7 +53,6 @@ fn completed_writes_retain_no_slot_across_lifetime_capacity_and_reopens() {
 #[test]
 fn skewed_submit_window_spills_one_partition_without_lifetime_rejection() {
     let mut fixture = Fixture::new_with_capacity(4);
-    fixture.config.max_admitted_batches = 64;
     fixture.config.max_pending_batches = 64;
     let mut db = fixture.open();
     // One prevalidated window is larger than this node's four-batch metadata

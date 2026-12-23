@@ -83,8 +83,8 @@ syncs the files it keeps before it seals the stream, as native's next region
 store syncs its value WAL.
 
 Recovery also refuses a missing file between two present ones. This relies on
-the filesystem persisting directory entries in order, as ext4 and XFS do; POSIX
-does not promise it.
+the filesystem persisting directory entries in order, as ext4 and XFS are
+expected to (no test cuts power); POSIX does not promise it.
 
 A directory with a `commit-<partition>.log` ledger is refused at open.
 
