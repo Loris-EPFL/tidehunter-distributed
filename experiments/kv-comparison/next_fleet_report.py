@@ -909,7 +909,10 @@ def build(rounds_spec, out, *, manifest=None, rehearsal=False, tool_receipts=(),
                 f"{selection}:{size}" for selection, size in set(wanted) - set(rounds[name])
                 if f"{name}:{selection}:{size}" not in accept_missing)
             _require(not absent, f"round {name} lacks cells: {absent}")
-        facts = {"rounds": ", ".join(rounds) or "none", "engine_commit": "",
+        labels = ", ".join(rounds) or "none"
+        if rehearsal and rounds:
+            labels += " (desktop rehearsal: a correctness check, the numbers compare nothing)"
+        facts = {"rounds": labels, "engine_commit": "",
                  "package_revision": "", "settings": "", "netdev": ""}
         if rounds:
             commits = check_binaries(rounds, manifest, tool_receipts)

@@ -87,6 +87,7 @@ class ReportTest(unittest.TestCase):
         self.assertIn("| shown only: distributed/single = ",
                       self.line(text, "Latency p99.9", "4 KiB", "read-c1"))
         self.assertIn("20 phase pairs compared", text)
+        self.assertIn("- Rounds: r1 (desktop rehearsal: a correctness check", text)
         self.assertIn("95321acc1a62bc087ed6767b25b798729d06c904", text)
         self.assertEqual(round(values[("restore_s", "restore", "restore")]["distributed"][0]), 214)
         # The rehearsal predates the between-phase samples.
