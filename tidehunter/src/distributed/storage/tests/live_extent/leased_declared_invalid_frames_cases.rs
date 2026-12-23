@@ -54,6 +54,119 @@ fn leased_declared_invalid_frames_poison_only_the_unvalidated_suffix() {
     }
 }
 
+/// Adoption and the recovery scan apply one version check to one window: a
+/// repeated version cuts the same prefix live and after a crash, and SEAL
+/// counts the batches a graceful seal counts.
+#[test]
+fn leased_repeated_version_cuts_the_same_prefix_live_and_after_reopen() {
+    let seal_count = |temp: &tempdir::TempDir| {
+        read_metadata::<SealedEnd>(&temp.path().join("stream").join(SEAL))
+            .unwrap()
+            .frame_count
+    };
+    let (temp, config, log) = fixture();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    for n in 0..3 {
+        let (_, frame) = encoded(&config, vec![batch(&config, n)]);
+        write(&extent, n * 4096, &frame);
+    }
+    log.adopt_live_extent(authority(&config), extent.token, 3 * 4096, false)
+        .unwrap();
+    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
+    assert_eq!(seal_count(&temp), 3);
+
+    let (temp, config, log) = fixture();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let repeated = CompleteBatch::new(
+        &shape(),
+        id_for(&config, 9),
+        batch(&config, 0).version(),
+        batch(&config, 3).mutations().to_vec(),
+        config.batch_limits,
+    )
+    .unwrap();
+    for (slot, item) in (0..3)
+        .map(|n| batch(&config, n))
+        .chain([repeated])
+        .enumerate()
+    {
+        let (_, frame) = encoded(&config, vec![item]);
+        write(&extent, slot as u64 * 4096, &frame);
+    }
+    assert!(matches!(
+        log.adopt_live_extent(authority(&config), extent.token, 4 * 4096, false),
+        Err(StorageError::IncompleteLiveFrame)
+    ));
+    let version = batch(&config, 0).version();
+    let first = log.lookup_version(version).unwrap();
+    assert_eq!(log.receipt_count(), 3);
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&temp.path().join("stream"), &config, metrics(), || {
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(recovered.receipt_count(), 3);
+    assert_eq!(recovered.lookup_version(version).unwrap(), first);
+    assert_eq!(seal_count(&temp), 3);
+}
+
+/// A replay page of a crashed stream leases exactly the stored member frames,
+/// for a suffix beyond the persisted root position and below it.
+#[test]
+fn leased_recovered_replay_page_leases_the_stored_frames() {
+    for persisted in [false, true] {
+        let (temp, config, log) = fixture();
+        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let items = [batch(&config, 0), batch(&config, 1), batch(&config, 2)];
+        for (slot, item) in items.iter().enumerate() {
+            let (_, frame) = encoded(&config, vec![item.clone()]);
+            write(&extent, slot as u64 * 4096, &frame);
+        }
+        log.adopt_live_extent(authority(&config), extent.token, 3 * 4096, false)
+            .unwrap();
+        if persisted {
+            log.persist_appended().unwrap();
+        }
+        drop(log);
+        let recovered = Arc::new(
+            PartitionLog::recover_live_sealed(
+                &temp.path().join("stream"),
+                &config,
+                metrics(),
+                || Ok(()),
+            )
+            .unwrap(),
+        );
+        let page = recovered.replay_page(0, 16, 1 << 20, 0).unwrap();
+        let mut leased = Vec::new();
+        for decoded in &page.groups {
+            for &receipt in &decoded.receipts {
+                let lease = recovered
+                    .lease_replayed_batch(receipt, decoded.frame_end)
+                    .unwrap();
+                assert_eq!(lease.len, receipt.address().len, "persisted={persisted}");
+                let mut bytes = vec![0; lease.len as usize];
+                lease
+                    ._plan
+                    .member
+                    .file
+                    .read_exact_at(&mut bytes, lease.offset)
+                    .unwrap();
+                leased.push(bytes.split_off(8));
+            }
+        }
+        assert_eq!(
+            leased,
+            items
+                .iter()
+                .map(|item| item.encoded().to_vec())
+                .collect::<Vec<_>>(),
+            "persisted={persisted}"
+        );
+    }
+}
+
 #[test]
 fn leased_close_validates_skip_and_suffix_and_releases_tracker() {
     for full in [false, true] {

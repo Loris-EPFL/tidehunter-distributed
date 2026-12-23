@@ -60,7 +60,7 @@ pub(crate) fn is_empty_value_position(
 
 /// Rows one `read_many` call may hold as fetched frames, the same page size the
 /// exact scan builder used.
-const MAX_PAGE_RECORDS: usize = 256;
+pub(crate) const MAX_PAGE_RECORDS: usize = 256;
 
 /// A failure the value path may retry once.
 ///
