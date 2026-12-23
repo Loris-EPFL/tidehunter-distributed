@@ -775,16 +775,42 @@ impl LiveTargetManager {
     /// lowers a value that the device cannot receive, and warns itself.
     fn raise_inline_data_size(&self, port: &Path) -> io::Result<()> {
         let path = self.full(&port.join("param_inline_data_size"))?;
-        self.configfs_step()?;
-        let refused = write_attribute(&path, RDMA_INLINE_DATA_SIZE).err();
+        let reason = match self.smaller_rdma_port(port)? {
+            Some(other) => format!(": {} has another size", other.display()),
+            None => {
+                self.configfs_step()?;
+                write_attribute(&path, RDMA_INLINE_DATA_SIZE)
+                    .err()
+                    .map_or_else(String::new, |error| format!(": {error}"))
+            }
+        };
         let effective = attribute(&path).unwrap_or_else(|_| "unknown".to_owned());
-        let reason = refused.map_or_else(String::new, |error| format!(": {error}"));
         eprintln!(
             "nvmet rdma port {}: param_inline_data_size is {effective} \
              (asked {RDMA_INLINE_DATA_SIZE}, -1 is the kernel default){reason}",
             self.config.port_id
         );
         Ok(())
+    }
+
+    /// Another RDMA port with a smaller in-capsule size. The kernel sizes the
+    /// receive buffers of one device after the port that connects there first:
+    /// next to such a port a larger write of ours would fail its controller.
+    fn smaller_rdma_port(&self, own: &Path) -> io::Result<Option<PathBuf>> {
+        let own = self.full(own)?;
+        for entry in configfs_entries(&self.configfs.join("ports"))? {
+            let port = entry.path();
+            if port == own
+                || optional_attribute(&port.join("addr_trtype"))?.as_deref() != Some("rdma")
+            {
+                continue;
+            }
+            let size = optional_attribute(&port.join("param_inline_data_size"))?;
+            if size.is_some_and(|size| size != RDMA_INLINE_DATA_SIZE) {
+                return Ok(Some(port));
+            }
+        }
+        Ok(None)
     }
 
     fn file(&self, identity: &LiveFileIdentity) -> io::Result<File> {
