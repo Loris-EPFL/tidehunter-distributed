@@ -2459,6 +2459,7 @@ impl RemoteDatabase {
             &histories,
             epoch,
         )?;
+        callback_starts::publish_retired_starts(table.locations(), &callback_starts, &manifest);
         // One dedicated renewal session per owner. It is opened like the
         // durable-cut poller's (a plain session over the epoch-1 inventory the
         // owner registered with), and its handshake is interruptible by the
@@ -2707,7 +2708,7 @@ impl RemoteDatabase {
         let reader = &self.reader;
         let resolve = || table.resolve_value(ks, at, cut);
         if descriptor.need_check_index_key() {
-            let entry = reader.read_entry_with_resolve(ks, at, position, resolve, false)?;
+            let entry = reader.read_entry_with_resolve(ks, at, position, resolve)?;
             let Some((full_key, value)) = entry else {
                 return Ok(None);
             };
@@ -2730,7 +2731,7 @@ impl RemoteDatabase {
             }
             return Ok(Some(value));
         }
-        let value = reader.read_with_resolve(ks, key, position, resolve, false)?;
+        let value = reader.read_with_resolve(ks, key, position, resolve)?;
         if let Some(stamp) = refill
             && let Some(value) = &value
         {
@@ -2816,7 +2817,12 @@ impl RemoteDatabase {
         let Some(resolved) = resolved else {
             return Ok(false);
         };
-        if !self.core.table.ks_desc(ks).need_check_index_key() {
+        // An entry may name a reclaimed record, which only a read can tell:
+        // native `exists` answers absent for an unreachable position.
+        if !self.core.table.ks_desc(ks).need_check_index_key()
+            && !matches!(&resolved, ResolvedValue::Position(position)
+                if self.reader.may_be_reclaimed(*position))
+        {
             return Ok(true);
         }
         // Native `exists` never refills the LRU: presence is not a value read.
