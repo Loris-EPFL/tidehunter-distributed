@@ -76,15 +76,20 @@ pub(in crate::distributed::remote_db) struct QueuedWindow<'a> {
     /// When the batches were queued for their owner; the caller's outcome
     /// deadline runs from here.
     submitted: Instant,
+    /// Whether drop must give up the caller's claim on the slots: only a caller
+    /// that applies its own batch has one, until it received the outcome.
+    abandon: bool,
     _credit: WriteCredit<'a>,
 }
 
 impl Drop for QueuedWindow<'_> {
     fn drop(&mut self) {
         for &sequence in &self.owned {
-            self.core
-                .publisher
-                .abandon_window_sequence(self.core, sequence);
+            if self.abandon {
+                self.core
+                    .publisher
+                    .abandon_window_sequence(self.core, sequence);
+            }
             // release_sequence fail-stops the core on an accounting violation.
             let _ = self.core.release_sequence(sequence);
         }
@@ -158,7 +163,7 @@ impl WriteCore {
             .as_deref()
             .filter(|counters| counters.select_write_stage());
         let admission_started = staged.map(|_| Instant::now());
-        let queued = self.enqueue_window(
+        let mut queued = self.enqueue_window(
             &inputs,
             true,
             true,
@@ -206,6 +211,8 @@ impl WriteCore {
             self.config.ack_spin(),
             self.publication_counters.as_deref(),
         );
+        // An error may leave the claim behind, so drop still looks.
+        queued.abandon &= result.is_err();
         #[cfg(test)]
         {
             // One-shot: the outcome is resolved but this caller has not yet
@@ -322,6 +329,7 @@ impl WriteCore {
             self.config.ack_spin(),
             self.publication_counters.as_deref(),
         )?;
+        queued.abandon = false;
         // The slot is owned until `queued` drops, so its durable receipt is
         // still the one this batch published under.
         let address = self
@@ -762,6 +770,7 @@ impl WriteCore {
                 owned: SmallVec::with_capacity(requests),
                 relocated: None,
                 submitted: since,
+                abandon: caller_applies,
                 _credit: credit,
             };
             // The plans need no work here: the sparse-view budget is a standing
