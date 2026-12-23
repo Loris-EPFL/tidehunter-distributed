@@ -1244,6 +1244,14 @@ impl Client {
         Ok(())
     }
 
+    /// Ends the wait for the submitted control reply at `bound` at the latest.
+    /// A lifecycle request's own budget is longer than the data timeout; a
+    /// caller with a deadline of its own hands it down here.
+    pub(super) fn bound_control_reply(&mut self, bound: Instant) {
+        if let Some((_, deadline)) = &mut self.reactor.control {
+            *deadline = (*deadline).min(bound);
+        }
+    }
     /// Nonblocking control slot of the live route (and of reactor tests).
     pub(super) fn submit_control(
         &mut self,

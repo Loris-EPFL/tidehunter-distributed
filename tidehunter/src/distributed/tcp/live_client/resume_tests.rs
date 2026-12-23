@@ -5,7 +5,7 @@
 //! test sleeps or assumes elapsed time, and every temp tree is unique.
 
 use super::super::leased_tests::{Fixture, owner_read};
-use super::super::{Client, HeldWrite, TcpError};
+use super::super::{Client, HeldWrite, LIFECYCLE_TIMEOUT, TcpError};
 use super::LeasedSubmit;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
@@ -3783,6 +3783,170 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
         "the rewrite is byte-identical at identical offsets"
     );
     assert_released_read_back(&fixture, &released);
+}
+
+/// Parks every live-extent control of the owner that `parks` selects, until the
+/// returned sender is dropped. The receiver reports each parked kind.
+fn park_owner_controls(
+    fixture: &Fixture,
+    parks: fn(u8) -> bool,
+) -> (std::sync::mpsc::Receiver<u8>, std::sync::mpsc::Sender<()>) {
+    let (entered, parked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    fixture
+        .node
+        .set_adopt_pause_for_test(Some(Arc::new(move |kind: u8| {
+            if parks(kind) {
+                let _ = entered.send(kind);
+                if let Ok(released) = released.lock() {
+                    let _ = released.recv();
+                }
+            }
+        })));
+    (parked, release)
+}
+
+/// A `Status` handshake queued behind a parked owner control ends at its own
+/// deadline: no retry renews it and no nested connect runs. One that still has
+/// time when the owner returns succeeds.
+#[test]
+fn a_status_handshake_behind_a_parked_owner_control_ends_at_its_deadline() {
+    use std::time::Duration;
+
+    let fixture = Fixture::new(64 * 1024);
+    let mut writer = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut writer, &fixture, 0);
+    writer
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes");
+    writer
+        .wait_leased_adoption()
+        .expect("the preleased successor is harvested");
+    let (parked, release) = park_owner_controls(&fixture, |_| true);
+    writer
+        .submit_leased_adoption(true)
+        .expect("the adoption is queued");
+    writer.progress_session().expect("the adoption is sent");
+    parked
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the owner control parks");
+
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
+    let (endpoint, tls, partition) = (&fixture.endpoint, &fixture.tls, &fixture.config.partition);
+    let connect = |timeout| {
+        Client::connect(endpoint, tls, timeout, partition.clone(), &shape).map(drop)
+    };
+    std::thread::scope(|scope| {
+        let (reply, bounded) = std::sync::mpsc::sync_channel(1);
+        scope.spawn(move || reply.send(connect(Duration::from_secs(1))));
+        let bounded = bounded.recv_timeout(PROGRESS_CAP);
+        let (reply, patient) = std::sync::mpsc::sync_channel(1);
+        scope.spawn(move || reply.send(connect(PROGRESS_CAP)));
+        // A floor that proves a negative: the Status waits behind the control.
+        let waiting = patient.recv_timeout(Duration::from_millis(200));
+        drop(release);
+        let error = bounded
+            .expect("the handshake outlived its deadline")
+            .expect_err("a parked owner control answers no Status");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        assert!(waiting.is_err(), "the Status did not wait: {waiting:?}");
+        patient
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the handshake completes once the owner returns")
+            .expect("the owner answers the Status");
+    });
+    fixture.node.set_adopt_pause_for_test(None);
+}
+
+/// Each resume against a parked owner control ends at its own bound, and the
+/// one after the owner returns heals with every confirmed frame kept.
+#[test]
+fn two_resumes_behind_a_parked_owner_control_end_at_their_bound_and_the_next_heals() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes");
+    client
+        .wait_leased_adoption()
+        .expect("the preleased successor is harvested");
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 500;
+    let (parked, release) = park_owner_controls(&fixture, |_| true);
+    for attempt in 0..2 {
+        let started = Instant::now();
+        client
+            .resume_after_break(super::resume::BreakKind::Session)
+            .expect_err("a parked owner answers no probe");
+        assert!(
+            started.elapsed() < LIFECYCLE_TIMEOUT / 2,
+            "resume {attempt} outlived its bound: {:?}",
+            started.elapsed()
+        );
+    }
+    parked.try_recv().expect("a probe parked");
+    fixture.node.set_adopt_pause_for_test(None);
+    drop(release);
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 60_000;
+    client
+        .resume_after_break(super::resume::BreakKind::Session)
+        .expect("the owner is back");
+    submit(&mut client, &fixture, 1);
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts both frames");
+    assert_eq!(released.len(), 2, "both frames are confirmed once");
+    assert_eq!(fixture.node.log_for_test(1).receipt_count(), 2);
+}
+
+/// A close resume recovers a dropped prelease within the resume's bound: the
+/// prelease's lifecycle budget does not outlive it.
+#[test]
+fn a_recovered_prelease_wait_ends_at_the_resume_bound() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    // Kind 36 is the prelease; the lease of the first extent passes.
+    let (parked, release) = park_owner_controls(&fixture, |kind| kind == 36);
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes");
+    client
+        .submit_leased_adoption(true)
+        .expect("the prelease is queued");
+    client.progress_session().expect("the prelease is sent");
+    parked
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the prelease parks");
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 500;
+    client.fail_connection_for_test();
+    let started = Instant::now();
+    client
+        .close_live_writer(&mut released, None)
+        .expect_err("the owner answers no prelease");
+    assert!(
+        started.elapsed() < LIFECYCLE_TIMEOUT / 2,
+        "the close outlived the resume bound: {:?}",
+        started.elapsed()
+    );
+    fixture.node.set_adopt_pause_for_test(None);
+    drop(release);
 }
 
 /// A dead owner never answers the adoption probe. The probe is capped by the

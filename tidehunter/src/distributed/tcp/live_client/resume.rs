@@ -1028,11 +1028,15 @@ impl Client {
             return Ok(());
         }
         let remaining = self.remaining_resume(deadline)?;
+        let bound = Instant::now() + remaining;
         let previous = self.timeout;
         self.timeout = previous.min(remaining);
-        let result = self
-            .submit_leased_adoption(true)
-            .and_then(|()| self.wait_leased_adoption());
+        let result = self.submit_leased_adoption(true).and_then(|()| {
+            // A prelease takes a lifecycle budget whatever the session
+            // timeout is; the resume's bound still ends the wait.
+            self.bound_control_reply(bound);
+            self.wait_leased_adoption()
+        });
         self.timeout = previous;
         result?;
         self.remaining_resume(deadline)?;
