@@ -19,7 +19,7 @@ fn partition_batch(fixture: &Fixture, sequence: u64) -> CompleteBatch {
     );
     CompleteBatch::new(
         &fixture.shape,
-        id,
+        id.database,
         BatchVersion { epoch: 1, sequence },
         vec![Mutation::Put {
             keyspace: KeySpace(0),

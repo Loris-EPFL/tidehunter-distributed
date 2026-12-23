@@ -7,7 +7,7 @@ use crate::mainnet_trace::{Row, Table, Trace};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use tidehunter::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
-use tidehunter::distributed::types::{BatchId, BatchVersion};
+use tidehunter::distributed::types::BatchVersion;
 use tidehunter::key_shape::{
     KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType,
 };
@@ -177,10 +177,7 @@ impl TidehunterReplayBackend {
                     .collect::<BackendResult<Vec<_>>>()?;
                 CompleteBatch::new(
                     &shape,
-                    BatchId {
-                        database: [0; 16],
-                        operation: [0; 16],
-                    },
+                    [0; 16],
                     BatchVersion {
                         epoch: 1,
                         sequence: 0,

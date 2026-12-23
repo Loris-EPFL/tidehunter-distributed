@@ -238,7 +238,7 @@ fn replay_continues_across_a_fragment_skip_marker_beyond_the_root() {
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
     let large = CompleteBatch::new(
         &shape(),
-        id_for(&config, 1),
+        id_for(&config, 1).database,
         BatchVersion {
             epoch: config.inventory.epoch,
             sequence: 1,

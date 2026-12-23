@@ -99,7 +99,7 @@ fn replay_reading_kind(
     let original = fixture.batch(2);
     let relocated = CompleteBatch::new_relocated(
         &KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap(),
-        original.id(),
+        original.id().database,
         original.version(),
         original.mutations().to_vec(),
         fixture.config.partition.batch_limits,
