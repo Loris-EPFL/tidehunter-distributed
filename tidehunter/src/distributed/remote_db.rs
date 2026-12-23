@@ -3536,8 +3536,8 @@ impl Drop for RemoteDatabase {
     fn drop(&mut self) {
         let _ = self.shutdown();
         // The clients that hand queues over live in `core`, which drops after
-        // this function, so the reaper stops on its flag rather than on a
-        // closed channel. A queue already received is drained first.
+        // this function, so the reaper stops on its stop message rather than on
+        // a closed channel. Queues already sent are drained first.
         self.resume_reaper.finish();
     }
 }
