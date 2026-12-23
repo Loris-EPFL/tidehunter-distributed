@@ -186,8 +186,7 @@ fn wal_replay_reopen_fails_when_owner_log_ends_below_the_stored_front() {
         },
     );
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     db.flush_index().unwrap();
     let older_end = db
         .core
@@ -199,11 +198,7 @@ fn wal_replay_reopen_fails_when_owner_log_ends_below_the_stored_front() {
     // Enough batches that the stored front moves past the older end: it
     // advances by fragments, not by batches.
     for id in 2..2500u32 {
-        db.write_batch(
-            fixture.operation(0, u64::from(id)),
-            vec![checkpoint_put(id, 8)],
-        )
-        .unwrap();
+        on_owner(0, || db.write_batch(vec![checkpoint_put(id, 8)])).unwrap();
     }
     db.flush_index().unwrap();
     let front = db
