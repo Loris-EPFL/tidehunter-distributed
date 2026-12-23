@@ -8,6 +8,7 @@
 //! the handoff.
 
 use super::pipeline_tests::Fixture;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::Decision;
 use crate::distributed::codec::BatchLimits;
@@ -1133,36 +1134,18 @@ fn a_native_tier_crash_after_a_cancelled_pass_loses_no_value() {
     );
 }
 
-/// An operation identity whose batch is placed on the owner of endpoint `node`.
-fn operation_on(db: &Db, node: usize) -> [u8; 16] {
-    let core = db.remote_for_test().write_core();
-    let partition = core.config.endpoints[node].partition;
-    loop {
-        let operation: [u8; 16] = rand::random();
-        let id = crate::distributed::types::BatchId {
-            database: core.config.storage.database,
-            operation,
-        };
-        if core.inventory.partition_for_validated(id).unwrap() == partition {
-            return operation;
-        }
-    }
-}
-
 /// Writes `VALUE` bytes of `value` at `sequence` in keyspace "a" to the owner
 /// of endpoint `node`.
-fn put_on(db: &Db, node: usize, sequence: u64, value: u8) {
-    let operation = operation_on(db, node);
-    db.remote_for_test()
-        .write_batch(
-            operation,
-            vec![crate::distributed::codec::Mutation::Put {
+fn put_on(db: &Db, node: u32, sequence: u64, value: u8) {
+    on_owner(node, || {
+        db.remote_for_test()
+            .write_batch(vec![crate::distributed::codec::Mutation::Put {
                 keyspace: db.ks("a"),
                 key: key(sequence).into(),
                 value: vec![value; VALUE].into(),
-            }],
-        )
-        .expect("write on a chosen owner");
+            }])
+    })
+    .expect("write on a chosen owner");
 }
 
 /// A power cut of the owner of endpoint `lost`: images of every owner and the
@@ -1411,14 +1394,14 @@ fn a_deferred_drop_store_over_an_unsynced_write_opens_after_a_power_cut() {
     // Park the sync that would make the drop durable, so the store waits.
     let (entered, resume) = dropping.pause_persist_covering(synced.saturating_add(1));
     drop(dropping);
-    db.remote_for_test()
-        .drop_cells(
-            operation_on(&db, 0),
+    on_owner(0, || {
+        db.remote_for_test().drop_cells(
             db.ks("a"),
             crate::cell::CellId::Integer(0),
             crate::cell::CellId::Integer(0),
         )
-        .expect("range drop on owner 0");
+    })
+    .expect("range drop on owner 0");
     let release_owner_1 = std::thread::scope(|scope| {
         let resume = resume;
         let store = scope.spawn(|| flush_index(&db));
@@ -1473,15 +1456,14 @@ fn a_pass_completes_after_a_drop_captured_by_its_store() {
         let parked = parked;
         scope.spawn(|| done.send(db.remote_for_test().relocation_pass(false, &cancel)));
         entered.recv_timeout(WAIT).expect("the pass's store parked");
-        let dropped = db
-            .remote_for_test()
-            .drop_cells(
-                operation_on(&db, 0),
+        let dropped = on_owner(0, || {
+            db.remote_for_test().drop_cells(
                 db.ks("a"),
                 crate::cell::CellId::Integer(0),
                 crate::cell::CellId::Integer(0),
             )
-            .expect("range drop during the store");
+        })
+        .expect("range drop during the store");
         let stats = db.remote_for_test().write_core().durable_cut_stats();
         assert!(
             stats.persisted_next <= dropped.sequence,
@@ -1536,14 +1518,14 @@ fn a_run_that_captures_a_new_drop_in_every_store_ends_deferred() {
             }
             // Arm the next store before this one resumes.
             let next = db.remote_for_test().hybrid_table().pause_next_pass();
-            db.remote_for_test()
-                .drop_cells(
-                    operation_on(&db, 0),
+            on_owner(0, || {
+                db.remote_for_test().drop_cells(
                     db.ks("a"),
                     crate::cell::CellId::Integer(0),
                     crate::cell::CellId::Integer(0),
                 )
-                .expect("range drop during a store");
+            })
+            .expect("range drop during a store");
             put_on(&db, 0, CUT_KEY, 0xb2);
             drops += 1;
             assert!(drops <= 8, "the stores of one stripe have no bound");
@@ -1667,25 +1649,23 @@ fn power_cut_after_a_hiding_write(hide: Hide, older: bool) {
         match hide {
             Hide::Overwrite => put_on(&db, 1, KEY, NEW),
             Hide::Delete => {
-                remote
-                    .write_batch(
-                        operation_on(&db, 1),
-                        vec![crate::distributed::codec::Mutation::Delete {
-                            keyspace: ks,
-                            key: key(KEY).into(),
-                        }],
-                    )
-                    .expect("delete on owner 1");
+                on_owner(1, || {
+                    remote.write_batch(vec![crate::distributed::codec::Mutation::Delete {
+                        keyspace: ks,
+                        key: key(KEY).into(),
+                    }])
+                })
+                .expect("delete on owner 1");
             }
             Hide::DropRange => {
-                remote
-                    .drop_cells(
-                        operation_on(&db, 1),
+                on_owner(1, || {
+                    remote.drop_cells(
                         ks,
                         crate::cell::CellId::Integer(0),
                         crate::cell::CellId::Integer(0),
                     )
-                    .expect("range drop on owner 1");
+                })
+                .expect("range drop on owner 1");
             }
         }
         put_on(&db, 1, MARKER, 0xc3);

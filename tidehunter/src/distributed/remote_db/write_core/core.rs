@@ -226,7 +226,8 @@ type RelocationCopyPause = (
 pub(in crate::distributed::remote_db) struct TestHooks {
     pub after_grant: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub before_preparation: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
-    pub fail_prepared_operation: Option<[u8; 16]>,
+    /// One-shot: the encoding of this sequence fails.
+    pub fail_prepared_sequence: Option<u64>,
     pub concurrent_progress: Option<mpsc::SyncSender<super::super::PipelineStats>>,
     /// Sent once by the first drain, or acknowledged write, that is about to
     /// wait for the published prefix.
@@ -280,12 +281,9 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub(super) panic_in_allocation: bool,
     /// Test-only: the bound of a stop's waits, instead of `config.timeout`.
     pub(super) stop_timeout: Option<std::time::Duration>,
-    /// Test-only: outcome waits of owning callers and of retries, entered and
-    /// woken.
+    /// Test-only: outcome waits of owning callers, entered and woken.
     pub caller_parks: usize,
     pub caller_wakes: usize,
-    pub retry_parks: usize,
-    pub retry_wakes: usize,
     /// Parallel publication: suppress the backlog wakes in `publish_sequence`
     /// so the tracker sleeps. The write path's ring-occupancy pre-wake and
     /// the cold-consumer wakes still fire — this proves slot reuse never

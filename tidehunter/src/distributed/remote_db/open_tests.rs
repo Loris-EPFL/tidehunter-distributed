@@ -8,6 +8,7 @@
 
 use super::pipeline_tests::Fixture;
 use super::tests::{checkpoint_put, fail_stop_without_checkpoint};
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::tcp::StorageNode;
 use crate::distributed::test_bounds::PROGRESS_CAP;
@@ -28,12 +29,11 @@ fn value_of(key: u32) -> [u8; 32] {
     [key as u8 + 1; 32]
 }
 
-fn write_keys(fixture: &Fixture, db: &RemoteDatabase, first_seed: u64) {
+fn write_keys(db: &RemoteDatabase) {
     for key in 0..KEYS {
-        db.write_batch(
-            fixture.operation(key % 2, first_seed + u64::from(key)),
-            vec![checkpoint_put(key, key as u8 + 1)],
-        )
+        on_owner(key % 2, || {
+            db.write_batch(vec![checkpoint_put(key, key as u8 + 1)])
+        })
         .expect("write");
     }
 }
@@ -63,7 +63,7 @@ fn manifest_of(fixture: &Fixture) -> AuthorityManifest {
 fn open_write_reopen_read(fixture: Fixture) {
     let db = fixture.open();
     let writing = db.epoch();
-    write_keys(&fixture, &db, 1);
+    write_keys(&db);
     for key in 0..KEYS {
         let position = db
             .core
@@ -105,8 +105,7 @@ fn open_write_reopen_read(fixture: Fixture) {
         "the clean shutdown stored a control region"
     );
     // New writes land in the new generation and read next to the old ones.
-    db.write_batch(fixture.operation(0, 100), vec![checkpoint_put(KEYS, 9)])
-        .expect("write after reopen");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(KEYS, 9)])).expect("write after reopen");
     let position = db
         .core
         .table
@@ -136,7 +135,7 @@ fn open_write_reopen_read_on_the_native_tier() {
 /// sealed immutable epoch".
 fn crash_then_reopen(fixture: Fixture) {
     let db = fixture.open();
-    write_keys(&fixture, &db, 1);
+    write_keys(&db);
     fail_stop_without_checkpoint(db);
     let mut db = fixture.open();
     assert_reads_back(&mut db);
@@ -165,7 +164,7 @@ fn sealed_and_abandoned_older_generations_both_reopen() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let sealed = db.epoch();
-    write_keys(&fixture, &db, 1);
+    write_keys(&db);
     db.shutdown().expect("shutdown");
     drop(db);
 
@@ -207,7 +206,7 @@ fn sealed_and_abandoned_older_generations_both_reopen() {
             && states.contains(&(sealed + 2, GenerationState::Served)),
         "the sealed and the serving generation are both recorded: {states:?}"
     );
-    db.write_batch(fixture.operation(0, 200), vec![checkpoint_put(KEYS, 7)])
+    on_owner(0, || db.write_batch(vec![checkpoint_put(KEYS, 7)]))
         .expect("the third generation serves writes");
 }
 
@@ -300,7 +299,7 @@ fn recovery_stats_report_the_control_region_load() {
         db.core.table.region_load_ns(),
         "the stat is the table's measured load time"
     );
-    write_keys(&fixture, &db, 1);
+    write_keys(&db);
     db.shutdown().expect("shutdown");
     drop(db);
     let db = fixture.open();
@@ -356,7 +355,7 @@ fn owner_exports(fixture: &Fixture) -> Vec<(u64, u64, u64)> {
 fn clean_restart(fixture: Fixture, label: &str) {
     let db = fixture.open();
     let epoch = db.epoch();
-    write_keys(&fixture, &db, 1);
+    write_keys(&db);
     db.core.flush_durable().expect("flush");
     db.shutdown().expect("clean shutdown");
     drop(db);
@@ -601,7 +600,7 @@ fn a_failed_first_owner_fails_the_open_and_the_next_open_recovers() {
     ] {
         let fixture = Fixture::new();
         let db = fixture.open();
-        write_keys(&fixture, &db, 1);
+        write_keys(&db);
         db.shutdown().expect("shutdown");
         drop(db);
 
@@ -614,7 +613,7 @@ fn a_failed_first_owner_fails_the_open_and_the_next_open_recovers() {
 
         let mut db = fixture.open();
         assert_reads_back(&mut db);
-        db.write_batch(fixture.operation(0, 100), vec![checkpoint_put(KEYS, 9)])
+        on_owner(0, || db.write_batch(vec![checkpoint_put(KEYS, 9)]))
             .expect("write after the failed open");
         db.shutdown().expect("shutdown");
     }

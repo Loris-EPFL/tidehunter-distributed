@@ -53,10 +53,6 @@ fn put(sequence: usize, value: &Bytes) -> Mutation {
         value: value.clone(),
     }
 }
-fn operation(sequence: usize) -> [u8; 16] {
-    (sequence as u128 + 1).to_le_bytes()
-}
-
 struct Fixture {
     node: OnceLock<Arc<StorageNode>>,
     host: Arc<OwnerHost>,
@@ -450,9 +446,8 @@ fn write_phase(
                     let sequence = start + item;
                     // Input construction is outside API latency; immutable value bytes are shared.
                     let mutations = vec![put(sequence, value)];
-                    let operation = operation(sequence);
                     let began = Instant::now();
-                    db.write_batch(operation, mutations).unwrap();
+                    db.write_batch(mutations).unwrap();
                     samples.push(began.elapsed().as_nanos() as u64);
                 }
                 samples
@@ -914,12 +909,8 @@ fn small_put_multiowner_workstation() {
                         gate.wait();
                         for sequence in (writer..calls).step_by(writers) {
                             let began = Instant::now();
-                            let operation = operation(sequence);
                             let sample = db.write_timeline.begin(sequence as u64);
-                            if let Some(sample) = sample {
-                                db.write_timeline.operation(sample, operation);
-                            }
-                            db.write_batch_traced(operation, vec![put(sequence, value)], sample)
+                            db.write_batch_traced(vec![put(sequence, value)], sample)
                                 .unwrap();
                             if let Some(sample) = sample {
                                 db.write_timeline.complete(sample, None);
@@ -1434,7 +1425,7 @@ fn lone_batch_with_empty_queue_is_submitted_without_waiting() {
     }
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     let value: Bytes = vec![0x5a; 512].into();
-    db.write_batch(operation(0), vec![put(0, &value)]).unwrap();
+    db.write_batch(vec![put(0, &value)]).unwrap();
     let counts = live.snapshot().counts;
     assert_eq!(counts.leased_frames, 1);
     assert_eq!(counts.leased_frame_batches, 1);

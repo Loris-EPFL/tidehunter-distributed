@@ -169,7 +169,7 @@ impl Sequencer {
         }
     }
 
-    pub(super) fn allocate(&self, id: BatchId) -> u64 {
+    pub(super) fn allocate(&self, database: [u8; 16], epoch: u64) -> u64 {
         // Capacity 2: H reserves early; G retires seq1; X reserves its returned
         // credit and allocates seq2; H then allocates seq3 and reuses seq1's slot.
         // G reset -> credit return (Release) -> X reservation (Acquire) ->
@@ -182,7 +182,7 @@ impl Sequencer {
         );
         let slot = self.slot(sequence);
         let mut data = slot.data.lock();
-        data.id = id;
+        data.id = BatchId::of_version(database, BatchVersion { epoch, sequence });
         data.digest = None;
         data.pending = None;
         data.receipt = None;

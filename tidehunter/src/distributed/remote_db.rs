@@ -348,11 +348,6 @@ pub struct RemoteDatabaseConfig {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) fixed_window: bool,
-    /// Writes keep the owner their operation id hashes to, so a test chooses
-    /// the owner by choosing the id.
-    #[cfg(test)]
-    #[serde(skip)]
-    pub(crate) pin_hash_owner: bool,
     pub max_pending_bytes: usize,
     /// Queued and active append commands per owner; one transport slot is reserved for control.
     #[serde(default = "default_owner_append_occupancy")]
@@ -574,9 +569,6 @@ struct RemoteDatabaseConfigDef {
     #[cfg(test)]
     #[serde(skip)]
     fixed_window: bool,
-    #[cfg(test)]
-    #[serde(skip)]
-    pin_hash_owner: bool,
     max_pending_bytes: usize,
     #[serde(default = "default_owner_append_occupancy")]
     owner_append_occupancy: usize,
@@ -2849,26 +2841,19 @@ impl RemoteDatabase {
     }
 
     /// Enqueue without acknowledging durability. Capacity rejection has no effect.
-    /// `operation` comes from the caller's own counter or generator, never from
-    /// untrusted input: the in-flight and receipt maps hash it with a seeded
-    /// hash that does not resist chosen collisions.
-    pub fn submit(
-        &self,
-        operation: [u8; 16],
-        mutations: Vec<Mutation>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        self.core.submit(operation, mutations)
+    pub fn submit(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
+        self.core.submit(mutations)
     }
 
-    /// Validate the entire window, including retry conflicts, before allocating
-    /// any member. A window is admitted in consecutive segments, one per run of
-    /// one owner within its share; later segments wait for their owner's
-    /// credit. A capacity, deadline or closed error in a later segment can leave
-    /// earlier segments admitted (an uncertain prefix).
+    /// Validate the entire window before allocating any member. A window is
+    /// admitted in consecutive segments, one per run of one owner within its
+    /// share; later segments wait for their owner's credit. A capacity,
+    /// deadline or closed error in a later segment can leave earlier segments
+    /// admitted (an uncertain prefix).
     /// `drain` remains the durable acknowledgement.
     pub fn submit_many(
         &self,
-        batches: &[([u8; 16], Vec<Mutation>)],
+        batches: &[Vec<Mutation>],
     ) -> Result<Vec<BatchVersion>, LocalDbError> {
         self.core.submit_many(batches)
     }
@@ -2877,15 +2862,10 @@ impl RemoteDatabase {
         self.core.drain()
     }
 
-    /// Write one batch and wait for its publication. `operation` comes from the
-    /// caller's own counter or generator, never from untrusted input: the maps
-    /// keyed by it do not resist chosen collisions.
-    pub fn write_batch(
-        &self,
-        operation: [u8; 16],
-        mutations: Vec<Mutation>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        self.core.write(operation, mutations, None)
+    /// Write one batch and wait for its publication. Each call is a new write:
+    /// a repeat after an unknown outcome is a second write with a later version.
+    pub fn write_batch(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
+        self.core.write(mutations, None)
     }
 
     /// The value of `key` at `cut`, given what the index names for it.

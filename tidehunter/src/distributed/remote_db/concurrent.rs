@@ -1195,36 +1195,22 @@ impl ConcurrentRemoteDatabase {
 
     /// Submit one complete batch and wait for synced, ordered publication.
     ///
-    /// `operation` comes from the caller's own counter or generator, never from
-    /// untrusted input: the maps keyed by it do not resist chosen collisions.
+    /// Each call is a new write. A repeat after an unknown outcome is a second
+    /// write with a later version, which replaces newer writes of its keys.
     ///
     /// # Errors
     /// Returns validation, admission-budget, storage, publication, or owner errors.
     /// An uncertain version requires recovery, not an assumed failed append.
-    pub fn write_batch(
-        &self,
-        operation: [u8; 16],
-        mutations: Vec<Mutation>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        self.write_batch_inner(operation, mutations, None)
+    pub fn write_batch(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
+        self.database.core.write(mutations, None)
     }
 
     pub(crate) fn write_batch_traced(
         &self,
-        operation: [u8; 16],
         mutations: Vec<Mutation>,
         sample: Option<WriteTimelineSample>,
     ) -> Result<BatchVersion, LocalDbError> {
-        self.write_batch_inner(operation, mutations, sample)
-    }
-
-    fn write_batch_inner(
-        &self,
-        operation: [u8; 16],
-        mutations: Vec<Mutation>,
-        sample: Option<WriteTimelineSample>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        self.database.core.write(operation, mutations, sample)
+        self.database.core.write(mutations, sample)
     }
 
     /// Commit one singleton `DropCells` batch over the inclusive reduced-cell
@@ -1236,19 +1222,15 @@ impl ConcurrentRemoteDatabase {
     /// unknown owner completion the error carries the uncertain version.
     pub(crate) fn drop_cells(
         &self,
-        operation: [u8; 16],
         keyspace: crate::key_shape::KeySpace,
         first_cell: crate::cell::CellId,
         last_cell: crate::cell::CellId,
     ) -> Result<BatchVersion, LocalDbError> {
-        self.database.core.write_drop_cells(
-            operation,
-            Mutation::DropCells {
-                keyspace,
-                first_cell,
-                last_cell,
-            },
-        )
+        self.database.core.write_drop_cells(Mutation::DropCells {
+            keyspace,
+            first_cell,
+            last_cell,
+        })
     }
 
     /// Native `relocation_batch_max_bytes`, bounded by the admission byte budget
@@ -1322,18 +1304,11 @@ impl ConcurrentRemoteDatabase {
         &self,
         mutations: Vec<Mutation>,
     ) -> Result<(Vec<RelocatedMember>, BatchVersion), LocalDbError> {
-        let operation: [u8; 16] = rand::random();
-        let (version, address) = self
-            .database
-            .core
-            .write_relocated(operation, mutations.clone())?;
-        // The batch is deterministic in (id, version, members): encoding it again
+        let (version, address) = self.database.core.write_relocated(mutations.clone())?;
+        // The batch is deterministic in (version, members): encoding it again
         // yields the frame the owner stored, from which every member address and
         // payload CRC follows exactly as publication derives them.
-        let id = BatchId {
-            database: self.config.storage.database,
-            operation,
-        };
+        let id = BatchId::of_version(self.config.storage.database, version);
         let batch = CompleteBatch::new_relocated(
             &self.shape,
             id,

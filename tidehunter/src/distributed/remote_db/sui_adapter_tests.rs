@@ -4,6 +4,7 @@
 //! unchanged.
 use super::pipeline_tests::Fixture;
 use super::tests::recovery_metrics;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -472,32 +473,27 @@ fn a_checkpoint_drains_before_it_pins_the_floor() {
     let (entered, releasing) = mpsc::sync_channel(1);
     let (resume, released) = mpsc::sync_channel(1);
     core.test_hooks.lock().before_publish = Some((entered, released));
-    let held_operation = fixture.operation(0, 1);
     let held = {
         let db = Arc::clone(&db);
         thread::spawn(move || {
-            db.remote_for_test().write_batch(
-                held_operation,
-                vec![Mutation::Put {
-                    keyspace: ks,
-                    key: 1u32.to_be_bytes().to_vec().into(),
-                    value: vec![1; 32].into(),
-                }],
-            )
+            let held = vec![Mutation::Put {
+                keyspace: ks,
+                key: 1u32.to_be_bytes().to_vec().into(),
+                value: vec![1; 32].into(),
+            }];
+            on_owner(0, || db.remote_for_test().write_batch(held))
         })
     };
     releasing.recv_timeout(WAIT).expect("owner 0 was paused");
     // A batch on another owner publishes and is acknowledged beyond the hole.
-    db.remote_for_test()
-        .write_batch(
-            fixture.operation(1, 2),
-            vec![Mutation::Put {
-                keyspace: ks,
-                key: 2u32.to_be_bytes().to_vec().into(),
-                value: vec![2; 32].into(),
-            }],
-        )
-        .expect("the independent write publishes");
+    on_owner(1, || {
+        db.remote_for_test().write_batch(vec![Mutation::Put {
+            keyspace: ks,
+            key: 2u32.to_be_bytes().to_vec().into(),
+            value: vec![2; 32].into(),
+        }])
+    })
+    .expect("the independent write publishes");
     assert_eq!(core.published_next(), 0, "the held owner keeps the floor");
     // The drain signal proves the checkpoint reached the prefix wait.
     let (drained, drain_entered) = mpsc::sync_channel(1);

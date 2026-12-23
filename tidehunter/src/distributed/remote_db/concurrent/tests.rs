@@ -1,6 +1,7 @@
 //! Real five-node mTLS/Value-WAL regressions. Holding the existing authenticated
 //! control stream mutex pauses append actors, not a mock storage implementation.
 use super::super::pipeline_tests::Fixture;
+use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
 use crate::distributed::tcp::HeldWrite;
@@ -79,17 +80,14 @@ fn a_read_failure_fences_reads_writes_and_shutdown() {
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let original = fixture.open();
-    original
-        .write_batch(fixture.operation(0, 40), vec![put(0, 3)])
-        .unwrap();
+    on_owner(0, || original.write_batch(vec![put(0, 3)])).unwrap();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     db.reads.poison();
     assert!(db.validate_cached_read().is_err());
     assert!(db.get(KeySpace(0), &0u32.to_be_bytes()).is_err());
     assert!(db.get(KeySpace(0), &99u32.to_be_bytes()).is_err());
     assert!(
-        db.write_batch(fixture.operation(1, 41), vec![put(1, 4)])
-            .is_err(),
+        on_owner(1, || db.write_batch(vec![put(1, 4)])).is_err(),
         "a poisoned read authority fences the writer"
     );
     assert!(db.shutdown().is_err(), "shutdown reports the read failure");
@@ -111,9 +109,7 @@ fn first_failure_is_utf8_bounded_and_not_overwritten() {
 fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
     let fixture = Fixture::new();
     let mut original = fixture.open();
-    original
-        .write_batch(fixture.operation(4, 0), vec![put(0, 9)])
-        .unwrap();
+    on_owner(4, || original.write_batch(vec![put(0, 9)])).unwrap();
     assert!(
         original
             .get(KeySpace(0), &0u32.to_be_bytes())
@@ -140,16 +136,13 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
     for node in 0..2 {
         let db = db.clone();
         let replies = replies.clone();
-        let operation = fixture.operation(node, u64::from(node) + 10);
         writers.push(thread::spawn(move || {
+            let mutations = vec![
+                put(1 + node * 2, 10 + node as u8),
+                put(2 + node * 2, 10 + node as u8),
+            ];
             replies
-                .send(db.write_batch(
-                    operation,
-                    vec![
-                        put(1 + node * 2, 10 + node as u8),
-                        put(2 + node * 2, 10 + node as u8),
-                    ],
-                ))
+                .send(on_owner(node, || db.write_batch(mutations)))
                 .unwrap();
         }));
     }
@@ -246,9 +239,7 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
 fn unknown_append_fences_cached_absent_reads_until_reopen() {
     let fixture = Fixture::new();
     let mut original = fixture.open();
-    original
-        .write_batch(fixture.operation(0, 20), vec![put(0, 7)])
-        .unwrap();
+    on_owner(0, || original.write_batch(vec![put(0, 7)])).unwrap();
     original.get(KeySpace(0), &0u32.to_be_bytes()).unwrap();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     assert!(get(&db, 0).is_some());
@@ -259,10 +250,7 @@ fn unknown_append_fences_cached_absent_reads_until_reopen() {
         .client
         .lock()
         .leased_test_fail_write(-libc::EIO);
-    let operation = fixture.operation(1, 21);
-    let error = db
-        .write_batch(operation, vec![put(1, 8), put(2, 8)])
-        .unwrap_err();
+    let error = on_owner(1, || db.write_batch(vec![put(1, 8), put(2, 8)])).unwrap_err();
     assert_eq!(db.read_cache_stats().inserts, cache_inserts_before_unknown);
     let uncertain = error
         .uncertain_version
@@ -277,9 +265,7 @@ fn unknown_append_fences_cached_absent_reads_until_reopen() {
     assert!(cause.contains("stage="));
     assert!(db.get(KeySpace(0), &0u32.to_be_bytes()).is_err());
     assert!(db.get(KeySpace(0), &99u32.to_be_bytes()).is_err());
-    let admission_error = db
-        .write_batch(fixture.operation(2, 22), vec![put(3, 9)])
-        .unwrap_err();
+    let admission_error = on_owner(2, || db.write_batch(vec![put(3, 9)])).unwrap_err();
     assert!(admission_error.to_string().contains(&**cause));
     assert!(admission_error.uncertain_version.is_none());
     assert!(db.shutdown().is_err());
@@ -287,13 +273,9 @@ fn unknown_append_fences_cached_absent_reads_until_reopen() {
     assert_eq!(get(&reopened, 0), Some(vec![7; 32]));
     assert_eq!(get(&reopened, 1), Some(vec![8; 32]));
     assert_eq!(get(&reopened, 2), Some(vec![8; 32]));
-    // Accepted weakening: an unknown write whose receipt falls outside the
-    // recovered retry window is re-applied under the new epoch instead of
-    // being answered with the recorded version.
-    let retried = reopened
-        .write_batch(operation, vec![put(1, 8), put(2, 8)])
-        .unwrap();
-    assert!(retried.epoch > uncertain.epoch);
+    // A repeat of the unknown write is a new write of the new epoch.
+    let repeated = reopened.write_batch(vec![put(1, 8), put(2, 8)]).unwrap();
+    assert!(repeated.epoch > uncertain.epoch);
     assert_eq!(get(&reopened, 1), Some(vec![8; 32]));
     reopened.shutdown().unwrap();
 }
@@ -320,10 +302,9 @@ fn writer_panic_resolves_all_admitted_acknowledgements_and_fences_reads() {
     for node in 0..2 {
         let db = db.clone();
         let sender = sender.clone();
-        let operation = fixture.operation(node, 60 + u64::from(node));
         writers.push(thread::spawn(move || {
             sender
-                .send(db.write_batch(operation, vec![put(node, 9)]))
+                .send(on_owner(node, || db.write_batch(vec![put(node, 9)])))
                 .unwrap();
         }));
     }
@@ -353,12 +334,8 @@ fn sui_bulk_reads_group_shards_preserve_absent_keys_and_cache_cuts() {
     fixture.config.max_pending_reads = 1;
     fixture.config.max_pending_read_bytes = 16 * 1024;
     let original = fixture.open();
-    original
-        .write_batch(fixture.operation(0, 70), vec![put(0, 1), put(1, 2)])
-        .unwrap();
-    original
-        .write_batch(fixture.operation(1, 71), vec![put(2, 3), put(3, 4)])
-        .unwrap();
+    on_owner(0, || original.write_batch(vec![put(0, 1), put(1, 2)])).unwrap();
+    on_owner(1, || original.write_batch(vec![put(2, 3), put(3, 4)])).unwrap();
     original.shutdown().unwrap();
     drop(original);
     let db = Db::open_remote_local_fixture(
@@ -424,9 +401,7 @@ fn bulk_read_windows_preserve_mixed_duplicate_results_across_cache_chunks_and_cu
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 64 * 1024;
     let original = fixture.open();
-    original
-        .write_batch(fixture.operation(0, 72), vec![put(0, 1), put(1, 2)])
-        .unwrap();
+    on_owner(0, || original.write_batch(vec![put(0, 1), put(1, 2)])).unwrap();
     original.shutdown().unwrap();
     drop(original);
 
@@ -434,16 +409,15 @@ fn bulk_read_windows_preserve_mixed_duplicate_results_across_cache_chunks_and_cu
     // Leave key 1 cold while key 0 is resident, then retain the old cut.
     assert_eq!(get(&db, 0), Some(vec![1; 32]));
     let (old_cut, _pin) = db.hybrid_table().pin_checkpoint();
-    db.write_batch(
-        fixture.operation(1, 73),
-        vec![
+    on_owner(1, || {
+        db.write_batch(vec![
             put(0, 9),
             Mutation::Delete {
                 keyspace: KeySpace(0),
                 key: 1u32.to_be_bytes().to_vec().into(),
             },
-        ],
-    )
+        ])
+    })
     .unwrap();
     // `latest` samples the published floor, which a parallel tracker advances
     // after the acknowledgement: settle so the second write is covered.
@@ -489,12 +463,8 @@ fn competing_grouped_readers_share_one_credit_without_losing_members() {
     fixture.config.max_pending_reads = 1;
     fixture.config.max_pending_read_bytes = 16 * 1024;
     let original = fixture.open();
-    original
-        .write_batch(fixture.operation(0, 80), vec![put(0, 1), put(1, 2)])
-        .unwrap();
-    original
-        .write_batch(fixture.operation(1, 81), vec![put(2, 3), put(3, 4)])
-        .unwrap();
+    on_owner(0, || original.write_batch(vec![put(0, 1), put(1, 2)])).unwrap();
+    on_owner(1, || original.write_batch(vec![put(2, 3), put(3, 4)])).unwrap();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     let cut = db.published_cut().unwrap();
     let keys: Vec<_> = [0u32, 3, 1, 2, 0, 99]
@@ -533,8 +503,7 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
     fixture.config.read_cache_bytes = 64 * 1024;
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
 
-    db.write_batch(fixture.operation(0, 90), vec![put(7, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(7, 1)])).unwrap();
     // Settle first: a parallel tracker advances the published floor in batches,
     // so the acknowledged write below may not be covered by the floor yet. The
     // pinned checkpoint must see it, exactly as in the single-writer mode where
@@ -563,8 +532,7 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
         "publication primes the cache, so an acknowledged immutable cut needs no owner read"
     );
 
-    db.write_batch(fixture.operation(1, 91), vec![put(7, 2)])
-        .unwrap();
+    on_owner(1, || db.write_batch(vec![put(7, 2)])).unwrap();
     // The pinned cut below must cover the acknowledged write: a parallel
     // tracker advances the floor in batches, so settle before pinning.
     db.database.core.wait_settled().unwrap();
@@ -575,13 +543,12 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
         .unwrap()
         .unwrap();
     assert_ne!(old_position, updated_position);
-    db.write_batch(
-        fixture.operation(2, 92),
-        vec![Mutation::Delete {
+    on_owner(2, || {
+        db.write_batch(vec![Mutation::Delete {
             keyspace: KeySpace(0),
             key: 7u32.to_be_bytes().to_vec().into(),
-        }],
-    )
+        }])
+    })
     .unwrap();
     // Same for the delete: settle so the sampled cut covers it.
     db.database.core.wait_settled().unwrap();
@@ -628,11 +595,9 @@ fn write_profile_is_sampled_only_on_owning_append_connections() {
     let mut fixture = Fixture::new();
     fixture.config.write_profile_limit = 0;
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
-    db.write_batch(fixture.operation(1, 92), vec![put(8, 3)])
-        .unwrap();
+    on_owner(1, || db.write_batch(vec![put(8, 3)])).unwrap();
     db.arm_write_profile(1).unwrap();
-    db.write_batch(fixture.operation(1, 93), vec![put(9, 4)])
-        .unwrap();
+    on_owner(1, || db.write_batch(vec![put(9, 4)])).unwrap();
     db.finish_write_profile().unwrap();
     db.arm_write_profile(1).unwrap();
     let mut before = None;
@@ -647,8 +612,7 @@ fn write_profile_is_sampled_only_on_owning_append_connections() {
             .leased_frames
     };
     let frames_before = leased_frames();
-    db.write_batch(fixture.operation(1, 94), vec![put(10, 5)])
-        .unwrap();
+    on_owner(1, || db.write_batch(vec![put(10, 5)])).unwrap();
     let mut after = None;
     db.visit_write_metrics(|metrics| after = Some(metrics));
     let after = after.unwrap();
@@ -686,14 +650,12 @@ fn wait_metrics_reconcile_concurrent_tcp_puts_beyond_timeline_limit() {
     std::thread::scope(|scope| {
         for worker in 0..4 {
             let db = &db;
-            let fixture = &fixture;
             let gate = &gate;
             scope.spawn(move || {
                 gate.wait();
                 for offset in 0..8 {
                     let key = 10_000 + worker * 8 + offset;
-                    db.write_batch(fixture.operation(worker, u64::from(key)), vec![put(key, 7)])
-                        .unwrap();
+                    on_owner(worker, || db.write_batch(vec![put(key, 7)])).unwrap();
                 }
             });
         }
@@ -744,9 +706,7 @@ fn confirmed_frame_behind_held_frame_reads_through_public_api_in_both_extents() 
             let initial_start = client.leased_test_extent_ends().expect("a leased extent").0;
             (hold, (reaped, initial_start))
         };
-        db.database
-            .submit(fixture.operation(0, 1), vec![put(10, 1)])
-            .unwrap();
+        on_owner(0, || db.database.submit(vec![put(10, 1)])).unwrap();
         let deadline = Instant::now() + WAIT;
         while db.core_for_test().clients[0]
             .client
@@ -762,8 +722,7 @@ fn confirmed_frame_behind_held_frame_reads_through_public_api_in_both_extents() 
         }
         // B may be in the same extent or, with the 4 KiB extent, in the
         // preleased successor. Both are confirmed while A stays held.
-        db.write_batch(fixture.operation(0, 2), vec![put(11, 2)])
-            .unwrap();
+        on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
         let (current_start, _cursor, written, adopted) = db.core_for_test().clients[0]
             .client
             .lock()
@@ -823,8 +782,7 @@ fn armed_write_timeline_exports_the_leased_tail_histogram() {
     let fixture = Fixture::new();
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
     db.arm_write_timeline(64, 1).unwrap();
-    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
     let export = db.finish_write_timeline().unwrap();
     let tail = export
         .leased_tail
@@ -842,15 +800,13 @@ fn timeline_preserves_validation_error_without_inventing_batch() {
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
     let trace = &db.write_timeline;
     db.arm_write_timeline(1, 1).unwrap();
-    let operation = fixture.operation(1, 903);
     let sample = trace.begin(19).unwrap();
-    trace.operation(sample, operation);
     let invalid = Mutation::Put {
         keyspace: KeySpace(0),
         key: vec![0u8; 3].into(),
         value: vec![0u8; 4].into(),
     };
-    let result = db.write_batch_traced(operation, vec![invalid], Some(sample));
+    let result = db.write_batch_traced(vec![invalid], Some(sample));
     assert!(result.is_err());
     trace.complete(sample, result.err().map(|e| e.to_string()));
     let export = db.finish_write_timeline().unwrap();
@@ -863,18 +819,15 @@ fn timeline_preserves_validation_error_without_inventing_batch() {
 fn empty_write_batch_is_ok_without_a_write() {
     let fixture = Fixture::new();
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
-    let _empty = db
-        .write_batch(fixture.operation(0, 900), Vec::new())
-        .expect("an empty batch is a successful no-op");
+    let _empty =
+        on_owner(0, || db.write_batch(Vec::new())).expect("an empty batch is a successful no-op");
     assert!(
         db.published_frontier()
             .expect("frontier observation")
             .is_none(),
         "an empty batch publishes nothing"
     );
-    let written = db
-        .write_batch(fixture.operation(0, 901), vec![put(0, 1)])
-        .expect("the next write succeeds");
+    let written = on_owner(0, || db.write_batch(vec![put(0, 1)])).expect("the next write succeeds");
     assert_eq!(
         written.sequence, 0,
         "an empty batch allocated no version before the next write"
@@ -990,8 +943,7 @@ fn snapshot_stores_the_post_drain_owner_fronts() {
     );
     let db = fixture.open();
     for seed in 1..=3u64 {
-        db.write_batch(fixture.operation(0, seed), vec![put(seed as u32, 1)])
-            .unwrap();
+        on_owner(0, || db.write_batch(vec![put(seed as u32, 1)])).unwrap();
     }
     db.core.flush_durable().expect("certify the writes");
     let pre_drain = db.core.table.stream_fronts()[0].replay_from;
@@ -1064,8 +1016,7 @@ fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
     // `wal_writer.position()`).
     let mut seed = 1u64;
     for _ in 0..64 {
-        db.write_batch(fixture.operation(0, seed), vec![large_put(seed)])
-            .unwrap();
+        on_owner(0, || db.write_batch(vec![large_put(seed)])).unwrap();
         seed += 1;
     }
     let before = samples();
@@ -1082,8 +1033,7 @@ fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
     // Five 16 KiB batches cross the 64 KiB window once, then stop, so the
     // pass-start baseline leaves less than one window of distance.
     for _ in 0..5 {
-        db.write_batch(fixture.operation(0, seed), vec![large_put(seed)])
-            .unwrap();
+        on_owner(0, || db.write_batch(vec![large_put(seed)])).unwrap();
         seed += 1;
     }
     let deadline = Instant::now() + WAIT;
@@ -1156,15 +1106,8 @@ fn authority_split_counters_cover_single_and_multiple_batch_windows() {
     for batches in [1, 4] {
         let fixture = scalar_window_fixture();
         let original = fixture.open();
-        let window: Vec<_> = (0..batches)
-            .map(|index| {
-                (
-                    fixture.operation(0, u64::from(index)),
-                    vec![large_put(index)],
-                )
-            })
-            .collect();
-        original.submit_many(&window).unwrap();
+        let window: Vec<_> = (0..batches).map(|index| vec![large_put(index)]).collect();
+        on_owner(0, || original.submit_many(&window)).unwrap();
         let db = ConcurrentRemoteDatabase::new(original).unwrap();
         db.write_core().flush_index().unwrap();
         db.visit_write_metrics(|snapshot| {
@@ -1199,15 +1142,8 @@ fn submit_many_window_keeps_admission_order() {
     // One owner's share holds the whole window of one owner.
     fixture.config.max_pending_batches = 80;
     let original = fixture.open();
-    let window: Vec<_> = (0..16)
-        .map(|index| {
-            (
-                fixture.operation(0, u64::from(index)),
-                vec![large_put(index)],
-            )
-        })
-        .collect();
-    let versions = original.submit_many(&window).unwrap();
+    let window: Vec<_> = (0..16).map(|index| vec![large_put(index)]).collect();
+    let versions = on_owner(0, || original.submit_many(&window)).unwrap();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     for (index, version) in versions.iter().enumerate() {
         assert_eq!(version.epoch, versions[0].epoch);
@@ -1228,20 +1164,13 @@ fn failed_later_segment_fail_stops_with_uncertain_prefix() {
     fixture.config.max_admitted_batches = 64;
     fixture.config.max_pending_batches = 64;
     let db = fixture.open();
-    // Every identity maps to one partition with a four-batch fresh directory,
-    // so the window splits into segments 0..4 and 4..8.
-    let writes: Vec<_> = (0..8u32)
-        .map(|key| {
-            (
-                fixture.operation(0, 2000 + u64::from(key)),
-                vec![put(key, key as u8 + 1)],
-            )
-        })
-        .collect();
+    // Every batch goes to one partition with a four-batch fresh directory, so
+    // the window splits into segments 0..4 and 4..8.
+    let writes: Vec<_> = (0..8u32).map(|key| vec![put(key, key as u8 + 1)]).collect();
     let next = db.core.next_sequence();
     // Encoding of the second segment fails after its allocation (one-shot).
-    db.core.test_hooks.lock().fail_prepared_operation = Some(writes[5].0);
-    let error = db.submit_many(&writes).unwrap_err();
+    db.core.test_hooks.lock().fail_prepared_sequence = Some(next + 5);
+    let error = on_owner(0, || db.submit_many(&writes)).unwrap_err();
     assert!(
         error
             .to_string()
@@ -1262,14 +1191,13 @@ fn caller_middle_failure_allocates_nothing_or_fail_stops_after_allocation() {
     for injected in [false, true] {
         let fixture = scalar_window_fixture();
         let original = fixture.open();
-        let failed = fixture.operation(0, 2);
         if injected {
-            original.core.test_hooks.lock().fail_prepared_operation = Some(failed);
+            // The second write below.
+            let failed = original.core.next_sequence() + 1;
+            original.core.test_hooks.lock().fail_prepared_sequence = Some(failed);
         }
         let db = ConcurrentRemoteDatabase::new(original).unwrap();
-        let first = db
-            .write_batch(fixture.operation(0, 1), vec![large_put(1)])
-            .unwrap();
+        let first = on_owner(0, || db.write_batch(vec![large_put(1)])).unwrap();
         let bad = if injected {
             large_put(2)
         } else {
@@ -1279,7 +1207,7 @@ fn caller_middle_failure_allocates_nothing_or_fail_stops_after_allocation() {
                 value: vec![2; 64 * 1024].into(),
             }
         };
-        let error = db.write_batch(failed, vec![bad]).unwrap_err();
+        let error = on_owner(0, || db.write_batch(vec![bad])).unwrap_err();
         if injected {
             assert!(
                 error.message().contains("injected caller encoding failure"),
@@ -1289,9 +1217,7 @@ fn caller_middle_failure_allocates_nothing_or_fail_stops_after_allocation() {
             assert!(db.shutdown().is_err());
             continue;
         }
-        let last = db
-            .write_batch(fixture.operation(0, 3), vec![large_put(3)])
-            .unwrap();
+        let last = on_owner(0, || db.write_batch(vec![large_put(3)])).unwrap();
         // Validation rejects before allocation: no version hole.
         assert_eq!(last.epoch, first.epoch);
         assert_eq!(last.sequence, first.sequence + 1);
@@ -1300,37 +1226,6 @@ fn caller_middle_failure_allocates_nothing_or_fail_stops_after_allocation() {
         db.ensure_healthy().unwrap();
         db.shutdown().unwrap();
     }
-}
-
-#[test]
-fn duplicate_identity_admits_once() {
-    let fixture = scalar_window_fixture();
-    let original = fixture.open();
-    let operation = fixture.operation(0, 1);
-    let original_version = original.write_batch(operation, vec![large_put(1)]).unwrap();
-    let db = ConcurrentRemoteDatabase::new(original).unwrap();
-    let admitted = db.stats().admitted_batches;
-    assert_eq!(
-        db.write_batch(operation, vec![large_put(1)]).unwrap(),
-        original_version
-    );
-    let new_operation = fixture.operation(0, 2);
-    let version = db.write_batch(new_operation, vec![large_put(2)]).unwrap();
-    assert_eq!(
-        db.write_batch(new_operation, vec![large_put(2)]).unwrap(),
-        version
-    );
-    assert!(db.write_batch(new_operation, vec![large_put(9)]).is_err());
-    let last = db
-        .write_batch(fixture.operation(0, 3), vec![large_put(3)])
-        .unwrap();
-    assert_eq!(version.sequence, original_version.sequence + 1);
-    assert_eq!(last.sequence, version.sequence + 1);
-    assert_eq!(get(&db, 2), Some(vec![2; 64 * 1024]));
-    db.write_core().flush_index().unwrap();
-    // Retries are acknowledged, but only the two new identities allocated.
-    assert_eq!(db.stats().admitted_batches, admitted + 2);
-    db.shutdown().unwrap();
 }
 
 fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
@@ -1755,15 +1650,12 @@ fn all_invalid_writes_release_budget_and_keep_owner_healthy() {
     fixture.config.fixed_window = true;
     let original = fixture.open();
     let next = original.core.next_sequence();
-    let invalid = |index| {
-        (
-            fixture.operation(0, index),
-            vec![Mutation::Put {
-                keyspace: KeySpace(0),
-                key: vec![0; 3].into(),
-                value: vec![1; 32].into(),
-            }],
-        )
+    let invalid = |_| {
+        vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: vec![0; 3].into(),
+            value: vec![1; 32].into(),
+        }]
     };
     // One whole invalid window, then four invalid scalar callers.
     assert!(
@@ -1773,14 +1665,11 @@ fn all_invalid_writes_release_budget_and_keep_owner_healthy() {
     );
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     for index in 0..4 {
-        let (operation, mutations) = invalid(index);
-        assert!(db.write_batch(operation, mutations).is_err());
+        assert!(db.write_batch(invalid(index)).is_err());
     }
     let charges = db.admission.charges();
     assert_eq!((charges.requests, charges.bytes, charges.slots), (0, 0, 0));
-    let version = db
-        .write_batch(fixture.operation(0, 5), vec![large_put(5)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![large_put(5)])).unwrap();
     assert_eq!(version.sequence, next);
     assert_eq!(get(&db, 5), Some(vec![5; 64 * 1024]));
     db.ensure_healthy().unwrap();

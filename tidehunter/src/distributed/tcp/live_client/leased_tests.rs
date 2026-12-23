@@ -1002,8 +1002,7 @@ fn leased_traced_failed_and_short_completions_keep_unknown_write_contract() {
         timeline.arm(1, 1).unwrap();
         let batch = fixture.batch(0);
         let sample = timeline.begin(0).unwrap();
-        timeline.operation(sample, batch.id().operation);
-        timeline.batch(batch.id().operation, batch.version());
+        timeline.batch(sample, batch.id().operation, batch.version());
         assert!(
             client
                 .submit_and_drain_leased_group(1, vec![batch], &timeline, 2)
@@ -1651,8 +1650,7 @@ fn leased_rotation_exports_owner_profiles_and_timeline_stages() {
             .enumerate()
             .map(|(index, batch)| {
                 let sample = timeline.begin(index as u64).unwrap();
-                timeline.operation(sample, batch.id().operation);
-                timeline.batch(batch.id().operation, batch.version());
+                timeline.batch(sample, batch.id().operation, batch.version());
                 sample
             })
             .collect();
@@ -1879,8 +1877,7 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
         ));
         let batch = fixture.batch(1);
         let call = timeline.begin(1).unwrap();
-        timeline.operation(call, batch.id().operation);
-        timeline.batch(batch.id().operation, batch.version());
+        timeline.batch(call, batch.id().operation, batch.version());
         let mut batches: crate::distributed::group::FrameBatches =
             smallvec::smallvec![std::sync::Arc::new(batch)];
         for _ in 0..3 {
@@ -1940,8 +1937,7 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     for sequence in 0..4 {
         let batch = fixture.batch(sequence);
         let call = timeline.begin(sequence).unwrap();
-        timeline.operation(call, batch.id().operation);
-        timeline.batch(batch.id().operation, batch.version());
+        timeline.batch(call, batch.id().operation, batch.version());
         calls.push(call);
         assert!(
             matches!(client.submit_leased_group(1, vec![batch], &timeline, 2, true, false).unwrap(),

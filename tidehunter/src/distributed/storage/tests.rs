@@ -37,17 +37,10 @@ fn config(partitions: Vec<u32>, partition: u32) -> PartitionConfig {
 fn id_for(config: &PartitionConfig, number: u64) -> BatchId {
     let mut operation = [0; 16];
     operation[..8].copy_from_slice(&number.to_be_bytes());
-    let mut id = BatchId {
+    BatchId {
         database: config.inventory.database,
         operation,
-    };
-    for b in 0..=255 {
-        id.operation[15] = b;
-        if config.inventory.partition_for(id).unwrap() == config.partition {
-            return id;
-        }
     }
-    panic!("test inventory cannot place identity");
 }
 
 fn batch(config: &PartitionConfig, n: u64) -> CompleteBatch {

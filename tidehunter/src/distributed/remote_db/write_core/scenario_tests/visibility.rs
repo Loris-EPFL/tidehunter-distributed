@@ -19,10 +19,10 @@ fn a_batch_beyond_a_hole_is_acknowledged_and_readable() {
     let core = Arc::clone(&db.core);
     let (hook, handed, resume) = gate();
     core.test_hooks.lock().before_publish = Some(hook);
-    let earlier = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    let earlier = spawn_write(&core, 0, vec![put(1, 1)]);
     handed.recv_timeout(WAIT).unwrap();
     assert_eq!(core.published_next(), 0, "the held owner keeps the head");
-    let later = spawn_write(&core, fixture.operation(1, 2), vec![put(2, 2)]);
+    let later = spawn_write(&core, 1, vec![put(2, 2)]);
     wait_for("the independent batch published beyond the hole", || {
         core.sequencer.resolution(1) == Some(Resolution::Published)
     });
@@ -64,9 +64,9 @@ fn a_newer_same_key_write_is_visible_while_the_older_is_held_and_stays() {
     let core = Arc::clone(&db.core);
     let (hook, handed, resume) = gate();
     core.test_hooks.lock().before_publish = Some(hook);
-    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(7, 1)]);
+    let first = spawn_write(&core, 0, vec![put(7, 1)]);
     handed.recv_timeout(WAIT).unwrap();
-    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(7, 2)]);
+    let second = spawn_write(&core, 1, vec![put(7, 2)]);
     assert_eq!(
         second.recv_timeout(WAIT).unwrap().unwrap(),
         version(&core, 1)
@@ -99,12 +99,11 @@ fn a_live_read_never_returns_half_of_an_inserted_batch() {
     // A pre-batch value for key 2, so the fenced batch's delete member has
     // a cached put to hide (the fence must cover a tombstone too: it has
     // no position to compare).
-    core.write(fixture.operation(0, 0), vec![put(2, 9)], None)
-        .expect("the pre-batch value publishes");
+    on_owner(0, || core.write(vec![put(2, 9)], None)).expect("the pre-batch value publishes");
     let (entered, resume) = table.pause_after_member(0);
     let write = spawn_write(
         &core,
-        fixture.operation(0, 1),
+        0,
         vec![
             put(1, 1),
             Mutation::Delete {
@@ -176,7 +175,7 @@ fn a_checkpoint_pinned_mid_insert_excludes_the_whole_batch() {
     let core = Arc::clone(&db.core);
     let table = Arc::clone(&core.table);
     let (entered, resume) = table.pause_after_member(0);
-    let write = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 2)]);
+    let write = spawn_write(&core, 0, vec![put(1, 1), put(2, 2)]);
     entered.recv_timeout(WAIT).unwrap();
     let (cut, latch) = table.pin_checkpoint();
     resume.send(()).unwrap();

@@ -579,7 +579,6 @@ struct Remote {
     relocator: relocation::RemoteRelocator,
     /// Shared only with the relocation worker, which `relocator` joins.
     db: Arc<ConcurrentRemoteDatabase>,
-    epoch: u64,
     scalar_read: Stage,
     bulk_read: Stage,
     write_commit: Stage,
@@ -941,7 +940,6 @@ impl Db {
         let capture_id =
             kv_capture::open(path, &shape, Some(&db.database_id())).map_err(DbError::from)?;
         db.configure_sui_read_cache();
-        let epoch = db.epoch();
         let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(remote_error)?);
         let profile = db.read_profile_monitor();
         let relocator =
@@ -964,7 +962,6 @@ impl Db {
             Backend::Remote(Remote {
                 relocator,
                 db,
-                epoch,
                 scalar_read: Stage::default(),
                 bulk_read: Stage::default(),
                 write_commit: Stage::default(),
@@ -1992,17 +1989,11 @@ impl Db {
             .engine_ops
             .as_ref()
             .map(EngineOpMetrics::write_batch_times_timer);
-        let sequence = self.operations.fetch_add(1, Ordering::Relaxed);
-        let mut operation = [0u8; 16];
-        operation[..8].copy_from_slice(&remote.epoch.to_le_bytes());
-        operation[8..].copy_from_slice(&sequence.to_le_bytes());
-        if let Some(sample) = sample {
-            remote.db.write_timeline.operation(sample, operation);
-        }
+        self.operations.fetch_add(1, Ordering::Relaxed);
         self.run_commit(&remote.write_commit, || {
             remote
                 .db
-                .write_batch_traced(operation, mutations, sample)
+                .write_batch_traced(mutations, sample)
                 .map(|_| ())
                 .map_err(remote_error)
         })
