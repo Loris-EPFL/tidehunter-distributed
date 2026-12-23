@@ -1039,6 +1039,8 @@ impl DurableCut {
                 if let Some(publisher) = &shared.publisher {
                     publisher.wake_tracker();
                 }
+                // Bounds any missed actor wake by one tick.
+                shared.wake_actor();
                 nudge_at = now + RENUDGE;
             }
             let _ = shared
