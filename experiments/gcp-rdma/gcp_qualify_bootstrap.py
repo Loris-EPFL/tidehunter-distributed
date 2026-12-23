@@ -117,7 +117,8 @@ def _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, mode, 
 # The coordinator needs a boot argument before anything is mounted or started;
 # the startup script runs again after the reboot and reuses the package.
 if metadata('instance/name') == json.loads(args)['members'][0]['name']:
-    single = subprocess.run(['/usr/bin/python3.11', str(module), '--single-path-boot'],
+    # -B: bytecode in the installed source would fail the inventory check above.
+    single = subprocess.run(['/usr/bin/python3.11', '-B', str(module), '--single-path-boot'],
                             timeout=120)
     if single.returncode == """ + str(REBOOTING_EXIT) + """:
         os._exit(0)

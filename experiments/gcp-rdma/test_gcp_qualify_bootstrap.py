@@ -192,13 +192,27 @@ class QualificationBootstrapTests(unittest.TestCase):
         now = datetime.datetime.fromisoformat(deadline.replace('Z', '+00:00')).timestamp() - 3600
         members = [{'name': f'run-1-{i}', 'id': str(i + 1), 'rdma_ip': f'10.0.0.{i + 1}'}
                    for i in range(2)]
-        # A package the host already installed, as after the coordinator's reboot.
+        # An installed package. Its stub guest imports a sibling and asks for one
+        # reboot, as the real guest does.
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         target = Path(temporary.name) / 'run-1' / 'package'
-        (target / 'source').mkdir(parents=True)
-        with zipfile.ZipFile(target / 'source.zip', 'w'):
-            pass
+        marker = Path(temporary.name) / 'rebooted'
+        stubs = {
+            'experiments/gcp-rdma/sibling.py': f'REBOOT = {bootstrap.REBOOTING_EXIT}\n',
+            'experiments/gcp-rdma/gcp_qualify_bootstrap.py': (
+                'import pathlib, sys, sibling\n'
+                f'marker = pathlib.Path({str(marker)!r})\n'
+                'first = not marker.exists()\n'
+                'marker.touch()\n'
+                'sys.exit(sibling.REBOOT if first else 0)\n'),
+        }
+        target.mkdir(parents=True)
+        with zipfile.ZipFile(target / 'source.zip', 'w') as archive:
+            for path, text in stubs.items():
+                archive.writestr(path, text)
+                (target / 'source' / path).parent.mkdir(parents=True, exist_ok=True)
+                (target / 'source' / path).write_text(text)
         source = hashlib.sha256((target / 'source.zip').read_bytes()).hexdigest()
         script = bootstrap.fleet_startup_script(
             'test-bucket', 'run-1', source, deadline, 'b' * 64, 'c' * 64,
@@ -207,7 +221,13 @@ class QualificationBootstrapTests(unittest.TestCase):
         program = script.split("<<'TIDEHUNTER_BOOTSTRAP'\n", 1)[1].rsplit(
             '\nTIDEHUNTER_BOOTSTRAP', 1)[0].replace("'/mnt/tidehunter'", repr(temporary.name))
         package = {'source_sha256': source, 'object_key': 'runs/run-1/package.tar'}
-        for name, reboots in (('run-1-0', True), ('run-1-1', False)):
+        real_run = subprocess.run
+
+        class Rebooting(BaseException):
+            pass
+
+        def boot(name):
+            """Run the startup script once; how it ended and what it started."""
             attributes = {'instance/name': name, 'instance/attributes/tidehunter-run-id': 'run-1',
                           'instance/attributes/tidehunter-source-sha256': source,
                           'instance/attributes/tidehunter-deadline-utc': deadline,
@@ -229,24 +249,28 @@ class QualificationBootstrapTests(unittest.TestCase):
 
             def run(argv, **options):
                 commands.append(argv)
-                if '--single-path-boot' in argv:
-                    return subprocess.CompletedProcess(argv, bootstrap.REBOOTING_EXIT)
-                raise KeyboardInterrupt('preparation started')
+                if '--single-path-boot' not in argv:
+                    raise KeyboardInterrupt('preparation started')
+                environment = {key: value for key, value in os.environ.items()
+                               if key != 'PYTHONDONTWRITEBYTECODE'}
+                return real_run([sys.executable, *argv[1:]], env=environment, **options)
 
-            class Rebooting(BaseException):
-                pass
-
-            with self.subTest(host=name), mock.patch.object(time, 'time', return_value=now), \
+            with mock.patch.object(time, 'time', return_value=now), \
                  mock.patch.object(signal, 'signal'), mock.patch.object(signal, 'setitimer'), \
                  mock.patch.object(urllib.request, 'build_opener',
                                    return_value=mock.Mock(open=answer)), \
                  mock.patch.object(subprocess, 'run', run), \
                  mock.patch.object(os, '_exit', side_effect=Rebooting), \
                  mock.patch.object(sys, 'stderr', new_callable=io.StringIO):
-                with self.assertRaises(Rebooting if reboots else KeyboardInterrupt):
+                try:
                     exec(compile(program, '<fleet-startup>', 'exec'), {})
-                self.assertEqual(['--single-path-boot' in argv for argv in commands],
-                                 [True] if reboots else [False])
+                except (Rebooting, KeyboardInterrupt) as ended:
+                    return type(ended), ['--single-path-boot' in argv for argv in commands]
+
+        self.assertEqual(boot('run-1-1'), (KeyboardInterrupt, [False]))
+        self.assertEqual(boot('run-1-0'), (Rebooting, [True]))
+        # The second boot reuses the package, whose source must still be exact.
+        self.assertEqual(boot('run-1-0'), (KeyboardInterrupt, [True, False]))
 
     def test_bake_and_pair_startup_bounds_are_enforced(self):
         import datetime
