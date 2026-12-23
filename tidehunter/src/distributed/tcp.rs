@@ -197,7 +197,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// 55 adds the optional scan cut of RelocationPage (payload change in place).
 /// 56 adds the unsynced WAL bytes to the status and to Fence, whose deadline
 /// grows with them (payloads change in place).
-const PROTOCOL: u32 = 56;
+/// 57 makes the RelocationPage cursor name a batch and put inside a group
+/// frame, so a page splits over replies (payload change in place).
+const PROTOCOL: u32 = 57;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -1027,7 +1029,7 @@ enum Request {
     RelocationPage {
         authority_generation: u64,
         source_generation: u64,
-        from: u64,
+        from: super::storage::RelocationCursor,
         end: u64,
         /// The scan cut of a pass without a relocation filter: the page then
         /// names only the first batch at or above it.
