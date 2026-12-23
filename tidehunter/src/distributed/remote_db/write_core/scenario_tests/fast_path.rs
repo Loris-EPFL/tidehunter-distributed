@@ -121,7 +121,7 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
     let first_sample = core.write_timeline.begin(1);
     let first = spawn_traced(&core, vec![put(1, 11)], first_sample);
     wait_for("the first frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     wait_for("the first caller parks", || {
         core.test_hooks.lock().caller_parks > parks

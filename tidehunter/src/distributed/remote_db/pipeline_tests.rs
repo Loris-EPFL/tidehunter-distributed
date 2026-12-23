@@ -774,15 +774,16 @@ fn assert_worker_bytes(db: &RemoteDatabase, owner: usize, groups: usize, sequenc
     assert!(worker_bytes(db, owner) <= super::super::tcp::APPEND_SESSION_BYTES - 64 * 1024);
 }
 
-/// Observe submitted RPC flights, not worker-local queued groups. Persistence
+/// Observe submitted frames, not worker-local queued groups. Persistence
 /// is explicitly paused by the caller, so the expected count cannot retire.
 fn wait_for_flights(db: &RemoteDatabase, owner: usize, expected: usize) {
     let deadline = Instant::now() + PROGRESS_CAP;
     loop {
+        // Frames, not the page writes that carry them.
         let flights = db.core.clients[owner]
             .client
             .lock()
-            .append_flights_in_flight();
+            .leased_test_slots_len();
         assert!(
             flights <= expected,
             "worker exceeded its exact flight window"
@@ -1538,7 +1539,7 @@ fn frame_room(config: &mut RemoteDatabaseConfig) {
     config.storage.fragment_bytes = 64 * 1024;
     config.storage.wal_file_bytes = 256 * 1024;
     // Page writes of distinct frames run side by side, past the held one.
-    config.target_inflight = Some(8);
+    config.target_inflight = Some(4);
 }
 
 /// The batch that fills a one-page frame behind its 8-byte header.
@@ -1817,7 +1818,7 @@ fn tail_flush_respects_bounded_leased_frame_window() {
         "later completion releases do not widen the submitted window"
     );
     assert_eq!(
-        db.core.clients[0].client.lock().append_flights_in_flight(),
+        db.core.clients[0].client.lock().leased_test_slots_len(),
         WINDOW
     );
     assert!(db.core.durable_receipt(0).is_none());

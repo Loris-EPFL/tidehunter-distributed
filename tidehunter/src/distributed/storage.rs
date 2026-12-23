@@ -282,18 +282,6 @@ pub struct AppendedBatch {
 }
 
 impl AppendedBatch {
-    #[cfg(test)]
-    pub(crate) fn from_parts(
-        id: BatchId,
-        version: BatchVersion,
-        address: PhysicalValueAddress,
-    ) -> Self {
-        Self {
-            id,
-            version,
-            address,
-        }
-    }
     pub fn id(self) -> BatchId {
         self.id
     }

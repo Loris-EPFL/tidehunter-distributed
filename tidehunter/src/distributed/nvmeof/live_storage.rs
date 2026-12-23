@@ -15,9 +15,7 @@
 //! coordinator must fail stop on a receipt mismatch or adopted-prefix shortfall.
 //! Alignment is not a power-fail atomicity guarantee.
 
-#[cfg(test)]
 use crate::distributed::frame::Stream;
-#[cfg(test)]
 use crate::distributed::group::{CompleteGroup, GroupError};
 use crate::distributed::types::{BatchId, BatchVersion};
 use serde::{Deserialize, Serialize};
@@ -198,8 +196,7 @@ pub struct LiveGroupDescriptor {
 
 impl LiveGroupDescriptor {
     /// Construct metadata and exact bytes together so their CRC cannot diverge.
-    #[cfg(test)]
-    pub(crate) fn from_group(
+    pub fn from_group(
         group: &CompleteGroup,
         stream: &Stream,
         offset: u64,

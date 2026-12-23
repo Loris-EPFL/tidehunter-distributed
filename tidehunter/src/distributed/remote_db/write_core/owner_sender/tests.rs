@@ -9,10 +9,13 @@ use std::thread;
 fn batch() -> CompleteBatch {
     CompleteBatch::new(
         &KeyShape::new_single(8, 1, KeyType::uniform(1)),
-        BatchId {
-            database: [1; 16],
-            operation: [2; 16],
-        },
+        BatchId::of_version(
+            [1; 16],
+            BatchVersion {
+                epoch: 1,
+                sequence: 1,
+            },
+        ),
         BatchVersion {
             epoch: 1,
             sequence: 1,

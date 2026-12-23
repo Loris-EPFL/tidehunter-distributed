@@ -731,7 +731,7 @@ fn read_expected_live(
 fn run_local_file(input: &Input, output: &Path) -> BackendResult<()> {
     use std::os::unix::fs::FileExt;
     use tidehunter::distributed::{
-        codec::{BatchLimits, CompleteBatch, Mutation},
+        codec::{BatchLimits, CompleteBatch, Mutation, Stream},
         group::{CompleteGroup, GroupLimits},
         nvmeof::live_storage::LiveGroupDescriptor,
         storage::{PartitionConfig, PartitionLog, StaticInventory},
@@ -770,18 +770,14 @@ fn run_local_file(input: &Input, output: &Path) -> BackendResult<()> {
     for n in 0..3u64 {
         let key = key_bytes(&input.namespace, 17, n);
         let value = value_bytes(&input.namespace, 29, n, input.value_bytes, 1.0);
-        let mut operation = [0; 16];
-        operation[..8].copy_from_slice(&(n + 1).to_be_bytes());
+        let version = BatchVersion {
+            epoch: 1,
+            sequence: n + 1,
+        };
         let batch = CompleteBatch::new(
             &shape,
-            BatchId {
-                database: input.namespace,
-                operation,
-            },
-            BatchVersion {
-                epoch: 1,
-                sequence: n + 1,
-            },
+            BatchId::of_version(input.namespace, version),
+            version,
             vec![
                 Mutation::Put {
                     keyspace: ks,
@@ -795,24 +791,34 @@ fn run_local_file(input: &Input, output: &Path) -> BackendResult<()> {
             ],
             config.batch_limits,
         )?;
-        let group = CompleteGroup::new_live(
+        let group = CompleteGroup::new(
             &shape,
             vec![batch.clone()],
             config.batch_limits,
             config.group_limits,
         )?;
-        let (_, frame) = LiveGroupDescriptor::from_group(&group)?;
         let (extent, _) = log.lease_live_extent(authority)?;
+        let stream = Stream {
+            database: input.namespace,
+            partition: config.partition,
+            epoch: 1,
+        };
+        let (_, frame) = LiveGroupDescriptor::from_group(&group, &stream, extent.start)?;
         let file = fs::OpenOptions::new()
             .write(true)
             .open(&extent.segment.path)?;
         file.write_all_at(&frame, extent.start % extent.segment.bytes)?;
         let through = extent.start + frame.len() as u64;
-        // Close the extent behind a skip marker unless the frame fills it.
+        // Close the extent behind a skip marker at the next page boundary, or
+        // at the frame end in the last page, unless the frame fills it.
         if through < extent.end {
-            let mut skip = [0; 4096];
+            let mut marker = through.next_multiple_of(4096);
+            if marker >= extent.end {
+                marker = through;
+            }
+            let mut skip = vec![0; (extent.end - marker).min(4096) as usize];
             skip[..8].copy_from_slice(tidehunter::crc::CrcFrame::skip_marker().as_ref());
-            file.write_all_at(&skip, through % extent.segment.bytes)?;
+            file.write_all_at(&skip, marker % extent.segment.bytes)?;
         }
         let (adoption, _) = log.adopt_live_extent(authority, extent.token, through, true)?;
         check(

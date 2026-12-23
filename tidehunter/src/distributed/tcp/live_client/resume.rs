@@ -38,7 +38,6 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-use super::super::LiveLeased;
 use super::{LiveWriteQueue, PendingAdoption, PendingClose, PendingTarget};
 use crate::distributed::nvmeof::live_io::LiveIoError;
 
@@ -310,7 +309,6 @@ impl Client {
             self.live_leased.resume_steps = 0;
             self.live_leased.resume_attempt = 0;
             self.live_leased.attempt_steps.clear();
-            self.live_leased.lapse_at = None;
             self.live_leased.close_reprobes = 0;
         }
         let result = self.resume_episode(kind, ceiling);
@@ -685,10 +683,6 @@ impl Client {
         };
         if *after == self.live_leased.resume_steps {
             validity.lapse_for_test();
-            self.live_leased.lapse_at = Some((
-                self.live_leased.resume_attempt,
-                self.live_leased.resume_steps,
-            ));
         }
     }
 
@@ -786,31 +780,6 @@ impl Client {
         result
     }
 
-    /// Open a queue on `leased`, with the controller and namespace deadlines
-    /// derived from the episode budget. The shared open derives both from
-    /// `connect_timeout_ms`, so that value is capped for the call.
-    pub(super) fn open_queue_within(
-        &mut self,
-        leased: &LiveLeased,
-        deadline: Instant,
-    ) -> Result<(), TcpError> {
-        let remaining = self.remaining_resume(deadline)?;
-        let capped_ms = u64::try_from(remaining.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let previous = self
-            .live_config
-            .as_ref()
-            .map(|config| config.connect_timeout_ms);
-        if let Some(config) = self.live_config.as_mut() {
-            config.connect_timeout_ms = config.connect_timeout_ms.min(capped_ms);
-        }
-        let result = self.open_leased_queue_with(leased, None);
-        if let (Some(config), Some(previous)) = (self.live_config.as_mut(), previous) {
-            config.connect_timeout_ms = previous;
-        }
-        result
-    }
 
     /// Replace only the transport session, so every live field of this client
     /// (the writer state, the flights, the pools and the counters) survives.

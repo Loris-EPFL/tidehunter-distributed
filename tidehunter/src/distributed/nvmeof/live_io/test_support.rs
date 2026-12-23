@@ -74,11 +74,6 @@ impl LiveIo {
         self.next_submit_result = Some(errno);
     }
 
-    /// Fail the next `submit_pending_write` with `errno`, as the kernel submit
-    /// syscall does for a queue whose controller was deleted.
-    pub(crate) fn override_pending_submit_result(&mut self, errno: i32) {
-        self.next_pending_submit_result = Some(errno);
-    }
 
     /// Fail the next waiting enter with `errno`, as a submit the kernel refuses
     /// does. SQEs already queued stay queued for the next progress call.

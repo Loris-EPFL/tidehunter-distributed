@@ -24,7 +24,8 @@ pub(crate) use super::types::{
     BatchId, BatchVersion, MutationVersion, PhysicalValueAddress, RecordDescriptor, RecordKind,
     ValueRecordReference,
 };
-use super::frame::{self, Kind, RecordHeader, Stream};
+pub use super::frame::Stream;
+use super::frame::{self, Kind, RecordHeader};
 use crate::cell::CellId;
 use crate::crc::IntoBytesFixed;
 use crate::db::{MAX_KEY_LEN, WalEntry};
@@ -405,7 +406,7 @@ impl CompleteBatch {
     /// can still be modified by another file writer. Mutations share the
     /// resulting verified owned buffer. Use `decode_owned` to transfer a
     /// network Vec without that boundary copy.
-    pub(crate) fn decode(
+    pub fn decode(
         shape: &KeyShape,
         stream: &Stream,
         encoded: Bytes,
@@ -419,7 +420,7 @@ impl CompleteBatch {
     /// Transfer an exclusively owned input buffer before parsing/hashing. Excess
     /// Vec capacity is released, so a short wire record cannot pin an oversized
     /// allocation. No second payload copy or cryptographic pass is required.
-    pub(crate) fn decode_owned(
+    pub fn decode_owned(
         shape: &KeyShape,
         stream: &Stream,
         encoded: Vec<u8>,

@@ -1243,7 +1243,7 @@ fn caller_wait_panic_after_handoff_applies_on_drop() {
         }))
     });
     wait_for("the first frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     // A newer write of the same key returns while the older is held.
     let second = spawn_write(&core, 1, vec![put(1, 2)]);
@@ -1622,7 +1622,7 @@ fn sixty_four_callers_with_one_slow_owner() {
         .leased_test_hold(HeldWrite::Frame(0));
     let slow = spawn_write(&core, 0, vec![put(1000, 1)]);
     wait_for("the slow owner frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     let mut callers = Vec::new();
     for index in 0..63u32 {
@@ -1664,7 +1664,7 @@ fn a_held_owner_does_not_stop_writes_to_other_owners() {
         .leased_test_hold(HeldWrite::Frame(0));
     let slow = spawn_write(&core, 0, vec![put(1000, 1)]);
     wait_for("the slow owner frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     for index in 0..100u32 {
         let owner = 1 + index % 4;
@@ -1736,7 +1736,7 @@ fn hold_a_write(core: &Arc<WriteCore>) -> mpsc::Receiver<Result<BatchVersion, Lo
         .leased_test_hold(HeldWrite::Frame(0));
     let held = spawn_write(core, 0, vec![put(1000, 1)]);
     wait_for("the held owner frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     held
 }
@@ -2259,7 +2259,7 @@ fn the_owning_caller_wakes_once() {
     drop(core.sequencer.slot(0).data.lock());
     // The caller can park before the worker submits its frame.
     wait_for("the held owner frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     core.clients[0].client.lock().leased_test_release_held();
     claimed.recv_timeout(WAIT).unwrap();

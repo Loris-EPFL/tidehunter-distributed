@@ -41,7 +41,7 @@ const DROP_CELLS_TAG: u8 = 6;
 
 /// The log a frame belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Stream {
+pub struct Stream {
     pub database: [u8; 16],
     pub partition: u32,
     pub epoch: u64,

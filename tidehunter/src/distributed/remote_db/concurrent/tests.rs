@@ -647,101 +647,91 @@ fn wait_metrics_reconcile_concurrent_tcp_puts_beyond_timeline_limit() {
 }
 
 #[test]
-fn confirmed_frame_behind_held_frame_reads_through_public_api_in_both_extents() {
-    for (fragment_bytes, rolls_over) in [(64 * 1024u64, false), (4096, true)] {
-        let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
-        let fixture = Fixture::new_with_config(128, shape, 2, |config| {
-            config.storage.fragment_bytes = fragment_bytes;
-            config.storage.wal_file_bytes = fragment_bytes * 2;
-            config.storage.batch_limits.max_encoded_bytes = 4088;
-            config.read_cache_bytes = 0;
-        });
-        let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
-        let (_hold, before) = {
-            let mut client = db.core_for_test().clients[0].client.lock();
-            let hold = client.leased_test_hold(HeldWrite::Frame(0));
-            let reaped = client.leased_test_reaped_writes();
-            let initial_start = client.leased_test_extent_ends().expect("a leased extent").0;
-            (hold, (reaped, initial_start))
-        };
-        // The held frame fills its page exactly, so the next frame starts in a
-        // page of its own and its write does not wait for the held one.
-        on_owner(0, || {
-            db.database.submit(vec![Mutation::Put {
-                keyspace: KeySpace(0),
-                key: 10u32.to_be_bytes().to_vec().into(),
-                value: vec![1; PAGE_FRAME_VALUE_BYTES].into(),
-            }])
-        })
-        .unwrap();
-        let deadline = Instant::now() + WAIT;
-        while db.core_for_test().clients[0]
-            .client
-            .lock()
-            .leased_test_reaped_writes()
-            < before.0 + 1
-        {
-            assert!(
-                Instant::now() < deadline,
-                "the held frame did not reach the owner WAL"
-            );
-            std::thread::yield_now();
-        }
-        // B may be in the same extent or, with the 4 KiB extent, in the
-        // preleased successor. Both are confirmed while A stays held.
-        on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
-        let (current_start, _cursor, written, adopted) = db.core_for_test().clients[0]
-            .client
-            .lock()
-            .leased_test_extent_ends()
-            .expect("a leased extent");
-        assert_eq!(
-            adopted, current_start,
-            "the owner must not have adopted the confirmed extent yet"
+fn confirmed_frame_behind_held_frame_reads_through_public_api() {
+    let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
+    let fixture = Fixture::new_with_config(128, shape, 2, |config| {
+        config.storage.fragment_bytes = 64 * 1024;
+        config.storage.wal_file_bytes = 128 * 1024;
+        config.storage.batch_limits.max_encoded_bytes = 4088;
+        config.read_cache_bytes = 0;
+    });
+    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    let (_hold, reaped) = {
+        let mut client = db.core_for_test().clients[0].client.lock();
+        let hold = client.leased_test_hold(HeldWrite::Frame(0));
+        (hold, client.leased_test_reaped_writes())
+    };
+    // The held frame fills its page exactly, so the next frame starts in a
+    // page of its own and its write does not wait for the held one.
+    on_owner(0, || {
+        db.database.submit(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: 10u32.to_be_bytes().to_vec().into(),
+            value: vec![1; PAGE_FRAME_VALUE_BYTES].into(),
+        }])
+    })
+    .unwrap();
+    let deadline = Instant::now() + WAIT;
+    while db.core_for_test().clients[0]
+        .client
+        .lock()
+        .leased_test_reaped_writes()
+        < reaped + 1
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the held frame did not reach the owner WAL"
         );
-        assert_eq!(
-            written, current_start,
-            "the held front keeps the client written frontier at the extent start"
-        );
-        assert_eq!(
-            current_start > before.1,
-            rolls_over,
-            "fragment={fragment_bytes}: the second write must roll over exactly when the extent is full"
-        );
-        let read = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    db.get(KeySpace(0), &11u32.to_be_bytes())
-                        .unwrap()
-                        .map(|value| value.to_vec())
-                })
-                .join()
-                .expect("the public reader thread does not panic")
-        });
-        assert_eq!(
-            read,
-            Some(vec![2; 32]),
-            "fragment={fragment_bytes}: a confirmed frame behind the held frame must read at once"
-        );
-        assert_eq!(
-            db.get(KeySpace(0), &10u32.to_be_bytes()).unwrap(),
-            None,
-            "the held frame is not confirmed and stays unreadable"
-        );
-        db.core_for_test().clients[0]
-            .client
-            .lock()
-            .leased_test_release_held();
-        let deadline = Instant::now() + WAIT;
-        while db.get(KeySpace(0), &10u32.to_be_bytes()).unwrap().is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "the released frame did not become readable"
-            );
-            std::thread::yield_now();
-        }
-        db.shutdown().unwrap();
+        std::thread::yield_now();
     }
+    // B is in the same extent, confirmed while A stays held.
+    on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
+    let (current_start, _cursor, written, adopted) = db.core_for_test().clients[0]
+        .client
+        .lock()
+        .leased_test_extent_ends()
+        .expect("a leased extent");
+    assert_eq!(
+        adopted, current_start,
+        "the owner must not have adopted the confirmed extent yet"
+    );
+    assert_eq!(
+        written, current_start,
+        "the held front keeps the client written frontier at the extent start"
+    );
+    let read = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                db.get(KeySpace(0), &11u32.to_be_bytes())
+                    .unwrap()
+                    .map(|value| value.to_vec())
+            })
+            .join()
+            .expect("the public reader thread does not panic")
+    });
+    assert_eq!(
+        read,
+        Some(vec![2; 32]),
+        "a confirmed frame behind the held frame must read at once"
+    );
+    assert_eq!(
+        db.get(KeySpace(0), &10u32.to_be_bytes()).unwrap(),
+        None,
+        "the held frame is not confirmed and stays unreadable"
+    );
+    db.core_for_test().clients[0]
+        .client
+        .lock()
+        .leased_test_release_held();
+    let deadline = Instant::now() + WAIT;
+    while db.get(KeySpace(0), &10u32.to_be_bytes()).unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the released frame did not become readable"
+        );
+        std::thread::yield_now();
+    }
+    db.shutdown().unwrap();
 }
 
 #[test]

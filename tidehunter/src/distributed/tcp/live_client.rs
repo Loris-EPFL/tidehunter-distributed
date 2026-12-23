@@ -680,17 +680,6 @@ impl SlotRing {
         self.slots[index].as_mut()
     }
 
-    /// The newest reservation, for a test that mutates the frame it just
-    /// submitted.
-    #[cfg(test)]
-    fn back_mut(&mut self) -> Option<&mut Slot> {
-        if self.is_empty() {
-            return None;
-        }
-        let seq = self.next_seq.checked_sub(1)?;
-        let index = usize::try_from(seq % self.slots.len() as u64).ok()?;
-        self.slots[index].as_mut()
-    }
 
     #[cfg(test)]
     fn front_mut(&mut self) -> Option<&mut Slot> {
@@ -1427,9 +1416,6 @@ pub(super) struct LeasedWriter {
     /// Steps each finished attempt completed, in attempt order.
     #[cfg(test)]
     attempt_steps: Vec<u32>,
-    /// The attempt and completed-step count at which the test's lapse landed.
-    #[cfg(test)]
-    lapse_at: Option<(u32, u32)>,
     /// Rounds a resume re-probed a close the owner was still executing.
     #[cfg(test)]
     close_reprobes: u32,
@@ -3162,20 +3148,14 @@ impl super::Client {
     /// member blocks of `assembly` are kept for the retry, so a resumed attempt
     /// seals the identical bytes into its fresh queue buffer.
     ///
-    /// Returns the flight id, the two deadlines, and the copy-to-frame time of
-    /// the accepted attempt.
+    /// Returns the flight id and the two instants of the accepted attempt.
     fn submit_leased_frame(
         &mut self,
         offset: u64,
         len: usize,
         queue_empty: bool,
         seal: &mut FrameSeal<'_>,
-        timed: bool,
-        trace: Option<(
-            &crate::distributed::write_timeline::WriteTimeline,
-            crate::distributed::write_timeline::LiveGroupSample,
-        )>,
-    ) -> Result<(u64, Instant, Instant, u64), super::TcpError> {
+    ) -> Result<(u64, Instant, Instant), super::TcpError> {
         self.ensure_leased_healthy()?;
         let mut attempt = 1u32;
         loop {
@@ -3214,14 +3194,14 @@ impl super::Client {
                 len,
                 deadline,
             };
-            match self.write_frame(write, seal, timed, trace) {
-                Ok(encode_ns) => {
+            match self.write_frame(write, seal) {
+                Ok(()) => {
                     let submitted_at = Instant::now();
                     self.live_leased.next_flight_id = id;
                     // This queue owes the frame's CQE, so a later rebind must
                     // wait for the flight deque again.
                     self.live_leased.queue_detached = false;
-                    return Ok((id, deadline, submitted_at, encode_ns));
+                    return Ok((id, deadline, submitted_at));
                 }
                 Err(error) => {
                     if attempt < resume::MAX_RESUME_ATTEMPTS && self.break_kind(&error).is_some() {
@@ -3246,12 +3226,7 @@ impl super::Client {
         &mut self,
         write: FrameWrite,
         seal: &mut FrameSeal<'_>,
-        timed: bool,
-        trace: Option<(
-            &crate::distributed::write_timeline::WriteTimeline,
-            crate::distributed::write_timeline::LiveGroupSample,
-        )>,
-    ) -> Result<u64, super::TcpError> {
+    ) -> Result<(), super::TcpError> {
         use crate::distributed::nvmeof::live_io::{LiveIoError, LiveSubmitOutcome};
         use crate::distributed::nvmeof::live_metrics::LiveWriteFailure;
         let FrameWrite {
@@ -3311,8 +3286,6 @@ impl super::Client {
         // The member bytes are already in the copy lanes' blocks (or were
         // copied inline): this is the frame's only ordering-thread byte work,
         // the blocks into the owned buffer plus the headers and frame CRC.
-        // One clock read only for a sampled put, as before.
-        let encode_started = timed.then(Instant::now);
         let sealed = match seal {
             FrameSeal::Page { base } => self
                 .live_leased
@@ -3331,18 +3304,11 @@ impl super::Client {
                 Ok(())
             }
         };
-        let encode_ns = encode_started.map_or(0, super::elapsed_ns);
         sealed.inspect_err(|_| {
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_write_failure(LiveWriteFailure::Failed);
             }
         })?;
-        if let Some((timeline, sample)) = trace {
-            timeline.live_group_event(
-                Some(sample),
-                crate::distributed::write_timeline::WriteTimelineStage::LiveFrameEncoded,
-            );
-        }
         // The buffer owns its allocation, so submitting it hands that
         // allocation to the queue without borrowing the queue here.
         let writer = self
@@ -3403,33 +3369,6 @@ impl super::Client {
                 counters: counters.clone(),
             });
         }
-        if let Some((timeline, sample)) = trace {
-            // Sampled groups pay one extra submit syscall to expose this boundary.
-            // Their completion interval can differ from untraced writes, so the
-            // same errno takes the same class here as on the untraced path.
-            let lease = writer.lease.as_ref();
-            #[cfg(test)]
-            let override_lost = writer.controller_lost;
-            if writer.io.submit_pending_write().map_err(|error| {
-                if let Some(counters) = &self.live_counters {
-                    counters.record_unknown_write();
-                    counters.record_leased_write_failure(LiveWriteFailure::Failed);
-                }
-                let lost = lost_controller(
-                    &error,
-                    None,
-                    lease,
-                    #[cfg(test)]
-                    override_lost,
-                );
-                resume::classify_io_error(error, None, lost)
-            })? {
-                timeline.live_group_event(
-                    Some(sample),
-                    crate::distributed::write_timeline::WriteTimelineStage::LiveIoSubmitted,
-                );
-            }
-        }
         #[cfg(test)]
         self.live_leased.submitted_ids.push(id);
         #[cfg(test)]
@@ -3440,7 +3379,7 @@ impl super::Client {
                 .map_or(0, |config| config.io_timeout_ms);
             std::thread::sleep(std::time::Duration::from_millis(timeout_ms + 1));
         }
-        Ok(encode_ns)
+        Ok(())
     }
 
 
@@ -4394,13 +4333,11 @@ impl super::Client {
                 .to_vec();
         }
         let offset = marker % current.lease.extent.segment.bytes;
-        let (id, deadline, submitted_at, _) = self.submit_leased_frame(
+        let (id, deadline, submitted_at) = self.submit_leased_frame(
             offset,
             4096,
             true,
             &mut FrameSeal::Skip { lead: &lead },
-            false,
-            None,
         )?;
         self.live_leased.slots.push(Slot {
             id,
@@ -4498,13 +4435,11 @@ impl super::Client {
         );
         let through = appended.min(write_end);
         let offset = base % segment_bytes;
-        let (id, deadline, submitted_at, _) = self.submit_leased_frame(
+        let (id, deadline, submitted_at) = self.submit_leased_frame(
             offset,
             write_len,
             true,
             &mut FrameSeal::Page { base },
-            false,
-            None,
         )?;
         let overlapped = !self.live_leased.packed.inflight.is_empty();
         self.live_leased.packed.inflight.push(PackedPendingWrite {
@@ -5066,11 +5001,6 @@ impl super::Client {
 }
 #[cfg(test)]
 impl super::Client {
-    /// The live configuration this client runs, so a test that must retune a
-    /// deadline clones it instead of reaching the private field.
-    pub(crate) fn leased_test_live_config(&self) -> Option<&LiveClientConfig> {
-        self.live_config.as_ref()
-    }
     pub(crate) fn leased_test_frontier(&self) -> (u64, bool, bool) {
         (
             self.live_leased
@@ -5208,15 +5138,6 @@ impl super::Client {
     pub(crate) fn leased_test_fail_submit(&mut self, errno: i32) {
         self.live_leased.next_submit_result = Some(errno);
     }
-    /// Fail the next sampled group's `submit_pending_write` with `errno`, as a
-    /// queue whose controller was deleted reports on the submit syscall.
-    pub(crate) fn leased_test_fail_pending_submit(&mut self, errno: i32) {
-        self.live_writer
-            .as_mut()
-            .expect("a bound queue")
-            .io
-            .override_pending_submit_result(errno);
-    }
     /// Override the controller-lost probe on the bound queue, so a local-file
     /// fixture drives the `EIO` classes without a kernel target.
     pub(crate) fn leased_test_controller_lost(&mut self, lost: bool) {
@@ -5252,10 +5173,6 @@ impl super::Client {
     /// Steps each attempt of the last resume completed, in attempt order.
     pub(crate) fn leased_test_attempt_steps(&self) -> &[u32] {
         &self.live_leased.attempt_steps
-    }
-    /// The attempt and completed-step count at which the test lapse landed.
-    pub(crate) fn leased_test_lapse_at(&self) -> Option<(u32, u32)> {
-        self.live_leased.lapse_at
     }
     /// Rounds a resume re-probed a close the owner was still executing.
     pub(crate) fn leased_test_close_reprobes(&self) -> u32 {

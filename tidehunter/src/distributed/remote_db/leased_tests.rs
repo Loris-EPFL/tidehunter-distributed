@@ -543,7 +543,7 @@ fn leased_worker_harvests_last_adoption_while_idle() {
     // One request per frame: this test covers the idle harvest, not coalescing.
     client.leased_test_coalesce_every_frame();
     let (worker, failure) = worker(&fixture, client);
-    receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
+    receive(worker.enqueue(1, vec![fixture.page_batch(0, 1)]).unwrap()).unwrap();
     // Progress wait on adoption counters.
     let deadline = Instant::now() + PROGRESS_CAP;
     loop {
@@ -568,7 +568,7 @@ fn leased_worker_failed_adoption_and_digest_mismatch_poison_while_idle() {
         client.leased_test_coalesce_every_frame();
         client.leased_test_corrupt_adoption(bad_token);
         let (worker, failure) = worker(&fixture, client);
-        receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
+        receive(worker.enqueue(1, vec![fixture.page_batch(0, 1)]).unwrap()).unwrap();
         // Progress wait on worker exit.
         let deadline = Instant::now() + PROGRESS_CAP;
         // Failure publication precedes channel teardown. Join only after the
@@ -580,7 +580,7 @@ fn leased_worker_failed_adoption_and_digest_mismatch_poison_while_idle() {
             thread::sleep(Duration::from_millis(1));
         }
         worker.stop().unwrap();
-        assert!(worker.enqueue(1, vec![fixture.batch(1)]).is_err());
+        assert!(worker.enqueue(1, vec![fixture.page_batch(1, 1)]).is_err());
         assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 1);
         let counts = fixture.metrics.snapshot().counts;
         assert_eq!(counts.adoption_async_samples, 0);
@@ -1264,7 +1264,7 @@ fn leased_worker_closes_old_extent_and_preleases_while_appends_continue() {
     // Per-frame adoption keeps the receipt count an exact frame count.
     client.leased_test_coalesce_every_frame();
     let (worker, failure) = worker(&fixture, client);
-    receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
+    receive(worker.enqueue(1, vec![fixture.page_batch(0, 1)]).unwrap()).unwrap();
     // Progress wait on the prelease state.
     let deadline = Instant::now() + PROGRESS_CAP;
     while !worker.client.lock().leased_test_ahead_state().1 {
@@ -1272,17 +1272,17 @@ fn leased_worker_closes_old_extent_and_preleases_while_appends_continue() {
         thread::sleep(Duration::from_millis(1));
     }
     for sequence in 1..4 {
-        receive(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap()).unwrap();
+        receive(worker.enqueue(1, vec![fixture.page_batch(sequence, 1)]).unwrap()).unwrap();
     }
     let log = fixture.node.log_for_test(1);
     let (entered, resume) = log.pause_live(LivePausePoint::CloseSuffix);
     let before = fixture.metrics.snapshot().counts.adoption_sync_exchanges;
-    receive(worker.enqueue(1, vec![fixture.batch(4)]).unwrap()).unwrap();
+    receive(worker.enqueue(1, vec![fixture.page_batch(4, 1)]).unwrap()).unwrap();
     // The pause handshake follows owner close progress.
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     // The old close holds no state lock or coordinator reply. New-extent data
     // reaches its CQE while that close is deliberately blocked.
-    receive(worker.enqueue(1, vec![fixture.batch(5)]).unwrap()).unwrap();
+    receive(worker.enqueue(1, vec![fixture.page_batch(5, 1)]).unwrap()).unwrap();
     assert_eq!(
         fixture.metrics.snapshot().counts.adoption_sync_exchanges,
         before
@@ -1384,7 +1384,7 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
     // worker from forming a frame before all four are READY.
     let guard = worker.client.lock();
     for sequence in 0..4 {
-        replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
+        replies.push(worker.enqueue(1, vec![fixture.page_batch(sequence, 1)]).unwrap());
     }
     drop(guard);
     let deadline = Instant::now() + PROGRESS_CAP;
@@ -1405,7 +1405,7 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
     // Four more arrive with the first frame still in flight. `K_target` rises
     // to two, so one further frame seals and the device is full.
     for sequence in 4..8 {
-        replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
+        replies.push(worker.enqueue(1, vec![fixture.page_batch(sequence, 1)]).unwrap());
     }
     while fixture.metrics.snapshot().counts.max_leased_in_flight < 2 {
         assert!(
@@ -1418,7 +1418,7 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
     // A third cohort must wait for a completion: at `K_target` an unfull
     // frame does not seal, so no third frame is in flight.
     for sequence in 8..12 {
-        replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
+        replies.push(worker.enqueue(1, vec![fixture.page_batch(sequence, 1)]).unwrap());
     }
     // The worker holds the client lock for its whole turn: an empty queue seen
     // under that lock means a turn took the cohort and made its seal decision.
@@ -1440,7 +1440,7 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
         let receipts = reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
         assert_eq!(
             receipts[0].appended().version(),
-            fixture.batch(sequence as u64).version(),
+            fixture.page_batch(sequence as u64, 1).version(),
             "release order differs at batch {sequence}"
         );
     }
@@ -1533,7 +1533,7 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
     let (worker, failure) = worker(&fixture, client);
     let guard = worker.client.lock();
     let mut replies: Vec<_> = (0..4)
-        .map(|n| worker.enqueue(1, vec![fixture.batch(n)]).unwrap())
+        .map(|n| worker.enqueue(1, vec![fixture.page_batch(n, 1)]).unwrap())
         .collect();
     drop(guard);
     let deadline = Instant::now() + PROGRESS_CAP;
@@ -1565,7 +1565,7 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
         let receipts = reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
         assert_eq!(
             receipts[0].appended().version(),
-            fixture.batch(sequence as u64).version(),
+            fixture.page_batch(sequence as u64, 1).version(),
             "later completion {sequence} releases while the front is held"
         );
     }
@@ -1586,7 +1586,7 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
     let receipts = replies[0].recv_timeout(PROGRESS_CAP).unwrap().unwrap();
     assert_eq!(
         receipts[0].appended().version(),
-        fixture.batch(0).version(),
+        fixture.page_batch(0, 1).version(),
         "frame 1 releases after its completion"
     );
     assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 4);
@@ -1659,7 +1659,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
         let (worker, failure) = worker(&fixture, client);
         let guard = worker.client.lock();
         let replies: Vec<_> = (0..4)
-            .map(|n| worker.enqueue(1, vec![fixture.batch(n)]).unwrap())
+            .map(|n| worker.enqueue(1, vec![fixture.page_batch(n, 1)]).unwrap())
             .collect();
         drop(guard);
         let deadline = Instant::now() + PROGRESS_CAP;
@@ -1678,7 +1678,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
                     assert_eq!(receipts.len(), 1);
                     assert_eq!(
                         receipts[0].appended().version(),
-                        fixture.batch(sequence as u64).version()
+                        fixture.page_batch(sequence as u64, 1).version()
                     );
                     confirmed_frames += 1;
                 }
@@ -1701,7 +1701,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
                 .lock()
                 .submit_and_drain_leased_group(
                     1,
-                    vec![fixture.batch(4)],
+                    vec![fixture.page_batch(4, 1)],
                     &WriteTimeline::default(),
                     2
                 )

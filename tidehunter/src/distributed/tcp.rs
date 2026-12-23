@@ -2092,13 +2092,6 @@ impl Client {
         )
     }
 
-    /// Outstanding leased transport groups, distinct from worker-local queued
-    /// groups.
-    #[cfg(test)]
-    pub(crate) fn append_flights_in_flight(&self) -> usize {
-        self.leased_flights_in_flight()
-    }
-
     pub fn connect(
         endpoint: &str,
         tls: &TlsFiles,
