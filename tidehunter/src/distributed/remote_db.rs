@@ -1274,9 +1274,6 @@ pub struct PipelineStats {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AuthorityWriteStats {
     pub storage_wait_ns: u64,
-    pub publication_ns: u64,
-    pub dispatch_ns: u64,
-    pub preparation_admission_ns: u64,
     /// Exclusive concurrent-authority preparation wall time, including pool join
     /// waits, but excluding nested admission/publication progress.
     pub authority_prepare_ns: u64,
@@ -1285,23 +1282,6 @@ pub struct AuthorityWriteStats {
     /// Admitted batches; each is one window, so both counts are equal.
     pub authority_windows: u64,
     pub authority_batches: u64,
-    /// Owner time freezing/adopting checkpoints and explicitly waiting for their
-    /// completion. Background I/O overlaps are excluded.
-    pub checkpoint_ns: u64,
-    pub checkpoint_count: u64,
-    /// Captured checkpoint wall lifetimes, including concurrent suffix progress.
-    pub background_checkpoint_ns: u64,
-    /// New logical admissions while immutable checkpoint persistence was active.
-    pub background_checkpoint_suffix_batches: u64,
-    /// Receipts observed by the owner while a prior sequence is unpublished.
-    /// Elapsed time ends at this batch's publication; clocks can overlap.
-    pub durable_receipt_publication_blocked_batches: u64,
-    pub durable_receipt_publication_blocked_ns: u64,
-    /// Current count of receipts in the above blocked state.
-    pub durable_receipt_publication_waiting_batches: u64,
-    pub durable_receipt_publication_waiting_peak: u64,
-    /// Batches published while an earlier admission remained unresolved.
-    pub out_of_prefix_published_batches: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

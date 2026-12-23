@@ -30,7 +30,6 @@ pub struct LocalDbStats {
     pub published_batches: u64,
     /// Counted while a profile is armed.
     pub validation_ns: u64,
-    pub dispatch_ns: u64,
     /// Caller wait, not a device-service or fsync measurement.
     pub storage_wait_ns: u64,
     pub publication_ns: u64,

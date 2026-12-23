@@ -589,24 +589,14 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
 }
 // Checkpoint phase sums are charged on completion, including work begun before
 // the measurement boundary. They are not per-request latency or network clocks.
-const COORDINATOR_INTERVAL_COUNTERS: [&str; 17] = [
+const COORDINATOR_INTERVAL_COUNTERS: [&str; 7] = [
     "write_storage_wait_ns",
-    "write_publication_ns",
-    "write_dispatch_ns",
-    "write_preparation_admission_ns",
     "write_authority_prepare_ns",
     "write_authority_admit_ns",
     "write_authority_windows",
     "write_authority_batches",
-    "write_checkpoint_ns",
-    "write_checkpoint_count",
-    "write_background_checkpoint_ns",
-    "write_background_checkpoint_suffix_batches",
-    "write_durable_receipt_publication_blocked_ns",
-    "write_durable_receipt_publication_blocked_batches",
     "write_append_requests",
     "write_concurrent_admitted",
-    "write_out_of_prefix_published_batches",
 ];
 
 fn coordinator_counter_snapshot(db: &sui::Db) -> BTreeMap<&'static str, u64> {

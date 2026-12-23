@@ -75,14 +75,7 @@ fn sui_adapter_pages_reverse_bounds_snapshot_and_reopen() {
     db.visit_timing_metrics(|name, value| {
         timing.insert(name, value);
     });
-    assert!(timing.contains_key("write_durable_receipt_publication_blocked_batches"));
-    assert!(timing.contains_key("write_durable_receipt_publication_waiting_batches"));
-    assert!(timing.contains_key("write_durable_receipt_publication_waiting_peak"));
-    // The Exact checkpoint cleanup metric and the foreground/concurrent
-    // checkpoint family are gone with the Exact index (S11f): the native
-    // checkpoint pair is what the hybrid still exports.
-    assert!(timing.contains_key("write_checkpoint_count"));
-    assert!(timing.contains_key("write_checkpoint_ns"));
+    assert!(timing.contains_key("write_authority_batches"));
     assert!(timing.contains_key("coordinator_io_durable_cut_bytes"));
     assert!(timing.contains_key("cache_inserts"));
     assert!(timing.contains_key("value_cache_hits"));

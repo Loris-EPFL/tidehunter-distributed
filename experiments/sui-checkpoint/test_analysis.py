@@ -146,18 +146,14 @@ class TimingPopulations(unittest.TestCase):
                      write_profile_storage_file_persist_calls=4,
                      write_profile_storage_persist_wal_file_ns=40000,
                      write_profile_storage_namespace_persist_calls=1,
-                     write_profile_storage_persist_namespace_ns=30000,
-                     write_durable_receipt_publication_blocked_batches=2,
-                     write_durable_receipt_publication_blocked_ns=12000,
-                     write_checkpoint_count=3, write_checkpoint_ns=21000)
+                     write_profile_storage_persist_namespace_ns=30000)
         means = analyze.adapter_means(stats)
         for stage, expected in (
                 ('write_profile_connection_append_inventory_wait', 2),
                 ('write_profile_storage_append_total', 5),
                 ('write_profile_storage_persist_total', 10),
                 ('write_profile_storage_persist_wal_file', 10),
-                ('write_profile_storage_persist_namespace', 30),
-                ('write_durable_receipt_publication_blocked', 6), ('write_checkpoint', 7)):
+                ('write_profile_storage_persist_namespace', 30)):
             self.assertEqual(means[stage]['mean_us'], expected)
         stats['write_profile_available'] = 0
         self.assertIsNone(analyze.adapter_means(stats)['write_profile_storage_append_total']['mean_us'])

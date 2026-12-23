@@ -771,11 +771,6 @@ def adapter_means(stats):
         result['read_profile_' + stage] = mean_span(
             stats, 'read_profile_' + stage + '_ns', 'read_profile_' + denominator,
             ('read_profile_enabled',))
-    for stage, denominator in (
-            ('write_checkpoint', 'write_checkpoint_count'),
-            ('write_background_checkpoint', 'write_background_checkpoint_suffix_batches'),
-            ('write_durable_receipt_publication_blocked', 'write_durable_receipt_publication_blocked_batches')):
-        result[stage] = mean_span(stats, stage + '_ns', denominator, ('remote_timing_available',))
     write_denominators = {
         **{f'connection_append_{name}': 'sampled_requests' for name in
            ('inventory_wait', 'inventory_residence', 'decode', 'group_build', 'wal', 'persist')},

@@ -1304,42 +1304,6 @@ impl Db {
                 set("write_authority_windows", authority.authority_windows);
                 set("write_authority_batches", authority.authority_batches);
                 set("write_storage_wait_ns", authority.storage_wait_ns);
-                set("write_publication_ns", authority.publication_ns);
-                set("write_dispatch_ns", authority.dispatch_ns);
-                set(
-                    "write_preparation_admission_ns",
-                    authority.preparation_admission_ns,
-                );
-                set("write_checkpoint_ns", authority.checkpoint_ns);
-                set("write_checkpoint_count", authority.checkpoint_count);
-                set(
-                    "write_background_checkpoint_suffix_batches",
-                    authority.background_checkpoint_suffix_batches,
-                );
-                set(
-                    "write_background_checkpoint_ns",
-                    authority.background_checkpoint_ns,
-                );
-                set(
-                    "write_durable_receipt_publication_blocked_batches",
-                    authority.durable_receipt_publication_blocked_batches,
-                );
-                set(
-                    "write_durable_receipt_publication_waiting_batches",
-                    authority.durable_receipt_publication_waiting_batches,
-                );
-                set(
-                    "write_durable_receipt_publication_waiting_peak",
-                    authority.durable_receipt_publication_waiting_peak,
-                );
-                set(
-                    "write_durable_receipt_publication_blocked_ns",
-                    authority.durable_receipt_publication_blocked_ns,
-                );
-                set(
-                    "write_out_of_prefix_published_batches",
-                    authority.out_of_prefix_published_batches,
-                );
                 let pipeline = snapshot.pipeline;
                 set("write_append_requests", pipeline.append_requests);
                 set("write_concurrent_admitted", pipeline.concurrent_admitted);
@@ -1523,42 +1487,6 @@ impl Db {
                 set("write_authority_windows", authority.authority_windows);
                 set("write_authority_batches", authority.authority_batches);
                 set("write_storage_wait_ns", authority.storage_wait_ns);
-                set("write_publication_ns", authority.publication_ns);
-                set("write_dispatch_ns", authority.dispatch_ns);
-                set(
-                    "write_preparation_admission_ns",
-                    authority.preparation_admission_ns,
-                );
-                set("write_checkpoint_ns", authority.checkpoint_ns);
-                set("write_checkpoint_count", authority.checkpoint_count);
-                set(
-                    "write_background_checkpoint_suffix_batches",
-                    authority.background_checkpoint_suffix_batches,
-                );
-                set(
-                    "write_background_checkpoint_ns",
-                    authority.background_checkpoint_ns,
-                );
-                set(
-                    "write_durable_receipt_publication_blocked_batches",
-                    authority.durable_receipt_publication_blocked_batches,
-                );
-                set(
-                    "write_durable_receipt_publication_waiting_batches",
-                    authority.durable_receipt_publication_waiting_batches,
-                );
-                set(
-                    "write_durable_receipt_publication_waiting_peak",
-                    authority.durable_receipt_publication_waiting_peak,
-                );
-                set(
-                    "write_durable_receipt_publication_blocked_ns",
-                    authority.durable_receipt_publication_blocked_ns,
-                );
-                set(
-                    "write_out_of_prefix_published_batches",
-                    authority.out_of_prefix_published_batches,
-                );
                 let pipeline = snapshot.pipeline;
                 set("write_append_requests", pipeline.append_requests);
                 set("write_concurrent_admitted", pipeline.concurrent_admitted);

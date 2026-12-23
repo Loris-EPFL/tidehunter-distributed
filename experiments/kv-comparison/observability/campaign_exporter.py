@@ -33,6 +33,8 @@ QUANTILES = {"p50": "0.5", "p95": "0.95", "p99": "0.99", "p999": "0.999", "max":
 AUTHORITY_INTERVAL_COUNTERS = {
     "write_authority_prepare_ns", "write_authority_admit_ns",
     "write_authority_windows", "write_authority_batches"}
+# Accepted keys, not required ones: evidence of older engines also carries the
+# publication, dispatch, checkpoint and blocked-receipt names.
 COORDINATOR_INTERVAL_COUNTERS = {
     "write_storage_wait_ns", "write_publication_ns", "write_dispatch_ns", "write_preparation_admission_ns",
     "write_checkpoint_ns", "write_checkpoint_count", "write_background_checkpoint_ns",

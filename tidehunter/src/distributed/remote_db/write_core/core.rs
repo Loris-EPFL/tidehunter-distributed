@@ -130,13 +130,10 @@ impl CoreCounters {
         let database = self.database();
         AuthorityWriteStats {
             storage_wait_ns: database.storage_wait_ns,
-            publication_ns: database.publication_ns,
-            dispatch_ns: database.dispatch_ns,
             authority_prepare_ns: database.validation_ns,
             authority_admit_ns: self.authority_admit_ns.load(Ordering::Relaxed),
             authority_windows: database.admitted_batches,
             authority_batches: database.admitted_batches,
-            ..AuthorityWriteStats::default()
         }
     }
 

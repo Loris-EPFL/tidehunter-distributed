@@ -661,11 +661,6 @@ REQUIRED_ADAPTER_STATS = frozenset((
     'write_append_requests', 'write_concurrent_admitted',
     'write_concurrent_pending_peak',
     'read_profile_limit', 'read_profile_selected', 'cache_inserts',
-    'write_checkpoint_ns', 'write_checkpoint_count',
-    'write_durable_receipt_publication_blocked_ns',
-    'write_durable_receipt_publication_blocked_batches',
-    'write_durable_receipt_publication_waiting_batches',
-    'write_durable_receipt_publication_waiting_peak',
     'write_profile_limit', 'write_profile_available',
     'write_profile_expected_connections', 'write_profile_captured_connections',
     'write_profile_sampled_requests'))
