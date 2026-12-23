@@ -916,7 +916,11 @@ impl PackedPages {
         let held: u64 = self
             .held
             .iter()
-            .map(|held| held.end().min(offset).saturating_sub(held.at.max(self.start)))
+            .map(|held| {
+                held.end()
+                    .min(offset)
+                    .saturating_sub(held.at.max(self.start))
+            })
             .sum();
         offset - self.start - held
     }

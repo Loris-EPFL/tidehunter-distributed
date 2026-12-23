@@ -353,9 +353,7 @@ impl ScriptedPages {
         let (from, to) = (base as usize, end as usize);
         disk.resize(disk.len().max(to), 0);
         let mut pages = vec![0xaa; to - from];
-        self.pages
-            .write_into(base, &mut pages)
-            .expect("page write");
+        self.pages.write_into(base, &mut pages).expect("page write");
         disk[from..to].copy_from_slice(&pages);
         self.pages
             .inflight
