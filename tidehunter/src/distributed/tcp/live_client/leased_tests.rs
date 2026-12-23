@@ -157,7 +157,7 @@ impl Fixture {
 
     pub(crate) fn writer(&self) -> Client {
         let mut client = self.client();
-        client.fence_to(1).unwrap();
+        client.fence_to(1, Vec::new()).unwrap();
         self.configure_writer(&mut client);
         client
     }
@@ -562,7 +562,7 @@ fn leased_coordinator_crash_recovers_all_acknowledged_frames() {
         assert_eq!(fixture.metrics.snapshot().counts.adoption_sync_exchanges, 0);
         drop(client);
         let mut recovery = fixture.client();
-        recovery.fence_to(2).unwrap();
+        recovery.fence_to(2, Vec::new()).unwrap();
         let log = fixture
             .node
             .inventory
@@ -869,7 +869,7 @@ fn leased_coordinator_crash_recovers_acknowledged_prefix_and_drops_torn_tail() {
     drop(file);
     drop(client); // No settle or close: owner must recover from its WAL.
     let mut recovered = fixture.client();
-    recovered.fence_to(2).unwrap();
+    recovered.fence_to(2, Vec::new()).unwrap();
     let log = fixture
         .node
         .inventory
@@ -2088,7 +2088,7 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
         drop(file);
         drop(client); // No adoption or close; frames 1..3 remain unadopted.
         let mut recovery = fixture.client();
-        recovery.fence_to(2).unwrap();
+        recovery.fence_to(2, Vec::new()).unwrap();
         let log = fixture
             .node
             .inventory

@@ -132,7 +132,10 @@ fn trusted_tcp_serves_status_and_is_not_interchangeable_with_mtls() {
         tempdir::TempDir::new("trusted-tcp").unwrap(),
     );
     let mut client = trusted.connect(&trusted_files()).unwrap();
-    assert_eq!(client.fence_to(1).unwrap().active_epoch, Some(1));
+    assert_eq!(
+        client.fence_to(1, Vec::new()).unwrap().active_epoch,
+        Some(1)
+    );
     assert!(client.status().is_ok());
 
     // An mTLS client cannot talk to a trusted server: its TLS hello is not the

@@ -66,7 +66,7 @@ fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
         before
     );
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
-    client.fence_to(2).unwrap();
+    client.fence_to(2, Vec::new()).unwrap();
     let pool_dir = tempdir::TempDir::new("replay-pool").unwrap();
     let registry = crate::distributed::nvmeof::live_connect::LiveConnectionRegistry::open(
         &pool_dir.path().join("registry"),
@@ -156,7 +156,7 @@ impl PageSource {
                 .persist_wal_through(through)
                 .unwrap();
             writer.close_leased_extent(&mut Vec::new(), None).unwrap();
-            writer.fence_to(2).unwrap();
+            writer.fence_to(2, Vec::new()).unwrap();
             let live_config = writer
                 .live_config
                 .clone()
@@ -267,7 +267,7 @@ fn replay_page_waits_behind_a_running_exclusive_control() {
         let _ = entered_tx.send(());
         let _ = resume_rx.recv();
     }));
-    let fence = std::thread::spawn(move || fencer.fence_to(3));
+    let fence = std::thread::spawn(move || fencer.fence_to(3, Vec::new()));
     assert!(
         entered_rx.recv_timeout(PROGRESS_CAP).is_ok(),
         "the held fence never started, so no exclusive control owns the slot"

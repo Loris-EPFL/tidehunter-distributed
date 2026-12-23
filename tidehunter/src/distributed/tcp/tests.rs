@@ -587,7 +587,7 @@ fn authenticated_roundtrip(transport: Transport) {
             .is_err()
         );
     }
-    client.fence_to(1).unwrap();
+    client.fence_to(1, Vec::new()).unwrap();
     assert_eq!(client.connection_profile(true, true).unwrap().requests, 0);
     assert_eq!(client.status().unwrap().active_epoch, Some(1));
     #[cfg(all(target_os = "linux", feature = "test-utils"))]
@@ -604,10 +604,10 @@ fn authenticated_roundtrip(transport: Transport) {
         let evidence = client.read_evidence_for_benchmark(1, true).unwrap();
         assert!(evidence.file_bytes > 0 && evidence.resident_bytes <= evidence.file_bytes);
     }
-    client.fence_to(2).unwrap();
+    client.fence_to(2, Vec::new()).unwrap();
     assert_eq!(client.status().unwrap().active_epoch, Some(2));
     client.seal(2).unwrap();
-    assert!(client.fence_to(2).is_err());
+    assert!(client.fence_to(2, Vec::new()).is_err());
     drop(client);
     shutdown.stop();
     worker.join().unwrap();

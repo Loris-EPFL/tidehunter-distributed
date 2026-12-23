@@ -293,30 +293,38 @@ impl HybridRegionStore {
         }
     }
 
-    /// Reads an existing region and prepares it for open: the native shape
-    /// check plus the snapshot extension for newly declared keyspaces
-    /// (Amendment 20). A fresh directory returns `None` without a check.
-    ///
-    /// The caller **MUST** also call [`HybridControlRegion::validate_bounds`]
-    /// with the configured stream count and the shape's cell count before
-    /// trusting the replay table or `cell_bytes`.
+    /// [`Self::loaded`] over the region stored at `path`.
+    #[cfg(test)]
     pub(crate) fn open(
         path: PathBuf,
         key_shape: &KeyShape,
     ) -> Result<(Self, Option<HybridControlRegion>), LocalDbError> {
-        let mut store = Self::new(path.clone());
-        let region = match Self::read(&path)? {
-            Some(mut region) => {
-                region.prepare_for_open(key_shape);
-                store.last_position = region.last_position();
-                store.stored_head = region.stored_head;
-                store.streams = region.streams.clone();
-                store.locations = region.locations.clone();
-                Some(region)
-            }
-            None => None,
-        };
-        Ok((store, region))
+        let region = Self::read(&path)?;
+        Ok(Self::loaded(path, key_shape, region))
+    }
+
+    /// Prepares the region the caller read from `path` for open: the native
+    /// shape check plus the snapshot extension for newly declared keyspaces
+    /// (Amendment 20). A fresh directory has none and passes without a check.
+    ///
+    /// The caller **MUST** also call [`HybridControlRegion::validate_bounds`]
+    /// with the configured stream count and the shape's cell count before
+    /// trusting the replay table or `cell_bytes`.
+    pub(crate) fn loaded(
+        path: PathBuf,
+        key_shape: &KeyShape,
+        region: Option<HybridControlRegion>,
+    ) -> (Self, Option<HybridControlRegion>) {
+        let mut store = Self::new(path);
+        let region = region.map(|mut region| {
+            region.prepare_for_open(key_shape);
+            store.last_position = region.last_position();
+            store.stored_head = region.stored_head;
+            store.streams = region.streams.clone();
+            store.locations = region.locations.clone();
+            region
+        });
+        (store, region)
     }
 
     /// Low-level read and header/format validation.

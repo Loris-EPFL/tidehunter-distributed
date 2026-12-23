@@ -490,30 +490,31 @@ fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
             drop(log);
             let mut durable_state = None;
             // Each pass drops the recovered handle without shutdown: a second
-            // abrupt crash after the post-recovery barriers.
-            for _ in 0..2 {
+            // abrupt crash after the post-recovery barriers. The first pass
+            // scans the stream; the second loads its SEAL.
+            for scanned in [true, false] {
                 let recovered =
                     PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(()))
                         .unwrap();
-                // Recovery itself leaves a root covering the recovered end.
-                assert_eq!(live_root_end(&path), 4096);
-                let receipts = recovered.receipt_page(0, 16).unwrap();
-                assert_eq!(receipts, vec![appended]);
-                assert_eq!(
-                    recovered.persist_through(appended).unwrap(),
-                    DurableBatch(appended)
-                );
-                assert_eq!(
-                    recovered.persist_many(&receipts).unwrap(),
-                    vec![DurableBatch(appended)]
-                );
+                if scanned {
+                    let receipts = recovered.receipt_page(0, 16).unwrap();
+                    assert_eq!(receipts, vec![appended]);
+                    assert_eq!(
+                        recovered.persist_through(appended).unwrap(),
+                        DurableBatch(appended)
+                    );
+                    assert_eq!(
+                        recovered.persist_many(&receipts).unwrap(),
+                        vec![DurableBatch(appended)]
+                    );
+                    assert_eq!(recovered.lookup(appended.id()).unwrap(), Some(appended));
+                }
                 assert_eq!(recovered.persist_appended().unwrap(), 4096);
                 recovered.persist_live_root().unwrap();
                 // The recovered handle owes no root: the barriers install none.
                 assert_eq!(recovered.stats().live_frontier_installs, 0);
                 let progress = recovered.durable_progress();
                 assert_eq!((progress.appended_end, progress.synced_end), (4096, 4096));
-                assert_eq!(recovered.lookup(appended.id()).unwrap(), Some(appended));
                 assert_eq!(
                     recovered.read_batch(appended).unwrap().encoded(),
                     batch(&config, 0).encoded()
@@ -623,16 +624,18 @@ fn durable_progress_covers_only_the_rooted_prefix_and_recovery_enforces_it() {
                 assert!(rooted.idle());
             }
             // The cut the coordinator may persist from this report.
-            let cut_next = log
-                .durable_progress()
-                .synced
-                .map_or(0, |version| version.sequence + 1);
+            let report = log.durable_progress();
+            let cut_next = report.synced.map_or(0, |version| version.sequence + 1);
             assert_eq!(cut_next, if nudge { 3 } else { 0 });
             drop(log);
             tear_live_frame(&path, &config, second);
-            let recovered = PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(()));
+            let start = ScanStart {
+                replay_from: 0,
+                synced_end: report.synced_end,
+            };
+            let recovered = PartitionLog::recover_from(&path, &config, metrics(), true, start);
             if nudge {
-                // Below the strict root a torn frame is corrupt durable state.
+                // Below the reported end a torn frame is corrupt durable state.
                 assert!(
                     matches!(recovered, Err(StorageError::Invalid(_))),
                     "{:?}",
@@ -821,6 +824,10 @@ fn live_recovery_fails_on_acknowledged_corruption_even_skip_header() {
             frame_offset + 8 + u64::from(member_offset)
         );
         log.persist_many(&[receipt]).unwrap();
+        let start = ScanStart {
+            replay_from: 0,
+            synced_end: log.synced_frontier(),
+        };
         let file = OpenOptions::new()
             .write(true)
             .open(
@@ -836,24 +843,8 @@ fn live_recovery_fails_on_acknowledged_corruption_even_skip_header() {
             file.write_all_at(&[0x55], 32).unwrap();
         }
         file.sync_all().unwrap();
-        assert!(PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).is_err());
+        assert!(PartitionLog::recover_from(&path, &config, metrics(), true, start).is_err());
     }
-}
-
-#[test]
-fn live_corrupt_frontier_is_not_treated_as_empty() {
-    let temp = tempdir::TempDir::new("live-frontier-root").unwrap();
-    let config = live_config();
-    let path = temp.path().join("stream");
-    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    drop(log);
-    let file = OpenOptions::new()
-        .write(true)
-        .open(path.join(LIVE_FRONTIER))
-        .unwrap();
-    file.write_all_at(&[0xff], 0).unwrap();
-    file.sync_all().unwrap();
-    assert!(PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).is_err());
 }
 
 #[test]
@@ -1597,11 +1588,10 @@ fn native_wal_values_survive_multiple_files_and_sealed_reopen() {
     ));
     drop(log);
     let reopened = PartitionLog::recover_sealed(&path, &config, metrics()).unwrap();
-    assert_eq!(reopened.receipt_page(0, 256).unwrap(), receipts);
-    for receipt in receipts {
+    for (n, receipt) in receipts.into_iter().enumerate() {
         assert_eq!(
-            reopened.persist_through(receipt).unwrap().appended(),
-            receipt
+            reopened.read_batch(receipt).unwrap().mutations(),
+            batch(&config, n as u64).mutations()
         );
     }
     assert!(matches!(
@@ -2206,6 +2196,7 @@ mod file_retirement;
 mod live_extent;
 mod live_native;
 mod packed_tail;
+mod recovery_start;
 mod relocation_scan;
 mod wal_replay;
 

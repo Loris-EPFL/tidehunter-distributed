@@ -237,7 +237,7 @@ fn leased_receipts_use_new_epoch_generation_after_clean_close_and_fence() {
         .submit_and_drain_leased_group(1, vec![first], &WriteTimeline::default(), 2)
         .unwrap();
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
-    client.fence_to(2).unwrap();
+    client.fence_to(2, Vec::new()).unwrap();
     let batch = super::super::tests::batch(&fixture.config, 2, 0);
     let receipts = client
         .submit_and_drain_leased_group(2, vec![batch.clone()], &WriteTimeline::default(), 2)

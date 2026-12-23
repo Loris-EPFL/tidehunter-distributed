@@ -415,7 +415,9 @@ fn next_extent_frame_is_not_confirmed_before_the_tail_marker() {
         } = scenario;
         drop(client);
         let mut recovery = fixture.client();
-        recovery.fence_to(2).expect("fence the dead coordinator");
+        recovery
+            .fence_to(2, Vec::new())
+            .expect("fence the dead coordinator");
         let log = fixture
             .node
             .inventory
@@ -539,7 +541,9 @@ fn lost_marker_then_owner_recovery_loses_nothing_confirmed() {
     let fixture = scenario.fixture;
     drop(scenario.client);
     let mut recovered = fixture.client();
-    recovered.fence_to(2).expect("fence the restarted owner");
+    recovered
+        .fence_to(2, Vec::new())
+        .expect("fence the restarted owner");
     let log = fixture
         .node
         .inventory
