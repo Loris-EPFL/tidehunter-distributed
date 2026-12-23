@@ -739,7 +739,7 @@ fn a_broken_pin_session_is_replaced_and_the_next_read_works() {
 }
 
 /// One read of `case`'s first position.
-fn read_first(case: &Case) -> Result<Vec<Bytes>, LocalDbError> {
+fn read_first(case: &Case) -> Result<super::Frames, LocalDbError> {
     let address = case.positions[0]
         .resolve_address(&case.locations)
         .expect("position resolves");
@@ -1428,7 +1428,7 @@ fn a_failed_construction_leaves_no_control_actor() {
 fn spawn_read(
     case: &Case,
     index: usize,
-) -> std::thread::JoinHandle<Result<Vec<Bytes>, LocalDbError>> {
+) -> std::thread::JoinHandle<Result<super::Frames, LocalDbError>> {
     let address = case.positions[index]
         .resolve_address(&case.locations)
         .expect("position resolves");

@@ -20,7 +20,7 @@
 
 use super::admission::{GateHold, byte_limits};
 use super::{
-    PositionHashBuilder, ReadTraceChild, SPLIT, State, check_frame_bound, deadline_error,
+    Frames, PositionHashBuilder, ReadTraceChild, SPLIT, State, check_frame_bound, deadline_error,
     transport_error,
 };
 use crate::distributed::nvmeof::live_io::{
@@ -36,7 +36,6 @@ use crate::distributed::tcp::{Client, TcpError};
 use crate::distributed::types::PhysicalValueAddress;
 use crate::lock_metrics::{SHARDS, shard};
 use arc_swap::{ArcSwap, Guard};
-use minibytes::Bytes;
 use parking_lot::{Condvar, Mutex};
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -1279,9 +1278,9 @@ impl DirectReads {
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
         budget: usize,
-    ) -> Result<Vec<Bytes>, LocalDbError> {
+    ) -> Result<Frames, LocalDbError> {
         if members.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Frames::new());
         }
         if members.len() > READ_RING_ENTRIES {
             return Err(LocalDbError::new("read request exceeds page bound"));
@@ -1298,8 +1297,10 @@ impl DirectReads {
         }
         // Duplicate positions inside one call read once and expand in input
         // order. Cross-caller coalescing is deliberately absent.
-        let mut unique: Vec<(usize, PhysicalValueAddress)> = Vec::with_capacity(members.len());
-        let mut slots_for_member: Vec<usize> = Vec::with_capacity(members.len());
+        // Inline for one member: a get allocates no list of its own.
+        let mut unique =
+            SmallVec::<[(usize, PhysicalValueAddress); 1]>::with_capacity(members.len());
+        let mut slots_for_member = SmallVec::<[usize; 1]>::with_capacity(members.len());
         if members.len() <= 32 {
             for &(node, position) in members {
                 let index = unique
@@ -1368,7 +1369,7 @@ impl DirectReads {
             if warm.is_none() && Instant::now() >= deadline {
                 return Err(deadline_error("remote read deadline expired"));
             }
-            let mut resolved: Vec<(SlotRef<'_>, usize)> = Vec::with_capacity(unique.len());
+            let mut resolved = SmallVec::<[(SlotRef<'_>, usize); 1]>::with_capacity(unique.len());
             for (node, position) in &unique {
                 let slot = match &warm {
                     Some(snapshots) => {
@@ -1711,7 +1712,7 @@ impl DirectReads {
                         let _ = call.finish();
                         return Err(error);
                     }
-                    let mut output = Vec::with_capacity(members.len());
+                    let mut output = Frames::with_capacity(members.len());
                     for &index in &slots_for_member {
                         output.push(records[index].clone());
                     }
