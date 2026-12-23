@@ -2,10 +2,10 @@
 
 use super::*;
 use crate::distributed::codec::ReplayBatch;
-use crate::distributed::tcp::live_wire::ReplayCursor;
 use crate::distributed::nvmeof::live_storage::{
     LiveTargetBinding, LiveWalSegment, archive_export_name, archive_shard_nqn,
 };
+use crate::distributed::tcp::live_wire::ReplayCursor;
 use crate::distributed::tcp::live_wire::{ArchiveShardState, LiveArchiveEntry, LiveArchiveShard};
 use std::collections::BTreeMap;
 

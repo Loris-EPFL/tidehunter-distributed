@@ -2,12 +2,12 @@
 //! every feature set so the wire tags of `Request`/`Response` never depend on
 //! features; only the live route itself is gated.
 
-use crate::distributed::storage::DecodedGroup;
 use super::{Receipt, TcpError};
 use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::nvmeof::live_storage::{
     LiveAdoption, LiveTargetBinding, LiveWalSegment, LiveWriteExtent,
 };
+use crate::distributed::storage::DecodedGroup;
 use crate::distributed::types::PhysicalValueAddress;
 use serde::{Deserialize, Serialize};
 
