@@ -2059,7 +2059,7 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
         if let Some((keyspace, _, _)) = batch.drop_cells() {
             core.read_cache.evict_dropped(keyspace, batch.version());
         } else if !batch.is_relocated() {
-            let mut fills = SmallVec::<[_; 1]>::new();
+            let mut fills = SmallVec::<[_; 1]>::with_capacity(batch.mutations().len());
             for (operation, mutation) in batch.mutations().iter().enumerate() {
                 let Mutation::Put {
                     keyspace, value, ..
