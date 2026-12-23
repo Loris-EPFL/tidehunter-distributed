@@ -403,7 +403,6 @@ impl Shared {
     ///
     /// Skipped on a sealing, poisoned or closed owner: the preparer would only
     /// fail, and `lease_live_extent_impl` keeps the inline path as the fallback.
-    /// No live root is published here; that stays with the frontier and the cut.
     fn prepare_fenced_epoch(&self, epoch: u64) {
         if self.context.terminal.load(Ordering::Acquire)
             || self.context.poison_pending.load(Ordering::Acquire)
@@ -985,8 +984,8 @@ impl Drop for ControlOwner {
         {
             self.shared.context.poison_readers();
         }
-        // Shutdown drains each syncer, then catches up a deferred live root.
-        // The registry lock is released before any join or file sync.
+        // Shutdown drains each syncer. The registry lock is released before any
+        // join or file sync.
         let syncers = std::mem::take(&mut *self.shared.syncers.lock());
         for SyncerSlot { log, syncer } in syncers {
             // Retirement marks its transition before the frontier stops, so

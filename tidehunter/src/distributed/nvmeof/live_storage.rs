@@ -5,14 +5,12 @@
 //!
 //! Leased writes acknowledge page-cache completion; an owner kernel or power
 //! failure can lose its unsynced suffix. A completion does not imply that the
-//! owner's frontier root has caught up. Adoption publishes only APPENDED
-//! authority and requests no per-frame sync. Extent close requests the
-//! fragment-boundary sync; the live root is installed there and at explicit
-//! barriers (flush, seal, fence, retirement, shutdown).
-//! Checkpoint proofs still require the contiguous owner barrier. Recovery scans
-//! the complete valid prefix beyond the root: it cannot
-//! distinguish corruption of acknowledged data there from a torn tail. A live
-//! coordinator must fail stop on a receipt mismatch or adopted-prefix shortfall.
+//! owner has synced it. Adoption publishes only APPENDED authority and requests
+//! no per-frame sync. Extent close requests the fragment-boundary sync; flush,
+//! seal, fence, retirement and shutdown sync explicitly. Recovery scans the
+//! complete valid prefix: beyond the stored synced end it cannot distinguish
+//! corruption of acknowledged data from a torn tail. A live coordinator must
+//! fail stop on a receipt mismatch or adopted-prefix shortfall.
 //! Alignment is not a power-fail atomicity guarantee.
 
 use crate::distributed::frame::Stream;

@@ -3134,8 +3134,7 @@ impl PartitionLog {
     }
 
     /// Syncer body: make everything appended durable and keep its stage timings
-    /// for the waiter that triggered it. Runs on the single syncer thread. It
-    /// uses the bounded live-root policy; explicit barriers catch the root up.
+    /// for the waiter that triggered it. Runs on the single syncer thread.
     pub fn sync_for_frontier(&self) -> io::Result<u64> {
         let mut profile = StorageWriteProfile::default();
         // The barrier demand is taken before the adoption scan: a round that
@@ -4509,7 +4508,7 @@ impl PartitionLog {
         })?;
         // The seal synced every registered file under this lock hold, so it covers the
         // whole appended tail. Recovery rejects a scan that ends below the sealed end,
-        // so the seal bounds the report like a live root.
+        // so the sealed end is reported as synced.
         let captured = state.progress.capture();
         state.durable_end = end.physical_end;
         state.progress.synced(captured, end.physical_end);
