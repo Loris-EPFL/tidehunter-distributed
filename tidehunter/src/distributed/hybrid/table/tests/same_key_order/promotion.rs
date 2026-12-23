@@ -151,10 +151,7 @@ fn passes_around_falling_frontiers_keep_every_version_and_checkpoint_read() {
     run_job(&fixture);
     assert!(!in_overlay(&fixture));
 
-    let (_view, low) = fixture
-        .table
-        .relocation_view(fixture.ks, &fixture.cell(0), version(2))
-        .expect("relocation view");
+    let low = fixture.table.pin_cut(version(2));
     fixture.put(3, 0);
     fixture.put(4, 1);
     fixture.applied(5);
@@ -206,10 +203,7 @@ fn a_flush_captured_below_a_running_pass_keeps_what_the_pass_moved() {
         let job = scope.spawn(|| run_job(&fixture));
         wait_for_arrivals(&job_arrivals, 1);
         // Version 2 of key 1 is above the latch, so the flush leaves it out.
-        let (_view, low) = fixture
-            .table
-            .relocation_view(fixture.ks, &fixture.cell(0), version(2))
-            .expect("relocation view");
+        let low = fixture.table.pin_cut(version(2));
         let flush = scope.spawn(|| fixture.flush());
         wait_for_arrivals(&flush_arrivals, 1);
         drop(job_release);
