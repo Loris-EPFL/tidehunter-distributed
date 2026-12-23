@@ -340,8 +340,8 @@ seal or trim cannot delay it. The coordinator holds one dedicated renewal
 session per owner (`remote_db/coordinator_lease.rs`) and renews at a fifth of
 the granted duration; every write worker checks its owner's validity stamp
 before it submits a frame, so no lease work runs on the submission path. The
-owner write-protects the epoch's exports once a grant passes its expiry plus a
-one-second margin. A lapse on any owner is fail-stop for the database: later
+owner write-protects the epoch's files still in use once a grant passes its
+expiry plus a one-second margin. A lapse on any owner is fail-stop for the database: later
 writes fail and the application reopens. A failure of one owner therefore
 stops the database, exactly as a disk failure stops single Tidehunter. There is
 no degraded mode.
@@ -367,10 +367,13 @@ no degraded mode.
   a controller whose keep-alive was raised to 60..=255 s for its delete. The
   fence request waits `LIFECYCLE_TIMEOUT` (34.5 s) and retries once; a timeout
   does not stop the drain, the owner goes on with the fence. Only files still in
-  use are drained: the allocator has passed every other file, so no write into
-  it is left. A drain is one disable and enable, so their number does not grow
-  with the data written. Write protection still costs one admin command per
-  exported writable file.
+  use are write-protected and drained, so this cost does not grow with the data
+  written. The allocator has passed every other file: it only gets its sealed
+  marker, and its export stays writable until the archive open of the new
+  coordinator removes it, before `ArchiveReady`. A coordinator that was fenced
+  without knowing it cannot harm such a file: its extents there are closed, the
+  files it could still write are protected and drained, and its control
+  requests fail the epoch check, so it gets no new extent.
 - **Export revoke/drain and retirement:** a live file retires only when it has
   no lease and no retained reference. The allocator must also be past the file
   (`storage/{file_seal,file_retirement,retired_files}.rs`).

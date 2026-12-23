@@ -1402,34 +1402,26 @@ impl NodeInventory {
     }
 
     /// Stop every write to the files of `epoch` before its log is scanned:
-    /// write-protect the writable bindings, then drain the protected ones whose
-    /// file is still in use, also one that a lease lapse protected. A write the
+    /// write-protect the files in use (`protect_live_targets`), then drain
+    /// every protected one, also one that a lease lapse protected. A write the
     /// target admitted before the protection would otherwise land behind the
-    /// scan. A file the allocator passed has no such write, so the number of
-    /// drains does not grow with the data written
-    /// (`PartitionLog::live_file_passed`). Exports stay alive and readable.
-    /// Same gate contract and failure state as `protect_live_targets`.
+    /// scan. Exports stay alive and readable. Same gate contract and failure
+    /// state as `protect_live_targets`.
     fn fence_live_targets<H: InventoryAccess>(
         inventory: &mut H,
         target: &mut LiveTarget,
         epoch: u64,
     ) -> Result<(), TcpError> {
         Self::protect_live_targets(inventory, target, epoch)?;
-        let log = inventory.logs.get(&epoch).cloned();
         let protected: Vec<_> = inventory
             .live_bindings
             .iter()
             .filter(|((binding_epoch, _), (_, _, access))| {
                 *binding_epoch == epoch && *access == BindingAccess::Protected
             })
-            .map(|((_, file), (_, binding, _))| (*file, binding.clone()))
+            .map(|(_, (_, binding, _))| binding.clone())
             .collect();
-        let result = inventory.released(|| {
-            let in_use = protected
-                .iter()
-                .filter(|(file, _)| !log.as_ref().is_some_and(|log| log.live_file_passed(*file)));
-            target.drain(in_use.map(|(_, binding)| binding))
-        });
+        let result = inventory.released(|| target.drain(&protected));
         if let Err(error) = result {
             inventory.set_healthy(false);
             return Err(TcpError::component(error));
@@ -1442,7 +1434,13 @@ impl NodeInventory {
         Ok(())
     }
 
-    /// Write-protect every writable binding of `epoch` and mark it read-only.
+    /// Write-protect the writable bindings of `epoch` whose file is still in
+    /// use and mark them read-only. A file the allocator passed only gets its
+    /// sealed marker and stays writable: one protect costs tens of
+    /// milliseconds, and no writer is left. Its extents are closed, so even a
+    /// coordinator that was fenced without knowing it has no write for it; the
+    /// files it could still write are protected and drained here, and its
+    /// control requests fail the epoch check, so it gets no new extent.
     /// Exports stay alive and readable. The caller holds the lifecycle gate;
     /// the target's configfs and controller work runs with the inventory
     /// released. On error the bindings are left as they were and the owner is
@@ -1466,13 +1464,25 @@ impl NodeInventory {
         if keys.is_empty() {
             return Ok(());
         }
-        let bindings: Vec<_> = keys.iter().map(|(_, binding)| binding.clone()).collect();
-        let result = inventory.released(|| target.write_protect(&bindings));
-        if let Err(error) = result {
-            inventory.set_healthy(false);
-            return Err(TcpError::component(error));
-        }
-        for (key, _) in keys {
+        let log = inventory.logs.get(&epoch).cloned();
+        let result = inventory.released(|| {
+            let (passed, in_use): (Vec<_>, Vec<_>) = keys.into_iter().partition(|((_, file), _)| {
+                log.as_ref().is_some_and(|log| log.live_file_passed(*file))
+            });
+            let passed: Vec<_> = passed.into_iter().map(|(_, binding)| binding).collect();
+            let (keys, bindings): (Vec<_>, Vec<_>) = in_use.into_iter().unzip();
+            target.write_protect(&bindings)?;
+            target.mark_sealed(&passed)?;
+            Ok::<_, io::Error>(keys)
+        });
+        let keys = match result {
+            Ok(keys) => keys,
+            Err(error) => {
+                inventory.set_healthy(false);
+                return Err(TcpError::component(error));
+            }
+        };
+        for key in keys {
             if let Some((_, binding, access)) = inventory.live_bindings.get_mut(&key) {
                 *access = BindingAccess::Protected;
                 binding.readonly = true;

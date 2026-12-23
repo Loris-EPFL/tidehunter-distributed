@@ -1352,19 +1352,50 @@ impl LiveTargetManager {
         Ok(())
     }
 
+    /// Record the sealed marker of each binding's file without protecting its
+    /// namespace, for files no writer is left on
+    /// (`PartitionLog::live_file_passed`). Retirement cleanup needs the marker,
+    /// and no later open exports the file writable again.
+    pub fn mark_sealed(&mut self, bindings: &[LiveTargetBinding]) -> io::Result<()> {
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        let files: HashMap<(&str, u32), &Export> = self
+            .exports
+            .iter()
+            .map(|export| ((export.binding.nqn.as_str(), export.binding.nsid), export))
+            .collect();
+        let result = bindings
+            .iter()
+            .try_for_each(|binding| {
+                let export = files
+                    .get(&(binding.nqn.as_str(), binding.nsid))
+                    .filter(|export| export.binding == *binding)
+                    .ok_or_else(|| invalid("unknown target binding"))?;
+                self.write_sealed(&export.file)
+            })
+            .and_then(|()| self.sealed_directory.sync_all());
+        drop(files);
+        if result.is_err() {
+            self.poisoned = true;
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
+    }
+
     /// Wait for every command the target admitted on `bindings`, by disabling
     /// and re-enabling each namespace: the kernel's disable returns only after
     /// the last one completed. Write protection refuses only commands that
     /// arrive later and stays on the namespace across the toggle, so after
     /// `write_protect` and this call no write can reach the files any more.
-    pub fn drain<'a>(
-        &mut self,
-        bindings: impl IntoIterator<Item = &'a LiveTargetBinding>,
-    ) -> io::Result<()> {
+    pub fn drain(&mut self, bindings: &[LiveTargetBinding]) -> io::Result<()> {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
         }
-        let result = bindings.into_iter().try_for_each(|binding| {
+        let result = bindings.iter().try_for_each(|binding| {
             #[cfg(test)]
             {
                 self.drains += 1;
