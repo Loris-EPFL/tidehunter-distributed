@@ -105,6 +105,28 @@ impl Mutation {
         }
     }
 
+    /// Length of [`Self::native_entry`], without cloning the key and value.
+    fn native_len(&self) -> usize {
+        match self {
+            Self::Put { key, value, .. } => WalEntry::record_len(key, value),
+            Self::Delete { key, .. } => WalEntry::remove_len(key),
+            Self::DropCells { .. } => self.native_entry().len(),
+        }
+    }
+
+    /// Writes [`Self::native_entry`], without cloning the key and value.
+    fn write_native(&self, buf: &mut BytesMut) {
+        match self {
+            Self::Put {
+                keyspace,
+                key,
+                value,
+            } => WalEntry::write_record(buf, *keyspace, key, value, false),
+            Self::Delete { keyspace, key } => WalEntry::write_remove(buf, *keyspace, key),
+            Self::DropCells { .. } => self.native_entry().write_into_bytes(buf),
+        }
+    }
+
     fn native_entry(&self) -> WalEntry {
         match self {
             Self::Put {
@@ -298,7 +320,7 @@ impl CompleteBatch {
             validate_mutation(shape, mutation)?;
             size = size
                 .checked_add(MEMBER_HEADER_LEN)
-                .and_then(|n| n.checked_add(mutation.native_entry().len()))
+                .and_then(|n| n.checked_add(mutation.native_len()))
                 .filter(|size| *size <= limits.max_encoded_bytes)
                 .ok_or(CodecError::TooLarge)?;
             let key = match mutation {
@@ -407,11 +429,10 @@ impl CompleteBatch {
         }
         let mut descriptors = Descriptors::with_capacity(mutations.len());
         for (operation_index, mutation) in mutations.iter().enumerate() {
-            let entry = mutation.native_entry();
             let offset = encoded.len();
-            encoded.put_u32(entry.len() as u32);
+            encoded.put_u32(mutation.native_len() as u32);
             encoded.put_u32(0);
-            entry.write_into_bytes(&mut encoded);
+            mutation.write_native(&mut encoded);
             descriptors.push(
                 describe_mutation(operation_index as u32, offset, mutation)
                     .ok_or(CodecError::DropCellsNotSingleton)?,

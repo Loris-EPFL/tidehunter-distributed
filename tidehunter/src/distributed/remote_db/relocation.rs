@@ -71,6 +71,7 @@
 use super::dead_wal_files::core_retire_dead_wal_files;
 use super::file_inventory::{OwnerSpan, span_budget_end};
 use super::owner_sessions::OwnerSessions;
+use super::pending_read::PositionHashBuilder;
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::hybrid::RelocationApply;
@@ -220,7 +221,7 @@ pub(super) fn merge_callback_starts(
     adopted: &BTreeMap<(u32, u64), u64>,
     proposed: &BTreeMap<(u32, u64), u64>,
     retained_epochs: &[Vec<u64>],
-    partition_indexes: &HashMap<u32, usize>,
+    partition_indexes: &HashMap<u32, usize, PositionHashBuilder>,
     wal_file_bytes: u64,
 ) -> Result<BTreeMap<(u32, u64), u64>, LocalDbError> {
     let mut merged = adopted.clone();

@@ -27,9 +27,9 @@ pub use read_trace::ReadTraceSnapshot;
 pub(crate) use read_trace::{ReadTraceCallGuard, ReadTraceChild};
 
 /// Builder of the deterministic position hash used by the direct grant
-/// snapshots, page deduplication, the read rings' maps and the owner's version
-/// window. The keys are engine positions, versions and numbers this process
-/// assigns, never caller text.
+/// snapshots, page deduplication, the read rings' maps, publication lookups and
+/// the owner's version window. The keys are engine positions, versions and
+/// numbers this process assigns, never caller text.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PositionHashBuilder;
 
@@ -136,11 +136,10 @@ pub(crate) const MIN_FLIGHT_BYTES: usize = 12_287;
 
 /// Reject a member beyond the frame bound before any device I/O.
 fn check_frame_bound(position: &PhysicalValueAddress) -> Result<(), LocalDbError> {
-    (position.len as usize)
-        .checked_add(256)
-        .filter(|n| *n <= super::super::tcp::HARD_FRAME_LIMIT - 32)
-        .map(|_| ())
-        .ok_or_else(|| LocalDbError::new("member exceeds read frame bound"))
+    if position.len as usize > crate::distributed::MAX_FRAME_BYTES {
+        return Err(LocalDbError::new("member exceeds read frame bound"));
+    }
+    Ok(())
 }
 
 /// True when a member read failed because the owner no longer names its address.
