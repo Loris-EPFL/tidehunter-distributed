@@ -268,7 +268,6 @@ counter_fields!(
     extent_switch_ns,
     extent_switch_samples,
     lease_reserve_ns,
-    lease_namespace_sync_ns,
     lease_publish_ns,
     lease_profile_samples,
     adopt_owner_ns,
@@ -534,8 +533,6 @@ impl LiveNvmeCounters {
         // Relaxed: owner-local timing evidence publishes no stream state.
         self.lease_reserve_ns
             .fetch_add(profile.reserve_ns, Ordering::Relaxed);
-        self.lease_namespace_sync_ns
-            .fetch_add(profile.namespace_sync_ns, Ordering::Relaxed);
         self.lease_publish_ns
             .fetch_add(profile.publish_ns, Ordering::Relaxed);
         self.lease_profile_samples.fetch_add(1, Ordering::Relaxed);

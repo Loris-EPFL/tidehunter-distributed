@@ -1125,7 +1125,6 @@ fn owner_delta(
         "persistence_barriers": sum(|s| s.0.persistence_barriers),
         "wal_file_syncs": sum(|s| s.0.wal_file_syncs),
         "namespace_syncs": sum(|s| s.0.namespace_syncs),
-        "inventory_witnesses": sum(|s| s.0.inventory_witnesses),
         "frontier_syncer_runs": sum(|s| s.1),
         "frontier_sync_requests": sum(|s| s.2),
     })

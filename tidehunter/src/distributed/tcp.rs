@@ -1267,7 +1267,6 @@ enum Response {
     Stats {
         groups: u64,
         barriers: u64,
-        inventory_witnesses: u64,
         records: usize,
         metadata: usize,
     },
@@ -1278,7 +1277,6 @@ enum Response {
         groups: u64,
         barriers: u64,
         namespace_syncs: u64,
-        inventory_witnesses: u64,
         records: usize,
         metadata: usize,
     },

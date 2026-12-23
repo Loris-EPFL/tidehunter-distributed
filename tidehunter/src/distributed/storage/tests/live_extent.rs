@@ -331,10 +331,6 @@ fn owner_events_trace_preparation_and_position_proof_in_order() {
     let expected = [
         (PrepareEnsureStart, 1),
         (PrepareEnsureEnd, 1),
-        (PrepareFileSyncStart, 1),
-        (PrepareFileSyncEnd, 1),
-        (PrepareWitnessStart, 1),
-        (PrepareWitnessEnd, 1),
         (PreparePublished, 1),
         (ProofStart, through),
         (ProofFileSyncStart, 0),
@@ -348,7 +344,7 @@ fn owner_events_trace_preparation_and_position_proof_in_order() {
 }
 
 #[test]
-fn owner_events_close_proof_and_lease_spans_on_failure() {
+fn owner_events_close_proof_spans_on_failure() {
     use crate::distributed::owner_events::{self, OwnerEventKind::*};
     let _capture = owner_events::OWNER_EVENTS_TEST_LOCK.lock();
     owner_events::enable(65_536);
@@ -368,35 +364,12 @@ fn owner_events_close_proof_and_lease_spans_on_failure() {
         .map(|event| event.kind)
         .collect();
     assert_eq!(proof, [ProofStart, ProofEnd]);
-
-    log.fail_namespace_persist.store(true, Ordering::Release);
-    let (before, dropped) = owner_events::snapshot();
-    assert_eq!(dropped, 0);
-    let before = before.len();
-    assert!(log.lease_live_extent(authority(&config)).is_err());
-    let (events, dropped) = owner_events::snapshot();
-    assert_eq!(dropped, 0);
-    let actual: Vec<_> = events[before..]
-        .iter()
-        .filter(|event| event.partition == config.partition)
-        .map(|event| event.kind)
-        .collect();
-    assert_eq!(
-        actual,
-        [
-            LeaseGrantStart,
-            LeaseNamespaceSyncStart,
-            LeaseNamespaceSyncEnd,
-            LeaseGrantEnd,
-        ]
-    );
 }
 
 #[test]
 fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
     let (_temp, config, log, current) = prepared_boundary();
     let end = log.appended_frontier();
-    let namespace = log.state.lock().namespace_synced_file;
     let stats = log.stats();
     let (entered, resume) = log.pause_next_persist();
     let owner = log.clone();
@@ -419,7 +392,7 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
     resume.send(()).unwrap();
     grant.join().unwrap();
     let (result, profile) = sync.join().unwrap();
-    let (next, lease_profile) = granted.unwrap().unwrap();
+    let (next, _) = granted.unwrap().unwrap();
     assert_eq!(next.segment.file_index, 1);
     assert_eq!(
         (next.start, next.end),
@@ -429,7 +402,6 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
         )
     );
     assert_ne!(next.token, current.token);
-    assert_eq!(lease_profile.namespace_sync_ns, 0);
     assert_eq!(
         log.state
             .lock()
@@ -439,7 +411,6 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
         0
     );
     assert_eq!(before_resume, (0, end, stats));
-    assert_eq!(log.state.lock().namespace_synced_file, namespace);
     let capture = profile.persistence_capture.unwrap();
     assert_eq!(capture.durable_end, 0);
     assert_eq!(capture.captured_appended_end, end);
@@ -481,63 +452,33 @@ fn prepared_prelease_bypasses_position_root_install_without_changing_cut() {
     assert!(log.state.lock().writer.as_ref().unwrap().position() > through);
 }
 
+/// A grant into a new file syncs nothing; the first barrier that covers bytes
+/// of that file syncs its data and its name, as native does at a region store.
 #[test]
-fn unprepared_prelease_waits_for_persistence_and_namespace_witness() {
-    for fail_witness in [false, true] {
-        let (temp, config, log) = fixture();
-        let first = log.lease_live_extent(authority(&config)).unwrap().0;
-        close_for_preparation(&log, &config, &first, 0);
-        let current = log.lease_live_extent(authority(&config)).unwrap().0;
-        let log = Arc::new(log);
-        let persistence = log.persistence.lock();
-        let (waiting, release_wait) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
-        let (syncing, release_sync) = log.pause_next_persist();
-        let owner = log.clone();
-        let auth = authority(&config);
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let grant = std::thread::spawn(move || {
-            tx.send(owner.prelease_live_extent(auth, current.token))
-                .unwrap();
-        });
-        waiting.recv_timeout(PROGRESS_CAP).unwrap();
-        assert!(matches!(
-            rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ));
-        assert!(log.state.lock().next_live_extent.is_none());
-        release_wait.send(()).unwrap();
-        drop(persistence);
-        syncing.recv_timeout(PROGRESS_CAP).unwrap();
-        assert!(matches!(
-            rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ));
-        assert_eq!(log.state.lock().namespace_synced_file.unwrap().as_u64(), 0);
-        let witness = temp
-            .path()
-            .join("stream/partition-required-wal-v1-0000000000000001");
-        assert!(!witness.exists());
-        if fail_witness {
-            log.fail_next_inventory_witness(false);
-        }
-        release_sync.send(()).unwrap();
-        let result = rx.recv_timeout(PROGRESS_CAP).unwrap();
-        grant.join().unwrap();
-        if fail_witness {
-            assert!(matches!(result, Err(StorageError::Unknown(_))));
-            assert!(!witness.exists());
-            assert!(matches!(log.state.lock().poison, Some(WriterPoison::Fatal)));
-            assert!(matches!(
-                log.prelease_live_extent(auth, current.token),
-                Err(StorageError::Poisoned)
-            ));
-        } else {
-            let (next, profile) = result.unwrap();
-            assert_eq!(next.segment.file_index, 1);
-            assert!(profile.namespace_sync_ns > 0);
-            assert!(witness.is_file());
-        }
-    }
+fn a_new_file_is_synced_by_the_first_barrier_that_covers_it() {
+    let (_temp, config, log) = fixture();
+    let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    close_for_preparation(&log, &config, &first, 0);
+    let second = log.lease_live_extent(authority(&config)).unwrap().0;
+    close_for_preparation(&log, &config, &second, 1);
+    log.persist_appended().unwrap();
+    let before = log.stats();
+    let third = log.lease_live_extent(authority(&config)).unwrap().0;
+    assert_eq!(third.segment.file_index, 1);
+    assert_eq!(log.stats().namespace_syncs, before.namespace_syncs);
+    assert_eq!(log.stats().wal_file_syncs, before.wal_file_syncs);
+    let (_, frame) = encoded(&config, vec![batch(&config, 2)]);
+    write(&third, third.start, &frame);
+    log.adopt_live_extent(
+        authority(&config),
+        third.token,
+        third.start + frame.len() as u64,
+        false,
+    )
+    .unwrap();
+    log.persist_appended().unwrap();
+    assert_eq!(log.stats().namespace_syncs, before.namespace_syncs + 1);
+    assert_eq!(log.state.lock().namespace_synced_file.unwrap().as_u64(), 1);
 }
 
 #[test]
@@ -645,15 +586,10 @@ fn prepared_fast_validation_rejects_stale_terminal_and_wrong_epoch_requests() {
 
 #[test]
 fn prepared_live_file_grant_does_no_namespace_work() {
-    let (temp, config, log) = fixture();
+    let (_temp, config, log) = fixture();
     let first = log.lease_live_extent(authority(&config)).unwrap().0;
     assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
-    assert_eq!(log.state.lock().namespace_synced_file.unwrap().as_u64(), 1);
-    assert!(
-        temp.path()
-            .join("stream/partition-required-wal-v1-0000000000000001")
-            .is_file()
-    );
+    assert_eq!(log.state.lock().prepared_file.unwrap().as_u64(), 1);
     close_for_preparation(&log, &config, &first, 0);
     let second = log.lease_live_extent(authority(&config)).unwrap().0;
     close_for_preparation(&log, &config, &second, 1);
@@ -668,27 +604,25 @@ fn prepared_live_file_grant_does_no_namespace_work() {
     let hook_entered = entered.try_recv().is_ok();
     drop(resume); // Unblock a broken implementation before reporting failure.
     worker.join().unwrap();
-    let (third, profile) = result.unwrap().unwrap();
+    let (third, _) = result.unwrap().unwrap();
     assert!(!hook_entered);
     assert_eq!(third.segment.file_index, 1);
-    assert_eq!(profile.namespace_sync_ns, 0);
     assert_eq!(log.stats().namespace_syncs, syncs);
     assert_eq!(log.live_file_preparation_stats().live_files_prepared, 1);
 }
 
-/// A fenced epoch starts with no published namespace. Preparation must publish
-/// the allocator's file itself (allocation, file sync, directory witness), so
-/// the epoch's first lease is memory work instead of two syncs under the
-/// writer's deadline.
+/// A fenced epoch starts with no prepared file. Preparation allocates the
+/// allocator's file, so the epoch's first lease is memory work instead of a
+/// preallocation under the writer's deadline.
 #[test]
 fn first_live_file_is_prepared_before_any_grant() {
     // The lease returns when the owner makes progress; a broken
     // implementation parks it behind the paused persist until `resume` drops.
     const PROGRESS_WAIT: Duration = Duration::from_secs(60);
     let (_temp, config, log) = fixture();
-    assert!(log.state.lock().namespace_synced_file.is_none());
+    assert!(log.state.lock().prepared_file.is_none());
     assert_eq!(log.prepare_next_live_file().unwrap(), Some(0));
-    assert_eq!(log.state.lock().namespace_synced_file.unwrap().as_u64(), 0);
+    assert_eq!(log.state.lock().prepared_file.unwrap().as_u64(), 0);
     assert_eq!(log.live_file_preparation_stats().live_files_prepared, 1);
     let syncs = log.stats().namespace_syncs;
     let (entered, resume) = log.pause_next_persist();
@@ -701,16 +635,12 @@ fn first_live_file_is_prepared_before_any_grant() {
     let hook_entered = entered.try_recv().is_ok();
     drop(resume); // Unblock a broken implementation before reporting failure.
     worker.join().unwrap();
-    let (first, profile) = result
+    let (first, _) = result
         .expect("the first lease waited on file preparation")
         .unwrap();
-    assert!(
-        !hook_entered,
-        "the first lease ran the inline file persistence"
-    );
+    assert!(!hook_entered, "the first lease ran a persistence barrier");
     assert_eq!(first.segment.file_index, 0);
     assert_eq!(first.start, 0);
-    assert_eq!(profile.namespace_sync_ns, 0);
     assert_eq!(log.stats().namespace_syncs, syncs);
     assert_eq!(
         log.state
@@ -736,9 +666,9 @@ fn live_file_preparation_waits_until_near_file_end() {
     )
     .unwrap();
     log.lease_live_extent(authority(&config)).unwrap();
-    let before = log.state.lock().namespace_synced_file;
+    let before = log.state.lock().prepared_file;
     assert_eq!(log.prepare_next_live_file().unwrap(), None);
-    assert_eq!(log.state.lock().namespace_synced_file, before);
+    assert_eq!(log.state.lock().prepared_file, before);
     assert_eq!(log.live_file_preparation_stats().live_files_prepared, 0);
 }
 
@@ -774,9 +704,9 @@ fn same_file_prelease_completes_during_file_preparation() {
     grant.join().unwrap();
     result.unwrap().unwrap();
     // The same-file prelease moves the writer to the target's start, but does
-    // not publish that target's namespace. Preparation must still finish.
+    // not prepare that target. Preparation must still finish.
     assert_eq!(preparation.join().unwrap().unwrap(), Some(1));
-    assert_eq!(log.state.lock().namespace_synced_file.unwrap().as_u64(), 1);
+    assert_eq!(log.state.lock().prepared_file.unwrap().as_u64(), 1);
     assert_eq!(log.live_file_preparation_stats().live_files_prepared, 1);
 }
 
@@ -787,7 +717,7 @@ fn live_file_preparation_starts_at_unpublished_file_boundary() {
     log.prelease_live_extent(authority(&config), first.token)
         .unwrap();
     assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
-    assert_eq!(log.state.lock().namespace_synced_file.unwrap().as_u64(), 1);
+    assert_eq!(log.state.lock().prepared_file.unwrap().as_u64(), 1);
     assert_eq!(log.live_file_preparation_stats().live_files_prepared, 1);
 }
 
@@ -806,13 +736,12 @@ fn late_file_preparation_does_not_republish_after_a_grant() {
         .0;
     close_for_preparation(&log, &config, &first, 0);
     close_for_preparation(&log, &config, &second, 1);
-    let (third, profile) = log.lease_live_extent(authority(&config)).unwrap();
+    let (third, _) = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(third.segment.file_index, 1);
-    assert!(profile.namespace_sync_ns > 0);
     let stats = log.stats();
     resume.send(()).unwrap();
     assert_eq!(preparation.join().unwrap().unwrap(), None);
-    assert_eq!(log.state.lock().namespace_synced_file.unwrap().as_u64(), 1);
+    assert_eq!(log.state.lock().prepared_file.unwrap().as_u64(), 1);
     assert_eq!(log.live_file_preparation_stats().live_files_prepared, 0);
     assert_eq!(log.stats(), stats);
 }
@@ -845,7 +774,7 @@ fn seal_during_file_preparation_prevents_publication() {
 
 #[test]
 fn prepared_file_crash_cuts_recover_acknowledged_state() {
-    for cut in 0..6 {
+    for cut in 0..3 {
         let (temp, config, log) = fixture();
         let log = Arc::new(log);
         log.attach_frontier(&DurabilityConfig::default()).unwrap();
@@ -871,30 +800,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
                     .ensure(crate::wal::position::WalFileId::from_u64(1))
                     .unwrap();
             }
-            1 => {
-                // File synced; no namespace/witness work has started.
-                let preparer = log
-                    .state
-                    .lock()
-                    .writer
-                    .as_ref()
-                    .unwrap()
-                    .external_file_preparer();
-                preparer
-                    .ensure(crate::wal::position::WalFileId::from_u64(1))
-                    .unwrap();
-                log.wal
-                    .persist_frame_file(WalPosition::new(config.wal_file_bytes, 1))
-                    .unwrap();
-            }
-            2 | 3 => {
-                // Cut after namespace sync, before or after the witness,
-                // without publishing the prepared highwater in memory.
-                log.fail_next_inventory_witness(cut == 3);
-                assert!(log.prepare_next_live_file().is_err());
-                assert_eq!(log.live_file_preparation_stats().live_files_prepared, 0);
-            }
-            4 => assert_eq!(log.prepare_next_live_file().unwrap(), Some(1)),
+            1 => assert_eq!(log.prepare_next_live_file().unwrap(), Some(1)),
             _ => {
                 skip(&first, first.start + frame.len() as u64);
                 log.adopt_live_extent(
@@ -935,11 +841,10 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
                     panic!("prepared grant waited for receipt sync");
                 }
                 grant.join().unwrap();
-                let (next, profile) = granted.unwrap().unwrap();
+                let (next, _) = granted.unwrap().unwrap();
                 assert_eq!(next.segment.file_index, 1);
                 assert_eq!(next.start, config.wal_file_bytes);
                 assert_eq!(next.end, config.wal_file_bytes + config.fragment_bytes);
-                assert_eq!(profile.namespace_sync_ns, 0);
                 assert_eq!(log.synced_frontier(), 0);
                 // Preserve only a frame prefix and leave the unwritten body
                 // zero. Force a bad CRC for this exact torn body so rejection
@@ -972,7 +877,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
             receipts,
             "cut {cut}"
         );
-        if cut == 5 {
+        if cut == 2 {
             assert_eq!(recovered.appended_frontier(), acknowledged_end);
             assert!(recovered.appended_frontier() < config.wal_file_bytes);
             assert!(recovered.lookup(batch(&config, 2).id()).unwrap().is_none());
@@ -996,50 +901,27 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
     }
 }
 
-/// The first file of a fenced epoch is prepared in the background, so its
-/// allocation, file sync, namespace sync and inventory witness run outside the
-/// first lease. Cut each durable boundary before the in-memory publication: the
-/// stream must recover, no acknowledged state exists, and the next epoch's
-/// first lease succeeds. A cut inside the witness poisons the owner, exactly as
-/// the inline path does (`leased_namespace_or_witness_failure_never_grants_an_extent`).
+/// A new file is synced only by a barrier that covers it, so a power loss can
+/// leave the newest file empty, short or without a name. The stream recovers
+/// the synced prefix and the next epoch grants.
 #[test]
-fn first_file_preparation_crash_cuts_recover_and_grant_the_next_epoch() {
-    use crate::wal::position::WalFileId;
-    for cut in 0..5 {
+fn power_loss_of_an_unsynced_newest_file_recovers_the_synced_prefix() {
+    for damage in ["empty", "short", "missing"] {
         let (temp, config, log) = fixture();
-        match cut {
-            // 0: allocated only. 1: allocated and file synced; no namespace or
-            // witness work has started.
-            0 | 1 => {
-                let preparer = log
-                    .state
-                    .lock()
-                    .writer
-                    .as_ref()
-                    .unwrap()
-                    .external_file_preparer();
-                preparer.ensure(WalFileId::from_u64(0)).unwrap();
-                if cut == 1 {
-                    log.wal.persist_frame_file(WalPosition::new(0, 1)).unwrap();
-                }
-            }
-            // 4: the file is prepared and its namespace is published (in memory
-            // and on disk) with no extent granted.
-            4 => {
-                assert_eq!(log.prepare_next_live_file().unwrap(), Some(0));
-                assert_eq!(log.state.lock().namespace_synced_file.unwrap().as_u64(), 0);
-            }
-            // 2: cut after the namespace sync, before the witness. 3: cut after
-            // the witness, without publishing the prepared highwater.
-            _ => {
-                log.fail_next_inventory_witness(cut == 3);
-                assert!(log.prepare_next_live_file().is_err());
-                assert_eq!(log.live_file_preparation_stats().live_files_prepared, 0);
-                let state = log.state.lock();
-                assert!(state.namespace_synced_file.is_none());
-                assert!(matches!(state.poison, Some(WriterPoison::Fatal)));
-            }
-        }
+        let first = log.lease_live_extent(authority(&config)).unwrap().0;
+        let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
+        write(&first, first.start, &frame);
+        skip(&first, first.start + frame.len() as u64);
+        log.adopt_live_extent(
+            authority(&config),
+            first.token,
+            first.start + frame.len() as u64,
+            true,
+        )
+        .unwrap();
+        log.persist_appended().unwrap();
+        assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
+
         let image = temp.path().join("crash-image");
         fs::create_dir(&image).unwrap();
         for entry in fs::read_dir(temp.path().join("stream")).unwrap() {
@@ -1048,34 +930,24 @@ fn first_file_preparation_crash_cuts_recover_and_grant_the_next_epoch() {
                 fs::copy(entry.path(), image.join(entry.file_name())).unwrap();
             }
         }
-        // The durable namespace highwater never precedes its witness, and the
-        // witness is what a crash cut leaves for file 0.
-        let witnessed =
-            crate::distributed::storage::file_inventory::witnessed_files(&image).unwrap();
-        assert_eq!(
-            witnessed.contains(&0),
-            cut >= 3,
-            "cut {cut} left witnesses {witnessed:?}"
-        );
-        if cut < 2 {
-            // Nothing was published and nothing is durable: the inline path
-            // still grants file 0 on the running log.
-            assert!(log.state.lock().namespace_synced_file.is_none());
-            let (first, profile) = log.lease_live_extent(authority(&config)).unwrap();
-            assert_eq!(first.segment.file_index, 0, "cut {cut}");
-            assert_eq!(first.start, 0, "cut {cut}");
-            assert!(
-                profile.namespace_sync_ns > 0,
-                "cut {cut}: the inline path did no namespace work"
-            );
+        let newest = image.join("wal_0000000000000001");
+        match damage {
+            "empty" => fs::File::create(&newest).map(drop).unwrap(),
+            "short" => fs::OpenOptions::new()
+                .write(true)
+                .open(&newest)
+                .unwrap()
+                .set_len(4096)
+                .unwrap(),
+            _ => fs::remove_file(&newest).unwrap(),
         }
         let recovered =
             PartitionLog::recover_live_sealed(&image, &config, metrics(), || Ok(())).unwrap();
-        assert!(
-            recovered.receipt_page(0, 16).unwrap().is_empty(),
-            "cut {cut}"
+        assert_eq!(
+            recovered.receipt_page(0, 16).unwrap(),
+            expected(&config, &group, 0, frame.len()),
+            "{damage}"
         );
-        assert_eq!(recovered.appended_frontier(), 0, "cut {cut}");
         let mut next_config = config.clone();
         next_config.inventory.epoch += 1;
         let next = PartitionLog::create_live(
@@ -1085,27 +957,8 @@ fn first_file_preparation_crash_cuts_recover_and_grant_the_next_epoch() {
             metrics(),
         )
         .unwrap();
-        let (extent, _) = next.lease_live_extent(authority(&next_config)).unwrap();
-        assert_eq!(extent.segment.file_index, 0, "cut {cut}");
-        assert_eq!(extent.start, 0, "cut {cut}");
-        assert_eq!(extent.end, next_config.fragment_bytes, "cut {cut}");
+        assert!(next.lease_live_extent(authority(&next_config)).is_ok());
     }
-}
-
-#[test]
-fn live_file_preparation_namespace_failure_poison_fences_leases() {
-    let (_temp, config, log) = fixture();
-    log.lease_live_extent(authority(&config)).unwrap();
-    log.fail_namespace_persist.store(true, Ordering::Release);
-    assert!(matches!(
-        log.prepare_next_live_file(),
-        Err(StorageError::Unknown(_))
-    ));
-    assert!(matches!(log.state.lock().poison, Some(WriterPoison::Fatal)));
-    assert!(matches!(
-        log.lease_live_extent(authority(&config)),
-        Err(StorageError::Poisoned)
-    ));
 }
 
 #[test]
@@ -1114,7 +967,6 @@ fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
     log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let (extent, lease_profile) = log.lease_live_extent(authority(&config)).unwrap();
     assert!(lease_profile.reserve_ns > 0);
-    assert!(lease_profile.namespace_sync_ns > 0);
     assert_eq!(lease_profile.publish_ns, 0);
     assert!(matches!(
         log.lease_live_extent(authority(&config)),

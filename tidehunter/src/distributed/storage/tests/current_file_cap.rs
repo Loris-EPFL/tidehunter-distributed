@@ -33,12 +33,12 @@ fn set_position(log: &PartitionLog, file_index: u64) {
         .set_position_for_test(file_index * FILE_BYTES);
 }
 
-fn set_namespace_synced(log: &PartitionLog, file_index: u64) {
-    log.state.lock().namespace_synced_file = Some(WalFileId::from_u64(file_index));
+fn set_prepared(log: &PartitionLog, file_index: u64) {
+    log.state.lock().prepared_file = Some(WalFileId::from_u64(file_index));
 }
 
 /// Create files `1..=file_index` through the mapper, then place the allocator
-/// at the start of `file_index` with the previous file witnessed.
+/// at the start of `file_index` with the previous file prepared.
 fn advance_to_file(log: &PartitionLog, file_index: u64) {
     let preparer = {
         let state = log.state.lock();
@@ -54,7 +54,7 @@ fn advance_to_file(log: &PartitionLog, file_index: u64) {
             .unwrap_or_else(|error| panic!("prepare file {file}: {error}"));
     }
     set_position(log, file_index);
-    set_namespace_synced(log, file_index - 1);
+    set_prepared(log, file_index - 1);
 }
 
 fn wal_path(log: &PartitionLog, file_index: u64) -> PathBuf {
@@ -69,37 +69,14 @@ fn assert_refusal_state(log: &PartitionLog, last: u64) {
         "the refused file is not created"
     );
     assert!(
-        !crate::distributed::storage::file_inventory::witnessed_files(&log.path)
-            .unwrap()
-            .contains(&CAP),
-        "the refused file has no namespace witness"
-    );
-    assert!(
         log.state.lock().poison.is_none(),
         "the refusal does not poison the log"
     );
     assert_eq!(
-        log.state.lock().namespace_synced_file,
+        log.state.lock().prepared_file,
         Some(WalFileId::from_u64(last)),
-        "the durable namespace high-water is unchanged"
+        "the prepared high-water is unchanged"
     );
-}
-
-#[test]
-fn a_seal_removes_the_witness_of_every_used_file() {
-    // More files than the former five pages of 256 witnesses.
-    const FILES: u64 = 1300;
-    let (_temp, config, log) = cap_fixture();
-    log.set_file_cap_for_test(FILES);
-    for file in 0..FILES {
-        set_position(&log, file);
-        assert_eq!(log.prepare_next_live_file().unwrap(), Some(file));
-    }
-    let witnessed = crate::distributed::storage::file_inventory::witnessed_files;
-    assert_eq!(witnessed(&log.path).unwrap().len() as u64, FILES);
-    log.seal_live_epoch(authority(&config), || Ok(()))
-        .unwrap_or_else(|error| panic!("seal after {FILES} files: {error:?}"));
-    assert!(witnessed(&log.path).unwrap().is_empty());
 }
 
 #[test]
@@ -107,7 +84,7 @@ fn a_retired_file_makes_room_below_the_cap() {
     let (_temp, config, log) = cap_fixture();
     advance_to_file(&log, CAP - 1);
     set_position(&log, CAP);
-    set_namespace_synced(&log, CAP - 1);
+    set_prepared(&log, CAP - 1);
     let refused = log.prepare_next_live_file().unwrap_err();
     assert!(
         matches!(refused, StorageError::CurrentFileCapExhausted(_)),
@@ -129,7 +106,7 @@ fn lease_accepts_the_last_file_below_the_cap_and_refuses_the_next() {
     let last = CAP - 1;
     advance_to_file(&log, last - 1);
     set_position(&log, last);
-    set_namespace_synced(&log, last - 1);
+    set_prepared(&log, last - 1);
     assert!(
         !wal_path(&log, last).exists(),
         "the last allowed file does not exist before the lease"
@@ -170,7 +147,7 @@ fn preallocation_accepts_the_last_file_below_the_cap_and_refuses_the_next() {
     let (_temp, _config, log) = cap_fixture();
     let last = CAP - 1;
     advance_to_file(&log, last - 1);
-    set_namespace_synced(&log, last - 1);
+    set_prepared(&log, last - 1);
     assert!(
         !wal_path(&log, last).exists(),
         "the last allowed file does not exist before preparation"
@@ -182,9 +159,9 @@ fn preallocation_accepts_the_last_file_below_the_cap_and_refuses_the_next() {
     );
     assert!(wal_path(&log, last).exists(), "the prepared file exists");
     assert_eq!(
-        log.state.lock().namespace_synced_file,
+        log.state.lock().prepared_file,
         Some(WalFileId::from_u64(last)),
-        "the prepared file is witnessed"
+        "the prepared file is recorded"
     );
     set_position(&log, CAP);
     let refused = log.prepare_next_live_file().unwrap_err();
@@ -207,7 +184,7 @@ fn cap_refusal_prefills_nothing() {
     let last = CAP - 1;
     advance_to_file(&log, last - 1);
     set_position(&log, last);
-    set_namespace_synced(&log, last);
+    set_prepared(&log, last);
     let before = log.live_file_preparation_stats().live_file_prewrite_bytes;
     let refused = log.prepare_next_live_file().unwrap_err();
     assert!(
@@ -231,7 +208,7 @@ fn concurrent_preallocation_cannot_pass_the_cap() {
     let log = Arc::new(log);
     let last = CAP - 1;
     advance_to_file(&log, last - 1);
-    set_namespace_synced(&log, last - 1);
+    set_prepared(&log, last - 1);
     assert!(
         !wal_path(&log, last).exists(),
         "the last allowed file does not exist before the race"

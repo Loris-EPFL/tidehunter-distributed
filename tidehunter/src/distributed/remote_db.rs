@@ -3409,7 +3409,6 @@ impl RemoteDatabase {
             total.appended_groups += stats.appended_groups;
             total.persistence_barriers += stats.persistence_barriers;
             total.namespace_syncs += stats.namespace_syncs;
-            total.inventory_witnesses += stats.inventory_witnesses;
             total.wal_file_syncs += stats.wal_file_syncs;
             total.deferred_retirements += stats.deferred_retirements;
             total.registered_records += stats.registered_records;

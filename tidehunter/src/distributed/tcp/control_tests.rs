@@ -959,7 +959,6 @@ pub(super) mod live_fencing {
             .unwrap();
         assert_eq!(third.extent.segment.file_index, 1);
         assert_eq!(third.binding, binding);
-        assert_eq!(third.profile.namespace_sync_ns, 0);
         // Call the same grant handler directly to exclude a later preparation
         // from the export-count assertion.
         assert_eq!(
@@ -1415,10 +1414,9 @@ pub(super) mod live_fencing {
         shutdown(&node, 1);
     }
 
-    /// A fenced epoch starts with no file and no published namespace. The
-    /// owner prepares the first file (allocation, file sync, directory
-    /// witness, permanent export) in the background after the fence, so the
-    /// first lease does not run that persistence itself. This observes file
+    /// A fenced epoch starts with no file. The owner prepares the first file
+    /// (allocation, permanent export) in the background after the fence, so
+    /// the first lease does not run that work itself. This observes file
     /// preparation only: fragment materialization starts when the tier is
     /// frozen, so it may still be in flight when the lease lands.
     #[test]
@@ -1434,7 +1432,6 @@ pub(super) mod live_fencing {
             else {
                 panic!("expected lease")
             };
-            assert_eq!(leased.profile.namespace_sync_ns, 0);
             assert_eq!(leased.extent.segment.file_index, 0);
             assert_eq!(config.partition.wal_file_bytes, 32 * 1024);
             drop(log);

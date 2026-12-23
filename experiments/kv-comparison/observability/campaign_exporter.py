@@ -64,7 +64,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "short_write_bytes", "adoption_history_full_settles",
     # Run 13: owner lease and adoption profiles, lease-ahead counts. The `_ns` totals use
     # the existing events family (the counter label names the unit); no new metric family.
-    "lease_reserve_ns", "lease_namespace_sync_ns", "lease_publish_ns", "lease_profile_samples",
+    "lease_reserve_ns", "lease_publish_ns", "lease_profile_samples",
     "adopt_owner_ns", "adopt_close_scan_ns", "adopt_close_scan_bytes", "adopt_profile_samples",
     "extent_preleases", "extent_switch_waits", "leased_eventfd_unavailable",
     "leased_worker_waits", "leased_worker_wait_timeouts", "leased_worker_wait_polls",
@@ -184,7 +184,8 @@ ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth", "max_leased_flush_cove
 # actors: nothing recorded them any more.
 ARCHIVE_LIVE_NVME_REMOVED_FIELDS = ("grant_hits", "lane_inflight_samples",
                                     "lane_inflight_request_sum",
-                                    "lane_inflight_op_sum") + tuple(
+                                    "lane_inflight_op_sum",
+                                    "lease_namespace_sync_ns") + tuple(
     f"lock_{name}_{part}"
     for name in ("lane_driver", "lane_ring", "flight_registry", "lane_client", "lanes",
                  "inline_waker", "batch_signal", "flight_signal", "inline_signal")
@@ -1154,7 +1155,7 @@ def resource_interval_metrics(evidence, labels):
 
 # The owner reports each phase clock with one shared count per profile.
 LIVE_NVME_WRITE_SHARED_CLOCKS = {
-    "lease_profile_samples": ("lease_reserve_ns", "lease_namespace_sync_ns", "lease_publish_ns"),
+    "lease_profile_samples": ("lease_reserve_ns", "lease_publish_ns"),
     "adopt_profile_samples": ("adopt_owner_ns", "adopt_close_scan_ns"),
 }
 LIVE_NVME_WRITE_SHARED_SAMPLES = {
@@ -1755,9 +1756,7 @@ OWNER_WRITE_STAGES = ("control_queue", "session_admission_wait", "appender_queue
                       "append_metadata_reservation", "append_descriptor_preparation", "append_persist",
                       "wal_file_persist", "handler", "response_ready", "namespace_persist")
 LIVE_PERSIST_STAGES = {"persist_total": "persist_calls", "persist_wal_file": "file_persist_calls",
-                       "persist_namespace": "namespace_persist_calls",
-                       "persist_inventory_file": "inventory_file_persist_calls",
-                       "persist_inventory_namespace": "inventory_namespace_persist_calls"}
+                       "persist_namespace": "namespace_persist_calls"}
 
 
 def summarize_correlated_timings(kind, artifact, backend):

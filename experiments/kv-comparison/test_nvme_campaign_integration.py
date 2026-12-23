@@ -138,7 +138,7 @@ class CampaignModeTests(unittest.TestCase):
             del bad['live_nvmeof']['counters'][name]
             self.assertIn(f'invalid live NVMe counter {name}',
                           cloud_campaign.qualify_live_nvme_measurement(bad, job, self.exported(job))['reasons'])
-        for name in ('lease_reserve_ns', 'lease_namespace_sync_ns', 'lease_publish_ns',
+        for name in ('lease_reserve_ns', 'lease_publish_ns',
                      'lease_profile_samples', 'adopt_owner_ns', 'adopt_close_scan_ns',
                      'adopt_close_scan_bytes', 'adopt_profile_samples',
                      'extent_preleases', 'extent_switch_waits'):
