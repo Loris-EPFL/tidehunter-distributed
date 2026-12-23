@@ -13,6 +13,7 @@ use super::*;
 use crate::distributed::tcp::StorageNode;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::fs;
+use std::sync::atomic::AtomicBool;
 
 /// A cut above every version of every epoch: the lookup answers "what is
 /// indexed now", including a batch the publication cut has not covered yet.
@@ -487,6 +488,44 @@ fn clean_restart(fixture: Fixture, label: &str) {
         reopened,
         "{label}: reads of the sealed generation reused the permanent exports"
     );
+}
+
+/// A store whose cut covers every batch names each stream's end: the reopen
+/// after a clean close requests no replay, and after a crash it replays only
+/// the batch written after the store.
+#[test]
+fn a_reopen_replays_only_what_the_stored_fronts_do_not_cover() {
+    for crash_tail in [false, true] {
+        let fixture = Fixture::new();
+        let db = fixture.open();
+        write_keys(&db);
+        db.core.flush_durable().expect("flush");
+        let cut = BatchVersion {
+            epoch: db.epoch(),
+            sequence: db.core.durable_cut_stats().persisted_next,
+        };
+        let store = db
+            .core
+            .snapshot_table_for_relocation(cut, &AtomicBool::new(false))
+            .expect("store");
+        assert!(store.stored, "{store:?}");
+        if crash_tail {
+            on_owner(0, || db.write_batch(vec![checkpoint_put(0, 1)])).expect("tail write");
+            fail_stop_without_checkpoint(db);
+        } else {
+            db.shutdown().expect("clean shutdown");
+            drop(db);
+        }
+
+        let mut db = fixture.open();
+        let recovery = db.recovery_stats();
+        assert_eq!(
+            (recovery.tail_batches, recovery.below_cut_skipped),
+            (u64::from(crash_tail), 0),
+            "crash_tail {crash_tail}: {recovery:?}"
+        );
+        assert_reads_back(&mut db);
+    }
 }
 
 #[test]
