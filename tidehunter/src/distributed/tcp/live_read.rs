@@ -863,11 +863,8 @@ impl LiveReadCache {
                 if !self.slot_attached(index, slot_index) {
                     continue;
                 }
-                let file_slot = self.direct_file_at(index, slot_index);
-                if file_slot
-                    .as_ref()
-                    .is_some_and(|slot| slot.active() > 0 || slot.is_retiring())
-                {
+                let file_slot = self.files.get(&(grant.id, slot_index));
+                if file_slot.is_some_and(|slot| slot.active() > 0 || slot.is_retiring()) {
                     continue;
                 }
                 let Some((generation, file)) = grant.scope.slot_identity(slot_index) else {
