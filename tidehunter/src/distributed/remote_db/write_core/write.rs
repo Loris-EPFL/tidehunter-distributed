@@ -65,7 +65,7 @@ impl Planned<'_> {
 
 /// Caller ownership, not a reply channel. Drop releases only generations this
 /// invocation allocated.
-struct QueuedWindow<'a> {
+pub(in crate::distributed::remote_db) struct QueuedWindow<'a> {
     core: &'a WriteCore,
     versions: SmallVec<[BatchVersion; 1]>,
     owned: SmallVec<[u64; 1]>,
@@ -268,28 +268,43 @@ impl WriteCore {
         self.sequencer.wait(version, deadline)
     }
 
-    /// Submits one batch of relocated copies and waits for its publication,
-    /// returning its version, the owner address of its batch frame and the
-    /// batch as written.
+    /// Submits one batch of relocated copies; [`Self::finish_relocated`] waits
+    /// for it. The publisher applies it, so several can be in flight. Without
+    /// `block`, `None` when admission has no room now.
+    ///
+    /// The sequence and the ring slot of a submitted batch return only when its
+    /// caller finishes it, so a caller that holds one must not `block`.
     ///
     /// The batch takes an allocator version and publishes in order like any
     /// other, so the cut cells advance over it, but it inserts nothing into the
     /// index (`NativePublicationRouting::publish`) and replay skips it
     /// (`CompleteBatch::is_relocated`).
-    pub(in crate::distributed::remote_db) fn write_relocated(
+    pub(in crate::distributed::remote_db) fn submit_relocated(
         self: &Arc<Self>,
         mutations: Vec<Mutation>,
-    ) -> Result<(BatchVersion, PhysicalValueAddress, Arc<CompleteBatch>), LocalDbError> {
-        let inputs = [mutations];
-        let mut queued = self.enqueue_window(
-            &inputs,
-            true,
-            true,
+        block: bool,
+    ) -> Result<Option<QueuedWindow<'_>>, LocalDbError> {
+        match self.enqueue_window(
+            &[mutations],
+            block,
+            false,
             None,
             WindowKind::Relocated,
             false,
             Instant::now(),
-        )?;
+        ) {
+            Ok(queued) => Ok(Some(queued)),
+            Err(error) if !block && error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Waits for the publication of a submitted relocation copy, returning its
+    /// version, the owner address of its batch frame and the batch as written.
+    pub(in crate::distributed::remote_db) fn finish_relocated(
+        &self,
+        mut queued: QueuedWindow<'_>,
+    ) -> Result<(BatchVersion, PhysicalValueAddress, Arc<CompleteBatch>), LocalDbError> {
         let version = *queued
             .versions
             .first()
