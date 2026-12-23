@@ -87,14 +87,6 @@ pub struct StorageWriteProfile {
     pub persist_wal_file_ns: u64,
     /// Actual WAL-directory persistence call (or injected namespace failure).
     pub persist_namespace_ns: u64,
-    /// New-file witness creation/write/file-sync span, not a per-Append mean.
-    pub persist_inventory_file_ns: u64,
-    /// Witness directory-sync span, separate from the native WAL namespace.
-    pub persist_inventory_namespace_ns: u64,
-    pub inventory_file_persist_calls: u64,
-    pub inventory_file_persist_successes: u64,
-    pub inventory_namespace_persist_calls: u64,
-    pub inventory_namespace_persist_successes: u64,
     /// Post-I/O error/poison handling, counters and durable-frontier publication.
     pub persist_publication_ns: u64,
     /// Actual native WAL file-persistence calls attempted.
@@ -160,12 +152,6 @@ impl StorageWriteProfile {
             persist_validation_ns,
             persist_wal_file_ns,
             persist_namespace_ns,
-            persist_inventory_file_ns,
-            persist_inventory_namespace_ns,
-            inventory_file_persist_calls,
-            inventory_file_persist_successes,
-            inventory_namespace_persist_calls,
-            inventory_namespace_persist_successes,
             persist_publication_ns,
             file_persist_calls,
             file_persist_successes,
@@ -204,8 +190,6 @@ pub(super) enum WriteStage {
     PersistValidation,
     PersistFile,
     PersistNamespace,
-    PersistInventoryFile,
-    PersistInventoryNamespace,
     PersistPublication,
 }
 
@@ -224,8 +208,6 @@ impl WriteStage {
             Self::PersistValidation => &mut profile.persist_validation_ns,
             Self::PersistFile => &mut profile.persist_wal_file_ns,
             Self::PersistNamespace => &mut profile.persist_namespace_ns,
-            Self::PersistInventoryFile => &mut profile.persist_inventory_file_ns,
-            Self::PersistInventoryNamespace => &mut profile.persist_inventory_namespace_ns,
             Self::PersistPublication => &mut profile.persist_publication_ns,
         }
     }

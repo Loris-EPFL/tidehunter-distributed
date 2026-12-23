@@ -43,7 +43,6 @@ fn position(epoch: u64, sequence: u64, operation: u32) -> VersionPosition {
         address(1, 2, 100, 64),
         operation,
         descriptor(12, 30),
-        0xdead_beef,
     )
     .expect("valid test position")
 }
@@ -61,7 +60,6 @@ fn member_points_at_the_member_frame() {
     assert_eq!(got.offset(), 112);
     assert_eq!(got.len(), 30);
     assert_eq!(got.location_id(), 3);
-    assert_eq!(got.payload_crc(), 0xdead_beef);
     assert_eq!(got.operation_index(), 7);
     assert_eq!(got.batch(), batch(1, 4));
 }
@@ -72,9 +70,8 @@ fn owner_dto_member_address_matches_the_published_position() {
     let descriptor = descriptor(12, 30);
     let owner =
         OwnerPosition::member_address(batch_address, descriptor).expect("member address fits");
-    let published =
-        VersionPosition::member(batch(1, 4), 3, batch_address, 7, descriptor, 0xdead_beef)
-            .expect("valid position");
+    let published = VersionPosition::member(batch(1, 4), 3, batch_address, 7, descriptor)
+        .expect("valid position");
     assert_eq!(owner.offset, published.offset());
     assert_eq!(owner.len, published.len());
     assert_eq!(owner.partition, 1);
@@ -82,27 +79,14 @@ fn owner_dto_member_address_matches_the_published_position() {
 }
 
 #[test]
-fn address_and_crc_are_payload_not_identity() {
+fn the_address_is_payload_not_identity() {
     let first = position(3, 9, 5);
     let moved = first.moved_to(2, 500, 30).expect("valid moved position");
-    let recrc = VersionPosition::from_parts(
-        first.batch(),
-        first.location_id(),
-        first.offset(),
-        first.len(),
-        first.operation_index(),
-        1,
-    )
-    .expect("valid recrc position");
 
     assert_eq!(first, moved);
-    assert_eq!(first, recrc);
     assert_eq!(first.cmp(&moved), std::cmp::Ordering::Equal);
-    assert_eq!(first.cmp(&recrc), std::cmp::Ordering::Equal);
     assert_eq!(hash_of(first), hash_of(moved));
-    assert_eq!(hash_of(first), hash_of(recrc));
     assert!(!first.same_physical(&moved));
-    assert!(!first.same_physical(&recrc));
     // Re-pointing keeps the logical identity: a later write still wins.
     assert!(position(3, 10, 0) > moved);
 }
@@ -137,10 +121,10 @@ fn below_none_is_false_and_invalid_is_never_below_a_real_cut() {
 }
 
 #[test]
-fn flat_round_trip_is_28_bytes_for_every_kind() {
+fn flat_round_trip_is_24_bytes_for_every_kind() {
     assert_eq!(std::mem::size_of::<VersionPosition>(), 32);
     assert_eq!(std::mem::size_of::<TaggedVersionPosition>(), 40);
-    assert_eq!(<VersionPosition as IndexPosition>::LENGTH, 28);
+    assert_eq!(<VersionPosition as IndexPosition>::LENGTH, 24);
 
     let original = VersionPosition::from_parts(
         batch(9, (1u64 << 40) - 1),
@@ -148,13 +132,12 @@ fn flat_round_trip_is_28_bytes_for_every_kind() {
         (1u64 << 45) - 1,
         (1u32 << 30) - 1,
         (1u32 << 20) - 1,
-        0x1234_5678,
     )
     .expect("maximal fields fit");
     for kind in 0..4u8 {
-        let mut buf = BytesMut::with_capacity(28);
+        let mut buf = BytesMut::with_capacity(24);
         original.write_flat(kind, &mut buf);
-        assert_eq!(buf.len(), 28, "flat row width");
+        assert_eq!(buf.len(), 24, "flat row width");
         let mut row = &buf[..];
         let (decoded, decoded_kind) = VersionPosition::read_flat(&mut row);
         assert!(row.is_empty(), "flat row consumed exactly");
@@ -165,7 +148,6 @@ fn flat_round_trip_is_28_bytes_for_every_kind() {
         assert_eq!(decoded.epoch(), original.epoch());
         assert_eq!(decoded.sequence(), original.sequence());
         assert_eq!(decoded.operation_index(), original.operation_index());
-        assert_eq!(decoded.payload_crc(), original.payload_crc());
         assert_eq!(decoded, original);
     }
 }
@@ -176,7 +158,7 @@ fn flat_tombstone_preserves_kind_and_is_not_a_live_key() {
     use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeyType};
     use minibytes::Bytes;
 
-    let mut buf = BytesMut::with_capacity(28);
+    let mut buf = BytesMut::with_capacity(24);
     VersionPosition::INVALID.write_flat(IndexEntryKind::Removed.to_u8(), &mut buf);
     let mut row = &buf[..];
     let (decoded, kind) = VersionPosition::read_flat(&mut row);
@@ -220,11 +202,11 @@ fn flat_tombstone_preserves_kind_and_is_not_a_live_key() {
 }
 
 #[test]
-fn blob_round_trip_is_28_bytes_and_tombstone_sentinel_is_verbatim() {
+fn blob_round_trip_is_24_bytes_and_tombstone_sentinel_is_verbatim() {
     let original = position(9, 123, 456);
-    let mut buf = BytesMut::with_capacity(28);
+    let mut buf = BytesMut::with_capacity(24);
     original.write_blob(&mut buf);
-    assert_eq!(buf.len(), 28);
+    assert_eq!(buf.len(), 24);
     let mut row = &buf[..];
     let decoded = VersionPosition::read_blob(&mut row);
     assert!(row.is_empty());
@@ -232,9 +214,9 @@ fn blob_round_trip_is_28_bytes_and_tombstone_sentinel_is_verbatim() {
     assert_eq!(decoded.offset(), original.offset());
     assert_eq!(decoded.len(), original.len());
 
-    let mut buf = BytesMut::with_capacity(28);
+    let mut buf = BytesMut::with_capacity(24);
     VersionPosition::INVALID.write_blob(&mut buf);
-    assert_eq!(buf.len(), 28);
+    assert_eq!(buf.len(), 24);
     assert_eq!(
         u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
         u32::MAX,
@@ -252,27 +234,27 @@ fn every_field_cap_is_refused_fail_closed() {
     let cases: Vec<(&str, Result<VersionPosition, _>)> = vec![
         (
             "epoch",
-            VersionPosition::from_parts(batch(u64::from(u32::MAX) + 1, 0), 0, 0, 1, 0, 0),
+            VersionPosition::from_parts(batch(u64::from(u32::MAX) + 1, 0), 0, 0, 1, 0),
         ),
         (
             "sequence",
-            VersionPosition::from_parts(batch(1, 1u64 << 40), 0, 0, 1, 0, 0),
+            VersionPosition::from_parts(batch(1, 1u64 << 40), 0, 0, 1, 0),
         ),
         (
             "operation",
-            VersionPosition::from_parts(base, 0, 0, 1, 1u32 << 20, 0),
+            VersionPosition::from_parts(base, 0, 0, 1, 1u32 << 20),
         ),
         (
             "length",
-            VersionPosition::from_parts(base, 0, 0, 1u32 << 30, 0, 0),
+            VersionPosition::from_parts(base, 0, 0, 1u32 << 30, 0),
         ),
         (
             "location",
-            VersionPosition::from_parts(base, 1u32 << 19, 0, 1, 0, 0),
+            VersionPosition::from_parts(base, 1u32 << 19, 0, 1, 0),
         ),
         (
             "offset",
-            VersionPosition::from_parts(base, 0, 1u64 << 45, 1, 0, 0),
+            VersionPosition::from_parts(base, 0, 1u64 << 45, 1, 0),
         ),
     ];
     for (field, result) in cases {
@@ -287,7 +269,6 @@ fn every_field_cap_is_refused_fail_closed() {
             (1u64 << 45) - 1,
             (1u32 << 30) - 1,
             (1u32 << 20) - 1,
-            0,
         )
         .is_ok()
     );
@@ -296,7 +277,7 @@ fn every_field_cap_is_refused_fail_closed() {
 #[test]
 #[should_panic(expected = "nonzero spare bits")]
 fn blob_decode_rejects_nonzero_spare_operation_bits() {
-    let mut buf = BytesMut::with_capacity(28);
+    let mut buf = BytesMut::with_capacity(24);
     let valid = position(1, 1, 0);
     valid.write_flat(0, &mut buf);
     // The operation index is the 3-byte little-endian field at bytes 21..24;
@@ -327,28 +308,15 @@ fn tagged_same_physical_sees_a_repoint_that_tagged_equality_hides() {
 }
 
 #[test]
-fn tagged_same_physical_distinguishes_crc_kind_and_address() {
+fn tagged_same_physical_distinguishes_kind_and_address() {
     let first = position(3, 9, 5);
     let a = first.tag(IndexEntryKind::Clean);
-    let recrc = VersionPosition::from_parts(
-        first.batch(),
-        first.location_id(),
-        first.offset(),
-        first.len(),
-        first.operation_index(),
-        7,
-    )
-    .expect("valid recrc position")
-    .tag(IndexEntryKind::Clean);
-    assert!(!<VersionPosition as IndexPosition>::tagged_same_physical(
-        a, recrc
-    ));
     assert!(!<VersionPosition as IndexPosition>::tagged_same_physical(
         a,
         first.tag(IndexEntryKind::Modified)
     ));
-    // Physical identity is address plus CRC, not the logical version: a
-    // different address is a different copy even at the same version.
+    // Physical identity is the address, not the logical version: a different
+    // address is a different copy even at the same version.
     let moved = first.moved_to(4, 121, 30).expect("valid moved position");
     assert!(!<VersionPosition as IndexPosition>::tagged_same_physical(
         a,
@@ -373,12 +341,11 @@ fn batch_start_is_a_member_zero_cutoff() {
     let start = VersionPosition::batch_start(version, 3, address(1, 2, 100, 64))
         .expect("valid batch start");
     assert_eq!(start.operation_index(), 0, "sorts at member 0");
-    assert_eq!(start.payload_crc(), 0);
     assert_eq!(start.offset(), 100);
     assert_eq!(start.len(), 64);
 
     let member_zero =
-        VersionPosition::from_parts(version, 3, 120, 30, 0, 5).expect("valid member zero");
+        VersionPosition::from_parts(version, 3, 120, 30, 0).expect("valid member zero");
     assert_eq!(start, member_zero, "logically equal to member 0");
     assert!(
         !start.same_physical(&member_zero),
@@ -413,13 +380,13 @@ fn resolve_address_uses_the_location_table() {
     )
     .expect("location table");
     let position =
-        VersionPosition::from_parts(batch(11, 1), 0, 4096, 64, 0, 0).expect("valid position");
+        VersionPosition::from_parts(batch(11, 1), 0, 4096, 64, 0).expect("valid position");
     let resolved = position.resolve_address(&table).expect("resolves");
     assert_eq!(resolved.partition, 7);
     assert_eq!(resolved.segment_generation, 11);
     assert_eq!(resolved.offset, 4096);
     assert_eq!(resolved.len, 64);
-    let missing = VersionPosition::from_parts(batch(11, 1), 1, 0, 1, 0, 0).expect("valid position");
+    let missing = VersionPosition::from_parts(batch(11, 1), 1, 0, 1, 0).expect("valid position");
     assert!(missing.resolve_address(&table).is_err());
 }
 
@@ -433,9 +400,8 @@ fn replay_member_checked_refuses_over_cap_frames() {
         (batch(1, 1), 1u32 << 20),
     ];
     for (batch, operation) in cases {
-        let error =
-            VersionPosition::member_checked(batch, 0, batch_address, operation, descriptor, 0)
-                .expect_err("over-cap replay frame must fail closed");
+        let error = VersionPosition::member_checked(batch, 0, batch_address, operation, descriptor)
+            .expect_err("over-cap replay frame must fail closed");
         assert!(error.to_string().contains("cap"), "{error}");
     }
 }

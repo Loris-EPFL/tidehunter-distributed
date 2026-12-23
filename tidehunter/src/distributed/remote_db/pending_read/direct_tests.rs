@@ -243,17 +243,8 @@ fn register_reconnect_target(pool: &LiveControllerPool, fixture: &Fixture, file_
 
 fn position(batch: &CompleteBatch, batch_address: PhysicalValueAddress) -> VersionPosition {
     let descriptor = batch.record_descriptors()[0];
-    let entry = &batch.encoded()
-        [descriptor.offset as usize + 8..(descriptor.offset + descriptor.len) as usize];
-    VersionPosition::member(
-        batch.version(),
-        0,
-        batch_address,
-        0,
-        descriptor,
-        crc32fast::hash(entry),
-    )
-    .expect("valid position")
+    VersionPosition::member(batch.version(), 0, batch_address, 0, descriptor)
+        .expect("valid position")
 }
 
 fn member_frame(batch: &CompleteBatch, position: &VersionPosition) -> Bytes {
@@ -764,6 +755,35 @@ fn assert_next_reads_serve(case: &Case) {
             .expect("the next read tries the device again");
         assert_eq!(&frames[0], expected, "the next read returns the member");
     }
+}
+
+/// The read profile sample counts a failed read as selected and not completed.
+/// A retired member takes no sample, for its second read takes it.
+#[test]
+fn a_failed_read_takes_a_sample_and_a_retired_member_none() {
+    let case = Case::new(2);
+    let diagnostics = &case.reads.state.diagnostics;
+    let sample = || {
+        (
+            diagnostics.remaining.load(Ordering::Relaxed),
+            diagnostics.completed.load(Ordering::Relaxed),
+        )
+    };
+    diagnostics.remaining.store(4, Ordering::Relaxed);
+    case.reads.direct.arm_next_completion_result_for_test(512);
+    read_first(&case).expect_err("the short read fails");
+    assert_eq!(
+        sample(),
+        (3, 0),
+        "(samples left, completed) after a failure"
+    );
+    diagnostics.record_read::<()>(&Err(LocalDbError::with_kind(
+        std::io::ErrorKind::NotFound,
+        "retired member",
+    )));
+    assert_eq!(sample(), (3, 0), "a retired member takes no sample");
+    read_first(&case).expect("the next read returns the member");
+    assert_eq!(sample(), (2, 1), "(samples left, completed) after a read");
 }
 
 #[test]

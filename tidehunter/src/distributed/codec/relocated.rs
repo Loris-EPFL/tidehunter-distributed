@@ -13,9 +13,9 @@
 //! The marker is the kind in the batch header and nothing else. A member of a
 //! relocated batch is encoded exactly like a member of a point batch: its
 //! payload (the native `Record` entry after the record header) is
-//! byte-identical, so the `payload_crc` the index stores for the original member
-//! still verifies the copy. Only `Put` members exist: a relocation moves bytes,
-//! it does not write tombstones.
+//! byte-identical, so the copy's record CRC equals the original's, which a
+//! relocation checks. Only `Put` members exist: a relocation moves bytes, it
+//! does not write tombstones.
 
 #[cfg(test)]
 use super::{BatchId, BatchVersion};

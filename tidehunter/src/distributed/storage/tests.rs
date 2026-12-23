@@ -1588,8 +1588,6 @@ fn assert_profile_stage_bounds(profile: StorageWriteProfile) {
             + profile.persist_validation_ns
             + profile.persist_wal_file_ns
             + profile.persist_namespace_ns
-            + profile.persist_inventory_file_ns
-            + profile.persist_inventory_namespace_ns
             + profile.persist_publication_ns
             <= profile.persist_total_ns
     );

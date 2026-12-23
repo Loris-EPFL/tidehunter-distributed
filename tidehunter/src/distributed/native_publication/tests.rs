@@ -266,10 +266,6 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
             address.offset + u64::from(reference.descriptor.offset)
         );
         assert_eq!(found.len(), reference.descriptor.len);
-        // A reader checks this CRC over the member's native entry.
-        let entry = reference.descriptor.offset as usize;
-        let payload = &batch.encoded()[entry + 8..entry + reference.descriptor.len as usize];
-        assert_eq!(found.payload_crc(), crc32fast::hash(payload));
     }
 }
 

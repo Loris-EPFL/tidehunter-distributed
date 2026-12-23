@@ -98,7 +98,6 @@ fn round_trip(
             10 + index as u64,
             1_000 * (index as u64 + 1),
             3 * index as u32 + 1,
-            crc32fast::hash(key),
         );
         let key = Bytes::copy_from_slice(key);
         if removed.contains(&index) {
@@ -144,7 +143,6 @@ fn round_trip(
             let found = found.unwrap_or_else(|| panic!("{name}: lazy lookup misses {key:?}"));
             assert_eq!(found.batch(), written.batch(), "{name}: {key:?}");
             assert_eq!(found.operation_index(), written.operation_index());
-            assert_eq!(found.payload_crc(), written.payload_crc());
             assert_eq!(found.location_id(), written.location_id());
             assert_eq!(found.offset(), written.offset());
             assert_eq!(found.len(), written.len());

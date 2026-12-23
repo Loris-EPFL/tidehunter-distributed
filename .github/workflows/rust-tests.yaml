@@ -210,11 +210,12 @@ jobs:
       - name: Build shared kernel TCP proof binary
         timeout-minutes: 10
         run: cargo +1.90 build --locked --offline -p kv-research --bin kv-research
-      - name: Gate single-owner recovery and write+read controller-loss resume
+      - name: Gate single-owner recovery and read and write controller loss
         # CI uses 8 MiB WAL members with 4 MiB fragments, crossing both boundaries.
-        # Cloud qualification keeps its 1 GiB members. The run loses its write
-        # controller and then its read controller; the read cells must resume on
-        # a new controller and must never poison the authority the writer shares.
+        # Cloud qualification keeps its 1 GiB members. The run loses its read
+        # controller, which must resume on a new one without poisoning the
+        # authority the writer shares, and then its write controller, which must
+        # stop the database; a reopen serves every confirmed write.
         timeout-minutes: 7
         run: |
           set -euo pipefail
@@ -324,7 +325,7 @@ jobs:
             echo "### Kernel NVMe/TCP recovery proofs"
             echo "Kernel: $(uname -r)"
             echo "Single-owner abrupt-crash recovery (gating)."
-            echo "Single-owner controller loss (gating): the active write controller is deleted and the next write must resume through a new controller."
+            echo "Single-owner controller loss (gating): a lost read controller resumes; a lost write controller stops the database and a reopen serves every confirmed write."
             if [ -f "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/single-owner/summary.json" ]; then
               echo '```json'
               cat "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/single-owner/summary.json"

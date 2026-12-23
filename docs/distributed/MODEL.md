@@ -34,7 +34,7 @@ The coordinator index is now the native index with version-carrying positions
 ([`ARCHITECTURE.md`](ARCHITECTURE.md) §4–5). The finite models below still check
 the batch and recovery protocol. Four terms map to the code as follows.
 
-- **Snapshot at a cut.** The code stores a control region (version 7). The
+- **Snapshot at a cut.** The code stores a control region (version 9). The
   region names one replay start per owner stream, the stored cut and
   `stored_head`. Owners sync through `stored_head` before the region stores.
 - **Recovery replay.** The code reads each owner stream and merges the streams
@@ -49,9 +49,8 @@ the batch and recovery protocol. Four terms map to the code as follows.
   compare-and-swap on the exact old physical position. The owners must make the
   copy durable first. A newer user mutation wins, because the compare fails.
 
-The member CRC-32 of the index position replaces the reference digests for value
-integrity on reads. It does not change the write-side validation that the model
-checks.
+A read checks the record CRC, length and key instead of the reference digests.
+It does not change the write-side validation that the model checks.
 
 ## Anchors and deliberate differences
 

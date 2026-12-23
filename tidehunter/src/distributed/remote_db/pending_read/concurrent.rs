@@ -27,6 +27,11 @@ impl ConcurrentRemoteDatabase {
             .diagnostics
             .remaining
             .store(limit, Ordering::Relaxed);
+        self.reads
+            .state
+            .diagnostics
+            .completed
+            .store(0, Ordering::Relaxed);
         self.reads.state.trace.arm(limit);
     }
 
