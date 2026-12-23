@@ -75,6 +75,7 @@ use super::pending_read::PositionHashBuilder;
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::hybrid::RelocationApply;
+use crate::distributed::hybrid::RelocationTargets;
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::read::MAX_PAGE_RECORDS;
@@ -290,17 +291,6 @@ pub(super) fn usable_after_snapshot(
     q: BatchVersion,
 ) -> bool {
     stored && cut >= q && (!forced || promotion_cut >= q)
-}
-
-/// Whether `position` lies below the exclusive byte target of its own stream.
-/// `targets` are `(location_id, exclusive byte end)` resolved once per chunk;
-/// offsets of different owner WALs have no shared order.
-fn below_target(position: &VersionPosition, targets: &[(u32, u64)]) -> bool {
-    let location_id = position.location_id();
-    let offset = position.offset();
-    targets
-        .iter()
-        .any(|&(target_id, end)| location_id == target_id && offset < end)
 }
 
 /// Bytes one relocation stripe covers: `stripe_bytes` rounded down to whole
@@ -870,16 +860,7 @@ impl ConcurrentRemoteDatabase {
     ) -> Result<u64, LocalDbError> {
         let (view, latch) = self.write_core().table.relocation_view(keyspace, cell, q)?;
         let locations = self.write_core().table.locations();
-        // A target stream with no location row cannot hold any indexed
-        // position, so it matches nothing and is skipped.
-        let resolved_targets: Vec<(u32, u64)> = targets
-            .iter()
-            .filter_map(|&(partition, generation, end)| {
-                locations
-                    .location_id(partition, generation)
-                    .map(|id| (id, end))
-            })
-            .collect();
+        let resolved_targets = RelocationTargets::resolve(locations, targets);
         let mut chunk: Vec<RelocatedValue> = Vec::new();
         let mut expected: Vec<(Bytes, VersionPosition)> = Vec::new();
         let mut bytes = 0usize;
@@ -888,7 +869,7 @@ impl ConcurrentRemoteDatabase {
         // never comparable.
         let mut survivors = view
             .iter()
-            .filter(|(_, position)| below_target(position, &resolved_targets));
+            .filter(|(_, position)| resolved_targets.below(position));
         let mut page: Vec<(Bytes, VersionPosition)> = Vec::new();
         loop {
             if cancel.load(Ordering::Relaxed) {
