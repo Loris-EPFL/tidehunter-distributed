@@ -1871,6 +1871,37 @@ fn a_pass_waits_for_a_stuck_owner_and_completes_after_it() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
+/// The pass reads records in pages of one request per owner. A failed page is
+/// read again record by record: the pass copies every survivor, rejects none
+/// and keeps every value. The filtered keyspace of the stop marker takes the
+/// same fallback for its callback.
+#[test]
+fn a_failed_page_read_copies_every_survivor_record_by_record() {
+    let fixture = fixture();
+    let db = open(&fixture);
+    let ks = fill(&db);
+    let before = offsets(&db, ks);
+    db.remote_for_test()
+        .value_reader()
+        .set_read_many_fault_for_test(Some(std::io::ErrorKind::PermissionDenied));
+    let receipt = pass(&db);
+    assert!(receipt.copied_survivors > 0, "{receipt:?}");
+    assert_eq!(receipt.rejected_survivors, 0, "{receipt:?}");
+    assert_ne!(offsets(&db, ks), before, "survivors were re-pointed");
+    for sequence in (0..SURVIVORS).chain(PAD_BASE..PAD_BASE + PADDING) {
+        let value = db
+            .get(ks, &key(sequence))
+            .expect("read")
+            .unwrap_or_else(|| panic!("key {sequence} lost"));
+        assert_eq!(
+            value.as_ref(),
+            fill_value(sequence).as_slice(),
+            "{sequence}"
+        );
+    }
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
 /// Consecutive passes complete without failure: the first pass waits for its
 /// copies and completes, an ordinary write proceeds between the passes, and
 /// the second pass returns without deferring. The second pass may find no

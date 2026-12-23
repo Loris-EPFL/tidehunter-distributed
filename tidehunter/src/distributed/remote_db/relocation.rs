@@ -76,7 +76,9 @@ use crate::cell::CellId;
 use crate::distributed::hybrid::RelocationApply;
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::storage::RelocationBatch;
+use crate::distributed::hybrid::read::MAX_PAGE_RECORDS;
+use crate::distributed::storage::{RelocationBatch, RelocationPut};
+use crate::distributed::types::OwnerPosition;
 use crate::wal::position::IndexCut;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -243,6 +245,9 @@ struct Cursor {
     scan: StreamScan,
     next: Option<u64>,
     buffer: VecDeque<RelocationBatch>,
+    /// Members read ahead for the next filtered puts of the stream, each with
+    /// its put's position.
+    members: VecDeque<(OwnerPosition, (Bytes, Bytes))>,
     /// First unretired offset at or after `from`, from the first page.
     start: Option<u64>,
     /// Set once nothing more will be fetched.
@@ -417,6 +422,7 @@ impl ConcurrentRemoteDatabase {
                 next: Some(scan.from),
                 scan,
                 buffer: VecDeque::new(),
+                members: VecDeque::new(),
                 start: None,
                 upper: None,
                 above_cut: false,
@@ -449,7 +455,7 @@ impl ConcurrentRemoteDatabase {
                 .buffer
                 .pop_front()
                 .ok_or_else(|| LocalDbError::new("relocation merge head vanished"))?;
-            for put in &batch.puts {
+            for (at, put) in batch.puts.iter().enumerate() {
                 let keyspace = KeySpace(put.keyspace);
                 let descriptor = self.shape.ks(keyspace);
                 if descriptor.destroyed() {
@@ -458,19 +464,31 @@ impl ConcurrentRemoteDatabase {
                 let Some(filter) = descriptor.relocation_filter() else {
                     continue;
                 };
-                // As in single-node, a device or checksum error stops the
-                // database. A deadline or a refused request only defers the
-                // pass.
-                let (key, value) = self
-                    .relocation_member(descriptor, &put.reduced_key, put.position)
-                    .map_err(|error| {
-                        let device = io::Error::from_raw_os_error(libc::EIO).kind();
-                        match error.kind() {
-                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => error,
-                            kind if kind == device => error,
-                            _ => error.defer_relocation(),
-                        }
-                    })?;
+                let cursor = &mut cursors[index];
+                if cursor
+                    .members
+                    .front()
+                    .is_none_or(|(position, _)| *position != put.position)
+                {
+                    cursor.members = self.read_members(keyspace, &batch.puts[at..], &cursor.buffer);
+                }
+                let (key, value) = match cursor.members.pop_front() {
+                    Some((_, member)) => member,
+                    // The page read failed: read this record alone, so only
+                    // its own error ends the pass. As in single-node, a device
+                    // or checksum error stops the database. A deadline or a
+                    // refused request only defers the pass.
+                    None => self
+                        .relocation_member(descriptor, &put.reduced_key, put.position)
+                        .map_err(|error| {
+                            let device = io::Error::from_raw_os_error(libc::EIO).kind();
+                            match error.kind() {
+                                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => error,
+                                kind if kind == device => error,
+                                _ => error.defer_relocation(),
+                            }
+                        })?,
+                };
                 let decision = match filter(&key, &value) {
                     crate::Decision::Keep => CallbackDecision::Keep,
                     crate::Decision::Remove => CallbackDecision::Remove,
@@ -891,57 +909,81 @@ impl ConcurrentRemoteDatabase {
         let mut expected: Vec<(Bytes, VersionPosition)> = Vec::new();
         let mut bytes = 0usize;
         let mut copied = 0u64;
-        for (reduced_key, position) in view.iter() {
+        // Below its own stream's target only: offsets of other streams are
+        // never comparable.
+        let mut survivors = view
+            .iter()
+            .filter(|(_, position)| below_target(position, &resolved_targets));
+        let mut page: Vec<(Bytes, VersionPosition)> = Vec::new();
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancelled());
             }
-            // Below its own stream's target only: offsets of other streams are
-            // never comparable.
-            if !below_target(&position, &resolved_targets) {
-                continue;
-            }
-            // A survivor whose bytes do not verify against the indexed CRC is
-            // not copied: the entry keeps its old position, the rejection is
-            // counted, and its stream's start will not advance this pass.
-            let value = match self
-                .value_reader()
-                .read_indexed(descriptor, &reduced_key, position)
-            {
-                Ok(Some((key, value))) => Some((key, value)),
-                Ok(None) => None,
-                Err(_) => {
-                    *rejected += 1;
-                    let entry = locations.resolve(position.location_id()).ok_or_else(|| {
-                        LocalDbError::new(format!(
-                            "relocation position names location {} outside the table",
-                            position.location_id()
-                        ))
-                    })?;
-                    blocked.insert((entry.partition, entry.generation));
-                    continue;
+            let mut page_bytes = 0usize;
+            for row in survivors.by_ref() {
+                page_bytes = page_bytes.saturating_add(row.1.len() as usize);
+                page.push(row);
+                if page.len() == MAX_PAGE_RECORDS || page_bytes >= limit {
+                    break;
                 }
+            }
+            if page.is_empty() {
+                break;
+            }
+            // One read per owner for the page. A failed page is read again
+            // row by row, so only a failing row is rejected.
+            let members: Vec<_> = match self.value_reader().read_many_entries(keyspace, &page) {
+                Ok(members) => members.into_iter().map(Ok).collect(),
+                Err(_) => page
+                    .iter()
+                    .map(|(reduced_key, position)| {
+                        self.value_reader()
+                            .read_indexed(descriptor, reduced_key, *position)
+                    })
+                    .collect(),
             };
-            let Some((key, value)) = value else {
-                // A tombstone has no value to copy. A filtered keyspace never
-                // reaches here; another keyspace keeps the tombstone's entry,
-                // and native copies nothing for it either.
-                continue;
-            };
-            bytes = bytes.saturating_add(value.len());
-            chunk.push((key, value, position.batch()));
-            expected.push((reduced_key, position));
-            if bytes >= limit {
-                copied += self.flush_relocated(
-                    keyspace,
-                    cell,
-                    &mut chunk,
-                    &mut expected,
-                    targets,
-                    rejected,
-                    blocked,
-                    cancel,
-                )?;
-                bytes = 0;
+            for ((reduced_key, position), member) in page.drain(..).zip(members) {
+                // A survivor whose bytes do not verify against the indexed CRC
+                // is not copied: the entry keeps its old position, the
+                // rejection is counted, and its stream's start will not
+                // advance this pass.
+                let member = match member {
+                    Ok(member) => member,
+                    Err(_) => {
+                        *rejected += 1;
+                        let entry = locations.resolve(position.location_id()).ok_or_else(|| {
+                            LocalDbError::new(format!(
+                                "relocation position names location {} outside the table",
+                                position.location_id()
+                            ))
+                        })?;
+                        blocked.insert((entry.partition, entry.generation));
+                        continue;
+                    }
+                };
+                let Some((key, value)) = member else {
+                    // A tombstone has no value to copy. A filtered keyspace
+                    // never reaches here; another keyspace keeps the
+                    // tombstone's entry, and native copies nothing for it
+                    // either.
+                    continue;
+                };
+                bytes = bytes.saturating_add(value.len());
+                chunk.push((key, value, position.batch()));
+                expected.push((reduced_key, position));
+                if bytes >= limit {
+                    copied += self.flush_relocated(
+                        keyspace,
+                        cell,
+                        &mut chunk,
+                        &mut expected,
+                        targets,
+                        rejected,
+                        blocked,
+                        cancel,
+                    )?;
+                    bytes = 0;
+                }
             }
         }
         // A stream that lost a survivor anywhere in this cell keeps no target
@@ -1226,6 +1268,53 @@ impl ConcurrentRemoteDatabase {
             cursor.next = page.next;
         }
         Ok(())
+    }
+
+    /// The members of the next filtered puts of `keyspace` in scan order,
+    /// `first` and then the batches of `later`, with one page read per owner,
+    /// bounded by the page length and the copy batch bytes. Empty, or short,
+    /// when a read failed or a record is not a put: the caller then reads that
+    /// record alone and reports its error.
+    fn read_members(
+        &self,
+        keyspace: KeySpace,
+        first: &[RelocationPut],
+        later: &VecDeque<RelocationBatch>,
+    ) -> VecDeque<(OwnerPosition, (Bytes, Bytes))> {
+        let limit = self.relocation_batch_max_bytes();
+        let locations = self.write_core().table.locations();
+        let mut positions = Vec::new();
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        for put in first
+            .iter()
+            .chain(later.iter().flat_map(|batch| &batch.puts))
+        {
+            let descriptor = self.shape.ks(KeySpace(put.keyspace));
+            if descriptor.destroyed() || descriptor.relocation_filter().is_none() {
+                continue;
+            }
+            if KeySpace(put.keyspace) != keyspace
+                || rows.len() == MAX_PAGE_RECORDS
+                || bytes >= limit
+            {
+                break;
+            }
+            let Ok(position) = VersionPosition::from_owner(put.position, locations) else {
+                break;
+            };
+            bytes = bytes.saturating_add(position.len() as usize);
+            positions.push(put.position);
+            rows.push((put.reduced_key.clone(), position));
+        }
+        let Ok(members) = self.value_reader().read_many_entries(keyspace, &rows) else {
+            return VecDeque::new();
+        };
+        positions
+            .into_iter()
+            .zip(members)
+            .map_while(|(position, member)| Some((position, member?)))
+            .collect()
     }
 
     /// The member value of one exact position through the native decode
