@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 const REGISTRATION: &str = "partition-registration-v5";
 const OLD_REGISTRATION: &str = "partition-registration-v4";
-const SEAL: &str = "partition-seal-v5";
+pub(super) const SEAL: &str = "partition-seal-v5";
 /// Bound of one metadata file. The largest is the authority manifest at the
 /// stream bound: about 8 MiB.
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
@@ -196,8 +196,22 @@ struct SealedEnd {
     format: u32,
     epoch: u64,
     generation: u64,
-    frame_count: usize,
     physical_end: u64,
+}
+
+/// Version 6: without the frame count.
+const SEAL_FORMAT: u32 = 6;
+
+/// What the coordinator's stored index says about a stream to recover. The
+/// default reads the whole stream.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScanStart {
+    /// Batches below are in the stored index: the scan starts at the frame that
+    /// holds this offset.
+    pub replay_from: u64,
+    /// End of the last frame the owner had reported synced: a scan that stops
+    /// below it has lost synced data.
+    pub synced_end: u64,
 }
 
 /// Read the durable sealed end used by generation trim after the log is closed.
@@ -210,7 +224,7 @@ pub(crate) fn trim_sealed_end(path: &Path, generation: u64) -> Result<Option<u64
         Err(error) => return Err(error.into()),
     }
     let seal: SealedEnd = read_metadata(&seal_path)?;
-    if seal.format != 5 || seal.epoch != generation || seal.generation != generation {
+    if seal.format != SEAL_FORMAT || seal.epoch != generation || seal.generation != generation {
         return Err(StorageError::Invalid("sealed WAL identity mismatch"));
     }
     Ok(Some(seal.physical_end))
@@ -230,10 +244,9 @@ pub(crate) fn install_empty_trim_seal(path: &Path, generation: u64) -> Result<()
         };
     }
     let seal = SealedEnd {
-        format: 5,
+        format: SEAL_FORMAT,
         epoch: generation,
         generation,
-        frame_count: 0,
         physical_end: 0,
     };
     install_metadata(path, SEAL, &encode_metadata(&seal)?)?;
@@ -562,6 +575,9 @@ pub struct PartitionLog {
     replay_next: AtomicU64,
     #[cfg(test)]
     replay_decodes: AtomicU64,
+    /// Bytes read from WAL files by recovery and page scans.
+    #[cfg(test)]
+    scan_read_bytes: AtomicU64,
     // Appended/synced frontier of the durability layer. Set once by the node's
     // control owner, which also owns the single syncer thread. Appends publish
     // into it under `state`, so the frontier follows WAL order exactly.
@@ -762,6 +778,8 @@ impl PartitionLog {
             replay_next: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             replay_decodes: AtomicU64::new(0),
+            #[cfg(test)]
+            scan_read_bytes: AtomicU64::new(0),
             frontier: std::sync::OnceLock::new(),
             sync_profile: Mutex::new(StorageWriteProfile::default()),
             persistence: Mutex::new(()),
@@ -874,7 +892,7 @@ impl PartitionLog {
         revoke_and_drain: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<Self, StorageError> {
         revoke_and_drain()?;
-        Self::recover_sealed_impl(path, expected, metrics, true)
+        Self::recover_from(path, expected, metrics, true, ScanStart::default())
     }
 
     /// Recover surviving complete frames and permanently seal this old epoch.
@@ -886,14 +904,18 @@ impl PartitionLog {
         expected: &PartitionConfig,
         metrics: Arc<Metrics>,
     ) -> Result<Self, StorageError> {
-        Self::recover_sealed_impl(path, expected, metrics, false)
+        Self::recover_from(path, expected, metrics, false, ScanStart::default())
     }
 
-    fn recover_sealed_impl(
+    /// Load a sealed stream, or scan an unsealed one from `start` and seal it.
+    /// A live stream requires `live_revoked`: its writable targets are revoked
+    /// and drained.
+    pub(crate) fn recover_from(
         path: &Path,
         expected: &PartitionConfig,
         metrics: Arc<Metrics>,
         live_revoked: bool,
+        start: ScanStart,
     ) -> Result<Self, StorageError> {
         let live = Self::is_live_path(path)?;
         if live && !live_revoked {
@@ -928,7 +950,7 @@ impl PartitionLog {
                 "unsupported legacy distributed mode on_disk: use archive/multi-design",
             ));
         }
-        Self::recover_wal_replay(path, registration, shape, lock, metrics, live)
+        Self::recover_wal_replay(path, registration, shape, lock, metrics, live, start)
     }
 
     pub fn config(&self) -> &PartitionConfig {
@@ -4508,10 +4530,9 @@ impl PartitionLog {
                 highest_wal_end(&self.path, self.config())?.div_ceil(self.config().wal_file_bytes);
             file_inventory::remove_covered(&self.path, file_count.max(1))?;
             let end = SealedEnd {
-                format: 5,
+                format: SEAL_FORMAT,
                 epoch: authority.epoch,
                 generation: self.config().inventory.segment_generation,
-                frame_count: self.references.len(),
                 physical_end: physical_end(&state),
             };
             if let Some(root) = state.wal_root.as_mut().map(Arc::make_mut) {

@@ -1251,7 +1251,7 @@ fn fence_waits_for_a_parked_serving_retirement() {
             // The second client fences the owner to the next generation
             // while the retirement is parked with the active log in hand.
             let fence = scope.spawn(move || {
-                let fenced = fencer.fence_to(generation + 1);
+                let fenced = fencer.fence_to(generation + 1, Vec::new());
                 (fencer, fenced)
             });
             // The owner accepted the fence and queues it behind the parked

@@ -107,7 +107,10 @@ fn correlated_lifecycle_control_expires_at_its_separate_deadline_under_stall() {
     let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
     let mut client = server.client();
     client.timeout = Duration::from_secs(5);
-    let request = Request::Fence { epoch: 1 };
+    let request = Request::Fence {
+        epoch: 1,
+        starts: Vec::new(),
+    };
     assert_eq!(request.timeout(client.timeout), LIFECYCLE_TIMEOUT);
     assert_eq!(
         request.timeout(Duration::from_secs(60)),
@@ -155,7 +158,10 @@ fn owner_session_deadlines_extend_fence() {
     }
 
     let inventory = server.node.inventory.lock();
-    let request = Request::Fence { epoch: 1 };
+    let request = Request::Fence {
+        epoch: 1,
+        starts: Vec::new(),
+    };
     assert!(
         client
             .submit_control(&request, Instant::now() + request.timeout(client.timeout))
@@ -265,7 +271,7 @@ fn observe_idle_readiness_wait(client: &mut Client) {
 fn owner_sleeps_while_its_worker_runs_a_request() {
     let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
     let mut client = server.client();
-    client.fence_to(1).unwrap();
+    client.fence_to(1, Vec::new()).unwrap();
     client.connection_profile(true, true).unwrap();
     let (entered, release) = server.node.control.pause_next_stream_request();
     let request = thread::spawn(move || {
@@ -298,7 +304,7 @@ fn adaptive_idle_controls_and_shutdown(transport: Transport) {
         },
     );
     let mut client = server.client();
-    client.fence_to(1).unwrap();
+    client.fence_to(1, Vec::new()).unwrap();
     for _ in 0..3 {
         observe_idle_readiness_wait(&mut client);
         assert_eq!(client.status().unwrap().active_epoch, Some(1));
@@ -337,7 +343,13 @@ fn established_connection_survives_idle_timeout(transport: Transport) {
     // contention from other tests on the same disk.
     server
         .node
-        .handle(Request::Fence { epoch: 1 }, limits)
+        .handle(
+            Request::Fence {
+                epoch: 1,
+                starts: Vec::new(),
+            },
+            limits,
+        )
         .unwrap();
     let mut client = server.client();
     thread::sleep(limits.io_timeout + Duration::from_millis(100));
@@ -376,7 +388,7 @@ fn software_fabric_owner_transport_aggregate_sums_sessions_and_keeps_closed_ones
             + transport.send_size_gt_64k
     };
     let mut first = server.client();
-    first.fence_to(1).unwrap();
+    first.fence_to(1, Vec::new()).unwrap();
     let mut second = server.client();
     for client in [&mut first, &mut second] {
         for _ in 0..8 {
@@ -508,7 +520,13 @@ fn faulty_peer(fault: Fault, transport: Transport) {
         )
         .unwrap();
     let response = node
-        .handle(Request::Fence { epoch: 1 }, TcpLimits::default())
+        .handle(
+            Request::Fence {
+                epoch: 1,
+                starts: Vec::new(),
+            },
+            TcpLimits::default(),
+        )
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
@@ -588,7 +606,10 @@ fn faulty_peer(fault: Fault, transport: Transport) {
     } else {
         PROGRESS_CAP
     };
-    let request = Request::Fence { epoch: 1 };
+    let request = Request::Fence {
+        epoch: 1,
+        starts: Vec::new(),
+    };
     assert!(
         client
             .submit_control(&request, Instant::now() + timeout)
@@ -646,7 +667,7 @@ fn fabric_control_violation_closes_a_live_session_without_waiting_for_rpc_deadli
         WalMemberReadPolicy::Positional,
     );
     let mut client = server.client();
-    client.fence_to(1).unwrap();
+    client.fence_to(1, Vec::new()).unwrap();
     assert_eq!(client.status().unwrap().active_epoch, Some(1));
     client
         .stream
@@ -684,7 +705,7 @@ fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
     let mut fencer = server.client();
     let mut renewer = server.client();
     fencer
-        .fence_to(1)
+        .fence_to(1, Vec::new())
         .expect("the first fence activates epoch 1");
     let (entered_tx, entered_rx) = sync_channel(1);
     let (resume_tx, resume_rx) = sync_channel(1);
@@ -692,7 +713,7 @@ fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
         let _ = entered_tx.send(());
         let _ = resume_rx.recv();
     }));
-    let fence = std::thread::spawn(move || fencer.fence_to(2));
+    let fence = std::thread::spawn(move || fencer.fence_to(2, Vec::new()));
     assert!(
         entered_rx.recv_timeout(PROGRESS_CAP).is_ok(),
         "the held fence never started, so no exclusive control owns the slot"
@@ -724,7 +745,10 @@ fn correlated_deadline_error_names_the_fence_request() {
     let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
     let mut client = server.client();
     client.timeout = Duration::from_secs(5);
-    let request = Request::Fence { epoch: 1 };
+    let request = Request::Fence {
+        epoch: 1,
+        starts: Vec::new(),
+    };
     let deadline = Instant::now() + request.timeout(client.timeout);
     assert!(client.submit_control(&request, deadline).unwrap());
     let inventory = server.node.inventory.lock();

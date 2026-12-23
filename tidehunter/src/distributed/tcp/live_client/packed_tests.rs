@@ -2764,7 +2764,9 @@ fn pack_replay_writes_each_page_once_with_the_newest_snapshot() {
     );
     drop(client);
     let mut recovered = fixture.client();
-    recovered.fence_to(2).expect("fence the restarted owner");
+    recovered
+        .fence_to(2, Vec::new())
+        .expect("fence the restarted owner");
     let log = fixture
         .node
         .inventory

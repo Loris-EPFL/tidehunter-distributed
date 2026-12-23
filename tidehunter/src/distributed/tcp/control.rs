@@ -1831,7 +1831,7 @@ fn run(shared: &Shared) {
             shared.progress.retire_parked();
         }
         let fenced_epoch = match &request {
-            Request::Fence { epoch } => Some(*epoch),
+            Request::Fence { epoch, .. } => Some(*epoch),
             _ => None,
         };
         let retirement_status_changed = matches!(
@@ -3147,7 +3147,7 @@ impl ControlContext {
             Request::Status { protocol, database } => Ok(Response::Status(StatusReply::Database(
                 self.session_status(protocol, database, limits)?,
             ))),
-            Request::Fence { epoch } => {
+            Request::Fence { epoch, starts } => {
                 #[cfg(test)]
                 {
                     let before_fence = self.before_fence.lock().take();
@@ -3167,6 +3167,7 @@ impl ControlContext {
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
+                        &starts,
                         _drain_log,
                     )?;
                     status.fence_prepare = Some(Box::new(
@@ -3188,6 +3189,7 @@ impl ControlContext {
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
+                        &starts,
                         false,
                         _drain_log,
                     )?;

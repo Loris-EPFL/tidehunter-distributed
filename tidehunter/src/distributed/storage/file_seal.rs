@@ -286,7 +286,7 @@ impl PartitionLog {
                     )
                     .map_err(|error| self.seal_scan_failure(error))?
                 {
-                    cursor = crossed.end;
+                    cursor = crossed;
                     continue;
                 }
                 let decoded = self
