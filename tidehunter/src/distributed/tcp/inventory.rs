@@ -1437,8 +1437,10 @@ impl NodeInventory {
     /// sealed marker and stays writable: one protect costs tens of
     /// milliseconds, and no writer is left. Its extents are closed, so even a
     /// coordinator that was fenced without knowing it has no write for it; the
-    /// files it could still write are protected and drained here, and its
-    /// control requests fail the epoch check, so it gets no new extent.
+    /// files it could still write are protected and drained here. It gets no
+    /// new extent: after a fence its control requests fail the epoch check,
+    /// and after a lease lapse, in the same epoch, it stops itself, because
+    /// every resume step checks the lease again.
     /// Exports stay alive and readable. The caller holds the lifecycle gate;
     /// the target's configfs and controller work runs with the inventory
     /// released. On error the bindings are left as they were and the owner is
