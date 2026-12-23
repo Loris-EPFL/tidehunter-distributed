@@ -321,6 +321,7 @@ impl WriteCore {
         Ok((version, address, batch))
     }
 
+    #[cfg(test)]
     pub(in crate::distributed::remote_db) fn submit(
         self: &Arc<Self>,
         mutations: Vec<Mutation>,
@@ -353,6 +354,7 @@ impl WriteCore {
     /// credit. An error in a later segment leaves the earlier segments
     /// admitted: it carries the window's first allocated version as
     /// `uncertain_version` (an uncertain prefix, as admission pressure did).
+    #[cfg(test)]
     pub(in crate::distributed::remote_db) fn submit_many(
         self: &Arc<Self>,
         inputs: &[Vec<Mutation>],

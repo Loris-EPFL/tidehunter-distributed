@@ -2627,7 +2627,8 @@ impl RemoteDatabase {
     }
 
     /// Enqueue without acknowledging durability. Capacity rejection has no effect.
-    pub fn submit(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
+    #[cfg(test)]
+    fn submit(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
         self.core.submit(mutations)
     }
 
@@ -2637,10 +2638,8 @@ impl RemoteDatabase {
     /// deadline or closed error in a later segment can leave earlier segments
     /// admitted (an uncertain prefix).
     /// `drain` remains the durable acknowledgement.
-    pub fn submit_many(
-        &self,
-        batches: &[Vec<Mutation>],
-    ) -> Result<Vec<BatchVersion>, LocalDbError> {
+    #[cfg(test)]
+    fn submit_many(&self, batches: &[Vec<Mutation>]) -> Result<Vec<BatchVersion>, LocalDbError> {
         self.core.submit_many(batches)
     }
 
