@@ -306,8 +306,8 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub retirement_unstable_inventory: bool,
 }
 
-/// Lock order for the final engine: fresh-range gate → owner order → slot data,
-/// taken nested at allocation. Admission is never held with these locks. A
+/// Lock order for the final engine: fresh-range gate → owner order, then slot
+/// data with neither held. Admission is never held with these locks. A
 /// publication takes no caller allocation lock: it reads the range gate alone,
 /// then releases it before it touches an index, owner or slot lock. Transport
 /// I/O, encoding, index flush, checkpoint persistence and worker joins happen

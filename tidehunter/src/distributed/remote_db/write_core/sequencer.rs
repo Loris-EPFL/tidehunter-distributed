@@ -168,9 +168,17 @@ impl Sequencer {
         }
     }
 
-    /// Draws the next sequence and initialises its slot, with the admission
-    /// charge its terminal state returns.
+    /// [`Self::draw`] and [`Self::initialise`] in one.
+    #[cfg(test)]
     pub(super) fn allocate(&self, database: [u8; 16], epoch: u64, charge: WriteGrant) -> u64 {
+        let sequence = self.draw();
+        self.initialise(sequence, database, epoch, charge);
+        sequence
+    }
+
+    /// Draws the next sequence. Its drawer must [initialise](Self::initialise)
+    /// its slot; until then the slot reads as an older generation.
+    pub(super) fn draw(&self) -> u64 {
         // Capacity 2: H reserves early; G retires seq1; X reserves its returned
         // credit and allocates seq2; H then allocates seq3 and reuses seq1's slot.
         // G reset -> credit return (Release) -> X reservation (Acquire) ->
@@ -181,6 +189,20 @@ impl Sequencer {
             sequence < u64::MAX >> SHIFT,
             "sequence generation exhausted"
         );
+        sequence
+    }
+
+    /// Initialises the slot of a drawn `sequence`, with the admission charge
+    /// its terminal state returns. A fail-stop sweep that ran before this finds
+    /// the older generation and skips it: the drawer checks the engine's
+    /// health after this and fail-stops, which sweeps again.
+    pub(super) fn initialise(
+        &self,
+        sequence: u64,
+        database: [u8; 16],
+        epoch: u64,
+        charge: WriteGrant,
+    ) {
         let slot = self.slot(sequence);
         let mut data = slot.data.lock();
         data.id = BatchId::of_version(database, BatchVersion { epoch, sequence });
@@ -204,7 +226,6 @@ impl Sequencer {
             (sequence << SHIFT) | Resolution::Allocated as u64,
             Ordering::Release,
         );
-        sequence
     }
 
     pub(super) fn slot(&self, sequence: u64) -> &Slot {

@@ -450,9 +450,6 @@ impl Drop for ApplyGuard<'_> {
 }
 
 enum CallerWaitStep {
-    /// Drop the slot lock to run a test hook.
-    #[cfg(test)]
-    Wait,
     Outcome(Result<BatchVersion, LocalDbError>),
     /// The handoff is consumed and the slot claimed for this caller.
     Apply,
@@ -514,6 +511,31 @@ impl<'a> ChargeToken<'a> {
 impl Drop for ChargeToken<'_> {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Runs a test's hook for a handed-off slot, without the slot lock.
+#[cfg(test)]
+fn run_handoff_hooks(core: &WriteCore, slot: &super::sequencer::Slot) {
+    if !slot.turn_ready.load(Ordering::Acquire) {
+        return;
+    }
+    let (panic_here, hook) = {
+        let mut hooks = core.test_hooks.lock();
+        let panic_here = std::mem::take(&mut hooks.panic_before_handoff_claim);
+        let hook = if panic_here {
+            None
+        } else {
+            hooks.before_handoff_claim.take()
+        };
+        (panic_here, hook)
+    };
+    if panic_here {
+        panic!("injected caller wait panic");
+    }
+    if let Some((entered, resume)) = hook {
+        let _ = entered.try_send(());
+        let _ = resume.recv();
     }
 }
 
@@ -1243,129 +1265,86 @@ impl PublisherHandle {
                 }
             }
         }
-        loop {
-            #[cfg(test)]
-            if slot.turn_ready.load(Ordering::Acquire) {
-                let (panic_here, hook) = {
-                    let mut hooks = core.test_hooks.lock();
-                    let panic_here = std::mem::take(&mut hooks.panic_before_handoff_claim);
-                    let hook = if panic_here {
-                        None
-                    } else {
-                        hooks.before_handoff_claim.take()
-                    };
-                    (panic_here, hook)
-                };
-                if panic_here {
-                    panic!("injected caller wait panic");
+        #[cfg(test)]
+        run_handoff_hooks(core, slot);
+        // Declaration order is drop order in reverse: an unwind drops the slot
+        // lock first, then the apply guard (fail-stop), then the handoff count,
+        // which stays until the outcome or the fail-stop.
+        let mut _handoff = None;
+        let mut apply_guard = None;
+        let mut claimed = None;
+        // A wake claims under the guard it returns with. Every pass of the loop
+        // breaks, parks until the deadline or consumes the one handoff.
+        let step = {
+            let mut data = slot.data.lock_parking();
+            loop {
+                if core.sequencer.generation(version.sequence) != Some(version.sequence) {
+                    break CallerWaitStep::Outcome(Err(LocalDbError::unknown(
+                        version,
+                        "write slot generation changed",
+                    )));
                 }
-                if let Some((entered, resume)) = hook {
-                    let _ = entered.try_send(());
-                    let _ = resume.recv();
+                if data.handoff {
+                    data.handoff = false;
+                    data.waiting = false;
+                    _handoff = Some(HarvestGuard(&self.shared.handoff_in_flight));
+                    slot.turn_ready.store(false, Ordering::Relaxed);
+                    // Consume and claim in one hold, so no dispatcher applies
+                    // the batch in between.
+                    if core.sequencer.resolution(version.sequence) != Some(Resolution::Durable) {
+                        continue;
+                    }
+                    match self.claim_payload(core, version.sequence, &mut data, &mut apply_guard) {
+                        Ok(Some(payload)) => {
+                            data.caller_claimed = true;
+                            claimed = Some(payload);
+                            break CallerWaitStep::Apply;
+                        }
+                        Ok(None) => continue,
+                        Err(error) => break CallerWaitStep::Failed(error),
+                    }
+                }
+                if data.outcome.is_some() {
+                    break CallerWaitStep::Outcome(outcome_from_slot(&data, version));
+                }
+                if Instant::now() >= deadline {
+                    data.waiting = false;
+                    break CallerWaitStep::Outcome(Err(LocalDbError::unknown(
+                        version,
+                        "write outcome not resolved before deadline",
+                    )));
+                }
+                #[cfg(test)]
+                {
+                    core.test_hooks.lock().caller_parks += 1;
+                }
+                let _ = slot.done.wait_until(&mut data, deadline);
+                #[cfg(test)]
+                {
+                    core.test_hooks.lock().caller_wakes += 1;
+                    // The handoff hooks run without the slot lock.
+                    parking_lot::MutexGuard::unlocked(&mut data, || run_handoff_hooks(core, slot));
                 }
             }
-            // Declaration order is drop order in reverse: an unwind drops the
-            // slot lock first, then the apply guard (fail-stop), then the
-            // handoff count, which stays until the outcome or the fail-stop.
-            let mut _handoff = None;
-            let mut apply_guard = None;
-            let mut claimed = None;
-            // A wake claims under the guard it returns with. Every pass of the
-            // inner loop breaks, parks until the deadline or consumes the one
-            // handoff.
-            let step = {
-                let mut data = slot.data.lock_parking();
-                loop {
-                    if core.sequencer.generation(version.sequence) != Some(version.sequence) {
-                        break CallerWaitStep::Outcome(Err(LocalDbError::unknown(
-                            version,
-                            "write slot generation changed",
-                        )));
-                    }
-                    if data.handoff {
-                        data.handoff = false;
-                        data.waiting = false;
-                        _handoff = Some(HarvestGuard(&self.shared.handoff_in_flight));
-                        slot.turn_ready.store(false, Ordering::Relaxed);
-                        // Consume and claim in one hold, so no dispatcher
-                        // applies the batch in between.
-                        if core.sequencer.resolution(version.sequence) != Some(Resolution::Durable)
-                        {
-                            continue;
-                        }
-                        match self.claim_payload(
-                            core,
-                            version.sequence,
-                            &mut data,
-                            &mut apply_guard,
-                        ) {
-                            Ok(Some(payload)) => {
-                                data.caller_claimed = true;
-                                claimed = Some(payload);
-                                break CallerWaitStep::Apply;
-                            }
-                            Ok(None) => continue,
-                            Err(error) => break CallerWaitStep::Failed(error),
-                        }
-                    }
-                    if data.outcome.is_some() {
-                        break CallerWaitStep::Outcome(outcome_from_slot(&data, version));
-                    }
-                    if Instant::now() >= deadline {
-                        data.waiting = false;
-                        break CallerWaitStep::Outcome(Err(LocalDbError::unknown(
-                            version,
-                            "write outcome not resolved before deadline",
-                        )));
-                    }
-                    #[cfg(test)]
-                    {
-                        core.test_hooks.lock().caller_parks += 1;
-                    }
-                    let _ = slot.done.wait_until(&mut data, deadline);
-                    #[cfg(test)]
-                    {
-                        let mut hooks = core.test_hooks.lock();
-                        hooks.caller_wakes += 1;
-                        // The handoff hooks run without the slot lock, at the
-                        // top of the outer loop.
-                        if slot.turn_ready.load(Ordering::Acquire)
-                            && (hooks.panic_before_handoff_claim
-                                || hooks.before_handoff_claim.is_some())
-                        {
-                            break CallerWaitStep::Wait;
-                        }
-                    }
-                }
-            };
-            match step {
-                CallerWaitStep::Outcome(outcome) => return outcome,
-                #[cfg(test)]
-                CallerWaitStep::Wait => continue,
-                CallerWaitStep::Apply => {
-                    let (Some((durable, publication)), Some(guard)) =
-                        (claimed.take(), apply_guard.take())
-                    else {
-                        return Err(LocalDbError::unknown(version, "claim lost its payload"));
-                    };
-                    let returns = &mut ChargeToken::new(core);
-                    self.apply_claimed(
-                        core,
-                        version.sequence,
-                        durable,
-                        publication,
-                        guard,
-                        returns,
-                    )?;
-                    return Ok(version);
-                }
-                CallerWaitStep::Failed(error) => {
-                    let failure = LocalDbError::unknown(version, error);
-                    let installed = self.installed_outcome(core, version.sequence);
-                    core.begin_failure(&failure);
-                    core.finish_failure();
-                    return installed.unwrap_or(Err(failure));
-                }
+        };
+        match step {
+            CallerWaitStep::Outcome(outcome) => outcome,
+            CallerWaitStep::Apply => {
+                let (Some((durable, publication)), Some(guard)) =
+                    (claimed.take(), apply_guard.take())
+                else {
+                    return Err(LocalDbError::unknown(version, "claim lost its payload"));
+                };
+                let returns = &mut ChargeToken::new(core);
+                self.apply_claimed(core, version.sequence, durable, publication, guard, returns)?;
+                Ok(version)
+            }
+            CallerWaitStep::Failed(error) => {
+                let failure = LocalDbError::unknown(version, error);
+                let installed = self.installed_outcome(core, version.sequence);
+                core.begin_failure(&failure);
+                core.finish_failure();
+                installed.unwrap_or(Err(failure))
             }
         }
     }
