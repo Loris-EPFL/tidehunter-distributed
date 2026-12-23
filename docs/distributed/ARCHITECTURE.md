@@ -395,13 +395,26 @@ no degraded mode.
   drain, the owner goes on with the fence. Only files still in
   use are write-protected and drained, so this cost does not grow with the data
   written. The allocator has passed every other file: it only gets its sealed
-  marker (all markers with one filesystem sync), and its export stays writable
-  until the archive open of the new coordinator removes it, before
-  `ArchiveReady`. A coordinator that was fenced without knowing it cannot harm
+  marker (markers are synced side by side, then their directory once), and its
+  export stays writable until the archive open of the new coordinator removes
+  its port links, before `ArchiveReady`. A coordinator that was fenced without
+  knowing it cannot harm
   such a file: its extents there are closed and the files it could still write
   are protected and drained. It gets no new extent: after a fence its control
   requests fail the epoch check, and after a lease lapse, in the same epoch, it
   stops itself, because every resume step checks the lease again.
+- **Archive open:** the owner exports every retained sealed file under new NQNs,
+  up to 1024 per shard, and links each shard once. It does not write-protect
+  them: single-node does not protect its old WAL files either, and the
+  protection cost tens of milliseconds per file. The software guards stay: the
+  coordinator opens a sealed file read-only and sets its host block device
+  read-only (`BLKROSET`), each file has its sealed marker, so no later export
+  of it is writable, and the old epoch's requests fail the epoch check. The old
+  epoch's subsystems lose their port links before `ArchiveReady`, at which the
+  target deletes their controllers (`nvmet_port_del_ctrls`); a background
+  thread then disables and removes their namespaces, 64 per hold of the
+  lifecycle gate. A file that is deleted or exported again meanwhile is revoked
+  first. The request waits `LIFECYCLE_TIMEOUT` plus 30 s per shard.
 - **Export revoke/drain and retirement:** a live file retires only when it has
   no lease and no retained reference. The allocator must also be past the file
   (`storage/{file_seal,file_retirement,retired_files}.rs`).

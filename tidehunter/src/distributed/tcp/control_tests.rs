@@ -3397,13 +3397,23 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
             .iter()
             .all(|shard| shard.nqn.contains("sub-arch-"))
     );
+    for port in [42, 43] {
+        assert!(
+            !temp
+                .path()
+                .join(format!("configfs/ports/{port}/subsystems/{old_nqn}"))
+                .exists(),
+            "old subsystem must lose its port links before ArchiveReady"
+        );
+    }
+    node.join_archive_revoker_for_test().unwrap();
     assert!(
         !temp
             .path()
             .join("configfs/subsystems")
             .join(&old_nqn)
             .exists(),
-        "old subsystem must be disabled before ArchiveReady"
+        "the deferred teardown must remove the old subsystem"
     );
     let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
         &node,
@@ -3757,7 +3767,7 @@ fn staging_failure_does_not_quarantine_the_owner() {
     ));
     node.join_archive_stager_for_test();
     let staged = staged_archive_nqns(&node);
-    node.with_live_target(|target| target.revoke_archive_subsystems(&staged).unwrap());
+    node.with_live_target(|target| target.revoke_subsystems(&staged).unwrap());
     node.with_live_target(|target| {
         target.set_configfs_hook(Box::new(|_| {
             Err(io::Error::other("injected staging failure"))
@@ -4505,7 +4515,10 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         let counter = count.clone();
         node.with_live_target(|target| {
             target.set_configfs_hook(Box::new(move |_| {
-                counter.fetch_add(1, Ordering::Relaxed);
+                // The deferred teardown runs after the reply.
+                if thread::current().name() != Some("archive-revoker") {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 Ok(())
             }))
         });
@@ -4577,6 +4590,9 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         let mut crashed = false;
         node.with_live_target(|target| {
             target.set_configfs_hook(Box::new(move |_| {
+                if thread::current().name() == Some("archive-revoker") {
+                    return Ok(());
+                }
                 if crashed {
                     return Err(io::Error::other("configfs mutation after injected crash"));
                 }
