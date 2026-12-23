@@ -1427,7 +1427,7 @@ impl NodeInventory {
             .collect();
         let result = inventory.released(|| target.drain(&bindings));
         if result.is_err() {
-            inventory.healthy = false;
+            inventory.set_healthy(false);
         }
         result.map_err(TcpError::component)
     }
