@@ -316,12 +316,12 @@ class CheckoutAdmissionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             tool = Path(directory) / 'sui-tool'
             tool.write_bytes(b'elf')
-            with patch.object(prepare.cloud_package, 'elf_identity',
+            with patch.object(prepare.cloud_package, 'elf_identity', autospec=True,
                               return_value=identity) as elf, \
                  patch.object(prepare.cloud_package, 'abi_requirements',
                               return_value={'version_requirements': identity['version_requirements']}) as abi:
                 prepare.admit_sui_tool_abi(tool)
-            elf.assert_called_once_with(tool.resolve(), provider='gcp')
+            elf.assert_called_once_with(tool.resolve())
             abi.assert_called_once_with([identity])
 
 class BuildContainerOwnershipTest(unittest.TestCase):

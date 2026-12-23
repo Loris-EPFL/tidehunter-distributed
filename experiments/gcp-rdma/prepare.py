@@ -92,8 +92,7 @@ def admit_rocky9_abi(abi):
 
 def admit_sui_tool_abi(path):
     admit_rocky9_abi(cloud_package.abi_requirements(
-        [cloud_package.elf_identity(Path(path).resolve(strict=True),
-                                     provider='gcp')]))
+        [cloud_package.elf_identity(Path(path).resolve(strict=True))]))
 
 def qualification_backend_arguments(focused, admitted):
     """`--backends` for the packaged qualification run.
