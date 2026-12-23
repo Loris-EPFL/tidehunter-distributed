@@ -3085,9 +3085,6 @@ impl PartitionLog {
         self.frontier.get()
     }
 
-    /// Create (once) this log's frontier, starting at its durable end and already
-    /// covering anything appended before the call. Appends publish into it under
-    /// the state lock, so attaching can neither miss nor duplicate a group.
     /// Upper bound of the bytes not yet durable: from the durable end to the
     /// end of the granted extents, which hold whatever the target wrote.
     pub(crate) fn unsynced_bytes_bound(&self) -> u64 {
@@ -3101,6 +3098,26 @@ impl PartitionLog {
             .saturating_sub(state.durable_end)
     }
 
+    /// The same bound for a stream the owner has not recovered since it
+    /// restarted: its WAL files above the durable end its root records. The
+    /// pages the previous process left may still be dirty.
+    pub(crate) fn stored_unsynced_bytes_bound(
+        path: &Path,
+        config: &PartitionConfig,
+    ) -> Result<u64, StorageError> {
+        let synced_end = Self::live_synced_end(path, config)?.unwrap_or(0);
+        let mut end = synced_end;
+        for entry in fs::read_dir(path)? {
+            if let Some((id, len)) = wal_file_entry(&entry?, config)? {
+                end = end.max(id * config.wal_file_bytes + len);
+            }
+        }
+        Ok(end - synced_end)
+    }
+
+    /// Create (once) this log's frontier, starting at its durable end and already
+    /// covering anything appended before the call. Appends publish into it under
+    /// the state lock, so attaching can neither miss nor duplicate a group.
     pub fn attach_frontier(
         &self,
         config: &super::durability::DurabilityConfig,

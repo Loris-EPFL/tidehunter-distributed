@@ -69,6 +69,60 @@ fn batch(config: &PartitionConfig, sequence: u64) -> CompleteBatch {
     .unwrap()
 }
 
+/// A stream of several files whose durable end lies inside a later one.
+fn durable_inside_a_later_file(path: &Path, config: &PartitionConfig) -> (PartitionLog, u64) {
+    let log = PartitionLog::create(path, config.clone(), &shape(), metrics()).unwrap();
+    let mut persisted = false;
+    for n in 0..12 {
+        let receipt = log
+            .append_complete_batch(authority(config), &batch(config, n))
+            .unwrap();
+        if !persisted && receipt.address().offset >= config.wal_file_bytes {
+            log.persist_through(receipt).unwrap();
+            persisted = true;
+        }
+    }
+    let durable = log.state.lock().durable_end;
+    let appended = log.state.lock().appended_end;
+    assert!(durable > config.wal_file_bytes && durable % config.wal_file_bytes != 0);
+    assert!(appended / config.wal_file_bytes > durable / config.wal_file_bytes);
+    (log, durable)
+}
+
+/// A seal or a recovery that started its sync above the durable end would name
+/// unsynced frames as durable, and the page cache would hide it from any read.
+#[test]
+fn seal_syncs_from_the_file_holding_the_durable_end() {
+    let temp = tempdir::TempDir::new("seal-sync-floor").unwrap();
+    let config = config(vec![3], 3);
+    let (log, durable) = durable_inside_a_later_file(&temp.path().join("stream"), &config);
+    crate::wal::FIRST_SYNCED.set(None);
+    log.seal_epoch(authority(&config)).unwrap();
+    assert_eq!(
+        crate::wal::FIRST_SYNCED.get(),
+        Some(durable / config.wal_file_bytes)
+    );
+}
+
+#[test]
+fn recovery_syncs_from_the_file_holding_the_durable_end() {
+    let temp = tempdir::TempDir::new("recovery-sync-floor").unwrap();
+    let config = config(vec![3], 3);
+    let path = temp.path().join("stream");
+    let (log, durable) = durable_inside_a_later_file(&path, &config);
+    drop(log);
+    crate::wal::FIRST_SYNCED.set(None);
+    let start = ScanStart {
+        replay_from: 0,
+        synced_end: durable,
+    };
+    PartitionLog::recover_from(&path, &config, metrics(), false, start).unwrap();
+    assert_eq!(
+        crate::wal::FIRST_SYNCED.get(),
+        Some(durable / config.wal_file_bytes)
+    );
+}
+
 fn wal_file(path: &Path, config: &PartitionConfig, offset: u64) -> File {
     OpenOptions::new()
         .write(true)

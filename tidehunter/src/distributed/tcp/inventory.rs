@@ -867,13 +867,23 @@ impl NodeInventory {
         self.status_snapshot(false)
     }
     fn status_snapshot(&self, healthy: bool) -> Result<NodeStatus, TcpError> {
-        let unsynced_wal_bytes = self
+        let active = self
             .manifest
             .epochs
             .last()
-            .filter(|entry| entry.state == EpochState::Active)
-            .and_then(|entry| self.logs.get(&entry.epoch))
-            .map_or(0, |log| log.unsynced_bytes_bound());
+            .filter(|entry| entry.state == EpochState::Active);
+        let unsynced_wal_bytes = match active {
+            None => 0,
+            Some(entry) => match self.logs.get(&entry.epoch) {
+                Some(log) => log.unsynced_bytes_bound(),
+                // Not recovered since a restart: the next fence scans it.
+                None => PartitionLog::stored_unsynced_bytes_bound(
+                    &epoch_path(&self.config.root, entry.epoch),
+                    &partition_at(&self.config.partition, entry.epoch),
+                )
+                .map_err(TcpError::component)?,
+            },
+        };
         Ok(NodeStatus {
             unsynced_wal_bytes,
             partition: self.config.partition.clone(),
