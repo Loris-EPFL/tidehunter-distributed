@@ -5,6 +5,7 @@
 
 use super::pipeline_tests::{Fixture, owner_limits};
 use super::tests::checkpoint_put;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_storage::{
@@ -27,11 +28,10 @@ fn fixture() -> Fixture {
     )
 }
 
-fn write_generation(fixture: &Fixture, db: &RemoteDatabase, generation: u64) {
-    db.write_batch(
-        fixture.operation(0, generation),
-        vec![checkpoint_put(generation as u32, generation as u8)],
-    )
+fn write_generation(db: &RemoteDatabase, generation: u64) {
+    on_owner(0, || {
+        db.write_batch(vec![checkpoint_put(generation as u32, generation as u8)])
+    })
     .expect("write");
 }
 
@@ -53,7 +53,7 @@ fn old_data_reads_after_reopen_use_only_archive_controllers_across_generations()
             generation,
             "each open is a new fencing generation"
         );
-        write_generation(&fixture, &db, generation);
+        write_generation(&db, generation);
         db.shutdown().expect("shutdown");
         drop(db);
         generations.push(generation);
@@ -117,12 +117,33 @@ fn old_data_reads_after_reopen_use_only_archive_controllers_across_generations()
 }
 
 #[test]
+fn a_database_needing_more_grants_than_the_setting_still_opens() {
+    let mut fixture = fixture();
+    fixture.config.read_grants_per_owner = 1;
+    fixture.config.read_cache_bytes = 1 << 20;
+    // An allowance sized for exactly the configured grant: the cache pays for
+    // the rest.
+    fixture.config.read_memory_allowance_bytes =
+        fixture.config.read_memory_needed().expect("read memory");
+    let db = fixture.open();
+    write_generation(&db, 1);
+    db.shutdown().expect("shutdown");
+    drop(db);
+    // One archive shard and the current shard: two grants against a wish of one.
+    let mut db = fixture.open();
+    write_generation(&db, 2);
+    assert_eq!(read_generation(&mut db, 1), vec![1; 32]);
+    assert_eq!(read_generation(&mut db, 2), vec![2; 32]);
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
 fn controller_count_stays_flat_as_generations_grow() {
     let fixture = fixture();
     let mut generations = Vec::new();
     for generation in 1..=25u64 {
         let db = fixture.open();
-        write_generation(&fixture, &db, generation);
+        write_generation(&db, generation);
         db.shutdown().expect("shutdown");
         drop(db);
         generations.push(generation);
@@ -188,7 +209,7 @@ fn controller_count_stays_flat_as_generations_grow() {
 fn zombie_write_to_an_archived_file_fails() {
     let fixture = fixture();
     let db = fixture.open();
-    write_generation(&fixture, &db, 1);
+    write_generation(&db, 1);
     db.shutdown().expect("shutdown");
     drop(db);
     let mut db = fixture.open();
@@ -267,7 +288,7 @@ fn small_frame_paging_assembles_the_archive_snapshot() {
     let mut generations = Vec::new();
     for generation in 1..=10u64 {
         let db = fixture.open();
-        write_generation(&fixture, &db, generation);
+        write_generation(&db, generation);
         db.shutdown().expect("shutdown");
         drop(db);
         generations.push(generation);
@@ -317,7 +338,7 @@ fn crash_with_archive_controllers_attached_retires_them_before_reconnect() {
         },
     );
     let db = fixture.open();
-    write_generation(&fixture, &db, 1);
+    write_generation(&db, 1);
     db.shutdown().expect("shutdown");
     drop(db);
     let mut db = fixture.open();
@@ -433,13 +454,13 @@ fn crash_with_current_and_archive_controllers_attached_retires_old_current() {
         },
     );
     let db = fixture.open();
-    write_generation(&fixture, &db, 1);
+    write_generation(&db, 1);
     db.shutdown().expect("shutdown");
     drop(db);
     let mut db = fixture.open();
     let epoch = db.epoch();
     assert_eq!(epoch, 2, "the second open is generation 2");
-    write_generation(&fixture, &db, 2);
+    write_generation(&db, 2);
     assert_eq!(
         read_generation(&mut db, 1),
         vec![1u8; 32],
@@ -463,7 +484,7 @@ fn crash_with_current_and_archive_controllers_attached_retires_old_current() {
     let mut db = fixture.open();
     let epoch = db.epoch();
     assert_eq!(epoch, 3, "the reopen is generation 3");
-    write_generation(&fixture, &db, 3);
+    write_generation(&db, 3);
     assert_eq!(
         read_generation(&mut db, 1),
         vec![1u8; 32],
@@ -544,7 +565,7 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
     };
     let fixture = fixture();
     let first = fixture.open();
-    write_generation(&fixture, &first, 1);
+    write_generation(&first, 1);
     first.shutdown().expect("shutdown");
     drop(first);
     let db = fixture.open();
@@ -642,7 +663,7 @@ fn archive_open_runs_all_owners_in_parallel_before_replay() {
     let fixture = Fixture::new();
     {
         let db = fixture.open();
-        write_generation(&fixture, &db, 1);
+        write_generation(&db, 1);
         db.shutdown().expect("shutdown");
     }
     let opens_done = Arc::new(AtomicUsize::new(0));
@@ -682,7 +703,7 @@ fn table_open_overlaps_owner_archive_open() {
     let fixture = Fixture::new();
     {
         let db = fixture.open();
-        write_generation(&fixture, &db, 1);
+        write_generation(&db, 1);
         db.shutdown().expect("shutdown");
     }
     let (table_started_tx, table_started_rx) = mpsc::sync_channel(1);
@@ -714,7 +735,7 @@ fn table_open_error_joins_archive_panic_and_returns_typed_error() {
     let fixture = Fixture::new();
     {
         let db = fixture.open();
-        write_generation(&fixture, &db, 1);
+        write_generation(&db, 1);
         db.shutdown().expect("shutdown");
     }
     set_before_table_open_hook(Some(Box::new(|| {
@@ -833,10 +854,9 @@ fn archive_open_owners_overlap_at_the_first_configfs_step() {
     {
         let db = fixture.open();
         for partition in 0..fixture.nodes.len() as u32 {
-            db.write_batch(
-                fixture.operation(partition, 1),
-                vec![checkpoint_put(partition, 1)],
-            )
+            on_owner(partition, || {
+                db.write_batch(vec![checkpoint_put(partition, 1)])
+            })
             .expect("write");
         }
         db.shutdown().expect("shutdown");

@@ -218,19 +218,24 @@ impl PartitionLog {
     /// failure no seal is attempted on this generation: the next owner open is
     /// a new generation and the old files retire as a sealed stream.
     fn seal_allowed(state: &State, root: &WalRoot, start: u64, size: u64) -> bool {
-        let index = start / size;
-        let owned = |segment: &crate::distributed::nvmeof::live_storage::LiveWalSegment| {
-            segment.file_index == index
-        };
         state.live
             && !state.sealed
             && !state.is_sealing()
             && state.poison.is_none()
             && root.sealed_files.len() < retired_files::MAX_ROOT_ENTRIES
-            && state
-                .writer
-                .as_ref()
-                .is_some_and(|writer| index < writer.position() / size)
+            && Self::passed_and_unowned(state, start / size, size)
+    }
+
+    /// The allocator passed file `index` and neither the open nor the preleased
+    /// extent lies in it: every write into it has completed.
+    fn passed_and_unowned(state: &State, index: u64, size: u64) -> bool {
+        let owned = |segment: &crate::distributed::nvmeof::live_storage::LiveWalSegment| {
+            segment.file_index == index
+        };
+        state
+            .writer
+            .as_ref()
+            .is_some_and(|writer| index < writer.position() / size)
             && !state
                 .open_live_extent
                 .as_ref()
@@ -239,6 +244,18 @@ impl PartitionLog {
                 .next_live_extent
                 .as_ref()
                 .is_some_and(|open| owned(&open.extent.segment))
+    }
+
+    /// Whether no write can still be under way for `file`, whether or not its
+    /// seal ran yet. A late copy of a completed write (a resume rewrite on a
+    /// new connection) carries the same bytes; the packed layout, where it would
+    /// not, stops instead of rewriting. A command the kernel fails over to
+    /// another path of a multipath device is no such rewrite: an older packed
+    /// page image held by a dead controller can land after a newer one, during
+    /// normal running as here.
+    pub(crate) fn live_file_passed(&self, file: u64) -> bool {
+        let size = self.config().wal_file_bytes;
+        Self::passed_and_unowned(&self.state.lock(), file, size)
     }
 
     /// Scan the pinned inode from its first byte to its end. Every fragment

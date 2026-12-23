@@ -12,18 +12,17 @@ use super::super::native_publication::member_positions;
 // Private implementation shares its parent's internal types.
 use super::*;
 use crate::lock_metrics::ProbedMutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 mod reads;
 
 /// The write bounds, fixed at open.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WriteBounds {
-    /// Unfinished batches of one owner: versions without a terminal state,
-    /// and retries waiting for one.
+    /// Unfinished batches of one owner: versions without a terminal state.
     pub(super) share: usize,
-    /// Pending requests of all owners: writes and their duplicates until their
-    /// terminal state. The unfinished batches never exceed them.
+    /// Pending requests of all owners: writes until their terminal state. The
+    /// unfinished batches never exceed them.
     pub(super) unfinished: usize,
     /// Allocated versions the published prefix has not crossed yet.
     pub(super) ring: usize,
@@ -118,12 +117,12 @@ pub(in crate::distributed::remote_db) struct WriteGrant {
     pub bytes: usize,
     /// Ring slots: one per new version.
     pub slots: usize,
-    /// `None` for retries answered from the retry window.
+    /// `None` before a version's charge is added and once every charge has moved
+    /// to its slot.
     pub owner: Option<OwnerCharge>,
 }
 
-/// Unfinished work of one owner: a version until its terminal state, or a
-/// retry waiting for one.
+/// Unfinished work of one owner: a version until its terminal state.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::distributed::remote_db) struct OwnerCharge {
     pub owner: usize,
@@ -216,8 +215,8 @@ pub(super) struct Admission {
     timeout: Duration,
     first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
 }
-/// What a caller still holds of its grant: everything before allocation, then
-/// only its retries. Each version's part returns at its terminal state.
+/// What a caller still holds of its grant: the parts not yet handed to a slot.
+/// Each version's part returns at its terminal state.
 pub(in crate::distributed::remote_db) struct WriteCredit {
     admission: Arc<Admission>,
     charge: WriteGrant,
@@ -339,7 +338,7 @@ impl Admission {
     }
 
     /// Peak pending requests and bytes. A request is pending from its grant
-    /// until its version's terminal state, or until the caller drops a retry.
+    /// until its version's terminal state.
     pub(in crate::distributed::remote_db) fn pipeline_peaks(&self) -> (usize, usize) {
         let budget = self.budget.lock();
         (budget.peak_requests, budget.peak_bytes)
@@ -1189,42 +1188,24 @@ impl ConcurrentRemoteDatabase {
         Ok(cut)
     }
 
-    pub fn metadata_history_bytes(&self) -> usize {
-        self.database.core.metadata_history_bytes()
-    }
-
     /// Submit one complete batch and wait for synced, ordered publication.
     ///
-    /// `operation` comes from the caller's own counter or generator, never from
-    /// untrusted input: the maps keyed by it do not resist chosen collisions.
+    /// Each call is a new write. A repeat after an unknown outcome is a second
+    /// write with a later version, which replaces newer writes of its keys.
     ///
     /// # Errors
     /// Returns validation, admission-budget, storage, publication, or owner errors.
     /// An uncertain version requires recovery, not an assumed failed append.
-    pub fn write_batch(
-        &self,
-        operation: [u8; 16],
-        mutations: Vec<Mutation>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        self.write_batch_inner(operation, mutations, None)
+    pub fn write_batch(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
+        self.database.core.write(mutations, None)
     }
 
     pub(crate) fn write_batch_traced(
         &self,
-        operation: [u8; 16],
         mutations: Vec<Mutation>,
         sample: Option<WriteTimelineSample>,
     ) -> Result<BatchVersion, LocalDbError> {
-        self.write_batch_inner(operation, mutations, sample)
-    }
-
-    fn write_batch_inner(
-        &self,
-        operation: [u8; 16],
-        mutations: Vec<Mutation>,
-        sample: Option<WriteTimelineSample>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        self.database.core.write(operation, mutations, sample)
+        self.database.core.write(mutations, sample)
     }
 
     /// Commit one singleton `DropCells` batch over the inclusive reduced-cell
@@ -1236,19 +1217,15 @@ impl ConcurrentRemoteDatabase {
     /// unknown owner completion the error carries the uncertain version.
     pub(crate) fn drop_cells(
         &self,
-        operation: [u8; 16],
         keyspace: crate::key_shape::KeySpace,
         first_cell: crate::cell::CellId,
         last_cell: crate::cell::CellId,
     ) -> Result<BatchVersion, LocalDbError> {
-        self.database.core.write_drop_cells(
-            operation,
-            Mutation::DropCells {
-                keyspace,
-                first_cell,
-                last_cell,
-            },
-        )
+        self.database.core.write_drop_cells(Mutation::DropCells {
+            keyspace,
+            first_cell,
+            last_cell,
+        })
     }
 
     /// Native `relocation_batch_max_bytes`, bounded by the admission byte budget
@@ -1270,10 +1247,9 @@ impl ConcurrentRemoteDatabase {
     /// format-5 batches as the batch limits require. A relocated batch takes an
     /// allocator version and publishes in order but inserts nothing into the
     /// index and is skipped by replay, so a copy can never override a later
-    /// write of its key. The caller must wait for the owners to make the copies
-    /// durable ([`WriteCore::await_copies_durable`]) before it re-points the
-    /// index at them: a native-tier acknowledgement is only the owner's page
-    /// cache.
+    /// write of its key. A native-tier acknowledgement is only the owner's page
+    /// cache; the control-region store waits for the copies before it names
+    /// them.
     ///
     /// # Errors
     /// A copy that cannot fit one batch, or any storage, publication or owner
@@ -1283,7 +1259,7 @@ impl ConcurrentRemoteDatabase {
         keyspace: KeySpace,
         cell: &crate::cell::CellId,
         copies: &[(Bytes, Bytes, BatchVersion)],
-    ) -> Result<RelocatedCopies, LocalDbError> {
+    ) -> Result<(Vec<RelocatedMember>, BatchVersion), LocalDbError> {
         let limits = self.config.storage.batch_limits;
         let mutations: Vec<Mutation> = copies
             .iter()
@@ -1294,7 +1270,7 @@ impl ConcurrentRemoteDatabase {
             })
             .collect();
         let mut members = Vec::with_capacity(mutations.len());
-        let mut last_version: Option<BatchVersion> = None;
+        let mut through = <BatchVersion as crate::wal::position::IndexCut>::NONE;
         let mut start = 0;
         while start < mutations.len() {
             let take = CompleteBatch::fitting_prefix_len(&mutations[start..], limits);
@@ -1306,42 +1282,22 @@ impl ConcurrentRemoteDatabase {
             let (written, version) =
                 self.write_relocated_chunk(mutations[start..start + take].to_vec())?;
             members.extend(written);
-            last_version =
-                Some(last_version.map_or(version, |last: BatchVersion| last.max(version)));
+            through = through.max(BatchVersion {
+                epoch: version.epoch,
+                sequence: version.sequence.saturating_add(1),
+            });
             start += take;
         }
-        let last_version = last_version
-            .ok_or_else(|| LocalDbError::new("a relocation copy chunk wrote no batch"))?;
-        Ok(RelocatedCopies {
-            members,
-            last_version,
-        })
+        Ok((members, through))
     }
 
     fn write_relocated_chunk(
         &self,
         mutations: Vec<Mutation>,
     ) -> Result<(Vec<RelocatedMember>, BatchVersion), LocalDbError> {
-        let operation: [u8; 16] = rand::random();
-        let (version, address) = self
-            .database
-            .core
-            .write_relocated(operation, mutations.clone())?;
-        // The batch is deterministic in (id, version, members): encoding it again
-        // yields the frame the owner stored, from which every member address and
-        // payload CRC follows exactly as publication derives them.
-        let id = BatchId {
-            database: self.config.storage.database,
-            operation,
-        };
-        let batch = CompleteBatch::new_relocated(
-            &self.shape,
-            id,
-            version,
-            mutations,
-            self.config.storage.batch_limits,
-        )
-        .map_err(LocalDbError::component)?;
+        // Every member address and payload CRC follows from the written batch
+        // exactly as publication derives them.
+        let (version, address, batch) = self.database.core.write_relocated(mutations)?;
         let members = member_positions(&batch, address)
             .map_err(LocalDbError::component)?
             .into_iter()
@@ -1414,7 +1370,8 @@ impl ConcurrentRemoteDatabase {
     pub(crate) fn force_rebuild_index(&self) -> Result<StoredSnapshot, LocalDbError> {
         self.ensure_healthy()?;
         let frontier = self.table.last_processed();
-        self.write_core().snapshot_table_for_relocation(frontier)
+        self.write_core()
+            .snapshot_table_for_relocation(frontier, &AtomicBool::new(false))
     }
 
     pub fn read_cache_stats(&self) -> ReadCacheStats {
@@ -1479,9 +1436,6 @@ impl ConcurrentRemoteDatabase {
         };
         visit(snapshot);
         Some(())
-    }
-    pub fn try_metadata_history_bytes(&self) -> Option<usize> {
-        self.database.core.try_metadata_history_bytes()
     }
     pub fn try_read_cache_stats(&self) -> Option<ReadCacheStats> {
         Some(self.cache.stats())
@@ -1562,24 +1516,6 @@ impl ConcurrentRemoteDatabase {
         self.ensure_healthy()?;
         Ok(result)
     }
-    pub fn read_admission_generation(&self) -> u64 {
-        self.reads.admission_generation()
-    }
-    /// Wait for read credit to change after `observed`. Ordinary reads pass
-    /// `None`: like a native read, load alone never fails them (see
-    /// `ReadService::wait_admission`).
-    ///
-    /// # Errors
-    /// Returns an expired explicit deadline, failure, or closed-owner error.
-    pub fn wait_read_admission(
-        &self,
-        observed: u64,
-        deadline: Option<Instant>,
-    ) -> Result<(), LocalDbError> {
-        self.ensure_healthy()?;
-        self.reads.wait_admission(observed, deadline)?;
-        self.ensure_healthy()
-    }
     /// # Errors
     /// Returns write-owner, transport, or shutdown failures after joining progress.
     pub fn shutdown(mut self) -> Result<(), LocalDbError> {
@@ -1634,14 +1570,4 @@ mod trace_tests;
 pub(crate) struct RelocatedMember {
     pub(crate) address: super::super::types::PhysicalValueAddress,
     pub(crate) payload_crc: u32,
-}
-
-/// The copies of one chunk, as written: where each landed (input order) and
-/// the highest version a copy batch took. A relocated batch inserts nothing
-/// into the index, so that version is what the durable cut has to cover before
-/// the caller re-points at the copies.
-#[derive(Clone, Debug)]
-pub(crate) struct RelocatedCopies {
-    pub(crate) members: Vec<RelocatedMember>,
-    pub(crate) last_version: BatchVersion,
 }

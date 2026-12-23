@@ -501,6 +501,8 @@ impl super::RemoteDatabase {
         run: impl FnOnce(&Arc<WriteCore>) -> Result<T, LocalDbError>,
     ) -> Result<T, LocalDbError> {
         self.lease.begin_close();
+        let stats_sessions = self.stats_sessions.lock().take();
+        drop(stats_sessions);
         let result = run(&self.core);
         self.lease.stop();
         result

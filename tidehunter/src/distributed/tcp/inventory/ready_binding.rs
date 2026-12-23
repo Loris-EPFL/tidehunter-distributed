@@ -22,12 +22,12 @@ impl NodeInventory {
         if !self.live_target_configured {
             return Ok(None);
         }
-        let Some((existing, binding, writable)) =
+        let Some((existing, binding, access)) =
             self.live_bindings.get(&(epoch, segment.file_index))
         else {
             return Ok(None);
         };
-        if existing != segment || !*writable || !binding.permanent {
+        if existing != segment || *access != BindingAccess::Writable || !binding.permanent {
             return Ok(None);
         }
         let binding = binding.clone();

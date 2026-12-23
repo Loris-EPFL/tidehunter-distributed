@@ -89,6 +89,12 @@ fn read_result<T>(
 pub(super) const ROOT: &str = "partition-wal-root-v1";
 const ROOT_FORMAT: u32 = 2;
 const MEMBER_MISMATCH: &str = "WAL member differs from the reference";
+/// Read bound of the WAL root: `MAX_ROOT_ENTRIES` seals of 49 bytes and as
+/// many retired ranges of 16 bytes, with room to spare.
+const MAX_ROOT_BYTES: u64 = 2 * 1024 * 1024;
+// A seal, a retired range and a pending retirement per entry, and a header.
+const _: () =
+    assert!((49 + 16 + 33) * retired_files::MAX_ROOT_ENTRIES as u64 + 4096 <= MAX_ROOT_BYTES);
 pub(super) const FRAME_BOUNDARY: &str = "replay position is not a frame boundary";
 
 /// How a page scan must treat its start offset.
@@ -237,11 +243,11 @@ impl WalRoot {
 
     pub(super) fn open(path: &Path, config: &PartitionConfig) -> Result<Self, StorageError> {
         let file = File::open(path.join(ROOT))?;
-        if file.metadata()?.len() > MAX_METADATA_BYTES {
+        if file.metadata()?.len() > MAX_ROOT_BYTES {
             return Err(StorageError::Invalid("WAL root exceeds metadata limit"));
         }
         let mut bytes = Vec::new();
-        file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut bytes)?;
+        file.take(MAX_ROOT_BYTES + 1).read_to_end(&mut bytes)?;
         let body_len = bytes
             .len()
             .checked_sub(4)
@@ -281,6 +287,45 @@ impl WalRoot {
             config.wal_file_bytes,
         )?;
         Ok(root)
+    }
+}
+
+/// One batch decoded from its member frame, for a read by receipt or record
+/// reference.
+pub(super) struct MemberBatch {
+    pub(super) batch: CompleteBatch,
+    pub(super) receipt: AppendedBatch,
+    /// End of the group frame that holds the member.
+    pub(super) group_end: u64,
+}
+
+impl MemberBatch {
+    pub(super) fn validate_reference(
+        &self,
+        reference: &ValueRecordReference,
+    ) -> Result<(), StorageError> {
+        if self.reference(reference.descriptor.operation_index)? != *reference {
+            return Err(StorageError::Invalid("foreign record reference"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn reference(
+        &self,
+        operation_index: u32,
+    ) -> Result<ValueRecordReference, StorageError> {
+        let descriptor = *self
+            .batch
+            .record_descriptors()
+            .get(operation_index as usize)
+            .ok_or(StorageError::Invalid("unknown operation reference"))?;
+        Ok(ValueRecordReference {
+            batch_id: self.receipt.id(),
+            batch_version: self.receipt.version(),
+            batch_digest: self.receipt.digest(),
+            batch_address: self.receipt.address(),
+            descriptor,
+        })
     }
 }
 
@@ -702,23 +747,23 @@ impl PartitionLog {
         false
     }
 
-    pub(super) fn member_authority(
+    pub(super) fn member_batch(
         &self,
         address: PhysicalValueAddress,
-    ) -> Result<Arc<RegisteredBatch>, StorageError> {
+    ) -> Result<MemberBatch, StorageError> {
         let file = self
             .open_replay_file(address.offset)
             .map_err(|_| StorageError::Invalid(MEMBER_MISMATCH))?;
-        self.member_authority_from_file(address, &file)
+        self.member_batch_from_file(address, &file)
     }
 
     /// Validate against a captured final inode, not a pathname reopened after
-    /// the extent snapshot. This builds charged membership, never a WAL prefix.
-    pub(super) fn member_authority_from_file(
+    /// the extent snapshot. This names one member, never a WAL prefix.
+    pub(super) fn member_batch_from_file(
         &self,
         address: PhysicalValueAddress,
         file: &File,
-    ) -> Result<Arc<RegisteredBatch>, StorageError> {
+    ) -> Result<MemberBatch, StorageError> {
         let invalid = || StorageError::Invalid(MEMBER_MISMATCH);
         let end = address
             .offset
@@ -745,14 +790,14 @@ impl PartitionLog {
             &batch,
             WalPosition::new(address.offset, address.len),
         );
-        self.references.cache_registered(RegisteredBatch::new(
-            batch.id(),
-            batch.version(),
-            batch.digest(),
-            receipt.address(),
-            batch.record_descriptors().into(),
-            end,
-        ))
+        // A group that left the window is older than every reader frontier;
+        // its member end then bounds the read.
+        let group_end = self.references.group_end(receipt).unwrap_or(end);
+        Ok(MemberBatch {
+            batch,
+            receipt,
+            group_end,
+        })
     }
 
     /// Replay whole groups. The cursor is a WAL offset, never a receipt ordinal.
@@ -1416,7 +1461,13 @@ impl PartitionLog {
         };
         let expected = log.config();
         let mut cursor = root.scan_from;
-        let scan_bound = scan_end.max(strict_end);
+        // Nothing behind a SEAL belongs to the stream: a write admitted before
+        // the fence can reach the file after it. The synced prefix can end
+        // above the SEAL, in the padding of its last fragment.
+        let (strict_end, scan_bound) = recorded.as_ref().map_or_else(
+            || (strict_end, scan_end.max(strict_end)),
+            |sealed| (strict_end.min(sealed.physical_end), sealed.physical_end),
+        );
         let mut tail_seen = frontier
             .as_ref()
             .and_then(|frontier| frontier.tail.as_ref())
@@ -1590,12 +1641,11 @@ impl PartitionLog {
             }
             // Only the version names a batch; a late retry repeats an
             // operation id under a new one.
-            let duplicate = decoded.group.batches().iter().try_fold(
-                false,
-                |found, batch| -> Result<bool, StorageError> {
-                    Ok(found || log.references.lookup_version(batch.version())?.is_some())
-                },
-            )?;
+            let duplicate = decoded
+                .group
+                .batches()
+                .iter()
+                .any(|batch| log.references.lookup_version(batch.version()).is_some());
             if duplicate {
                 if cursor >= strict_end && live {
                     gap = true;
@@ -1612,26 +1662,13 @@ impl PartitionLog {
                     digest: batch.digest(),
                 });
             }
-            let metadata = decoded
-                .group
-                .batches()
-                .iter()
-                .zip(&decoded.receipts)
-                .map(|(batch, receipt)| {
-                    RegisteredBatch::new(
-                        batch.id(),
-                        batch.version(),
-                        batch.digest(),
-                        receipt.address(),
-                        batch.record_descriptors().into(),
-                        decoded.frame_end,
-                    )
-                })
-                .collect();
             // Owner-RPC streams scan fragments independently: a group adopted after an
             // early fragment end lies above a hole.
             recovery_hole |= gap;
-            log.state.lock().references.publish_group(metadata)?;
+            log.state
+                .lock()
+                .references
+                .publish_group(&decoded.receipts, decoded.frame_end)?;
             if cursor >= strict_end
                 && let Some(rewrite) = rewrite.as_mut()
             {
@@ -1648,7 +1685,7 @@ impl PartitionLog {
         // fragment (bounded by the scan end) for a valid frame above it. An I/O error
         // leaves continuity unknown, so it fails recovery instead of reading as clean.
         let mut probe = (cursor / expected.fragment_bytes + 1) * expected.fragment_bytes;
-        while live && gap && !recovery_hole && probe < scan_end {
+        while live && gap && !recovery_hole && probe < scan_end.min(scan_bound) {
             let file_start = probe / expected.wal_file_bytes * expected.wal_file_bytes;
             if !root.retired.contains(file_start) {
                 recovery_hole = log.probe_valid_frame(&mut file, probe)?;
@@ -1668,6 +1705,16 @@ impl PartitionLog {
         if let Some(rewrite) = rewrite {
             log.finish_suffix_rewrite(rewrite)?;
         }
+        // Before anything is installed: a refused open leaves the files as they
+        // were.
+        if recorded
+            .as_ref()
+            .is_some_and(|sealed| sealed.physical_end != physical_end)
+        {
+            return Err(StorageError::Invalid(
+                "sealed inventory no longer matches surviving frames",
+            ));
+        }
         log.wal.persist_registered_files()?;
         if live
             && physical_end > frontier.as_ref().map_or(0, |frontier| frontier.end)
@@ -1677,14 +1724,6 @@ impl PartitionLog {
             adopted.end = physical_end;
             adopted.tail = Some(tail);
             install_metadata(&log.path, LIVE_FRONTIER, &encode_metadata(&adopted)?)?;
-        }
-        if recorded
-            .as_ref()
-            .is_some_and(|sealed| sealed.physical_end != physical_end)
-        {
-            return Err(StorageError::Invalid(
-                "sealed inventory no longer matches surviving frames",
-            ));
         }
         // Recovered end floor, only for a stream without a SEAL record (the
         // first recovery of an owner-crashed stream) whose floored end

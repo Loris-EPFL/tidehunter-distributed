@@ -165,14 +165,11 @@ fn shape() -> KeyShape {
 /// One marker suffices: it stays above every later write, and the pass never
 /// needs to reclaim past it.
 fn stop_marker(db: &ConcurrentRemoteDatabase) {
-    db.write_batch(
-        0x5354_4f50_0000_0000_0000_0000_0000_0001u128.to_le_bytes(),
-        vec![Mutation::Put {
-            keyspace: KeySpace(1),
-            key: b"stop-mkr".to_vec().into(),
-            value: vec![1; 64].into(),
-        }],
-    )
+    db.write_batch(vec![Mutation::Put {
+        keyspace: KeySpace(1),
+        key: b"stop-mkr".to_vec().into(),
+        value: vec![1; 64].into(),
+    }])
     .unwrap();
 }
 
@@ -241,7 +238,6 @@ impl Fixture {
             max_admitted_batches: 8192,
             max_pending_batches: 64,
             fixed_window: false,
-            pin_hash_owner: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
             inbox_spin_us: 0,
             ack_spin_us: 0,
@@ -282,7 +278,6 @@ impl Fixture {
                 archive_queue_size: None,
                 archive_read_io_cap: None,
             },
-            durable_cut: Default::default(),
             frame_packing: Default::default(),
             index: HybridIndexConfig {
                 relocation_max_reclaim_pct: 100,
@@ -447,14 +442,11 @@ fn value(sequence: usize) -> Vec<u8> {
 
 fn churn(db: &ConcurrentRemoteDatabase, first: usize, count: usize) {
     for sequence in first..first + count {
-        db.write_batch(
-            (sequence as u128 + 1).to_le_bytes(),
-            vec![Mutation::Put {
-                keyspace: KeySpace(0),
-                key: key(sequence).into(),
-                value: value(sequence).into(),
-            }],
-        )
+        db.write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: key(sequence).into(),
+            value: value(sequence).into(),
+        }])
         .unwrap();
     }
 }
@@ -486,9 +478,20 @@ fn logical_state(db: &ConcurrentRemoteDatabase) -> BTreeMap<Vec<u8>, Vec<u8>> {
 /// One production relocation pass: copy and re-point the survivors of the
 /// oldest files, store the index, adopt the callback start, and retire every
 /// dead sealed file under the retirement gate.
+/// One relocation pass. As native, a pass reclaims only when a record lies above
+/// its scan cut `Q` (or a filter stops), so `Q` is held below one later delete
+/// of an absent key.
 fn retire(db: &ConcurrentRemoteDatabase) -> Result<(), LocalDbError> {
-    db.relocation_pass(false, &AtomicBool::new(false))
-        .map(|_| ())
+    let (_, latch) = db.hybrid_table().pin_checkpoint();
+    db.write_batch(vec![Mutation::Delete {
+        keyspace: KeySpace(0),
+        key: vec![0xff; 32].into(),
+    }])?;
+    let result = db
+        .relocation_pass(false, &AtomicBool::new(false))
+        .map(|_| ());
+    drop(latch);
+    result
 }
 
 /// No-GC control: identical writes with no relocation pass at all, so no

@@ -68,6 +68,27 @@ fn insertion_bypasses_after_bounded_clock_work() {
 }
 
 #[test]
+fn a_batch_fill_admits_every_member_across_shards() {
+    let cache = ReadCache::new(64 * 1024 * 1024);
+    assert!(cache.shards.len() > 1, "the batch must cross shards");
+    // 40 KiB members share a shard often enough that one hold ends at the
+    // copy bound; the last member takes the path that copies outside the lock.
+    let records: Vec<_> = (0..128)
+        .map(|version| record(version, &[version as u8; 40 * 1024]))
+        .chain([record(128, &[7; COPY_UNDER_LOCK_BYTES + 1])])
+        .collect();
+    cache.insert_batch(
+        records
+            .iter()
+            .map(|(key, value)| cache.prepare_post_publish(key.identity, key.keyspace, value))
+            .collect(),
+    );
+    for (key, value) in &records {
+        assert_eq!(cache.get(key.identity, key.keyspace).as_ref(), Some(value));
+    }
+}
+
+#[test]
 fn large_budget_metadata_is_predictable_without_allocating() {
     let budget = 4usize * 1024 * 1024 * 1024;
     let metadata = ReadCache::metadata_bytes(budget);

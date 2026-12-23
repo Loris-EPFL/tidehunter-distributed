@@ -50,7 +50,7 @@ fn task(shape: &KeyShape, index: usize) -> DecodeTask {
     let value = format!("value-{index}");
     let frame = member_frame(shape, key.as_bytes(), value.as_bytes());
     DecodeTask {
-        indexed_key: Bytes::from_owner(key.into_bytes()),
+        key: MemberKey::Indexed(Bytes::from_owner(key.into_bytes())),
         position: VersionPosition::from_parts(
             BatchVersion {
                 epoch: 1,

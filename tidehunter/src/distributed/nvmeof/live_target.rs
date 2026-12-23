@@ -172,6 +172,9 @@ pub struct LiveTargetManager {
     configfs_steps: std::cell::Cell<usize>,
     #[cfg(test)]
     commission_groups: std::cell::Cell<u64>,
+    /// Namespaces drained so far.
+    #[cfg(test)]
+    pub(crate) drains: u64,
     /// Test controller that replaces the fabrics connect and admin queue, so a
     /// fixture drives the kernel write-protect sequence.
     #[cfg(test)]
@@ -523,6 +526,8 @@ impl LiveTargetManager {
             configfs_steps: std::cell::Cell::new(0),
             #[cfg(test)]
             commission_groups: std::cell::Cell::new(0),
+            #[cfg(test)]
+            drains: 0,
             #[cfg(test)]
             commissioning_double: None,
         };
@@ -1345,6 +1350,36 @@ impl LiveTargetManager {
         }
         self.stats.fence_count = self.stats.fence_count.saturating_add(1);
         Ok(())
+    }
+
+    /// Wait for every command the target admitted on `bindings`, by disabling
+    /// and re-enabling each namespace: the kernel's disable returns only after
+    /// the last one completed. Write protection refuses only commands that
+    /// arrive later and stays on the namespace across the toggle, so after
+    /// `write_protect` and this call no write can reach the files any more.
+    pub fn drain<'a>(
+        &mut self,
+        bindings: impl IntoIterator<Item = &'a LiveTargetBinding>,
+    ) -> io::Result<()> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        let result = bindings.into_iter().try_for_each(|binding| {
+            #[cfg(test)]
+            {
+                self.drains += 1;
+            }
+            let enable = PathBuf::from("subsystems")
+                .join(&binding.nqn)
+                .join(format!("namespaces/{}/enable", binding.nsid));
+            self.put(&enable, "0")?;
+            self.put(&enable, "1")
+        });
+        if result.is_err() {
+            self.poisoned = true;
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
     }
 
     /// Seal and remove one export. The subsystem goes with its last namespace.

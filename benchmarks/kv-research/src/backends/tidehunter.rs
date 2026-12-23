@@ -274,7 +274,7 @@ fn default_resident_first() -> bool {
 /// owner-wide grant table and one owner-wide pin table.
 const LIVE_READ_GRANT_METADATA_BYTES: usize = 8192 + 256;
 const LIVE_READ_PIN_METADATA_BYTES: usize = 128;
-const OWNER_LIVE_PIN_CAPACITY: usize = 1024 - 64;
+const OWNER_LIVE_PIN_CAPACITY: usize = 16 * 1024 - 64;
 const DEFAULT_PENDING_READS: usize = 256;
 const READ_RING_RETAIN_BYTES: usize = 64 * 1024;
 const READ_PENDING_BYTES: usize = 64 * 1024 * 1024;
@@ -991,7 +991,6 @@ async fn open_with_shape_and_index(
                 options.max_batches_per_partition,
                 options.batch_limits,
                 LocalFixtureTuning {
-                    durable_cut: options.durable_cut,
                     geometry: options.local_geometry,
                     index: options.index,
                 },
@@ -1284,7 +1283,6 @@ async fn open_with_shape_and_index(
     });
     effective_configuration["durability_tier"] =
         serde_json::json!(options.durability_tier.as_str());
-    effective_configuration["durable_cut"] = serde_json::to_value(options.durable_cut)?;
     effective_configuration["durability"] = durability_receipt;
     effective_configuration["live_write"] = live_write_evidence.clone();
     effective_configuration["durability"]["live_write"] = live_write_evidence;
@@ -1310,7 +1308,6 @@ async fn open_with_shape_and_index(
 /// Coordinator and owner WAL tuning of the local ordinary-file fixture.
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 struct LocalFixtureTuning {
-    durable_cut: Option<tidehunter::distributed::durability::DurableCutConfig>,
     geometry: Option<LocalGeometry>,
     index: Option<FixtureIndexGeometry>,
 }
@@ -1342,11 +1339,7 @@ fn open_local_fixture(
         Some(_) => return Err("local leased fixture owner count changed on reopen".into()),
         None => fresh_owners(u32::try_from(owner_count)?)?,
     };
-    let LocalFixtureTuning {
-        durable_cut,
-        geometry,
-        index,
-    } = tuning;
+    let LocalFixtureTuning { geometry, index } = tuning;
     let geometry = geometry.unwrap_or(LocalGeometry {
         fragment_bytes: NATIVE_FRAGMENT_BYTES,
         wal_file_bytes: NATIVE_WAL_FILE_BYTES,
@@ -1355,7 +1348,6 @@ fn open_local_fixture(
         fragment_bytes: geometry.fragment_bytes,
         wal_file_bytes: geometry.wal_file_bytes,
         max_admitted_batches: max_batches,
-        durable_cut,
         index,
     }
     .spec(root, addresses);
@@ -1558,7 +1550,6 @@ impl KvBackend for TidehunterBackend {
                 "live_frontier_installs": stats.live_frontier_installs,
                 "live_frontier_bytes": stats.live_frontier_bytes,
                 "live_frontier_deferred": stats.live_frontier_deferred,
-                "read_persist_requests": stats.read_persist_requests,
                 "deferred_retirements": stats.deferred_retirements,
                 "live_frontier_file_syncs": stats.live_frontier_file_syncs,
                 "live_frontier_namespace_syncs": stats.live_frontier_namespace_syncs,
