@@ -623,7 +623,7 @@ fn leased_large_fragment_skip_does_not_charge_an_unadoptable_gap_as_metadata_pre
 }
 
 #[test]
-fn leased_header_probe_changes_never_publish_a_different_tail_crc() {
+fn leased_bytes_changed_after_the_round_read_never_publish_a_different_tail_crc() {
     for declared in [false, true] {
         let (temp, config, log) = fixture();
         let log = Arc::new(log);
@@ -632,7 +632,7 @@ fn leased_header_probe_changes_never_publish_a_different_tail_crc() {
         let mut unfinished = frame.clone();
         unfinished[4] ^= 1;
         write(&extent, 0, &unfinished);
-        let (entered, resume) = log.pause_live(LivePausePoint::FrameProbe);
+        let (entered, resume) = log.pause_live(LivePausePoint::RoundRead);
         let worker = log.clone();
         let token = extent.token;
         let auth = authority(&config);
