@@ -512,6 +512,48 @@ fn crash_with_current_and_archive_controllers_attached_retires_old_current() {
     db.shutdown().expect("shutdown");
 }
 
+/// A budget that holds only queues of 16: writers, the current reads and the
+/// archive reads of the next open all connect with them. The local fixture
+/// records the depth of a controller but does not enforce it.
+#[test]
+fn a_database_writes_and_reopens_with_queues_shrunk_to_the_budget() {
+    let fixture = Fixture::new_with_budget(
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |_| {},
+        |_| {},
+        crate::distributed::nvmeof::live_pool::ControllerResourceBudget {
+            max_mr: 160,
+            max_qp: 100,
+        },
+    );
+    let shrunk = crate::distributed::nvmeof::LiveQueueGeometry {
+        io_queues: 1,
+        queue_size: 16,
+        poll_queues: 0,
+    };
+    let database = fixture.config.storage.database;
+    let partition = fixture.config.endpoints[0].partition;
+
+    let mut db = fixture.open();
+    write_generation(&db, 1);
+    assert_eq!(read_generation(&mut db, 1), vec![1u8; 32]);
+    let current = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, db.epoch(), 0).nqn;
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    assert_eq!(pool.cached_geometry_for_test(&current), Some(shrunk));
+    drop(pool);
+    db.shutdown().expect("shutdown");
+    drop(db);
+
+    let mut db = fixture.open();
+    assert_eq!(read_generation(&mut db, 1), vec![1u8; 32]);
+    let archive = archive_shard_nqn(database, partition, db.epoch(), 0);
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    assert_eq!(pool.cached_geometry_for_test(&archive), Some(shrunk));
+}
+
 #[test]
 fn archive_budget_exhaustion_refuses_before_any_connect() {
     let fixture = Fixture::new_with_budget(
@@ -521,8 +563,10 @@ fn archive_budget_exhaustion_refuses_before_any_connect() {
         2,
         |_| {},
         |_| {},
+        // Below the smallest geometry: one queue of 16, the reconnect reserve
+        // and a current controller and spare need 96 MRs.
         crate::distributed::nvmeof::live_pool::ControllerResourceBudget {
-            max_mr: 100,
+            max_mr: 90,
             max_qp: 10,
         },
     );

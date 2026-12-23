@@ -1273,6 +1273,34 @@ class RunPhaseBracketTest(unittest.TestCase):
                 deadline=time.monotonic() + deadline_seconds,
                 db_label="tidehunter", diskstats_hosts=[0], read_fraction=1.0)
 
+    def test_a_distributed_phase_records_queues_the_engine_reduced(self):
+        gate = ('live archive budget gate reduced the queues (max_mr=16383 max_qp=2044): '
+                'write LiveQueueGeometry { io_queues: 4, queue_size: 128, poll_queues: 0 } '
+                '-> LiveQueueGeometry { io_queues: 4, queue_size: 64, poll_queues: 0 }, '
+                'archive LiveQueueGeometry { io_queues: 4, queue_size: 128, poll_queues: 0 } '
+                '-> LiveQueueGeometry { io_queues: 1, queue_size: 64, poll_queues: 0 }')
+        lines = [gate, "live archive geometry: io_queues=1 queue_size=64 poll_queues=0"]
+
+        class Gated(self.FakePopen):
+            def __init__(self, backend, log):
+                super().__init__(backend, log)
+                self.events = [(0.0, line + "\n") for line in lines] + self.events
+
+        def run(popen_cls):
+            return self._run_scenario(
+                holder={}, request=lambda *a, **k: self._telemetry_snapshot(),
+                scrape=lambda: None, threads=lambda pid: None, kernel=lambda: {},
+                popen_cls=popen_cls)["queue_geometry"]
+
+        self.assertEqual(run(self.FakePopen)["reduced"], [])
+        self.assertEqual(run(Gated), {
+            "requested": None,
+            "archive": [{"io_queues": 1, "queue_size": 64, "poll_queues": 0}],
+            "reduced": [{
+                "line": gate[:512],
+                "write": {"io_queues": 4, "queue_size": 64, "poll_queues": 0},
+                "archive": {"io_queues": 1, "queue_size": 64, "poll_queues": 0}}]})
+
     def test_proc_snapshots_capture_before_blocking_http_scrape(self):
         holder, events = {}, []
         read_calls, thread_calls, kernel_calls = [], [], []

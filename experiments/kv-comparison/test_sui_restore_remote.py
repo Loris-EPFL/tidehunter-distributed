@@ -128,7 +128,7 @@ class RemoteStoreUseTest(unittest.TestCase):
                             f"processes of the cell still run: {processes_under(root)}")
             time.sleep(0.02)
 
-    def run_cell(self, *, without_settings=(), requested=None, failing=None):
+    def run_cell(self, *, without_settings=(), requested=None, failing=None, log=None):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -198,6 +198,9 @@ class RemoteStoreUseTest(unittest.TestCase):
 
         def restore(*args, **kwargs):
             restore_root, receipt = args[5], args[10]
+            if log is not None:
+                (args[2] / "logs").mkdir(parents=True, exist_ok=True)
+                (args[2] / "logs/sui-tool.log").write_text(log)
             for namespace in USED:
                 store = restore_root / namespace
                 store.mkdir(parents=True)
@@ -237,6 +240,11 @@ class RemoteStoreUseTest(unittest.TestCase):
         self.assertEqual([(row["control_requests"], row["changed_files"]) for row in rows],
                          [(0, []), (0, [])])
         self.assertEqual(receipt["effective_settings"]["errors"], [])
+
+    def test_the_restore_records_queues_the_engine_reduced(self):
+        receipt = self.run_cell(log="live controller budget gate: fewer queues\n")
+        self.assertEqual(receipt["queue_geometry"]["reduced"],
+                         [{"line": "live controller budget gate: fewer queues"}])
 
     def test_a_used_store_without_its_settings_file_fails(self):
         receipt = self.run_cell(without_settings=("live/checkpoints",))

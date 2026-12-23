@@ -578,6 +578,10 @@ impl LiveTargetManager {
         &self.config
     }
 
+    pub(crate) fn transport(&self) -> NvmeofTransport {
+        self.config.transport
+    }
+
     pub fn identity(&self) -> io::Result<LiveTargetIdentity> {
         let meta = self.directory.metadata()?;
         Ok(LiveTargetIdentity {

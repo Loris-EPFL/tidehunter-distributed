@@ -1638,6 +1638,11 @@ impl StorageNode {
             return Err(TcpError::new("live target fixture already installed"));
         }
         inventory.live_target_configured = true;
+        inventory.set_archive_budget(
+            super::nvmeof::target_accounting::ArchiveBudget::for_transport(Some(
+                target.transport(),
+            )),
+        );
         *slot = Some(target);
         Ok(())
     }

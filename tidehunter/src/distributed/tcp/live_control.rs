@@ -228,6 +228,10 @@ impl Client {
         &mut self,
         plan: crate::distributed::tcp::live_archive::ArchiveOpenPlan,
     ) {
+        // Every connect of this open, writes included, uses the planned depth.
+        if let Some(config) = &mut self.live_config {
+            config.queue_geometry = plan.write_geometry;
+        }
         self.archive_plan = Some(plan);
     }
     pub(crate) fn has_archive_plan(&self) -> bool {

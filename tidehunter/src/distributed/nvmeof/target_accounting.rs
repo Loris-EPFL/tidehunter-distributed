@@ -5,7 +5,7 @@
 //! device limits are the hard, fail-fast gate for the archive open; CPU queue
 //! count is only a soft preference.
 
-use super::LiveQueueGeometry;
+use super::{LiveQueueGeometry, NvmeofTransport};
 use std::fmt;
 
 /// One recorded target RDMA measurement row.
@@ -113,6 +113,21 @@ impl Default for ArchiveBudget {
             reserve_mr: accounting.reserve_mr,
             reserve_qp: accounting.reserve_qp,
         }
+    }
+}
+
+impl ArchiveBudget {
+    /// The budget of an owner serving `transport`: TCP has no MR/QP limit.
+    pub(crate) fn for_transport(transport: Option<NvmeofTransport>) -> Self {
+        if transport == Some(NvmeofTransport::Tcp) {
+            return Self {
+                max_mr: u64::MAX,
+                max_qp: u64::MAX,
+                reserve_mr: 0,
+                reserve_qp: 0,
+            };
+        }
+        Self::default()
     }
 }
 

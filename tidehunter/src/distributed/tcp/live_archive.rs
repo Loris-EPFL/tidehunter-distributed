@@ -54,7 +54,8 @@ pub(crate) fn archive_geometry(
 ///
 /// `budget` is the initiator device budget from the live controller pool:
 /// `None` for a transport with no MR/QP limit (TCP), `Some` for RDMA. The
-/// budget gate reduces `io_a` only when the base geometry does not fit.
+/// budget gate shrinks the queues only as far as the plan needs (see
+/// [`geometry_candidates`]), and bounds each writer so that the next open fits.
 ///
 /// `reports` are in endpoint order. The returned plans are in the same order.
 pub(crate) fn plan_archive_open(
@@ -97,37 +98,94 @@ pub(crate) fn plan_archive_open(
             })
             .collect());
     };
-    let mut last_error = None;
-    for io_queues in (1..=base_geometry.io_queues).rev() {
-        let geometry = LiveQueueGeometry {
-            io_queues,
-            ..base_geometry
-        };
-        match plan_archive_open_with_geometry(
-            reports,
-            &shard_counts,
-            write_geometry,
-            geometry,
-            budget,
-        ) {
-            Ok(plans) => {
-                if geometry.io_queues < base_geometry.io_queues {
-                    eprintln!(
-                        "live archive budget gate reduced io_queues from {} to {} (max_mr={} max_qp={})",
-                        base_geometry.io_queues, geometry.io_queues, budget.max_mr, budget.max_qp,
-                    );
-                }
-                return Ok(plans);
-            }
-            Err(error) => last_error = Some(error),
-        }
+    let candidates = geometry_candidates(write_geometry, base_geometry);
+    let smallest = candidates[candidates.len() - 1];
+    let plan_at = |(write, archive)| {
+        plan_archive_open_with_geometry(reports, &shard_counts, write, archive, budget)
+    };
+    let fitting = candidates
+        .iter()
+        .find_map(|&geometry| plan_at(geometry).ok().map(|plans| (geometry, plans)));
+    // The smallest geometry uses the least: when it does not fit, none does.
+    let ((write, archive), mut plans) = match fitting {
+        Some(found) => found,
+        None => (smallest, plan_at(smallest)?),
+    };
+    if (write, archive) != (write_geometry, base_geometry) {
+        eprintln!(
+            "live archive budget gate reduced the queues (max_mr={} max_qp={}): write {write_geometry:?} -> {write:?}, archive {base_geometry:?} -> {archive:?}",
+            budget.max_mr, budget.max_qp,
+        );
     }
-    Err(last_error.unwrap_or(ControllerBudgetExhausted {
-        geometry: base_geometry,
-        used: (0, 0),
-        requested: (0, 0),
-        budget,
-    }))
+    let cap = reopenable_subsystems(reports, smallest, budget);
+    for plan in &mut plans {
+        plan.writer_subsystems = plan.writer_subsystems.min(cap);
+    }
+    Ok(plans)
+}
+
+/// The smallest queue depth the kernel takes for a fabrics controller.
+const MIN_QUEUE_SIZE: u32 = 16;
+
+/// Write and archive geometries to plan with, the configured ones first: fewer
+/// archive I/O queues, then shallower archive queues, then fewer and shallower
+/// queues of the current controllers.
+fn geometry_candidates(
+    write: LiveQueueGeometry,
+    base: LiveQueueGeometry,
+) -> Vec<(LiveQueueGeometry, LiveQueueGeometry)> {
+    let shallower = |geometry: &mut LiveQueueGeometry| {
+        let next = (geometry.queue_size / 2).max(MIN_QUEUE_SIZE);
+        std::mem::replace(&mut geometry.queue_size, next) > next
+    };
+    let mut candidates: Vec<_> = (1..=base.io_queues)
+        .rev()
+        .map(|io_queues| (write, LiveQueueGeometry { io_queues, ..base }))
+        .collect();
+    let mut archive = LiveQueueGeometry {
+        io_queues: 1,
+        ..base
+    };
+    while shallower(&mut archive) {
+        candidates.push((write, archive));
+    }
+    let mut current = write;
+    for io_queues in (1..write.io_queues).rev() {
+        current.io_queues = io_queues;
+        candidates.push((current, archive));
+    }
+    while shallower(&mut current) {
+        candidates.push((current, archive));
+    }
+    candidates
+}
+
+/// Subsystems each owner may write so that the next open still fits at the
+/// `smallest` geometry with every one of them archived.
+fn reopenable_subsystems(
+    reports: &[FencePrepareReport],
+    smallest: (LiveQueueGeometry, LiveQueueGeometry),
+    budget: ControllerResourceBudget,
+) -> u64 {
+    let (write_mr, write_qp) = controller_resources(smallest.0);
+    let (archive_mr, archive_qp) = controller_resources(smallest.1);
+    let owners = reports.len().max(1) as u64;
+    // Today's archive, with one more shard per owner for a partly filled one.
+    let archived = reports
+        .iter()
+        .map(|report| report.archive_owner_files.div_ceil(FILES_PER_SUBSYSTEM) + 1)
+        .fold(0, u64::saturating_add);
+    let per_owner = |max: u64, write: u64, archive: u64| {
+        // The reconnect reserve, and a current controller and spare per owner.
+        let fixed = write.max(archive) + owners * 2 * write;
+        max.saturating_sub(fixed.saturating_add(archived.saturating_mul(archive)))
+            / (owners * archive)
+    };
+    per_owner(budget.max_mr, write_mr, archive_mr).min(per_owner(
+        budget.max_qp,
+        write_qp,
+        archive_qp,
+    ))
 }
 
 fn plan_archive_open_with_geometry(
