@@ -238,7 +238,9 @@ def check(profile, env, shard=None):
     elif profile == "test-layout":
         check_test_layout()
     elif profile == "lint":
-        for features in ((), ("--features", "experimental-distributed,test-utils")):
+        # The middle pass finds code that only `test-utils` paths still use.
+        for features in ((), ("--features", "experimental-distributed"),
+                         ("--features", "experimental-distributed,test-utils")):
             cargo(env, "clippy", "-p", "tidehunter", "--all-targets", *features, "--", "-D", "warnings")
         cargo(env, "clippy", "-p", "kv-research", "--all-targets", "--", "-D", "warnings")
         # op_replay is cfg(test-utils, linux). The default-feature pass above

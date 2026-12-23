@@ -851,7 +851,7 @@ fn wake_fd_coalesces_and_close_notices_classify_the_route() {
     wake.signal().unwrap();
     assert!(wake.consume().unwrap());
     assert!(!wake.consume().unwrap());
-    let notice = format!("{WAIT_UNAVAILABLE}: provider verbs has no completion queue wait fd");
+    let notice = format!("{WAIT_UNAVAILABLE}: poll: invalid argument");
     assert!(TcpError::owner_closed(&notice).is_wait_unavailable());
     assert!(!TcpError::owner_closed("owner node is shutting down").is_wait_unavailable());
     assert!(!TcpError::new("peer closed the connection").is_wait_unavailable());
