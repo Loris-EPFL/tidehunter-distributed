@@ -278,8 +278,6 @@ struct ScriptedPages {
     stream: crate::distributed::frame::Stream,
     fixture: Fixture,
     appended: u64,
-    /// The page write limit appends see: 0 keeps every frame in the buffer.
-    max_write: u64,
 }
 
 impl ScriptedPages {
@@ -295,7 +293,6 @@ impl ScriptedPages {
             stream: log_stream(&fixture.config.partition),
             fixture,
             appended: 0,
-            max_write: 0,
         }
     }
 
@@ -315,14 +312,7 @@ impl ScriptedPages {
         let start = self.appended;
         let mut assembly = self.lanes.dispatch(&frame);
         self.pages
-            .append(
-                start,
-                &frame,
-                &mut self.lanes,
-                &mut assembly,
-                &self.stream,
-                self.max_write,
-            )
+            .append(start, &frame, &mut self.lanes, &mut assembly, &self.stream)
             .expect("append");
         self.appended += frame.len() as u64;
         (start, self.appended)
@@ -348,49 +338,43 @@ impl ScriptedPages {
         let start = self.appended;
         let mut assembly = self.lanes.dispatch(&frame);
         self.pages
-            .append(
-                start,
-                &frame,
-                &mut self.lanes,
-                &mut assembly,
-                &self.stream,
-                self.max_write,
-            )
+            .append(start, &frame, &mut self.lanes, &mut assembly, &self.stream)
             .expect("append");
         self.appended += frame.len() as u64;
         (start, self.appended)
     }
 
-    /// Issue the next page write into `disk`, as the flush does into the
-    /// queue's buffer.
-    fn flush_into(&mut self, disk: &mut Vec<u8>, id: u64) -> bool {
-        let Some((base, (end, through))) = self
-            .pages
-            .flush_range(2, self.max_write)
-            .and_then(|(base, end)| Some((base, self.pages.bound_write(base, end)?)))
-        else {
-            return false;
+    /// Issue the next page write of at most `max_write` bytes into `disk`, as
+    /// the flush does into the queue's buffer.
+    fn flush_into(&mut self, disk: &mut Vec<u8>, id: u64, max_write: u64) {
+        let Some((base, end)) = self.pages.flush_range(2, max_write) else {
+            return;
         };
         let (from, to) = (base as usize, end as usize);
         disk.resize(disk.len().max(to), 0);
+        let mut pages = vec![0xaa; to - from];
         self.pages
-            .write_into(base, through, &mut disk[from..to])
+            .write_into(base, &mut pages)
             .expect("page write");
-        self.pages.release_held(through);
+        disk[from..to].copy_from_slice(&pages);
         self.pages
             .inflight
-            .push(scripted_write(id, base, end, through));
-        true
+            .push(scripted_write(id, base, end, self.appended.min(end)));
+    }
+
+    fn complete(&mut self, id: u64) {
+        self.pages.complete(id).expect("in flight");
+        self.pages.trim_to(self.pages.written_end);
     }
 }
 
-/// Frames above the lane limit stay out of the page buffer. Every page write,
-/// cut by the write bound or by a frame it cannot take whole, leaves the exact
-/// bytes of the appended frames, shared pages included.
+/// Frames above the lane limit stay out of the page buffer. Page writes smaller
+/// than a frame, completed out of order, leave the exact bytes of the appended
+/// frames, shared pages included.
 #[test]
 fn held_frames_reach_the_pages_as_appended() {
     let mut scripted = ScriptedPages::new(Fixture::large_values(256 * 1024));
-    scripted.max_write = 52 * page_end();
+    let max_write = 20 * page_end();
     let values = [
         100_000, 10, 70_000, 200_000, 10, 10, 66_000, 66_000, 10, 100_000,
     ];
@@ -415,7 +399,7 @@ fn held_frames_reach_the_pages_as_appended() {
         // Writes start and complete at different rates, out of order too.
         if sequence % 3 != 1 {
             id += 1;
-            scripted.flush_into(&mut disk, id);
+            scripted.flush_into(&mut disk, id, max_write);
         }
         if sequence % 4 == 2 {
             let done = match sequence % 8 {
@@ -423,21 +407,20 @@ fn held_frames_reach_the_pages_as_appended() {
                 _ => scripted.pages.inflight.first(),
             };
             if let Some(done) = done.map(|write| write.id) {
-                scripted.pages.complete(done);
+                scripted.complete(done);
             }
         }
     }
     for _ in 0..1000 {
         id += 1;
-        scripted.flush_into(&mut disk, id);
+        scripted.flush_into(&mut disk, id, max_write);
         if let Some(done) = scripted.pages.inflight.first().map(|write| write.id) {
-            scripted.pages.complete(done);
+            scripted.complete(done);
         } else if scripted.pages.written_end == scripted.appended {
             break;
         }
     }
     assert_eq!(scripted.pages.written_end, scripted.appended);
-    assert!(scripted.pages.held.is_empty());
     assert_eq!(disk[..expected.len()], expected[..]);
     assert!(disk[expected.len()..].iter().all(|byte| *byte == 0));
     assert!(
@@ -533,12 +516,10 @@ fn decode_large(fixture: &Fixture, offset: u64, frame: &[u8]) -> CompleteBatch {
     group.batches()[0].clone()
 }
 
-/// The pages the device gets for `[base, base + len)`: the buffered bytes and
-/// zeros after them, as a page write copies them.
+/// The pages the device gets for `[base, base + len)`.
 fn page_write(pages: &PackedPages, base: u64, len: usize) -> Vec<u8> {
-    let held = pages.buffered(base, len).expect("buffered page");
-    let mut out = vec![0u8; len];
-    out[..held.len()].copy_from_slice(held);
+    let mut out = vec![0xaa; len];
+    pages.write_into(base, &mut out).expect("buffered page");
     out
 }
 
