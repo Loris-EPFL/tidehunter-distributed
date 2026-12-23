@@ -611,51 +611,6 @@ fn second_break_while_rewriting_the_marker_recovers() {
     scenario.assert_all_readable();
 }
 
-/// Packed default layout: the marker's completion is lost while
-/// `write_leased_skip` waits in its own drain. Resume rewrites the marker
-/// bytes, drops its retained entry, and the later close succeeds.
-#[test]
-#[ignore = "a packed data break resume returns with the target drain"]
-fn packed_marker_completion_lost_during_drain_is_rewritten() {
-    let mut scenario = rollover_state_with(Fixture::new(6 * 4096), FramePacking::Pack, |client| {
-        client.leased_test_fail_write(-libc::ENODEV)
-    });
-    let marker = scenario.marker_bytes();
-    assert_eq!(
-        &marker[..8],
-        crate::crc::CrcFrame::skip_marker().as_ref(),
-        "the marker header was rewritten after the lost completion"
-    );
-    assert!(
-        marker[8..].iter().all(|byte| *byte == 0),
-        "the marker body is zero"
-    );
-    assert!(
-        scenario
-            .client
-            .leased_test_rewrites()
-            .iter()
-            .any(|(token, start, len, _)| {
-                *token == scenario.closing_token && *start == scenario.marker && *len == 4096
-            }),
-        "the marker was not rewritten"
-    );
-    assert!(
-        !scenario
-            .client
-            .live_leased
-            .retained
-            .iter()
-            .any(|frame| matches!(&frame.payload, RetainedBytes::Skip { .. })),
-        "the rewritten marker stayed in the retained list"
-    );
-    scenario
-        .client
-        .close_leased_extent(&mut scenario.released, None)
-        .expect("the close succeeds after the marker rewrite");
-    scenario.assert_all_readable();
-}
-
 /// A marker whose own completion was harvested is already on disk: the
 /// common marker-only drain drops its retained entry at once, so no later
 /// close/resume rewrites it.
@@ -675,7 +630,7 @@ fn completed_marker_is_dropped_before_close() {
                 .retained
                 .iter()
                 .any(|frame| frame.token == scenario.closing_token
-                    && matches!(frame.payload, RetainedBytes::Skip { .. })),
+                    && matches!(frame.payload, RetainedBytes::Skip)),
             "{packing:?}: a completed marker stayed retained"
         );
         scenario
@@ -780,7 +735,7 @@ fn second_break_after_closed_at_owner_skips_closed_extent() {
             .retained
             .iter()
             .any(|frame| frame.token == closing_token
-                && matches!(&frame.payload, RetainedBytes::Skip { .. })),
+                && matches!(&frame.payload, RetainedBytes::Skip)),
         "a closed extent still retained its marker"
     );
     let rewrites_before = scenario.client.leased_test_rewrites().len();
@@ -824,7 +779,7 @@ fn prune_retained_drops_adopted_current_frames_behind_closing_marker() {
             .retained
             .iter()
             .any(|frame| frame.token == scenario.closing_token
-                && matches!(&frame.payload, RetainedBytes::Skip { .. })),
+                && matches!(&frame.payload, RetainedBytes::Skip)),
         "the closing marker is retained before pruning"
     );
     scenario

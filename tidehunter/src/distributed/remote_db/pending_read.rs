@@ -27,8 +27,9 @@ pub use read_trace::ReadTraceSnapshot;
 pub(crate) use read_trace::{ReadTraceCallGuard, ReadTraceChild};
 
 /// Builder of the deterministic position hash used by the direct grant
-/// snapshots, page deduplication and the read rings' maps. The keys are engine
-/// positions and numbers this process assigns, never caller text.
+/// snapshots, page deduplication, the read rings' maps and the owner's version
+/// window. The keys are engine positions, versions and numbers this process
+/// assigns, never caller text.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PositionHashBuilder;
 
@@ -474,6 +475,12 @@ impl ReadService {
     #[cfg(test)]
     pub(super) fn direct_checked_out_rings_for_test(&self) -> usize {
         self.direct.checked_out_rings_for_test()
+    }
+
+    /// Take every ring a read of `owner` may claim until the guard drops.
+    #[cfg(test)]
+    pub(super) fn hold_rings_for_test(&self, owner: usize) -> impl Drop + '_ {
+        self.direct.hold_rings_for_test(Some(owner))
     }
 
     #[cfg(test)]

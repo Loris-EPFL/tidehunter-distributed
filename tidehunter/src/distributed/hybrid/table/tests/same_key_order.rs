@@ -1315,7 +1315,6 @@ fn flushes_between_the_relocation_view_and_the_re_point_keep_it_exact() {
             let baseline: Vec<_> = (0..64).map(|key| (key, false)).collect();
             fixture.publish(1, &baseline);
             fixture.applied(2);
-            fixture.durable(100);
             let cell = fixture.cell(0);
             fixture
                 .table

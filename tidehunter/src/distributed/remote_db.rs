@@ -1108,6 +1108,10 @@ impl RemoteDatabaseConfig {
                 // Retention inequality: a resume window must retain every
                 // write the cap admits at its largest size. Packed pages admit
                 // page writes, not just frames, and their default cap is two.
+                // The packed layout retains no write; the check stays for it
+                // so that the accepted configurations do not change. It does
+                // not keep the page writes in flight within
+                // `max_inflight_bytes`.
                 let packed = self.effective_frame_packing().is_pack();
                 let page_writes = self.target_inflight.unwrap_or(if packed {
                     PACKED_PAGE_INFLIGHT_DEFAULT
@@ -1634,6 +1638,33 @@ pub struct WriteProfileSnapshot {
     pub profile_activation_errors: u64,
     pub profile_capture_errors: u64,
     pub profile: super::tcp::ConnectionProfile,
+}
+
+/// The rows of one owner read of a multi-get.
+struct PageRows<'a> {
+    /// The key each member must name, and its position.
+    rows: Vec<(&'a [u8], VersionPosition)>,
+    /// The index key of each row.
+    reduced_keys: Vec<Cow<'a, [u8]>>,
+    /// The result each row answers.
+    slots: Vec<usize>,
+    /// The rows of one owner, split from a read that met its deadline.
+    alone: bool,
+}
+
+impl<'a> PageRows<'a> {
+    /// The rows at the indexes of `picked`, its second field.
+    fn select(&self, picked: &[(usize, usize)], alone: bool) -> Self {
+        Self {
+            rows: picked.iter().map(|&(_, row)| self.rows[row]).collect(),
+            reduced_keys: picked
+                .iter()
+                .map(|&(_, row)| self.reduced_keys[row].clone())
+                .collect(),
+            slots: picked.iter().map(|&(_, row)| self.slots[row]).collect(),
+            alone,
+        }
+    }
 }
 
 pub struct RemoteDatabase {
@@ -3090,10 +3121,10 @@ impl RemoteDatabase {
     /// owner read per owner while one wave of members fits the read byte gate
     /// (`pending_read/admission.rs`). A wave above it is split, so one call can
     /// issue several owner reads per owner (see [`Self::get_many_with`]). A
-    /// failed owner page
-    /// re-reads every slot through the scalar path so one bad member fails only
-    /// its own slot; the reduced scalar read also verifies the full key. A page
-    /// that hit its deadline fails the call.
+    /// failed owner page re-reads every slot through the scalar path so one bad
+    /// member fails only its own slot; the reduced scalar read also verifies the
+    /// full key. A page that met its deadline is not re-read per slot (see
+    /// [`Self::after_deadline`]).
     ///
     /// Every key is resolved at the one sampled `cut`: a publication landing
     /// mid-call must not let different slots observe different publication
@@ -3129,7 +3160,7 @@ impl RemoteDatabase {
     /// Both batch reads. A failed owner page is re-read through the scalar path
     /// per slot, which re-resolves each key exactly once and reports the error
     /// only on the slot whose member failed, matching native `multi_get`. A
-    /// page deadline fails the keys of that page alone.
+    /// page deadline fails only the keys that needed the read that missed it.
     fn get_many_with<K: AsRef<[u8]>>(
         &self,
         ks: KeySpace,
@@ -3252,96 +3283,67 @@ impl RemoteDatabase {
                 trace.event("value_fetch_started");
             }
             let fetch_started = timing.then(Instant::now);
-            let fetched = if descriptor.need_check_index_key() {
-                // A reduced index entry is shared by every full key with the same
-                // reduction, so the batch must return the member's own key: only
-                // that key binds the value, exactly as the scalar read does.
-                self.reader.read_many_entries(ks, &rows).map(|entries| {
-                    let refill = refill && descriptor.value_cache_size().is_some();
-                    for ((slot, (reduced, position)), entry) in
-                        slots.iter().copied().zip(&rows).zip(entries)
-                    {
-                        let Some((full_key, value)) = entry else {
-                            results[slot] = Ok(None);
-                            continue;
-                        };
-                        if full_key.as_ref() != keys[slot].as_ref() {
-                            // The member names another full key that shares this
-                            // reduction: this key is absent.
-                            results[slot] = Ok(None);
-                            continue;
-                        }
-                        if refill {
-                            table.refill_value(
-                                ks,
-                                Bytes::copy_from_slice(reduced),
-                                *position,
-                                full_key,
-                                value.clone(),
-                            );
-                        }
-                        results[slot] = Ok(Some(value));
-                    }
-                })
-            } else {
-                self.reader.read_many(ks, &rows).map(|values| {
-                    let refill = refill && descriptor.value_cache_size().is_some();
-                    for (((slot, reduced), (full, position)), value) in slots
-                        .iter()
-                        .copied()
-                        .zip(reduced_keys.drain(..))
-                        .zip(&rows)
-                        .zip(values)
-                    {
-                        if refill && let Some(value) = &value {
-                            let full = Bytes::copy_from_slice(full);
-                            let reduced = match reduced {
-                                Cow::Owned(hashed) => hashed.into(),
-                                // Fixed and variable-length keys are their
-                                // own index key.
-                                Cow::Borrowed(_) => full.clone(),
-                            };
-                            table.refill_value(ks, reduced, *position, full, value.clone());
-                        }
-                        results[slot] = Ok(value);
-                    }
-                })
-            };
-            // A failed batched page cannot attribute the failure to one slot,
-            // so the page falls back to the scalar read per slot: one bad
-            // member fails only its own key, like native `multi_get`. The
-            // scalar read also re-resolves a retired member exactly once and
-            // verifies the full key for a reduced index. A deadline is not a
-            // member error: the re-reads would wait it out once per slot, so it
-            // fails the keys of this page as it is.
-            match fetched {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                    late.extend_from_slice(error.late_owners());
-                    for &slot in &slots {
-                        results[slot] = Err(LocalDbError::with_kind(error.kind(), error.message()));
-                    }
-                }
-                Err(_) => {
-                    for ((slot, reduced), (_, position)) in
-                        slots.iter().copied().zip(&reduced_keys).zip(&rows)
-                    {
-                        if !late.is_empty()
-                            && waits_on_late(*position).is_some_and(|node| late.contains(&node))
-                        {
-                            results[slot] = Err(waited());
-                            continue;
-                        }
-                        results[slot] = self.read_value(
+            // The page is one group. A deadline replaces it with smaller ones
+            // (`after_deadline`); only then `split` allocates.
+            let mut next = Some(PageRows {
+                rows,
+                reduced_keys,
+                slots,
+                alone: false,
+            });
+            let mut split: Vec<PageRows<'_>> = Vec::new();
+            while let Some(mut group) = next.take().or_else(|| split.pop()) {
+                // A failed batched page cannot attribute the failure to one
+                // slot, so the page falls back to the scalar read per slot: one
+                // bad member fails only its own key, like native `multi_get`.
+                // The scalar read also re-resolves a retired member exactly
+                // once and verifies the full key for a reduced index. A
+                // deadline is not a member error: the re-reads would wait it
+                // out once per slot.
+                match self.fetch_rows(ks, keys, &mut group, refill, &mut results) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                        self.after_deadline(
                             ks,
-                            keys[slot].as_ref(),
-                            Cow::Borrowed(reduced),
-                            cut,
-                            ResolvedValue::Position(*position),
-                            refill,
+                            &group,
+                            &error,
+                            &mut late,
+                            &mut split,
+                            &mut results,
                         );
-                        if let Err(error) = &results[slot] {
-                            late.extend_from_slice(error.late_owners());
+                    }
+                    Err(_) => {
+                        for ((slot, reduced), (_, position)) in group
+                            .slots
+                            .iter()
+                            .copied()
+                            .zip(&group.reduced_keys)
+                            .zip(&group.rows)
+                        {
+                            if !late.is_empty()
+                                && self
+                                    .reader
+                                    .owner_to_fetch(
+                                        ks,
+                                        *position,
+                                        descriptor.need_check_index_key(),
+                                    )
+                                    .is_some_and(|node| late.contains(&node))
+                            {
+                                results[slot] = Err(waited());
+                                continue;
+                            }
+                            results[slot] = self.read_value(
+                                ks,
+                                keys[slot].as_ref(),
+                                Cow::Borrowed(reduced),
+                                cut,
+                                ResolvedValue::Position(*position),
+                                refill,
+                            );
+                            if let Err(error) = &results[slot] {
+                                late.extend_from_slice(error.late_owners());
+                            }
                         }
                     }
                 }
@@ -3354,6 +3356,144 @@ impl RemoteDatabase {
         }
         self.ensure_healthy()?;
         Ok(results)
+    }
+
+    /// One batched owner read of `group`, answering the result of each of its
+    /// slots. An error leaves every slot of the group unanswered.
+    fn fetch_rows<K: AsRef<[u8]>>(
+        &self,
+        ks: KeySpace,
+        keys: &[K],
+        group: &mut PageRows<'_>,
+        refill: bool,
+        results: &mut [Result<Option<Bytes>, LocalDbError>],
+    ) -> Result<(), LocalDbError> {
+        let table = &self.core.table;
+        let descriptor = table.ks_desc(ks);
+        let PageRows {
+            rows,
+            reduced_keys,
+            slots,
+            ..
+        } = group;
+        let refill = refill && descriptor.value_cache_size().is_some();
+        if descriptor.need_check_index_key() {
+            // A reduced index entry is shared by every full key with the same
+            // reduction, so the batch must return the member's own key: only
+            // that key binds the value, exactly as the scalar read does.
+            let entries = self.reader.read_many_entries(ks, rows)?;
+            for ((slot, (reduced, position)), entry) in
+                slots.iter().copied().zip(rows.iter()).zip(entries)
+            {
+                let Some((full_key, value)) = entry else {
+                    results[slot] = Ok(None);
+                    continue;
+                };
+                if full_key.as_ref() != keys[slot].as_ref() {
+                    // The member names another full key that shares this
+                    // reduction: this key is absent.
+                    results[slot] = Ok(None);
+                    continue;
+                }
+                if refill {
+                    table.refill_value(
+                        ks,
+                        Bytes::copy_from_slice(reduced),
+                        *position,
+                        full_key,
+                        value.clone(),
+                    );
+                }
+                results[slot] = Ok(Some(value));
+            }
+        } else {
+            let values = self.reader.read_many(ks, rows)?;
+            for (((slot, reduced), (full, position)), value) in slots
+                .iter()
+                .copied()
+                .zip(reduced_keys.drain(..))
+                .zip(rows.iter())
+                .zip(values)
+            {
+                if refill && let Some(value) = &value {
+                    let full = Bytes::copy_from_slice(full);
+                    let reduced = match reduced {
+                        Cow::Owned(hashed) => hashed.into(),
+                        // Fixed and variable-length keys are their own index
+                        // key.
+                        Cow::Borrowed(_) => full.clone(),
+                    };
+                    table.refill_value(ks, reduced, *position, full, value.clone());
+                }
+                results[slot] = Ok(value);
+            }
+        }
+        Ok(())
+    }
+
+    /// What a deadline of `group` leaves. A failure belongs to the keys that
+    /// needed the failed read, as in native `multi_get`: the read cache answers
+    /// what it holds, the keys of a late owner fail, and the others are read
+    /// again in `split`. When the deadline names no owner (a wait for a ring or
+    /// for the byte gate), the rows of each owner are read alone. An owner
+    /// whose rows met a deadline alone is not waited for again.
+    fn after_deadline<'a>(
+        &self,
+        ks: KeySpace,
+        group: &PageRows<'a>,
+        error: &LocalDbError,
+        late: &mut Vec<usize>,
+        split: &mut Vec<PageRows<'a>>,
+        results: &mut [Result<Option<Bytes>, LocalDbError>],
+    ) {
+        let entries = self.core.table.ks_desc(ks).need_check_index_key();
+        let failed = || LocalDbError::with_kind(error.kind(), error.message());
+        let mut named = false;
+        for &owner in error.late_owners() {
+            if !late.contains(&owner) {
+                late.push(owner);
+                named = true;
+            }
+        }
+        // `(owner, row)` of the rows to read again, and the owners this read
+        // asked.
+        let mut left: Vec<(usize, usize)> = Vec::new();
+        let mut asked: SmallVec<[usize; 4]> = SmallVec::new();
+        for (row, (&(_, position), &slot)) in group.rows.iter().zip(&group.slots).enumerate() {
+            if !entries && let Some(value) = self.reader.cached_value(ks, position) {
+                results[slot] = Ok(Some(value));
+                continue;
+            }
+            let owner = self.reader.owner_to_fetch(ks, position, entries);
+            if let Some(owner) = owner
+                && !asked.contains(&owner)
+            {
+                asked.push(owner);
+            }
+            match owner {
+                Some(owner) if !late.contains(&owner) => left.push((owner, row)),
+                _ => results[slot] = Err(failed()),
+            }
+        }
+        // Each retry asks fewer owners: a newly late one is left out, or one
+        // owner is asked alone, and a lone owner is not asked again.
+        if named {
+            if !left.is_empty() {
+                split.push(group.select(&left, false));
+            }
+        } else if asked.len() > 1 {
+            left.sort_unstable();
+            for rows in left.chunk_by(|a, b| a.0 == b.0) {
+                split.push(group.select(rows, true));
+            }
+        } else {
+            if group.alone {
+                late.extend_from_slice(&asked);
+            }
+            for (_, row) in left {
+                results[group.slots[row]] = Err(failed());
+            }
+        }
     }
 
     /// The live read: a scalar lookup at the live cut (every inserted entry

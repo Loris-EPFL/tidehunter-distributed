@@ -107,7 +107,8 @@ impl<'a> RelocationRunning<'a> {
         // AcqRel: the release pairs with the snapshot thread's Acquire load,
         // the acquire with the Release of the previous pass.
         if flag.swap(true, Ordering::AcqRel) {
-            return Err(LocalDbError::new("a relocation pass is already running").defer_relocation());
+            let refused = LocalDbError::new("a relocation pass is already running");
+            return Err(refused.defer_relocation());
         }
         Ok(Self(flag))
     }
@@ -686,13 +687,10 @@ impl ConcurrentRemoteDatabase {
                 promotion_cut,
                 ..
             } = core.snapshot_table_for_relocation(q, cancel)?;
-            // A store that keeps the previous cut is bounded by its flush
-            // frontier instead: it returns `stored = true` only when
-            // `Q <= last_processed_at_capture`, so `retain_processed` kept
-            // nothing of `[Q, capture)` in the overlay. The cut must cover the
-            // scan cut (Amendment 13a); every re-pointed version is below `Q`
-            // (exclusive as-of view). The precondition is checked here instead
-            // of trusted.
+            // The store is usable only when its cut covers the scan cut
+            // (Amendment 13a) and every re-point is in a blob it names; a write
+            // of another cell during the store does not count. The
+            // precondition is checked here instead of trusted.
             let usable = usable_after_snapshot(stored, forced, cut, promotion_cut, q);
             if !usable {
                 // The copies and in-memory re-points stay, unreferenced but
