@@ -85,8 +85,7 @@ fn parallel_pinned_tracker_gates_slot_reuse() {
     let fixture = Fixture::new_with_capacity(capacity);
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    // Pin the tracker at the top of its next service turn, under the
-    // publication lock.
+    // Pin the tracker at the top of its next service turn.
     let (entered, entering) = mpsc::sync_channel(1);
     let (resume, resumed) = mpsc::sync_channel(1);
     core.test_hooks.lock().actor_pause = Some((entered, resumed));

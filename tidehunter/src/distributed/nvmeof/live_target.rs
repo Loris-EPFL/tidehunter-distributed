@@ -1347,6 +1347,29 @@ impl LiveTargetManager {
         Ok(())
     }
 
+    /// Wait for every command the target admitted on `bindings`, by disabling
+    /// and re-enabling each namespace: the kernel's disable returns only after
+    /// the last one completed. Write protection refuses only commands that
+    /// arrive later and stays on the namespace across the toggle, so after
+    /// `write_protect` and this call no write can reach the files any more.
+    pub fn drain(&mut self, bindings: &[LiveTargetBinding]) -> io::Result<()> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        let result = bindings.iter().try_for_each(|binding| {
+            let enable = PathBuf::from("subsystems")
+                .join(&binding.nqn)
+                .join(format!("namespaces/{}/enable", binding.nsid));
+            self.put(&enable, "0")?;
+            self.put(&enable, "1")
+        });
+        if result.is_err() {
+            self.poisoned = true;
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
+    }
+
     /// Seal and remove one export. The subsystem goes with its last namespace.
     pub fn revoke(&mut self, binding: &LiveTargetBinding) -> io::Result<()> {
         self.revoke_all(&[binding])

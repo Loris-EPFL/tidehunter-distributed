@@ -1299,19 +1299,9 @@ impl ConcurrentRemoteDatabase {
         &self,
         mutations: Vec<Mutation>,
     ) -> Result<(Vec<RelocatedMember>, BatchVersion), LocalDbError> {
-        let (version, address) = self.database.core.write_relocated(mutations.clone())?;
-        // The batch is deterministic in (version, members): encoding it again
-        // yields the frame the owner stored, from which every member address and
-        // payload CRC follows exactly as publication derives them.
-        let id = BatchId::of_version(self.config.storage.database, version);
-        let batch = CompleteBatch::new_relocated(
-            &self.shape,
-            id,
-            version,
-            mutations,
-            self.config.storage.batch_limits,
-        )
-        .map_err(LocalDbError::component)?;
+        // Every member address and payload CRC follows from the written batch
+        // exactly as publication derives them.
+        let (version, address, batch) = self.database.core.write_relocated(mutations)?;
         let members = member_positions(&batch, address)
             .map_err(LocalDbError::component)?
             .into_iter()
