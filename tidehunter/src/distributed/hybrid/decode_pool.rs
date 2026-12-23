@@ -59,7 +59,8 @@ use std::time::Instant;
 /// One pooled page costs two cross-thread wakeups, about 8-10 us on the
 /// coordinator. Inline decode costs about 100 ns per member plus about 35 ns
 /// per KiB of payload. Measured on the campaign coordinator (4 pool workers,
-/// best of five, ns per page, inline / pooled):
+/// best of five, ns per page, inline / pooled; measured while the caller only
+/// waited, not again since it decodes one chunk itself):
 ///
 /// ```text
 /// value  8 members        16 members       32 members       64 members
