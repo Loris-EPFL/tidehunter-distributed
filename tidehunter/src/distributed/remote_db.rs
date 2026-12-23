@@ -36,6 +36,7 @@ use super::types::{BatchVersion, MutationVersion};
 use super::write_timeline::{WriteTimeline, WriteTimelineSample, WriteTimelineStage, WriteWait};
 use crate::db::CONTROL_REGION_FILE;
 use crate::key_shape::{KeyShape, KeySpace};
+use crate::large_table::LevelStamp;
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use minibytes::Bytes;
@@ -2665,9 +2666,10 @@ impl RemoteDatabase {
     ///
     /// `refill` installs a fetched value into the native per-cell LRU, exactly
     /// what native `Db::get` does and native `DbCheckpoint::get` does not, so a
-    /// checkpoint or presence read passes `false`. A resident answer needs no
-    /// refill: it came from that LRU. A keyspace without a value cache has no
-    /// LRU to fill, and the refill then costs nothing.
+    /// checkpoint or presence read passes `None`. It carries the stamp the
+    /// resolve took. A resident answer needs no refill: it came from that LRU.
+    /// A keyspace without a value cache has no LRU to fill, and the refill then
+    /// costs nothing.
     pub(super) fn read_value(
         &self,
         ks: KeySpace,
@@ -2675,7 +2677,7 @@ impl RemoteDatabase {
         reduced: Cow<'_, [u8]>,
         cut: BatchVersion,
         resolved: ResolvedValue,
-        refill: bool,
+        refill: Option<&LevelStamp>,
     ) -> Result<Option<Bytes>, LocalDbError> {
         let table = &self.core.table;
         let descriptor = table.ks_desc(ks);
@@ -2688,14 +2690,15 @@ impl RemoteDatabase {
                 );
             }
         };
-        let refill = refill && descriptor.value_cache_size().is_some();
+        let refill = refill.filter(|_| descriptor.value_cache_size().is_some());
         if is_empty_value_position(descriptor, key, position) {
             let value = Bytes::new();
-            if refill {
-                table.refill_value(
+            if let Some(stamp) = refill {
+                table.refill_resolved(
                     ks,
                     reduced.into_owned().into(),
                     position,
+                    stamp,
                     Bytes::copy_from_slice(key),
                     value.clone(),
                 );
@@ -2715,13 +2718,14 @@ impl RemoteDatabase {
             if full_key.as_ref() != key {
                 return Ok(None);
             }
-            if refill {
+            if let Some(stamp) = refill {
                 // The member's own key is the key the value is stored under, and
                 // it is the one the read just bound the value to.
-                table.refill_value(
+                table.refill_resolved(
                     ks,
                     reduced.into_owned().into(),
                     position,
+                    stamp,
                     full_key,
                     value.clone(),
                 );
@@ -2729,11 +2733,14 @@ impl RemoteDatabase {
             return Ok(Some(value));
         }
         let value = reader.read_with_resolve(ks, key, position, resolve, false)?;
-        if refill && let Some(value) = &value {
-            table.refill_value(
+        if let Some(stamp) = refill
+            && let Some(value) = &value
+        {
+            table.refill_resolved(
                 ks,
                 reduced.into_owned().into(),
                 position,
+                stamp,
                 Bytes::copy_from_slice(key),
                 value.clone(),
             );
@@ -2762,7 +2769,13 @@ impl RemoteDatabase {
         let timing = self.reader.profile_timing();
         let resolve_started = timing.then(Instant::now);
         let reduced = self.core.table.ks_desc(ks).reduce_key(key);
-        let resolved = self.core.table.resolve_value(ks, &reduced, cut)?;
+        let mut stamp = LevelStamp::new();
+        let resolved = self.core.table.resolve_value_stamped(
+            ks,
+            &reduced,
+            cut,
+            refill.then_some(&mut stamp),
+        )?;
         if let Some(started) = resolve_started {
             self.core
                 .read_resolve_ns
@@ -2772,7 +2785,7 @@ impl RemoteDatabase {
             return Ok(None);
         };
         let fetch_started = timing.then(Instant::now);
-        let value = self.read_value(ks, key, reduced, cut, resolved, refill);
+        let value = self.read_value(ks, key, reduced, cut, resolved, refill.then_some(&stamp));
         if let Some(started) = fetch_started {
             self.core
                 .value_read_ns
@@ -2810,7 +2823,7 @@ impl RemoteDatabase {
         }
         // Native `exists` never refills the LRU: presence is not a value read.
         Ok(self
-            .read_value(ks, key, reduced, cut, resolved, false)?
+            .read_value(ks, key, reduced, cut, resolved, None)?
             .is_some())
     }
 
@@ -2894,6 +2907,11 @@ impl RemoteDatabase {
         // Owners whose read deadline passed in this call: they are not waited
         // for again, so one dead owner costs one timeout per call.
         let mut late: Vec<usize> = Vec::new();
+        // The resolve stamps of the slots that may refill the value cache,
+        // indexed by slot; empty without a value cache.
+        let refills = refill && descriptor.value_cache_size().is_some();
+        let mut stamps: Vec<LevelStamp> = Vec::new();
+        let no_stamp = LevelStamp::new();
         let waited = || {
             LocalDbError::with_kind(
                 std::io::ErrorKind::TimedOut,
@@ -2915,7 +2933,10 @@ impl RemoteDatabase {
             for key in page {
                 let key = key.as_ref();
                 let reduced = descriptor.reduce_key(key);
-                match table.resolve_value(ks, &reduced, cut) {
+                let mut stamp = LevelStamp::new();
+                let resolved =
+                    table.resolve_value_stamped(ks, &reduced, cut, refills.then_some(&mut stamp));
+                match resolved {
                     Ok(Some(ResolvedValue::Resident { full_key, value })) => {
                         results.push(Ok((!descriptor.need_check_index_key()
                             || full_key.as_ref() == key)
@@ -2924,11 +2945,12 @@ impl RemoteDatabase {
                     Ok(Some(ResolvedValue::Position(position))) => {
                         if is_empty_value_position(descriptor, key, position) {
                             let value = Bytes::new();
-                            if refill && descriptor.value_cache_size().is_some() {
-                                table.refill_value(
+                            if refills {
+                                table.refill_resolved(
                                     ks,
                                     reduced.into_owned().into(),
                                     position,
+                                    &stamp,
                                     Bytes::copy_from_slice(key),
                                     value.clone(),
                                 );
@@ -2942,6 +2964,10 @@ impl RemoteDatabase {
                             slots.reserve(page.len());
                         }
                         slots.push(results.len());
+                        if refills {
+                            stamps.resize_with(results.len(), LevelStamp::new);
+                            stamps.push(stamp);
+                        }
                         let row_key = match &reduced {
                             // A reducing keyspace's index key is a slice of
                             // the caller's key.
@@ -3007,7 +3033,7 @@ impl RemoteDatabase {
                 // once and verifies the full key for a reduced index. A
                 // deadline is not a member error: the re-reads would wait it
                 // out once per slot.
-                match self.fetch_rows(ks, keys, &mut group, refill, &mut results) {
+                match self.fetch_rows(ks, keys, &mut group, refill, &stamps, &mut results) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                         self.after_deadline(
@@ -3046,7 +3072,7 @@ impl RemoteDatabase {
                                 Cow::Borrowed(reduced),
                                 cut,
                                 ResolvedValue::Position(*position),
-                                refill,
+                                refill.then(|| stamps.get(slot).unwrap_or(&no_stamp)),
                             );
                             if let Err(error) = &results[slot] {
                                 late.extend_from_slice(error.late_owners());
@@ -3073,8 +3099,11 @@ impl RemoteDatabase {
         keys: &[K],
         group: &mut PageRows<'_>,
         refill: bool,
+        stamps: &[LevelStamp],
         results: &mut [Result<Option<Bytes>, LocalDbError>],
     ) -> Result<(), LocalDbError> {
+        let no_stamp = LevelStamp::new();
+        let stamp = |slot: usize| stamps.get(slot).unwrap_or(&no_stamp);
         let table = &self.core.table;
         let descriptor = table.ks_desc(ks);
         let PageRows {
@@ -3103,10 +3132,11 @@ impl RemoteDatabase {
                     continue;
                 }
                 if refill {
-                    table.refill_value(
+                    table.refill_resolved(
                         ks,
                         Bytes::copy_from_slice(reduced),
                         *position,
+                        stamp(slot),
                         full_key,
                         value.clone(),
                     );
@@ -3130,7 +3160,7 @@ impl RemoteDatabase {
                         // key.
                         Cow::Borrowed(_) => full.clone(),
                     };
-                    table.refill_value(ks, reduced, *position, full, value.clone());
+                    table.refill_resolved(ks, reduced, *position, stamp(slot), full, value.clone());
                 }
                 results[slot] = Ok(value);
             }

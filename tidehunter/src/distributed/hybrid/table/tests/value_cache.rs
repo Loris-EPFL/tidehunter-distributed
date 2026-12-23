@@ -16,6 +16,7 @@ use super::{position, version};
 use crate::distributed::codec::RecordKind;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
+use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::snapshot::rebuild_control_region;
 use crate::distributed::hybrid::table::{
     HybridTable, PublishedMutation, RelocationApply, ResolvedValue,
@@ -23,6 +24,7 @@ use crate::distributed::hybrid::table::{
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceConfig, KeyType};
+use crate::large_table::LevelStamp;
 use crate::metrics::Metrics;
 use crate::relocation::Decision;
 use minibytes::{Bytes, BytesOwner};
@@ -535,6 +537,75 @@ fn a_live_hit_answers_from_the_value_cache_without_reading_the_index() {
         fixture.lookup(1, version(3)).is_none(),
         "a cut read resolves the index, which no longer names the key",
     );
+}
+
+/// Publishes key 1 and then key 2, which evicts key 1 from the one-entry
+/// cache, and flushes both out of memory; then resolves key 1 from disk, as a
+/// live read does.
+fn resolved_from_disk(fixture: &Cached) -> (VersionPosition, LevelStamp) {
+    fixture.publish(RecordKind::Put, 1, 2, b"one");
+    fixture.publish(RecordKind::Put, 2, 3, b"two");
+    fixture.table.advance_applied(version(4));
+    fixture.flush_to_unloaded(version(4));
+    let mut stamp = LevelStamp::new();
+    let resolved = fixture
+        .table
+        .resolve_value_stamped(
+            fixture.ks(),
+            &[1; 4],
+            fixture.table.live_cut(),
+            Some(&mut stamp),
+        )
+        .expect("resolve");
+    let Some(ResolvedValue::Position(position)) = resolved else {
+        panic!("key 1 is only on disk, got {resolved:?}");
+    };
+    assert!(!stamp.is_empty(), "the walk took a stamp");
+    (position, stamp)
+}
+
+fn refill_one(fixture: &Cached, position: VersionPosition, stamp: &LevelStamp) {
+    let key = Bytes::from_static(&[1; 4]);
+    fixture.table.refill_resolved(
+        fixture.ks(),
+        key.clone(),
+        position,
+        stamp,
+        key,
+        Bytes::from_static(b"one"),
+    );
+}
+
+/// As native's read, a refill also caches the value of a key that only the
+/// on-disk index holds.
+#[test]
+fn a_refill_of_a_disk_only_key_fills_the_cache() {
+    let fixture = Cached::new("hybrid-cache-refill-disk", 1, 1);
+    let (position, stamp) = resolved_from_disk(&fixture);
+    refill_one(&fixture, position, &stamp);
+    assert_eq!(fixture.value_now(1).as_deref(), Some(&b"one"[..]));
+}
+
+/// The order resolve, newer write, refill fills nothing, also when the newer
+/// write was flushed and left memory before the refill.
+#[test]
+fn a_refill_after_a_newer_write_of_a_disk_only_key_fills_nothing() {
+    for flush in [false, true] {
+        let fixture = Cached::new("hybrid-cache-refill-disk-race", 1, 1);
+        let (position, stamp) = resolved_from_disk(&fixture);
+        fixture.publish(RecordKind::Delete, 1, 5, b"");
+        // A later put of key 2 evicts whatever key 1 has in the cache.
+        fixture.publish(RecordKind::Put, 2, 6, b"two");
+        fixture.table.advance_applied(version(7));
+        if flush {
+            fixture.flush_to_unloaded(version(7));
+        }
+        refill_one(&fixture, position, &stamp);
+        assert!(
+            fixture.lookup(1, fixture.table.live_cut()).is_none(),
+            "the deleted key stays deleted (flushed: {flush})"
+        );
+    }
 }
 
 /// A live read answers from the value cache alone, so the cache must never hold
