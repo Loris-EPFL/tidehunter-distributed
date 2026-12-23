@@ -264,6 +264,24 @@ fn capacity_eviction_skips_a_grant_with_an_active_direct_reader() {
 }
 
 #[test]
+fn a_full_grant_cache_goes_over_its_capacity_rather_than_refuse() {
+    let mut fixture = fixture();
+    let slot = direct_file_slot(&fixture, (1, 2, 1, 0));
+    slot.try_acquire().expect("active direct reference");
+    let mut cache = direct_control_cache_with_grant(&mut fixture, &slot);
+    cache.set_grant_capacity(1);
+    cache
+        .make_grant_room(&mut fixture.client)
+        .expect("a busy grant is no refusal");
+    assert_eq!(cache.grants.len(), 1, "the busy grant is kept");
+    slot.release().expect("reference releases");
+    cache
+        .make_grant_room(&mut fixture.client)
+        .expect("eviction");
+    assert!(cache.grants.is_empty(), "the idle grant makes the room");
+}
+
+#[test]
 fn shutdown_control_keeps_a_deferred_slot_until_its_reader_releases() {
     let mut fixture = fixture();
     let slot = direct_file_slot(&fixture, (1, 2, 1, 0));
