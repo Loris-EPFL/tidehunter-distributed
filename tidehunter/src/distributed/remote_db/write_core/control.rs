@@ -151,7 +151,12 @@ impl WriteCore {
             Err(error) => {
                 // Relaxed: a diagnostic count and its log limit order nothing.
                 self.store_deferrals.fetch_add(1, Ordering::Relaxed);
-                if self.store_deferrals_logged.fetch_or(reason, Ordering::Relaxed) & reason == 0 {
+                if self
+                    .store_deferrals_logged
+                    .fetch_or(reason, Ordering::Relaxed)
+                    & reason
+                    == 0
+                {
                     eprintln!("warning: region store deferred, the previous one stays: {error}");
                 }
                 *deferral = Some(error);

@@ -408,8 +408,7 @@ fn a_pass_whose_copies_cannot_be_synced_stores_nothing_and_the_next_pass_complet
     let cancel = AtomicBool::new(false);
     let targeted_syncs = core.durable_cut_stats().targeted_syncs;
     let receipt = std::thread::scope(|scope| {
-        let relocation =
-            scope.spawn(|| db.remote_for_test().relocation_pass(false, &cancel));
+        let relocation = scope.spawn(|| db.remote_for_test().relocation_pass(false, &cancel));
         entered
             .recv_timeout(WAIT)
             .expect("the store nudged the owner into its sync");
@@ -432,7 +431,11 @@ fn a_pass_whose_copies_cannot_be_synced_stores_nothing_and_the_next_pass_complet
     });
     assert!(receipt.deferred, "{receipt:?}");
     assert_eq!(receipt.stored_target, None, "{receipt:?}");
-    assert_eq!(core.table.stored_cut(), stored, "no region names the copies");
+    assert_eq!(
+        core.table.stored_cut(),
+        stored,
+        "no region names the copies"
+    );
     core.ensure_healthy()
         .expect("a cancelled pass is not a failure");
     resume.send(()).unwrap();

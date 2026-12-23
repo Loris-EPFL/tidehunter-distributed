@@ -838,10 +838,7 @@ impl Loader for HybridLoader {
     }
 
     fn last_processed(&self) -> BatchVersion {
-        compose_last_processed(
-            self.cuts.applied(),
-            self.cuts.lowest_held(),
-        )
+        compose_last_processed(self.cuts.applied(), self.cuts.lowest_held())
     }
 
     fn last_processed_with_bytes(&self) -> (BatchVersion, u64) {

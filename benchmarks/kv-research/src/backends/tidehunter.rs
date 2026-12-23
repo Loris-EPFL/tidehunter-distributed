@@ -1339,10 +1339,7 @@ fn open_local_fixture(
         Some(_) => return Err("local leased fixture owner count changed on reopen".into()),
         None => fresh_owners(u32::try_from(owner_count)?)?,
     };
-    let LocalFixtureTuning {
-        geometry,
-        index,
-    } = tuning;
+    let LocalFixtureTuning { geometry, index } = tuning;
     let geometry = geometry.unwrap_or(LocalGeometry {
         fragment_bytes: NATIVE_FRAGMENT_BYTES,
         wal_file_bytes: NATIVE_WAL_FILE_BYTES,

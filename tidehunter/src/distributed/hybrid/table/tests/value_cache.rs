@@ -140,7 +140,8 @@ impl Cached {
     /// Forces one snapshot pass that flushes every dirty cell and unloads it,
     /// leaving the published value only in the native per-cell LRU.
     fn flush_to_unloaded(&self, cut: BatchVersion) {
-        rebuild_control_region(&self.table, true, Some(cut), &[], &[], |_| Ok(true)).expect("forced flush");
+        rebuild_control_region(&self.table, true, Some(cut), &[], &[], |_| Ok(true))
+            .expect("forced flush");
     }
 
     /// The value the LRU holds for `key`, failing the test when the index names

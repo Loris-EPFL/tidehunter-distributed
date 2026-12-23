@@ -1091,7 +1091,8 @@ impl DurableCut {
             self.shared.stopping.store(true, Ordering::Release);
             self.shared.advanced_cv.notify_all();
         }
-        for ((wake, poller), control) in running.pollers.into_iter().zip(&self.shared.poller_wakes) {
+        for ((wake, poller), control) in running.pollers.into_iter().zip(&self.shared.poller_wakes)
+        {
             // Cannot fail (a full eventfd counter is already readable); a lost
             // wake would only delay this stop to the owner's poll deadline.
             let _ = wake.signal();
@@ -1258,11 +1259,7 @@ fn valid_report(report: &DurableProgressReport, epoch: u64) -> bool {
 }
 
 /// Service loop: runs until `Stop` or until every sender is gone.
-fn run_actor(
-    inbox: &mpsc::Receiver<Message>,
-    shared: &Shared,
-    mut tracker: Tracker,
-) {
+fn run_actor(inbox: &mpsc::Receiver<Message>, shared: &Shared, mut tracker: Tracker) {
     let drain = shared.owners.len() + 8;
     let mut persisted = 0u64;
     let mut receipted = vec![0u64; shared.owners.len()];
