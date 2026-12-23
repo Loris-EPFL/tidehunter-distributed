@@ -3197,8 +3197,7 @@ fn a_sampled_group_resumes_a_lost_controller_on_submit() {
     timeline.arm(1, 1).expect("the timeline arms one sample");
     let batch = fixture.batch(1);
     let sample = timeline.begin(0).expect("the sampled operation begins");
-    timeline.operation(sample, batch.id().operation);
-    timeline.batch(batch.id().operation, batch.version());
+    timeline.batch(sample, batch.id().operation, batch.version());
     let receipts = client
         .submit_and_drain_leased_group(1, vec![batch], &timeline, 2)
         .expect("the sampled group resumes the lost controller");

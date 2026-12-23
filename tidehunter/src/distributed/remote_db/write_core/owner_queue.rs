@@ -77,9 +77,8 @@ impl OwnerQueue {
         }
     }
 
-    /// Window allocation follows identity shards and key shards, each ascending.
-    /// Freeze all selected owner orders last, also ascending and deduplicated,
-    /// so preflight can fail without allocating any member of the window.
+    /// Freezes all selected owner orders, ascending and deduplicated, so
+    /// preflight can fail without allocating any member of the window.
     pub(super) fn with_owners<T>(
         owners: &[(usize, &Self)],
         allocate: impl FnOnce(&mut LockedOwnerOrders<'_>) -> T,

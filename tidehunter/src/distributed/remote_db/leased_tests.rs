@@ -1,4 +1,5 @@
 //! Real TCP control and local-file io_uring tests for the leased owner worker.
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 
 use crate::distributed::hybrid::loader::{AllocationView, allocation_capacity};
@@ -876,17 +877,14 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
         // One request per frame: the wait below covers the shutdown close, not
         // the coalescing threshold.
         client.lock().leased_test_coalesce_every_frame();
-        let operation = fixture.operation(0, 0);
-        database
-            .write_batch(
-                operation,
-                vec![Mutation::Put {
-                    keyspace: KeySpace(0),
-                    key: b"key1"[..].into(),
-                    value: vec![0; 32].into(),
-                }],
-            )
-            .unwrap();
+        on_owner(0, || {
+            database.write_batch(vec![Mutation::Put {
+                keyspace: KeySpace(0),
+                key: b"key1"[..].into(),
+                value: vec![0; 32].into(),
+            }])
+        })
+        .unwrap();
         let metrics = database.core.live_metrics.as_ref().unwrap().clone();
         // Progress wait on adoption counters.
         let deadline = Instant::now() + PROGRESS_CAP;
@@ -1038,17 +1036,14 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
     let database = fixture.open();
     let client = database.core.clients[0].client.clone();
     client.lock().leased_test_coalesce_every_frame();
-    let operation = fixture.operation(0, 0);
-    database
-        .write_batch(
-            operation,
-            vec![Mutation::Put {
-                keyspace: KeySpace(0),
-                key: b"key1"[..].into(),
-                value: vec![0; 32].into(),
-            }],
-        )
-        .unwrap();
+    on_owner(0, || {
+        database.write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: b"key1"[..].into(),
+            value: vec![0; 32].into(),
+        }])
+    })
+    .unwrap();
     let metrics = database.core.live_metrics.as_ref().unwrap().clone();
     let deadline = Instant::now() + PROGRESS_CAP;
     loop {

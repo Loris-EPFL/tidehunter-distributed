@@ -187,7 +187,6 @@ pub(super) fn native_arm_config() -> Arc<Config> {
 pub(super) fn fixture(config: &Arc<Config>, shape: KeyShape) -> Fixture {
     Fixture::new_with_config(128, shape, 2, |remote| {
         remote.index = HybridIndexConfig::from_native(config);
-        remote.pin_hash_owner = false;
     })
 }
 

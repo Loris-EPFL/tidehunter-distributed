@@ -7,6 +7,7 @@
 use std::sync::atomic::Ordering;
 
 use super::super::leased_tests::worker;
+use super::write::owner_pin::on_owner;
 use crate::distributed::codec::CompleteBatch;
 
 use crate::distributed::storage::DurableBatch;
@@ -105,11 +106,6 @@ fn write_survives_one_owner_connection_break() {
     }
 }
 
-/// Put `mutations` in one batch routed to `partition`.
-fn batch(fixture: &super::super::pipeline_tests::Fixture, partition: u32, seed: u64) -> [u8; 16] {
-    fixture.operation(partition, seed)
-}
-
 fn put(key: u32, value: u8) -> crate::distributed::codec::Mutation {
     use crate::key_shape::KeySpace;
     crate::distributed::codec::Mutation::Put {
@@ -161,8 +157,7 @@ fn lease_lapse_between_resume_steps_fail_stops_and_recovers_a_prefix() {
     let mut db = fixture.open();
     // One acknowledged batch on the lapsed owner: the reopen has a prefix to
     // compare against, and the worker has an open extent the resume can probe.
-    let acknowledged = batch(&fixture, 1, 1);
-    db.write_batch(acknowledged, vec![put(1, 1), put(2, 2)])
+    on_owner(1, || db.write_batch(vec![put(1, 1), put(2, 2)]))
         .expect("the first write is acknowledged before the lapse");
     // The lapse lands after the probe of the first attempt. The next write's
     // completion reports a lost controller: its frame is submitted and retained,
@@ -174,8 +169,7 @@ fn lease_lapse_between_resume_steps_fail_stops_and_recovers_a_prefix() {
         client.leased_test_lapse_lease_after_step(3, validity);
         client.leased_test_fail_write(-libc::ENODEV);
     }
-    let error = db
-        .write_batch(batch(&fixture, 1, 2), vec![put(3, 3), put(4, 4)])
+    let error = on_owner(1, || db.write_batch(vec![put(3, 3), put(4, 4)]))
         .expect_err("a lost completion is never acknowledged");
     assert!(
         error.uncertain_version.is_some(),
@@ -226,8 +220,7 @@ fn lease_lapse_between_resume_steps_fail_stops_and_recovers_a_prefix() {
         "a failed database serves no read"
     );
     assert!(
-        db.write_batch(batch(&fixture, 1, 4), vec![put(7, 7)])
-            .is_err(),
+        on_owner(1, || db.write_batch(vec![put(7, 7)])).is_err(),
         "a write after the lapse is refused"
     );
     let first = db
@@ -261,8 +254,7 @@ fn lease_lapse_between_resume_steps_fail_stops_and_recovers_a_prefix() {
         "an unacknowledged batch is served as a whole or not at all"
     );
     assert_eq!(value(&mut reopened, 7), None, "the refused batch is absent");
-    reopened
-        .write_batch(batch(&fixture, 1, 9), vec![put(6, 6)])
+    on_owner(1, || reopened.write_batch(vec![put(6, 6)]))
         .expect("the reopened database accepts a new write");
     assert_eq!(value(&mut reopened, 6), Some(vec![6; 32]));
 }
@@ -302,9 +294,9 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
     }
 
     /// Three acknowledged writes establish the open extent and the load.
-    fn warm(fixture: &Fixture, db: &mut super::super::RemoteDatabase) {
+    fn warm(db: &mut super::super::RemoteDatabase) {
         for sequence in 0..3u64 {
-            db.write_batch(batch(fixture, 1, sequence), vec![put(sequence as u32, 1)])
+            on_owner(1, || db.write_batch(vec![put(sequence as u32, 1)]))
                 .expect("a warm write is acknowledged");
             assert_eq!(
                 value(db, sequence as u32).as_deref(),
@@ -353,14 +345,13 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
             .client
             .lock()
             .leased_test_coalesce_every_frame();
-        warm(&fixture, &mut db);
+        warm(&mut db);
         let (owner_entered, owner_release) = install_adoption_stall(&fixture);
         let attempts_before = db
             .live_nvmeof_stats()
             .map_or(0, |stats| stats.counts.resume_attempts);
-        let stalled = batch(&fixture, 1, 50);
         let (stalled_kind, retry_started, written) = std::thread::scope(|scope| {
-            let writer = scope.spawn(|| db.write_batch(stalled, vec![put(50, 7)]));
+            let writer = scope.spawn(|| on_owner(1, || db.write_batch(vec![put(50, 7)])));
             // The session probe is answered inline, so the first attempt
             // reaches its adoption step, whose live-extent control parks in
             // the stalled handler. Its exchange budget is the copy frozen at
@@ -443,10 +434,10 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
             "node 1 owns partition 1"
         );
         let mut db = fixture.open();
-        warm(&fixture, &mut db);
+        warm(&mut db);
         let validity = db.lease.validity(1);
         validity.lapse_for_test();
-        db.write_batch(batch(&fixture, 1, 60), vec![put(60, 9)])
+        on_owner(1, || db.write_batch(vec![put(60, 9)]))
             .expect_err("a lapsed lease never acknowledges a write");
         assert!(
             db.core.ensure_healthy().is_err(),

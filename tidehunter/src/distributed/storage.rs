@@ -88,8 +88,7 @@ use write_profile::{WriteStage, WriteTiming, duration_ns};
 
 /// Full static inventory for one database epoch, copied durably to every node.
 /// The caller must hold the unique database authority; this is not a consensus
-/// service. Placement is deterministic by original operation identity, so a retry
-/// cannot silently choose a different partition in this inventory.
+/// service. A batch may be on any partition of the inventory.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StaticInventory {
     pub database: [u8; 16],
@@ -109,26 +108,6 @@ impl StaticInventory {
             ));
         }
         Ok(())
-    }
-
-    /// The owner an operation id hashes to. A write may instead go to a second
-    /// owner the writer picks, so this is not where an existing batch lives.
-    pub fn partition_for(&self, id: BatchId) -> Result<u32, StorageError> {
-        self.validate()?;
-        self.partition_for_validated(id)
-    }
-
-    /// Reuse an inventory whose immutable partition ordering was validated on
-    /// open; foreign identities remain rejected on every placement.
-    pub(crate) fn partition_for_validated(&self, id: BatchId) -> Result<u32, StorageError> {
-        if id.database != self.database {
-            return Err(StorageError::WrongDatabase);
-        }
-        // Stable across hosts/restarts; not std::hash's process-specific seed.
-        let hash = id.operation.iter().fold(0xcbf29ce484222325u64, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-        });
-        Ok(self.partitions[(hash % self.partitions.len() as u64) as usize])
     }
 }
 
