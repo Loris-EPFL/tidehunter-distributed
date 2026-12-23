@@ -31,8 +31,8 @@
 //! watermark. A file that is not yet sealable (busy, still open, not yet
 //! passed) is not an error and retries on the next kick.
 //!
-//! Steps: capture under `state` (no I/O) -> whole-file scan with no lock ->
-//! file and directory sync with no lock -> `persistence` -> recheck under
+//! Steps: capture under `state` (no I/O) -> file and directory sync with no
+//! lock -> `persistence` -> recheck under
 //! `state` -> one root install (seal + `synced_end`) with `state` released ->
 //! publish. Seals are installed in ascending file order.
 use super::file_retirement::CommitStep;

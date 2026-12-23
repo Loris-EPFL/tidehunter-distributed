@@ -2487,7 +2487,9 @@ impl PartitionLog {
                     self.validate_live_extent_close(&file, &mut buffer, through, end, bytes)
                 })
         } else {
-            self.validate_live_extent_close(&file, &mut buffer, through, end, bytes)
+            Self::validate_tail_padding(&file, &mut buffer, through, end, bytes).and_then(|()| {
+                self.validate_live_extent_close(&file, &mut buffer, through, end, bytes)
+            })
         };
         profile.close_scan_ns = duration_ns(scan_started.elapsed());
         profile.close_scan_bytes = end - through;
@@ -2530,6 +2532,30 @@ impl PartitionLog {
         state.open_live_extent = state.next_live_extent.take();
         state.poison = None;
         Ok(summary)
+    }
+
+    /// The rest of the closed prefix's last page is zeros (design §15.4), or,
+    /// in the extent's last page, a skip marker right after the last frame and
+    /// then zeros. Replay and recovery refuse anything else there, so the close
+    /// refuses it before the file can be sealed.
+    fn validate_tail_padding(
+        file: &File,
+        buffer: &mut Vec<u8>,
+        through: u64,
+        end: u64,
+        bytes: u64,
+    ) -> Result<(), StorageError> {
+        let page_end = crate::distributed::group::packed::page_ceil(through);
+        buffer.resize((page_end - through) as usize, 0);
+        file.read_exact_at(buffer, through % bytes)?;
+        let zeros = match buffer.strip_prefix(&[255; 8]) {
+            Some(rest) if page_end >= end => rest,
+            _ => buffer,
+        };
+        if !all_zero(zeros) {
+            return Err(StorageError::IncompleteLiveFrame);
+        }
+        Ok(())
     }
 
     fn validate_live_extent_close(

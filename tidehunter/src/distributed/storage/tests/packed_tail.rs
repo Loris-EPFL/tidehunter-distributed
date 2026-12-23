@@ -235,6 +235,35 @@ fn packed_extent_tail_is_sealed_and_replayed_across_a_rollover() {
     );
 }
 
+#[test]
+fn a_close_refuses_a_nonzero_byte_in_the_packed_tail_padding() {
+    let temp = tempdir::TempDir::new("packed-close-padding").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let (page, fill) = packed_page(&config, extent.start, &frames_of(&config, &[0, 1], None));
+    write_at(
+        &extent.segment.path,
+        extent.start % extent.segment.bytes,
+        &page,
+    );
+    let end = extent.start + fill as u64;
+    assert!(!end.is_multiple_of(4096), "premise: the last page has padding");
+    write_tail_marker(&extent.segment.path, extent.segment.bytes, end, extent.end);
+    write_at(&extent.segment.path, end % extent.segment.bytes, &[1]);
+
+    let error = log
+        .adopt_live_extent(authority(&config), extent.token, end, true)
+        .unwrap_err();
+
+    assert!(
+        matches!(error, StorageError::IncompleteLiveFrame),
+        "{error:?}"
+    );
+    assert!(log.state.lock().poison.is_some());
+}
+
 /// A skip marker above the persisted strict root proves the extent close drained
 /// every earlier frame; live recovery crosses it and keeps the successor's
 /// frames, subject to the scanned bound.
