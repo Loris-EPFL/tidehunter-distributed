@@ -971,6 +971,20 @@ impl PartitionLog {
         live_revoked: bool,
         start: ScanStart,
     ) -> Result<Self, StorageError> {
+        Self::recover_adopting(path, expected, None, metrics, live_revoked, start)
+    }
+
+    /// [`Self::recover_from`] that first adopts `adopt`, a compatible
+    /// canonical shape: the stored registration must keep the same entries and
+    /// may only be extended by appended keyspaces.
+    pub(crate) fn recover_adopting(
+        path: &Path,
+        expected: &PartitionConfig,
+        adopt: Option<&KeyShape>,
+        metrics: Arc<Metrics>,
+        live_revoked: bool,
+        start: ScanStart,
+    ) -> Result<Self, StorageError> {
         let live = Self::is_live_path(path)?;
         if live && !live_revoked {
             return Err(StorageError::Invalid(
@@ -989,11 +1003,14 @@ impl PartitionLog {
                 "obsolete partition registration format; recreate the experimental database",
             ));
         }
-        let registration: Registration = read_metadata(&registration_path)?;
+        let mut registration: Registration = read_metadata(&registration_path)?;
         if registration.format != 5 || registration.config != *expected {
             return Err(StorageError::Invalid(
                 "registration differs from expected inventory/configuration",
             ));
+        }
+        if let Some(adopt) = adopt {
+            adopt_registration_shape(&path, &mut registration, adopt)?;
         }
         let shape = KeyShape::from_yaml(&registration.shape_yaml)
             .map_err(|_| StorageError::Invalid("invalid stored key shape"))?;
@@ -1034,6 +1051,7 @@ impl PartitionLog {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn key_shape(&self) -> Arc<KeyShape> {
         self.shape.load_full()
     }
@@ -4457,21 +4475,13 @@ impl PartitionLog {
     }
 }
 
-/// Adopt a compatible canonical shape before WAL recovery. The stored
-/// registration must keep the same entries and may only be extended by
-/// appended keyspaces; the replacement is atomic and idempotent.
-pub(crate) fn update_registration_shape(
+/// Replace the stored shape of `registration` with a compatible canonical one;
+/// the replacement is atomic and idempotent.
+fn adopt_registration_shape(
     path: &Path,
-    expected: &PartitionConfig,
+    registration: &mut Registration,
     expected_shape: &KeyShape,
 ) -> Result<(), StorageError> {
-    let registration_path = path.join(REGISTRATION);
-    let mut registration: Registration = read_metadata(&registration_path)?;
-    if registration.format != 5 || registration.config != *expected {
-        return Err(StorageError::Invalid(
-            "registration differs from expected inventory/configuration",
-        ));
-    }
     let stored = KeyShape::from_yaml(&registration.shape_yaml)
         .map_err(|_| StorageError::Invalid("invalid stored key shape"))?;
     crate::distributed::shape_compat::prefix_extension(&stored, expected_shape)
@@ -4481,7 +4491,7 @@ pub(crate) fn update_registration_shape(
         .map_err(|_| StorageError::Invalid("invalid key shape"))?;
     if registration.shape_yaml != shape_yaml {
         registration.shape_yaml = shape_yaml;
-        let metadata = encode_metadata(&registration)?;
+        let metadata = encode_metadata(registration)?;
         install_metadata(path, REGISTRATION, &metadata).map_err(StorageError::from)?;
     }
     Ok(())
@@ -4655,6 +4665,18 @@ pub(crate) fn encode_metadata(value: &impl Serialize) -> Result<Vec<u8>, Storage
 pub(crate) fn read_metadata<T: serde::de::DeserializeOwned>(
     path: &Path,
 ) -> Result<T, StorageError> {
+    decode_metadata(&read_metadata_payload(path)?)
+}
+
+/// Decode the payload [`read_metadata_payload`] returned.
+pub(crate) fn decode_metadata<T: serde::de::DeserializeOwned>(
+    payload: &[u8],
+) -> Result<T, StorageError> {
+    serde_yaml::from_slice(payload).map_err(|_| StorageError::Invalid("metadata format invalid"))
+}
+
+/// The checked payload of a metadata file, for a caller that decodes it twice.
+pub(crate) fn read_metadata_payload(path: &Path) -> Result<Vec<u8>, StorageError> {
     let file = File::open(path)?;
     if file.metadata()?.len() > MAX_METADATA_BYTES {
         return Err(StorageError::Invalid("metadata exceeds limit"));
@@ -4666,7 +4688,9 @@ pub(crate) fn read_metadata<T: serde::de::DeserializeOwned>(
     if payload.len() + 8 != bytes.len() {
         return Err(StorageError::Invalid("metadata trailing bytes"));
     }
-    serde_yaml::from_slice(payload).map_err(|_| StorageError::Invalid("metadata format invalid"))
+    // The frame header precedes the payload.
+    bytes.drain(..8);
+    Ok(bytes)
 }
 
 pub(crate) fn install_metadata(path: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {

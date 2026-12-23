@@ -1862,14 +1862,9 @@ fn recover_epoch(
 ) -> Result<Arc<PartitionLog>, TcpError> {
     let path = epoch_path(root, epoch);
     let expected = partition_at(template, epoch);
-    crate::distributed::storage::update_registration_shape(&path, &expected, shape)
-        .map_err(TcpError::component)?;
     let live = PartitionLog::is_live_path(&path).map_err(TcpError::component)?;
-    let log = PartitionLog::recover_from(&path, &expected, metrics, live, start)
+    let log = PartitionLog::recover_adopting(&path, &expected, Some(shape), metrics, live, start)
         .map_err(TcpError::component)?;
-    if crate::distributed::shape_compat::same_compatible(log.key_shape().as_ref(), shape).is_err() {
-        return Err(TcpError::new("node stream schema differs"));
-    }
     Ok(Arc::new(log.retain_local_authority(authority)))
 }
 fn partition_at(template: &PartitionConfig, epoch: u64) -> PartitionConfig {

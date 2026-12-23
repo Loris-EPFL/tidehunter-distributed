@@ -31,8 +31,11 @@
 //! The cut advances only from owner-reported synced ends; no caller certifies a
 //! prefix.
 
+#[cfg(test)]
+use super::super::storage::read_metadata;
 use super::super::storage::{
-    LocalDbError, StorageError, encode_metadata, install_metadata, read_metadata,
+    LocalDbError, StorageError, decode_metadata, encode_metadata, install_metadata,
+    read_metadata_payload,
 };
 use super::super::tcp::{
     Client, DURABLE_PROGRESS_MAX_WAIT, DurableProgressReport, TcpError, WakeFd,
@@ -91,19 +94,23 @@ impl CutRecord {
     /// Probe the top-level `format` before any full-struct deserialization.
     /// A missing record is `Ok(())`; any other read error fails the open.
     pub(super) fn probe_format(path: &Path) -> Result<(), LocalDbError> {
-        let file = path.join(RECORD);
-        let value: serde_yaml::Value = match read_metadata(&file) {
-            Ok(value) => value,
-            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(());
-            }
-            Err(error) => {
-                return Err(LocalDbError::new(format!(
-                    "durable cut record {}: {error}",
-                    file.display()
-                )));
-            }
+        Self::current_payload(&path.join(RECORD)).map(drop)
+    }
+
+    /// The payload of the record `file` when it has the current format; `None`
+    /// only when the file does not exist.
+    fn current_payload(file: &Path) -> Result<Option<Vec<u8>>, LocalDbError> {
+        let failed = |error: StorageError| {
+            LocalDbError::new(format!("durable cut record {}: {error}", file.display()))
         };
+        let payload = match read_metadata_payload(file) {
+            Ok(payload) => payload,
+            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(failed(error)),
+        };
+        let value: serde_yaml::Value = decode_metadata(&payload).map_err(failed)?;
         let format = value
             .as_mapping()
             .and_then(|mapping| mapping.get(serde_yaml::Value::from("format")));
@@ -112,7 +119,7 @@ impl CutRecord {
             .map(i128::from)
             .or_else(|| format.and_then(serde_yaml::Value::as_u64).map(i128::from));
         match integer {
-            Some(3) => Ok(()),
+            Some(3) => Ok(Some(payload)),
             Some(2) => Err(LocalDbError::new(format!(
                 "durable cut record {} has format 2, written by b3dbcdaf and older native builds; this release requires format 3 and does not migrate old databases. Load the database again into a new directory.",
                 file.display()
@@ -136,20 +143,13 @@ impl CutRecord {
         database: [u8; 16],
         current_epoch: u64,
     ) -> Result<Option<Self>, LocalDbError> {
-        Self::probe_format(path)?;
         let file = path.join(RECORD);
-        let record: Self = match read_metadata(&file) {
-            Ok(record) => record,
-            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(error) => {
-                return Err(LocalDbError::new(format!(
-                    "durable cut record {}: {error}",
-                    file.display()
-                )));
-            }
+        let Some(payload) = Self::current_payload(&file)? else {
+            return Ok(None);
         };
+        let record: Self = decode_metadata(&payload).map_err(|error| {
+            LocalDbError::new(format!("durable cut record {}: {error}", file.display()))
+        })?;
         let ascending = record
             .truncations
             .windows(2)
