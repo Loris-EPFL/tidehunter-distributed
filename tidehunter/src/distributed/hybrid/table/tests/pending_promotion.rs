@@ -149,7 +149,6 @@ fn promote_dirty_pending_stamps_the_composed_cut_with_its_pin_bytes() {
     // The held latch clamps the composed cut at version(2) with 1,000 pin
     // bytes; the live counter advances to 1,884 before the second request.
     cuts.set_applied(version(2));
-    cuts.set_durable(version(2));
     cuts.add_bytes(1_000);
     let latch = cuts.pin_cut(version(2));
     cuts.add_bytes(500);
@@ -245,7 +244,7 @@ fn promote_dirty_pending_stamps_the_composed_cut_with_its_pin_bytes() {
 
 #[test]
 fn a_publication_wakes_the_promotion_thread_of_its_shard() {
-    let (_dir, table, cuts, metrics) = open("hybrid-pending-promotion-wake", 2);
+    let (_dir, table, _, metrics) = open("hybrid-pending-promotion-wake", 2);
     // Park whichever promotion thread runs first, and count the arrivals.
     let (latch, guard) = Latch::new();
     let arrivals = Arc::new(AtomicUsize::new(0));
@@ -256,7 +255,6 @@ fn a_publication_wakes_the_promotion_thread_of_its_shard() {
     // crossing finds a flush in flight and skips its own flush request, so only
     // the event-driven job can complete the promotion.
     publish(&table, 2, 6);
-    cuts.set_durable(version(3));
 
     let deadline = Instant::now() + DEADLINE;
     while arrivals.load(Ordering::SeqCst) == 0 {

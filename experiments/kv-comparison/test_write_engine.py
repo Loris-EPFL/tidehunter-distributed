@@ -132,18 +132,18 @@ class WriteEngineTests(unittest.TestCase):
                     omit.update(("diagnostics", "measurement_sizing"))
                 self.assertEqual({k: v for k, v in job.items() if k not in omit},
                                  {k: v for k, v in baseline[tier, c].items() if k not in omit})
-                options = {"external_remote_config": {"durable_cut": {"lag_ms": 1234}, "live_nvme": {}}}
+                options = {"external_remote_config": {"coordinator_lease_ms": 1234, "live_nvme": {}}}
                 config = campaign.make_run_config(job, Path("/case"), options, "test")
                 expected = copy.deepcopy(options["external_remote_config"])
                 if arm == "C":
                     expected["leased_submit_redrain"] = False
                 self.assertEqual(config["backend"]["options"]["external_remote_config"], expected)
                 admission = campaign.make_owner_admission_config(config, 2)
-                self.assertEqual(admission["backend"]["options"]["external_remote_config"]["durable_cut"],
-                                 expected["durable_cut"])
+                self.assertEqual(admission["backend"]["options"]["external_remote_config"]["coordinator_lease_ms"],
+                                 expected["coordinator_lease_ms"])
                 self.assertIs(admission["backend"]["options"]["external_remote_config"].get("leased_submit_redrain", True),
                               arm != "C")
-                self.assertNotIn("recovery", options["external_remote_config"]["durable_cut"])
+                self.assertNotIn("recovery", options["external_remote_config"])
                 self.assertNotIn("leased_submit_redrain", options["external_remote_config"])
                 self.assertEqual(config.get("diagnostics"), {"write_timeline_limit": 2048,
                     "write_timeline_sample_every": 256} if traced else None)

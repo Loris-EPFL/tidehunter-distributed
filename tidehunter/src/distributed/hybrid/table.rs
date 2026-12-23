@@ -15,7 +15,7 @@
 //! Four substitutions, and nothing else:
 //!
 //! * **The flush frontier.** Native reads it from `WalTracker`; here it is
-//!   `min(durable cut, applied cut, lowest held latch)` ([`HybridLoader`]).
+//!   `min(applied cut, lowest held latch)` ([`HybridLoader`]).
 //! * **The byte cadence.** `set_last_processed` writes `cut.byte_position()`
 //!   natively, which is 0 for a [`BatchVersion`]; the loader supplies the
 //!   value-byte counter instead (A26/A27).
@@ -61,6 +61,7 @@ use crate::cell::CellId;
 use crate::container::LargeTableContainer;
 use crate::context::KsContext;
 use crate::db::{CONTROL_REGION_FILE, DbError};
+use crate::distributed::codec::Mutation;
 use crate::distributed::hybrid::loader::KsContextVec;
 use crate::distributed::remote_db::StreamControls;
 use crate::distributed::storage::LocalDbError;
@@ -225,12 +226,16 @@ pub(crate) struct TableInner {
     /// Monotone `DropCells` floor: one above the highest dropped version, a
     /// whole `BatchVersion` published through the cut cell. Raised before the
     /// first cell clear and read after all cells are captured, so a stored
-    /// region cannot omit a clear that the durable cut does not cover.
+    /// region cannot omit a clear; the store gate covers it.
     ///
     /// Recovery replay does not raise this floor: the owner fence seals and
     /// syncs replayed DropCells bytes before the coordinator replays them, so
     /// a replayed clear is already device-durable and cannot be lost.
     drop_cells_floor: CutFront,
+    /// One above the highest version of a relocation copy an index entry was
+    /// re-pointed at. Raised before the re-point and read after all cells are
+    /// captured, so a store that names a copy waits for its sync.
+    relocation_floor: CutFront,
     /// Older-generation rows written without a known durable end (carried, not
     /// advanced). The coordinator seeds a position for every retained
     /// generation, so a non-zero value is a broken invariant that stays
@@ -501,6 +506,7 @@ impl HybridTable {
             streams: OnceLock::new(),
             latch_deferrals: AtomicU64::new(0),
             drop_cells_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
+            relocation_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
             older_rows_without_end: AtomicU64::new(0),
             pending_promotion_threads: (0..config.num_pending_promotion_threads.max(1))
                 .map(|_| OnceLock::new())
@@ -580,16 +586,17 @@ impl HybridTable {
         &self,
         older: &[OlderStream],
         durable_ends: &[(u32, &AtomicU64)],
+        durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
-        snapshot::rebuild_control_region(self, false, None, older, durable_ends)
+        snapshot::rebuild_control_region(self, false, None, older, durable_ends, durable)
     }
 
     /// [`Self::snapshot_with`] for an index-only table, which has no older
     /// generation.
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_with(&[], &[])
+        self.snapshot_with(&[], &[], |_| Ok(true))
     }
 
     /// A snapshot that must cover the relocation pass's scan cut `q` (A22/A23).
@@ -606,6 +613,7 @@ impl HybridTable {
         q: BatchVersion,
         older: &[OlderStream],
         durable_ends: &[(u32, &AtomicU64)],
+        durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
         let promotion_cut = self.last_processed();
@@ -616,10 +624,16 @@ impl HybridTable {
                 forced: false,
                 promotion_cut,
                 replay_from: snapshot::stored_serving_replay_from(self),
-                deferred_sync: None,
             });
         }
-        snapshot::rebuild_control_region(self, true, Some(promotion_cut), older, durable_ends)
+        snapshot::rebuild_control_region(
+            self,
+            true,
+            Some(promotion_cut),
+            older,
+            durable_ends,
+            durable,
+        )
     }
 
     /// [`Self::snapshot_for_relocation_with`] for an index-only table.
@@ -628,7 +642,7 @@ impl HybridTable {
         &self,
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_for_relocation_with(q, &[], &[])
+        self.snapshot_for_relocation_with(q, &[], &[], |_| Ok(true))
     }
 }
 
@@ -768,20 +782,19 @@ impl TableInner {
         self.region.lock().last_position()
     }
 
-    /// The cut the next store may name: `max(previous, min(durable, applied,
+    /// The cut the next store may name: `max(previous, min(applied,
     /// lowest held latch))` (A9), where `previous` is `self.stored_cut()`, the
     /// cut the stored control region names. Never moves back, so a checkpoint
     /// held below the region cut only makes the store a no-op.
     pub(crate) fn stored_target(&self) -> BatchVersion {
         next_stored_target(
             self.stored_cut(),
-            self.cuts.durable(),
             self.cuts.applied(),
             self.cuts.lowest_held(),
         )
     }
 
-    /// The native flush frontier: `min(durable, applied, held latch)` (I2/I6).
+    /// The native flush frontier: `min(applied, held latch)` (I2/I6).
     pub(crate) fn last_processed(&self) -> BatchVersion {
         self.loader.last_processed()
     }
@@ -1267,14 +1280,7 @@ impl TableInner {
     /// copying and no longer. `relocation_apply` needs the latch held until its
     /// compare-and-set has run (the re-pointed entries are lifted into the
     /// overlay below the flush frontier, the same hazard a request-time frontier
-    /// has), so the durable-copy wait of `flush_relocated` also runs under it.
-    ///
-    /// **The latch hold.** That wait (`WriteCore::await_copies_durable`) has no
-    /// time bound, as native's value WAL sync: it ends when the owners made the
-    /// copies durable, when one fails, or at shutdown. While the latch is held
-    /// `last_processed` cannot pass `q`, so no snapshot store moves the stored
-    /// cut beyond `q`: a slow owner delays index promotion and the retirement
-    /// witness that follows the stored cut.
+    /// has).
     pub(crate) fn relocation_view(
         &self,
         ks: KeySpace,
@@ -1315,7 +1321,8 @@ impl TableInner {
     /// changed; the next covering store persists it.
     ///
     /// Before the compare-and-set, on-disk L1 data is consulted only for
-    /// below-target keys absent from the in-memory table:
+    /// below-target keys absent from the in-memory table and the L0 blob. All
+    /// blobs are read without the row lock:
     ///
     /// * Unsharded cell: loads `levels.l1()` once and merges the fresher live
     ///   table on top, so a post-promote `[INVALID, L1]` cell is re-pointed
@@ -1363,11 +1370,8 @@ impl TableInner {
                               key: &[u8],
                               expected: &VersionPosition,
                               new: &VersionPosition,
-                              changed: &mut bool|
-         -> bool {
-            let mut examined = false;
+                              changed: &mut bool| {
             index.apply_update(key, |tagged| {
-                examined = true;
                 let (current, kind) = VersionPosition::untag(*tagged);
                 if kind != IndexEntryKind::Removed
                     && current.same_physical(expected)
@@ -1377,90 +1381,68 @@ impl TableInner {
                     *changed = true;
                 }
             });
-            examined
         };
         self.table
             .update_cell_index_with_cleanup(
                 context,
                 cell,
                 loader,
+                // Under the row lock: the re-points whose key a level below L0
+                // may hold, and the read of those levels.
                 |index, levels| {
+                    if !levels.is_sharded() && levels.l1().is_none() {
+                        return None;
+                    }
+                    let mut missing: Vec<usize> = (0..updates.len())
+                        .filter(|&at| {
+                            let (key, expected, _) = &updates[at];
+                            below_target(*expected) && index.get_update_position(key).is_none()
+                        })
+                        .collect();
+                    if missing.is_empty() {
+                        return None;
+                    }
+                    Some(
+                        move |l0: Option<&IndexTable<VersionPosition>>, levels: &IndexLevels| {
+                            // The L0 blob of an unloaded cell is fresher than
+                            // the levels below it.
+                            if let Some(l0) = l0 {
+                                missing
+                                    .retain(|&at| l0.get_update_position(&updates[at].0).is_none());
+                            }
+                            read_below_l0(loader, &context.ks_config, levels, updates, missing)
+                        },
+                    )
+                },
+                |index, _levels, below| {
                     let mut changed = false;
-                    if levels.is_sharded() {
-                        // Sharded cell: inspect L0/overlay first and load only the
-                        // L1 shards owning below-target keys absent from `index`,
-                        // matching native `flusher.rs` `lift_shard_entries`.
-                        let mut missing: Vec<(
-                            WalPosition,
-                            usize,
-                            &(Bytes, VersionPosition, VersionPosition),
-                        )> = Vec::new();
-                        for (idx, item) in updates.iter().enumerate() {
-                            let (key, expected, new) = item;
-                            if index.get_update_position(key).is_some() {
-                                let examined =
-                                    apply_in_index(index, key, expected, new, &mut changed);
-                                debug_assert!(examined, "key present in index must be examined");
-                            } else if below_target(*expected)
-                                && let Some(shard) = levels.shard_for(key)
-                            {
-                                missing.push((shard.position, idx, item));
-                            }
-                        }
-                        // Group by shard position so each needed shard is loaded at
-                        // most once regardless of input order, holding one shard in
-                        // memory at a time; tie-break by `idx` for duplicate keys.
-                        missing.sort_unstable_by_key(|&(position, idx, _)| (position, idx));
-                        let mut cached: Option<(WalPosition, IndexTable<VersionPosition>)> = None;
-                        for (shard_pos, _, (key, expected, new)) in missing {
-                            if index.get_update_position(key).is_some() {
-                                let examined =
-                                    apply_in_index(index, key, expected, new, &mut changed);
-                                debug_assert!(examined, "key present in index must be examined");
-                                continue;
-                            }
-                            if cached
-                                .as_ref()
-                                .is_none_or(|(cached_pos, _)| *cached_pos != shard_pos)
-                            {
-                                let loaded = loader.load(&context.ks_config, shard_pos)?;
-                                cached = Some((shard_pos, loaded));
-                            }
-                            match cached.as_ref().and_then(|(_, table)| table.get(key)) {
-                                Some(current)
-                                    if current.same_physical(expected) && below_target(current) =>
-                                {
-                                    // Shard blobs are deepest-level L1 (no tombstones)
-                                    // and `key` is absent from `index`: lift only the
-                                    // re-pointed entry so untouched shard rows stay
-                                    // out of live `index` and untouched shards are not
-                                    // rewritten on the next promote.
-                                    index.insert(key.clone(), *new);
-                                    changed = true;
-                                }
-                                // A different shard entry (or none) means the
-                                // compare-and-set has nothing to re-point.
-                                Some(_) | None => {}
-                            }
-                        }
-                    } else {
-                        // Pre-load: `apply_update` sees only the in-memory table,
-                        // so a key that lives only in L1 (the common post-promote
-                        // `[INVALID, L1]` cell) is invisible to it. Loaded only
-                        // when a below-target key is absent from `index`.
-                        if let Some(position) = levels.l1()
-                            && updates.iter().any(|(key, expected, _)| {
-                                below_target(*expected) && index.get_update_position(key).is_none()
-                            })
-                        {
-                            let mut merged = loader.load(&context.ks_config, position)?;
-                            // The live table is the fresher side: its L0 rows and
-                            // its overlay win over an L1 entry for the same key.
+                    let rows = match below {
+                        Some(BelowL0::L1(mut merged)) => {
+                            // The live table is the fresher side: its L0 rows
+                            // and its overlay win over an L1 entry for the key.
                             merged.merge_dirty_no_clean(index);
                             *index = merged;
+                            Vec::new()
                         }
-                        for (key, expected, new) in updates {
+                        Some(BelowL0::Rows(rows)) => rows,
+                        None => Vec::new(),
+                    };
+                    for (key, expected, new) in updates {
+                        apply_in_index(index, key, expected, new, &mut changed);
+                    }
+                    for (at, current) in rows {
+                        let (key, expected, new) = &updates[at];
+                        if index.get_update_position(key).is_some() {
+                            // A write during the read, or an earlier re-point
+                            // of the same key, put it in the table.
                             apply_in_index(index, key, expected, new, &mut changed);
+                        } else if current.same_physical(expected) && below_target(current) {
+                            // Shard blobs are deepest-level L1 (no tombstones):
+                            // lift only the re-pointed entry so untouched shard
+                            // rows stay out of live `index` and untouched shards
+                            // are not rewritten on the next promote.
+                            index.insert(key.clone(), *new);
+                            changed = true;
                         }
                     }
                     let dropped = if drop_entries {
@@ -1506,6 +1488,26 @@ impl TableInner {
     /// Total of [`Self::record_older_row_without_end`].
     pub(crate) fn older_rows_without_end(&self) -> u64 {
         self.older_rows_without_end.load(Ordering::Relaxed)
+    }
+
+    /// Whether a member of `mutations` lands in a cell of `first..=last` in
+    /// `keyspace`, by the cell mapping of [`Self::insert_published`]. A range
+    /// drop removes exactly those cells.
+    pub(crate) fn touches_cells(
+        &self,
+        mutations: &[Mutation],
+        keyspace: KeySpace,
+        first: &CellId,
+        last: &CellId,
+    ) -> bool {
+        mutations.iter().any(|mutation| {
+            mutation.keyspace() == keyspace
+                && mutation.point_key().is_some_and(|key| {
+                    let config = &self.contexts.ks_context(keyspace).ks_config;
+                    let cell = config.cell_id(&config.reduced_key_bytes(key.clone()));
+                    *first <= cell && cell <= *last
+                })
+        })
     }
 
     /// Inserts one published batch's members and charges its bytes.
@@ -1723,9 +1725,6 @@ impl TableInner {
     /// the publisher is the only component that knows it. Publication inserts
     /// before it advances, so the applied cut and the publication watermark are
     /// the same prefix and are advanced together.
-    ///
-    /// The durable front is fed only by the persisted durable-cut record (A25),
-    /// never from here.
     pub(crate) fn advance_applied(&self, next: BatchVersion) {
         // Published first: an `applied` value is only ever visible after the
         // `published` value that covers it (a flusher that read `applied` is
@@ -1766,9 +1765,15 @@ impl TableInner {
         self.drop_cells_floor.get()
     }
 
-    /// The coordinator's durable cut, fed by the persisted durable-cut record.
-    pub(crate) fn durable_cut(&self) -> BatchVersion {
-        self.cuts.durable()
+    /// Records copies up to (excluding) `through` before a re-point names them.
+    pub(crate) fn raise_relocation_floor(&self, through: BatchVersion) {
+        self.relocation_floor.advance(through);
+    }
+
+    /// The exclusive version through which the copies a re-point may name must
+    /// be synced before a store names them.
+    pub(crate) fn relocation_floor(&self) -> BatchVersion {
+        self.relocation_floor.get()
     }
 
     /// Native `Db::check_background_health`: once a flusher (or any worker the
@@ -1779,6 +1784,54 @@ impl TableInner {
             LocalDbError::new(format!("hybrid index background worker failed: {error:?}"))
         })
     }
+}
+
+/// What the levels below L0 hold for the re-points of a relocation chunk.
+#[cfg(feature = "experimental-distributed")]
+enum BelowL0 {
+    /// The L1 blob of an unsharded cell.
+    L1(IndexTable<VersionPosition>),
+    /// The shard rows of the missing keys: index in the updates and position.
+    Rows(Vec<(usize, VersionPosition)>),
+}
+
+/// Reads the levels below L0 for the `missing` re-points. A sharded cell reads
+/// only the shards that own such a key, one in memory at a time, as native
+/// `flusher.rs` `lift_shard_entries`.
+#[cfg(feature = "experimental-distributed")]
+fn read_below_l0(
+    loader: &HybridLoader,
+    ks: &KeySpaceDesc,
+    levels: &IndexLevels,
+    updates: &[(Bytes, VersionPosition, VersionPosition)],
+    missing: Vec<usize>,
+) -> Result<BelowL0, LocalDbError> {
+    if !levels.is_sharded() {
+        return Ok(match levels.l1() {
+            Some(position) if !missing.is_empty() => BelowL0::L1(loader.load(ks, position)?),
+            _ => BelowL0::Rows(Vec::new()),
+        });
+    }
+    let mut by_shard: Vec<(WalPosition, usize)> = missing
+        .into_iter()
+        .filter_map(|at| Some((levels.shard_for(&updates[at].0)?.position, at)))
+        .collect();
+    // Each needed shard is read once regardless of input order.
+    by_shard.sort_unstable();
+    let mut rows = Vec::new();
+    let mut cached: Option<(WalPosition, IndexTable<VersionPosition>)> = None;
+    for (position, at) in by_shard {
+        let shard = match &mut cached {
+            Some((cached_position, shard)) if *cached_position == position => shard,
+            slot => &mut slot.insert((position, loader.load(ks, position)?)).1,
+        };
+        if let Some(current) = shard.get(&updates[at].0) {
+            rows.push((at, current));
+        }
+    }
+    // Duplicate keys apply in the order of the updates.
+    rows.sort_unstable_by_key(|&(at, _)| at);
+    Ok(BelowL0::Rows(rows))
 }
 
 /// Drops every version of each key a relocation filter pruned below its target,

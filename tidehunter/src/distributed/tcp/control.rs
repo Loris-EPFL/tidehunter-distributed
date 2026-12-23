@@ -108,6 +108,8 @@ pub(super) struct ControlContext {
     /// `inventory`, held across lifecycle and live target syncs.
     pub(super) lifecycle: inventory::LifecycleGate,
     pub(super) readers: Arc<parking_lot::RwLock<inventory::ReaderAuthority>>,
+    /// The active stream as the inventory publishes it; see [`Self::active_log`].
+    pub(super) active: inventory::ActiveStream,
     /// A lifecycle drop sets this under the live-control and lifecycle gates.
     /// Session sweeps acquire it; a queued fence rechecks under those gates.
     pub(super) closed: AtomicBool,
@@ -210,9 +212,9 @@ pub(super) struct ControlWork {
     pub(super) submitted: Option<Instant>,
     pub(super) charge: usize,
     pub(super) completed: mpsc::SyncSender<reactor::WorkCompletion>,
-    /// Durable-progress requests only: wakes the session once the reply is
-    /// published. Drops after `complete`/`deliver` on every path of `run`, or
-    /// moves into the parked hub waiter.
+    /// Wakes the session once the reply is published. Drops after
+    /// `complete`/`deliver` on every path of `run`, or moves into the parked
+    /// hub waiter. `None` for a submission that has no session.
     pub(super) progress: Option<super::progress_wait::CompletionNotify>,
 }
 
@@ -402,12 +404,11 @@ impl Shared {
         {
             return;
         }
-        // `active` also rejects a stale or sealed authority and an unhealthy
+        // `active_log` rejects a stale or sealed authority and an unhealthy
         // inventory, so a poisoned or closing owner is skipped cleanly. The
         // log handle is taken first: `trigger_file_preparation` takes the
         // preparer registry (a leaf lock) and must not run under the inventory.
-        let log = self.context.inventory.lock().active(epoch);
-        if let Ok(log) = log {
+        if let Ok(log) = self.context.active_log(epoch) {
             self.trigger_file_preparation(&log);
         }
     }
@@ -1476,7 +1477,7 @@ fn run(shared: &Shared) {
                     shared.context.coordinator_lease.check_writable(epoch)?;
                     #[cfg(test)]
                     let prelog_started = Instant::now();
-                    let log = shared.context.inventory.lock().active(epoch)?;
+                    let log = shared.context.active_log(epoch)?;
                     #[cfg(test)]
                     let prelog_inventory_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     #[cfg(test)]
@@ -1902,6 +1903,20 @@ pub(super) fn deliver(
 }
 
 impl ControlContext {
+    /// The active log of `epoch`. A published stream is read without the
+    /// inventory lock; every other case takes it and gets its error.
+    pub(super) fn active_log(
+        &self,
+        epoch: u64,
+    ) -> Result<Arc<super::super::storage::PartitionLog>, TcpError> {
+        if !self.terminal.load(Ordering::Acquire)
+            && let Some(active) = self.active.load().as_deref()
+            && active.0 == epoch
+        {
+            return Ok(Arc::clone(&active.1));
+        }
+        self.inventory.lock().active(epoch)
+    }
     /// Queue the deferred teardown of superseded archive shards. Does not
     /// join earlier workers, so ArchiveReady is never delayed by a previous
     /// teardown. A spawn failure keeps the NQNs for the next retirement retry.
@@ -2361,7 +2376,6 @@ impl ControlContext {
             match result {
                 Ok((_, true)) => log.live_file_published(),
                 Ok((_, false)) => {}
-                Err(error) if error.is_current_file_cap_exhausted() => {}
                 Err(_) => {
                     log.poison_writer();
                     self.poison_readers();
@@ -2392,7 +2406,7 @@ impl ControlContext {
     ) -> Result<LiveLeased, TcpError> {
         #[cfg(test)]
         let lookup_started = Instant::now();
-        let log = self.inventory.lock().active(epoch)?;
+        let log = self.active_log(epoch)?;
         #[cfg(test)]
         let lookup_inventory_wait_ns =
             lookup_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -2552,24 +2566,12 @@ impl ControlContext {
                 if lease_next && !close {
                     return Err(TcpError::new("next live extent requires close"));
                 }
-                let log = self.inventory.lock().active(epoch)?;
+                let log = self.active_log(epoch)?;
                 // A rollover that would start past the cap is refused before
                 // the adoption is applied, so the request is all or nothing.
                 if lease_next {
-                    let next_file = log
-                        .next_live_grant_file_index()
-                        .map_err(TcpError::component)?;
-                    if next_file >= super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
-                        let config = log.config();
-                        return Err(TcpError::current_file_cap(
-                            super::super::nvmeof::CurrentFileCapExhausted {
-                                database: config.inventory.database,
-                                partition: config.partition,
-                                current_files: next_file,
-                                cap: super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
-                            },
-                        ));
-                    }
+                    log.check_next_grant_file_cap()
+                        .map_err(|error| self.map_lease_error(error))?;
                 }
                 let (adoption, profile) = log
                     .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
@@ -2651,7 +2653,7 @@ impl ControlContext {
                         "unknown live epoch pin; outcome may be unknown",
                     ))
                 };
-                (result, !inventory.healthy)
+                (result, !inventory.healthy())
             };
             if failed {
                 self.poison_readers();
@@ -2871,9 +2873,6 @@ impl ControlContext {
                     ) {
                         drop(inventory);
                         drop(lifecycle);
-                        if error.is_current_file_cap_exhausted() {
-                            return Err(error);
-                        }
                         log.poison_writer();
                         self.poison_readers();
                         return Err(TcpError::new(format!(

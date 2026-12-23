@@ -16,6 +16,8 @@ mod archive;
 mod archive_retirement;
 mod capacity;
 mod file_maintenance;
+mod health;
+pub(super) use health::ActiveStream;
 pub(super) mod lease;
 pub(super) mod r1_events;
 mod ready_binding;
@@ -23,6 +25,17 @@ mod relocation;
 mod retirement;
 
 pub use file_maintenance::FileMaintenanceStats;
+
+/// What may still be written to the file of a live binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BindingAccess {
+    /// The namespace accepts writes.
+    Writable,
+    /// Write-protected. A write the target admitted before may still run.
+    Protected,
+    /// No write is left: exported read-only, or settled by a fence.
+    ReadOnly,
+}
 
 pub(super) const MANIFEST: &str = "tcp-node-inventory-v1";
 pub(super) const LIVE_TARGET_CONFIG: &str = "tcp-node-live-target-v1";
@@ -222,7 +235,7 @@ type LiveTarget = super::super::nvmeof::live_target::LiveTargetManager;
 type LiveBinding = (
     super::super::nvmeof::live_storage::LiveWalSegment,
     super::super::nvmeof::live_storage::LiveTargetBinding,
-    bool,
+    BindingAccess,
 );
 
 fn live_file(
@@ -296,7 +309,8 @@ pub struct NodeInventory {
     pub(super) shape: KeyShape,
     manifest: Manifest,
     logs: BTreeMap<u64, Arc<PartitionLog>>,
-    pub(super) healthy: bool,
+    /// Written only through [`NodeInventory::set_healthy`].
+    health: health::Health,
     pub(super) terminal: Arc<AtomicBool>,
     /// Sticky persistence-failure latch of this incarnation (see
     /// `ControlContext::persistence_failed`). Never cleared.
@@ -350,14 +364,7 @@ pub struct NodeInventory {
     // Changed only under this inventory's lock, when an export's binding is
     // installed.
     pub(super) inline_exports: LiveInlineExportStats,
-    pub(super) live_bindings: BTreeMap<
-        (u64, u64),
-        (
-            super::super::nvmeof::live_storage::LiveWalSegment,
-            super::super::nvmeof::live_storage::LiveTargetBinding,
-            bool,
-        ),
-    >,
+    pub(super) live_bindings: BTreeMap<(u64, u64), LiveBinding>,
     live_archive: Option<archive::LiveArchiveState>,
     /// Old archive shard NQNs unpublished at the last archive open whose
     /// namespace teardown is deferred until after the new archive serves.
@@ -764,7 +771,7 @@ impl NodeInventory {
             shape,
             manifest,
             logs,
-            healthy: true,
+            health: health::Health::new(),
             terminal: Arc::new(AtomicBool::new(false)),
             persistence_failed: Arc::new(AtomicBool::new(false)),
             readers,
@@ -822,8 +829,32 @@ impl NodeInventory {
         files
     }
 
+    pub(super) fn healthy(&self) -> bool {
+        self.health.get()
+    }
+
+    /// Every change of owner health publishes the active stream that lock-free
+    /// readers see. A step that changes that stream runs while unhealthy.
+    pub(super) fn set_healthy(&mut self, healthy: bool) {
+        let active = self
+            .manifest
+            .epochs
+            .last()
+            .filter(|e| healthy && e.state == EpochState::Active)
+            .and_then(|e| {
+                self.logs
+                    .get(&e.epoch)
+                    .map(|log| (e.epoch, Arc::clone(log)))
+            });
+        self.health.set(healthy, active);
+    }
+
+    pub(super) fn active_stream(&self) -> ActiveStream {
+        self.health.stream()
+    }
+
     fn ensure_healthy(&self) -> Result<(), TcpError> {
-        if self.healthy && !self.terminal.load(Ordering::Acquire) {
+        if self.healthy() && !self.terminal.load(Ordering::Acquire) {
             Ok(())
         } else {
             Err(TcpError::new(
@@ -836,7 +867,7 @@ impl NodeInventory {
         self.status_snapshot(true)
     }
     pub(super) fn recoverable_status(&self) -> Result<NodeStatus, TcpError> {
-        if !self.healthy || !self.live_target_configured || self.live_shutdown {
+        if !self.healthy() || !self.live_target_configured || self.live_shutdown {
             return Err(TcpError::new("live owner requires restart"));
         }
         self.status_snapshot(false)
@@ -969,7 +1000,7 @@ impl NodeInventory {
         epoch: u64,
         drain_log: impl FnOnce(&Arc<PartitionLog>) -> Result<(), TcpError>,
     ) -> Result<NodeStatus, TcpError> {
-        if !inventory.healthy
+        if !inventory.healthy()
             || !inventory.live_target_configured
             || !inventory
                 .manifest
@@ -1029,7 +1060,7 @@ impl NodeInventory {
         if let Some(target) = target {
             // The new authority fences the prior coordinator before any old
             // allocation is scanned or its namespace-backed pins are dropped.
-            inventory.healthy = false;
+            inventory.set_healthy(false);
             {
                 let mut readers = inventory.readers.write();
                 readers.invalidate();
@@ -1042,7 +1073,7 @@ impl NodeInventory {
                 .filter(|e| e.state == EpochState::Active)
                 .map(|e| e.epoch);
             if let Some(sealing) = sealing {
-                Self::protect_live_targets(inventory, target, sealing)?;
+                Self::fence_live_targets(inventory, target, sealing)?;
             }
             // The new authority keeps every live pin. A pin holds only the
             // file's read-pin counters, never the old log, so the old stream
@@ -1111,12 +1142,12 @@ impl NodeInventory {
                     .expect("newest epoch")
                     .state = EpochState::Sealed;
                 Self::persist_manifest(inventory)?;
-                inventory.healthy = true;
+                inventory.set_healthy(true);
             } else {
                 Self::seal_epoch(inventory, slot, old.epoch, |_| Ok(()))?;
             }
         }
-        inventory.healthy = false;
+        inventory.set_healthy(false);
         inventory.readers.write().invalidate();
         // A Preparing entry left by a failed fence of this incarnation can never
         // grant; a strictly higher fence resolves it to Abandoned.
@@ -1166,7 +1197,7 @@ impl NodeInventory {
         let inventory = &mut **inventory;
         inventory.logs.insert(epoch, log);
         inventory.readers.write().publish(epoch, &inventory.logs);
-        inventory.healthy = true;
+        inventory.set_healthy(true);
         if recovering {
             inventory.terminal.store(false, Ordering::Release);
         }
@@ -1298,7 +1329,9 @@ impl NodeInventory {
     )> {
         self.live_bindings
             .iter()
-            .map(|(key, (_, binding, writable))| (*key, binding.clone(), *writable))
+            .map(|(key, (_, binding, access))| {
+                (*key, binding.clone(), *access == BindingAccess::Writable)
+            })
             .collect()
     }
 
@@ -1310,7 +1343,7 @@ impl NodeInventory {
     ) -> Option<(super::super::nvmeof::live_storage::LiveTargetBinding, bool)> {
         self.live_bindings
             .get(&key)
-            .map(|(_, binding, writable)| (binding.clone(), *writable))
+            .map(|(_, binding, access)| (binding.clone(), *access == BindingAccess::Writable))
     }
 
     /// Count one export that `kind` created inline.
@@ -1336,26 +1369,9 @@ impl NodeInventory {
         readonly: bool,
     ) -> Result<(super::super::nvmeof::live_storage::LiveTargetBinding, bool), TcpError> {
         use super::super::nvmeof::live_storage::wal_export_name;
-        let current_generation = inventory
-            .manifest
-            .epochs
-            .last()
-            .is_some_and(|entry| entry.epoch == segment.epoch);
-        if current_generation
-            && segment.file_index >= super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER
-        {
-            return Err(TcpError::current_file_cap(
-                super::super::nvmeof::CurrentFileCapExhausted {
-                    database: segment.database,
-                    partition: segment.partition,
-                    current_files: segment.file_index,
-                    cap: super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
-                },
-            ));
-        }
         let key = (segment.epoch, segment.file_index);
-        if let Some((existing, binding, writable)) = inventory.live_bindings.get(&key) {
-            if existing != segment || (!readonly && !writable) {
+        if let Some((existing, binding, access)) = inventory.live_bindings.get(&key) {
+            if existing != segment || (!readonly && *access != BindingAccess::Writable) {
                 return Err(TcpError::new("live segment identity or access changed"));
             }
             return Ok((binding.clone(), false));
@@ -1374,10 +1390,56 @@ impl NodeInventory {
             .released(|| target.export_permanent(&name, file, readonly))
             .map_err(TcpError::component)?;
         export_span.end_at(segment.file_index);
+        let access = if readonly {
+            BindingAccess::ReadOnly
+        } else {
+            BindingAccess::Writable
+        };
         inventory
             .live_bindings
-            .insert(key, (segment.clone(), binding.clone(), !readonly));
+            .insert(key, (segment.clone(), binding.clone(), access));
         Ok((binding, true))
+    }
+
+    /// Stop every write to the files of `epoch` before its log is scanned:
+    /// write-protect the writable bindings, then drain the protected ones whose
+    /// file is still in use, also one that a lease lapse protected. A write the
+    /// target admitted before the protection would otherwise land behind the
+    /// scan. A file the allocator passed has no such write, so the number of
+    /// drains does not grow with the data written
+    /// (`PartitionLog::live_file_passed`). Exports stay alive and readable.
+    /// Same gate contract and failure state as `protect_live_targets`.
+    fn fence_live_targets<H: InventoryAccess>(
+        inventory: &mut H,
+        target: &mut LiveTarget,
+        epoch: u64,
+    ) -> Result<(), TcpError> {
+        Self::protect_live_targets(inventory, target, epoch)?;
+        let log = inventory.logs.get(&epoch).cloned();
+        let protected: Vec<_> = inventory
+            .live_bindings
+            .iter()
+            .filter(|((binding_epoch, _), (_, _, access))| {
+                *binding_epoch == epoch && *access == BindingAccess::Protected
+            })
+            .map(|((_, file), (_, binding, _))| (*file, binding.clone()))
+            .collect();
+        let result = inventory.released(|| {
+            let in_use = protected
+                .iter()
+                .filter(|(file, _)| !log.as_ref().is_some_and(|log| log.live_file_passed(*file)));
+            target.drain(in_use.map(|(_, binding)| binding))
+        });
+        if let Err(error) = result {
+            inventory.set_healthy(false);
+            return Err(TcpError::component(error));
+        }
+        for ((binding_epoch, _), (_, _, access)) in &mut inventory.live_bindings {
+            if *binding_epoch == epoch && *access == BindingAccess::Protected {
+                *access = BindingAccess::ReadOnly;
+            }
+        }
+        Ok(())
     }
 
     /// Write-protect every writable binding of `epoch` and mark it read-only.
@@ -1395,8 +1457,8 @@ impl NodeInventory {
             inventory
                 .live_bindings
                 .iter()
-                .filter(|((binding_epoch, _), (_, _, writable))| {
-                    *binding_epoch == epoch && *writable
+                .filter(|((binding_epoch, _), (_, _, access))| {
+                    *binding_epoch == epoch && *access == BindingAccess::Writable
                 })
                 .map(|(key, (_, binding, _))| (*key, binding.clone()))
                 .collect()
@@ -1407,12 +1469,12 @@ impl NodeInventory {
         let bindings: Vec<_> = keys.iter().map(|(_, binding)| binding.clone()).collect();
         let result = inventory.released(|| target.write_protect(&bindings));
         if let Err(error) = result {
-            inventory.healthy = false;
+            inventory.set_healthy(false);
             return Err(TcpError::component(error));
         }
         for (key, _) in keys {
-            if let Some((_, binding, writable)) = inventory.live_bindings.get_mut(&key) {
-                *writable = false;
+            if let Some((_, binding, access)) = inventory.live_bindings.get_mut(&key) {
+                *access = BindingAccess::Protected;
                 binding.readonly = true;
             }
         }
@@ -1579,10 +1641,10 @@ impl NodeInventory {
         }
         let log = inventory.active(epoch)?;
         let target = live_target(inventory, slot)?;
-        inventory.healthy = false;
+        inventory.set_healthy(false);
         inventory.readers.write().invalidate();
         if let Some(target) = target {
-            Self::protect_live_targets(inventory, target, epoch)?;
+            Self::fence_live_targets(inventory, target, epoch)?;
             inventory.released(|| {
                 drain_log(&log)?;
                 log.seal_live_epoch(RequestAuthority { epoch }, || Ok(()))
@@ -1601,7 +1663,7 @@ impl NodeInventory {
             .expect("open manifest retains its newest epoch")
             .state = EpochState::Sealed;
         Self::persist_manifest(inventory)?;
-        inventory.healthy = true;
+        inventory.set_healthy(true);
         Ok(())
     }
     /// The caller holds the lifecycle gate; `target` is its content.
@@ -1611,9 +1673,6 @@ impl NodeInventory {
         epoch: u64,
     ) -> Result<super::super::nvmeof::LiveTargetStats, TcpError> {
         inventory.ensure_healthy()?;
-        // Shutdown ends every read route: no later retirement depends on these
-        // counters, so a zombie coordinator's pins must not block it.
-        inventory.release_all_pins("shutdown");
         if !inventory
             .manifest
             .epochs
@@ -1624,6 +1683,9 @@ impl NodeInventory {
                 "live target shutdown requires latest sealed authority",
             ));
         }
+        // Shutdown ends every read route: no later retirement depends on these
+        // counters, so a zombie coordinator's pins must not block it.
+        inventory.release_all_pins("shutdown");
         Self::finish_target_shutdown(inventory, target)
     }
 
@@ -1670,19 +1732,19 @@ impl NodeInventory {
         if !inventory.live_shutdown
             && let Err(error) = inventory.released(|| target.shutdown())
         {
-            inventory.healthy = false;
+            inventory.set_healthy(false);
             return Err(TcpError::component(error));
         }
         inventory.live_shutdown = true;
         let stats = match inventory.released(|| target.stats()) {
             Ok(stats) => stats,
             Err(error) => {
-                inventory.healthy = false;
+                inventory.set_healthy(false);
                 return Err(TcpError::component(error));
             }
         };
         if stats.owned_namespace_count != 0 {
-            inventory.healthy = false;
+            inventory.set_healthy(false);
             return Err(TcpError::new("live target shutdown left owned namespaces"));
         }
         inventory.live_bindings.clear();

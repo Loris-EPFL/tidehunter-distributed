@@ -20,11 +20,11 @@
 
 use super::admission::{GateHold, byte_limits};
 use super::{
-    PositionHashBuilder, ReadTraceChild, SPLIT, State, check_frame_bound, deadline_error,
+    Frames, PositionHashBuilder, ReadTraceChild, SPLIT, State, check_frame_bound, deadline_error,
     transport_error,
 };
 use crate::distributed::nvmeof::live_io::{
-    LiveIo, LiveIoError, LiveIoResult, LiveIoStats, LiveSubmitOutcome,
+    LiveIo, LiveIoError, LiveIoResult, LiveIoStats, LiveSubmitOutcome, MAX_MERGE_MEMBERS,
 };
 use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounters, LiveNvmeMetrics};
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
@@ -36,7 +36,6 @@ use crate::distributed::tcp::{Client, TcpError};
 use crate::distributed::types::PhysicalValueAddress;
 use crate::lock_metrics::{SHARDS, shard};
 use arc_swap::{ArcSwap, Guard};
-use minibytes::Bytes;
 use parking_lot::{Condvar, Mutex};
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -58,18 +57,59 @@ use tidehunter_sync_core::read::ActiveCalls;
 const READ_RING_ENTRIES: usize = 256;
 /// Block bytes of the largest member: its frame plus alignment padding.
 const MAX_MEMBER_BLOCK_BYTES: usize = crate::distributed::tcp::HARD_FRAME_LIMIT + 3 * 4096;
-
-/// Block bytes of one member at `offset` of its file: whole blocks around it
-/// plus the plan slack of its buffer. The ring merges touching members, so
-/// their sum bounds the plan.
-fn block_bytes(offset: u64, len: u32) -> usize {
-    let block = u64::from(LIVE_BLOCK_SIZE);
-    let aligned = (offset % block + u64::from(len)).next_multiple_of(block);
-    usize::try_from(aligned).map_or(usize::MAX, |aligned| {
-        aligned.saturating_add(block as usize - 1)
-    })
-}
 const LIVE_BLOCK_SIZE: u32 = 4096;
+
+/// Block bytes the call holds per owner, as the ring plans them: members of
+/// one file whose blocks touch share one buffer, up to `MAX_MERGE_MEMBERS`
+/// of them and `max_read` bytes, and each buffer has the plan slack.
+fn held_bytes(
+    unique: &[(usize, PhysicalValueAddress)],
+    wal_file_bytes: u64,
+    max_read: u64,
+) -> Result<SmallVec<[OwnerBytes; 2]>, LocalDbError> {
+    let block = u64::from(LIVE_BLOCK_SIZE);
+    // `(owner, generation, partition, file, start, end)` of each member.
+    let mut spans = SmallVec::<[(usize, u64, u32, u64, u64, u64); 1]>::with_capacity(unique.len());
+    for &(node, position) in unique {
+        check_frame_bound(&position)?;
+        let offset = position.offset % wal_file_bytes;
+        let end = (offset + u64::from(position.len)).next_multiple_of(block);
+        let file = position.offset / wal_file_bytes;
+        let start = offset - offset % block;
+        spans.push((
+            node,
+            position.segment_generation,
+            position.partition,
+            file,
+            start,
+            end,
+        ));
+    }
+    spans.sort_unstable();
+    let mut held = SmallVec::<[OwnerBytes; 2]>::new();
+    let mut spans = spans.into_iter().peekable();
+    while let Some((node, generation, partition, file, start, mut end)) = spans.next() {
+        let mut members = 1;
+        while let Some(&(.., next_end)) = spans.peek().filter(|next| {
+            (next.0, next.1, next.2, next.3) == (node, generation, partition, file)
+                && next.4 <= end
+                && members < MAX_MERGE_MEMBERS
+                && next.5.max(end) - start <= max_read
+        }) {
+            end = end.max(next_end);
+            members += 1;
+            spans.next();
+        }
+        let bytes = usize::try_from(end - start)
+            .unwrap_or(usize::MAX)
+            .saturating_add(LIVE_BLOCK_SIZE as usize - 1);
+        match held.iter_mut().find(|(owner, _)| *owner == node) {
+            Some((_, total)) => *total = total.saturating_add(bytes),
+            None => held.push((node, bytes)),
+        }
+    }
+    Ok(held)
+}
 /// The existing fail-stop bound from `live_io.rs`; the reaper never frees a
 /// buffer before its terminal CQE.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -339,16 +379,31 @@ impl OwnerControl {
     }
 }
 
-struct RingSlot {
-    ring: Option<LiveIo>,
+/// One pooled read ring and the counters already folded from it. It is boxed,
+/// so a hand-over between the slab, a call and the reaper moves one pointer and
+/// not the ring state.
+struct ReadRing {
+    io: LiveIo,
     recorded: LiveIoStats,
 }
+
+impl ReadRing {
+    fn record_stats(&mut self, counters: Option<&Arc<LiveNvmeCounters>>) {
+        if let Some(counters) = counters {
+            let delta = self.io.fold_read_stats(&mut self.recorded);
+            record_read_io_delta(counters, delta, false);
+        }
+    }
+}
+
+/// One slot's idle ring.
+type RingSlot = CacheLine<Mutex<Option<Box<ReadRing>>>>;
 
 #[cfg(test)]
 type RingHook = Box<dyn FnOnce(&mut LiveIo) + Send>;
 
 struct RingSlab {
-    slots: Box<[CacheLine<Mutex<RingSlot>>]>,
+    slots: Box<[RingSlot]>,
     /// One metrics producer per slot, registered with its first ring, so that
     /// calls on different rings write different counters. A scrape sums them.
     producers: Box<[OnceLock<Arc<LiveNvmeCounters>>]>,
@@ -388,14 +443,7 @@ impl RingSlab {
         let pool = Arc::new(RingPools::new(max_rings, owners));
         let count = pool.slots();
         Self {
-            slots: (0..count)
-                .map(|_| {
-                    CacheLine(Mutex::new(RingSlot {
-                        ring: None,
-                        recorded: LiveIoStats::default(),
-                    }))
-                })
-                .collect(),
+            slots: (0..count).map(|_| CacheLine(Mutex::new(None))).collect(),
             producers: (0..count).map(|_| OnceLock::new()).collect(),
             metrics,
             shared_counters,
@@ -452,10 +500,10 @@ impl RingSlab {
     }
 
     /// Take the ring of one checked-out slot, creating it lazily on first use.
-    fn take_ring(&self, slot: usize) -> Result<(LiveIo, LiveIoStats), LocalDbError> {
+    fn take_ring(&self, slot: usize) -> Result<Box<ReadRing>, LocalDbError> {
         let mut guard = self.slots[slot].lock();
-        if let Some(ring) = guard.ring.take() {
-            return Ok((ring, guard.recorded));
+        if let Some(ring) = guard.take() {
+            return Ok(ring);
         }
         // The ring must hold one largest member even when the budget is
         // smaller: admission lets such a member run alone.
@@ -466,7 +514,6 @@ impl RingSlab {
             self.polled,
         )
         .map_err(|error| LocalDbError::new(format!("create read ring: {error}")))?;
-        guard.recorded = LiveIoStats::default();
         if let Some(metrics) = &self.metrics
             && self.producers[slot].get().is_none()
             && let Ok(counters) = metrics.register()
@@ -476,25 +523,22 @@ impl RingSlab {
         }
         #[cfg(test)]
         self.created.fetch_add(1, Ordering::Relaxed);
-        Ok((ring, LiveIoStats::default()))
+        Ok(Box::new(ReadRing {
+            io: ring,
+            recorded: LiveIoStats::default(),
+        }))
     }
 
     /// Return an idle ring to its slot and wake one waiting caller.
-    fn put(&self, slot: usize, ring: LiveIo, recorded: LiveIoStats) {
-        let mut guard = self.slots[slot].lock();
-        guard.ring = Some(ring);
-        guard.recorded = recorded;
-        drop(guard);
+    fn put(&self, slot: usize, ring: Box<ReadRing>) {
+        *self.slots[slot].lock() = Some(ring);
         self.pool.release(slot);
     }
 
     /// Drop a ring that can no longer serve reads (a recorded ring failure
     /// with no outstanding operations) and make the slot available for a fresh
     /// lazy ring.
-    fn discard(&self, slot: usize, ring: LiveIo) {
-        let mut guard = self.slots[slot].lock();
-        guard.recorded = LiveIoStats::default();
-        drop(guard);
+    fn discard(&self, slot: usize, ring: Box<ReadRing>) {
         drop(ring);
         self.pool.release(slot);
     }
@@ -502,8 +546,7 @@ impl RingSlab {
 
 struct QuarantineJob {
     slot: usize,
-    ring: LiveIo,
-    recorded: LiveIoStats,
+    ring: Box<ReadRing>,
     files: SmallVec<[(Arc<FileSlot>, usize); 4]>,
     bytes: Option<GateHold>,
     drain_deadline: Instant,
@@ -531,22 +574,10 @@ impl ReaperShared {
 /// and the gate bytes. `Drop` returns them or hands the ring to the
 /// reaper if an operation is still outstanding, covering a panic or a thread
 /// exit with leaked I/O.
-fn record_ring_stats(
-    counters: Option<&Arc<LiveNvmeCounters>>,
-    ring: &LiveIo,
-    recorded: &mut LiveIoStats,
-) {
-    let delta = ring.fold_read_stats(recorded);
-    if let Some(counters) = counters {
-        record_read_io_delta(counters, delta, false);
-    }
-}
-
 struct ActiveCall<'a, 'f> {
     direct: &'a DirectReads,
     slot: usize,
-    ring: Option<LiveIo>,
-    recorded: LiveIoStats,
+    ring: Option<Box<ReadRing>>,
     files: SmallVec<[(&'f Arc<FileSlot>, usize); 4]>,
     /// The call's gate bytes: kept across its retries, moved to the reaper
     /// with a ring that still writes its blocks.
@@ -559,15 +590,13 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
     fn new(
         direct: &'a DirectReads,
         slot: usize,
-        ring: LiveIo,
-        recorded: LiveIoStats,
+        ring: Box<ReadRing>,
         bytes: &'f mut Option<GateHold>,
     ) -> Self {
         Self {
             direct,
             slot,
             ring: Some(ring),
-            recorded,
             files: SmallVec::new(),
             bytes,
             #[cfg(test)]
@@ -576,12 +605,8 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
     }
 
     fn record_stats(&mut self) {
-        if let Some(ring) = self.ring.as_ref() {
-            record_ring_stats(
-                self.direct.slab.counters(self.slot),
-                ring,
-                &mut self.recorded,
-            );
+        if let Some(ring) = self.ring.as_mut() {
+            ring.record_stats(self.direct.slab.counters(self.slot));
         }
     }
 
@@ -590,7 +615,7 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
         reason = "the ring stays Some from ActiveCall::new until finish or quarantine"
     )]
     fn ring(&self) -> &LiveIo {
-        self.ring.as_ref().expect("active call ring")
+        &self.ring.as_ref().expect("active call ring").io
     }
 
     #[allow(
@@ -598,7 +623,7 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
         reason = "the ring stays Some from ActiveCall::new until finish or quarantine"
     )]
     fn ring_mut(&mut self) -> &mut LiveIo {
-        self.ring.as_mut().expect("active call ring")
+        &mut self.ring.as_mut().expect("active call ring").io
     }
 
     /// Stop counting the block bytes this call held.
@@ -685,7 +710,7 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
     /// write those buffers and name those descriptors until the terminal CQE.
     fn finish(mut self) -> Result<(), LocalDbError> {
         if let Some(ring) = self.ring.as_ref()
-            && ring.outstanding() != 0
+            && ring.io.outstanding() != 0
         {
             if let Some(ring) = self.ring.take() {
                 self.quarantine_ring(ring);
@@ -696,11 +721,11 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
         self.uncount_blocks();
         self.record_stats();
         if let Some(ring) = self.ring.take() {
-            if ring.fatal() {
+            if ring.io.fatal() {
                 self.direct.slab.discard(self.slot, ring);
             } else {
-                debug_assert_eq!(ring.outstanding(), 0);
-                self.direct.slab.put(self.slot, ring, self.recorded);
+                debug_assert_eq!(ring.io.outstanding(), 0);
+                self.direct.slab.put(self.slot, ring);
             }
         }
         release
@@ -732,17 +757,12 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
         self.quarantine_ring(ring);
     }
 
-    fn quarantine_ring(&mut self, ring: LiveIo) {
-        record_ring_stats(
-            self.direct.slab.counters(self.slot),
-            &ring,
-            &mut self.recorded,
-        );
+    fn quarantine_ring(&mut self, mut ring: Box<ReadRing>) {
+        ring.record_stats(self.direct.slab.counters(self.slot));
         // The reaper outlives the call, so it takes its own references.
         let job = QuarantineJob {
             slot: self.slot,
             ring,
-            recorded: self.recorded,
             files: self
                 .files
                 .drain(..)
@@ -759,15 +779,15 @@ impl Drop for ActiveCall<'_, '_> {
     fn drop(&mut self) {
         self.record_stats();
         if let Some(ring) = self.ring.take() {
-            if ring.outstanding() > 0 {
+            if ring.io.outstanding() > 0 {
                 self.quarantine_ring(ring);
             } else {
                 let _ = self.release_files();
                 self.uncount_blocks();
-                if ring.fatal() {
+                if ring.io.fatal() {
                     self.direct.slab.discard(self.slot, ring);
                 } else {
-                    self.direct.slab.put(self.slot, ring, self.recorded);
+                    self.direct.slab.put(self.slot, ring);
                 }
             }
         } else {
@@ -1299,9 +1319,9 @@ impl DirectReads {
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
         budget: usize,
-    ) -> Result<Vec<Bytes>, LocalDbError> {
+    ) -> Result<Frames, LocalDbError> {
         if members.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Frames::new());
         }
         if members.len() > READ_RING_ENTRIES {
             return Err(LocalDbError::new("read request exceeds page bound"));
@@ -1318,8 +1338,10 @@ impl DirectReads {
         }
         // Duplicate positions inside one call read once and expand in input
         // order. Cross-caller coalescing is deliberately absent.
-        let mut unique: Vec<(usize, PhysicalValueAddress)> = Vec::with_capacity(members.len());
-        let mut slots_for_member: Vec<usize> = Vec::with_capacity(members.len());
+        // Inline for one member: a get allocates no list of its own.
+        let mut unique =
+            SmallVec::<[(usize, PhysicalValueAddress); 1]>::with_capacity(members.len());
+        let mut slots_for_member = SmallVec::<[usize; 1]>::with_capacity(members.len());
         if members.len() <= 32 {
             for &(node, position) in members {
                 let index = unique
@@ -1345,32 +1367,32 @@ impl DirectReads {
         if self.wal_file_bytes == 0 {
             return Err(LocalDbError::new("live WAL file size is not set"));
         }
-        // Block bytes the call holds per owner, an upper bound of its plan.
-        let mut held = SmallVec::<[OwnerBytes; 2]>::new();
-        for &(node, position) in &unique {
-            check_frame_bound(&position)?;
-            let bytes = block_bytes(position.offset % self.wal_file_bytes, position.len);
-            match held.iter_mut().find(|(owner, _)| *owner == node) {
-                Some((_, total)) => *total = total.saturating_add(bytes),
-                None => held.push((node, bytes)),
-            }
-        }
+        let max_read = self.slab.max_bytes.max(MAX_MEMBER_BLOCK_BYTES) - LIVE_BLOCK_SIZE as usize;
+        let mut held = held_bytes(&unique, self.wal_file_bytes, max_read as u64)?;
         let total = held
             .iter()
             .fold(0usize, |total, &(_, bytes)| total.saturating_add(bytes));
         let owners_touched = held.len();
         let one_owner = (owners_touched == 1).then(|| held[0].0);
         let (free, limit) = byte_limits(budget, self.slab.pool.slots());
-        // A page above the gate splits; one member above it runs there alone,
-        // as native reads a value of any size.
-        if total > free && total > limit && unique.len() > 1 {
+        // The ring of the call holds its share; only the rest comes from the
+        // gate. A page above the gate splits; one member above it runs there
+        // alone, as native reads a value of any size.
+        let mut share = free;
+        for (_, bytes) in &mut held {
+            let own = share.min(*bytes);
+            *bytes -= own;
+            share -= own;
+        }
+        held.retain(|&mut (_, bytes)| bytes > 0);
+        if total.saturating_sub(free) > limit && unique.len() > 1 {
             return Err(LocalDbError::new(SPLIT));
         }
         // Taken before any ring, and kept across retries.
-        let mut hold = if total > free {
-            Some(self.state.hold_bytes(held, limit, deadline)?)
-        } else {
+        let mut hold = if held.is_empty() {
             None
+        } else {
+            Some(self.state.hold_bytes(held, limit, deadline)?)
         };
 
         let mut controller_losses = 0u8;
@@ -1382,11 +1404,13 @@ impl DirectReads {
             {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
-            if Instant::now() >= deadline {
+            let warm = self.warm_snapshots(&unique);
+            // A warm resolve cannot wait; the deadline of this attempt is
+            // checked below, after the ring checkout.
+            if warm.is_none() && Instant::now() >= deadline {
                 return Err(deadline_error("remote read deadline expired"));
             }
-            let warm = self.warm_snapshots(&unique);
-            let mut resolved: Vec<(SlotRef<'_>, usize)> = Vec::with_capacity(unique.len());
+            let mut resolved = SmallVec::<[(SlotRef<'_>, usize); 1]>::with_capacity(unique.len());
             for (node, position) in &unique {
                 let slot = match &warm {
                     Some(snapshots) => {
@@ -1445,7 +1469,7 @@ impl DirectReads {
             RING_HINT.with(|cell| {
                 cell.set(ring_slot);
             });
-            let (ring, recorded) = match self.slab.take_ring(ring_slot) {
+            let ring = match self.slab.take_ring(ring_slot) {
                 Ok(taken) => taken,
                 Err(error) => {
                     self.slab.pool.release(ring_slot);
@@ -1458,11 +1482,17 @@ impl DirectReads {
                     io_timeout = Some(io_timeout.map_or(timeout, |current| current.min(timeout)));
                 }
             }
+            // The one clock of this attempt until its first completion.
+            let mut now = Instant::now();
             let io_deadline = match io_timeout {
-                Some(timeout) => deadline.min(Instant::now() + timeout),
+                Some(timeout) => deadline.min(now + timeout),
                 None => deadline,
             };
-            let mut call = ActiveCall::new(self, ring_slot, ring, recorded, &mut hold);
+            let mut call = ActiveCall::new(self, ring_slot, ring, &mut hold);
+            // An expired call is no owner's lateness: nothing was asked.
+            if now >= deadline {
+                return Err(deadline_error("remote read deadline expired"));
+            }
             #[cfg(test)]
             if let Some(result) = self.slab.take_completion() {
                 call.ring_mut()
@@ -1534,7 +1564,7 @@ impl DirectReads {
             }
             match call
                 .ring_mut()
-                .submit_planned_direct(REQUEST_ID, plan, io_deadline, trace)
+                .submit_planned_direct(REQUEST_ID, plan, io_deadline, now, trace)
             {
                 Ok(LiveSubmitOutcome::Submitted) => {
                     self.state
@@ -1573,7 +1603,10 @@ impl DirectReads {
                 let pause = self.slab.submitted_pause.lock().take();
                 if let Some((entered, resume)) = pause {
                     let _ = entered.send(());
-                    if resume.recv().unwrap_or(false) {
+                    let expire = resume.recv().unwrap_or(false);
+                    // The test may have held the read past its deadline.
+                    now = Instant::now();
+                    if expire {
                         // As at an I/O deadline that expires before the
                         // completion is harvested.
                         let _ = call.ring_mut().submit_and_wait_reads(0, Duration::ZERO);
@@ -1588,18 +1621,16 @@ impl DirectReads {
             let mut polled_spins = 0u32;
             loop {
                 let node = resolved.first().map_or(0, |(_, node)| *node);
-                if Instant::now() >= io_deadline {
-                    match call.ring_mut().progress() {
-                        Ok(mut completions) => {
-                            if let Some(done) = completions.pop() {
-                                completion = Some(done);
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            progress_error = Some(error);
-                            break;
-                        }
+                if now >= io_deadline {
+                    if let Err(error) = call
+                        .ring_mut()
+                        .progress_with(|done| completion = Some(done))
+                    {
+                        progress_error = Some(error);
+                        break;
+                    }
+                    if completion.is_some() {
+                        break;
                     }
                     // A failed enter is this ring's failure, not a late owner.
                     if let Some(error) = call.ring().submit_failure() {
@@ -1627,34 +1658,30 @@ impl DirectReads {
                 }
                 let pending = call.ring().outstanding();
                 if pending == 0 {
-                    match call.ring_mut().progress() {
-                        Ok(mut completions) => {
-                            if let Some(done) = completions.pop() {
-                                completion = Some(done);
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            progress_error = Some(error);
-                            break;
-                        }
+                    if let Err(error) = call
+                        .ring_mut()
+                        .progress_with(|done| completion = Some(done))
+                    {
+                        progress_error = Some(error);
+                        break;
+                    }
+                    if completion.is_some() {
+                        break;
                     }
                     let error = self.protocol_error("live read completed without a result");
                     let _ = call.finish();
                     return Err(error);
                 }
                 if call.ring().polled() {
-                    match call.ring_mut().progress() {
-                        Ok(mut completions) => {
-                            if let Some(done) = completions.pop() {
-                                completion = Some(done);
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            progress_error = Some(error);
-                            break;
-                        }
+                    if let Err(error) = call
+                        .ring_mut()
+                        .progress_with(|done| completion = Some(done))
+                    {
+                        progress_error = Some(error);
+                        break;
+                    }
+                    if completion.is_some() {
+                        break;
                     }
                     std::hint::spin_loop();
                     polled_spins = polled_spins.saturating_add(1);
@@ -1664,12 +1691,10 @@ impl DirectReads {
                     } else {
                         thread::yield_now();
                     }
+                    now = Instant::now();
                     continue;
                 }
-                let remaining = io_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    continue;
-                }
+                let remaining = io_deadline.saturating_duration_since(now);
                 let waited = call.ring_mut().submit_and_wait_reads(pending, remaining);
                 if let Err(other) = waited {
                     if let Some(error) = call.ring().submit_failure() {
@@ -1684,18 +1709,17 @@ impl DirectReads {
                     }
                     return Err(local);
                 }
-                match call.ring_mut().progress() {
-                    Ok(mut completions) => {
-                        if let Some(done) = completions.pop() {
-                            completion = Some(done);
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        progress_error = Some(error);
-                        break;
-                    }
+                if let Err(error) = call
+                    .ring_mut()
+                    .progress_after_enter(|done| completion = Some(done))
+                {
+                    progress_error = Some(error);
+                    break;
                 }
+                if completion.is_some() {
+                    break;
+                }
+                now = Instant::now();
             }
             if let Some(error) = progress_error {
                 if let Some(failure) = call.ring().submit_failure() {
@@ -1729,7 +1753,7 @@ impl DirectReads {
                         let _ = call.finish();
                         return Err(error);
                     }
-                    let mut output = Vec::with_capacity(members.len());
+                    let mut output = Frames::with_capacity(members.len());
                     for &index in &slots_for_member {
                         output.push(records[index].clone());
                     }
@@ -2217,43 +2241,8 @@ impl Drop for StartingActors {
     }
 }
 
-/// Fails a construction on this thread after some actors started.
 #[cfg(test)]
-pub(super) mod fail_start {
-    use super::{Arc, Client, LocalDbError, Mutex};
-    use std::cell::RefCell;
-    use std::sync::Weak;
-
-    /// The owner to fail at, and the control clients taken until then.
-    type Armed = Option<(usize, Vec<Weak<Mutex<Client>>>)>;
-
-    std::thread_local! {
-        static ARMED: RefCell<Armed> = const { RefCell::new(None) };
-    }
-
-    /// Fail at owner `node`.
-    pub(in super::super) fn arm(node: usize) {
-        ARMED.set(Some((node, Vec::new())));
-    }
-
-    /// The control clients the failed construction had taken.
-    pub(in super::super) fn clients() -> Vec<Weak<Mutex<Client>>> {
-        ARMED.take().map_or_else(Vec::new, |(_, clients)| clients)
-    }
-
-    pub(super) fn check(node: usize, client: &Arc<Mutex<Client>>) -> Result<(), LocalDbError> {
-        ARMED.with_borrow_mut(|armed| match armed {
-            Some((fail_at, clients)) => {
-                clients.push(Arc::downgrade(client));
-                if node == *fail_at {
-                    return Err(LocalDbError::new("injected construction failure"));
-                }
-                Ok(())
-            }
-            None => Ok(()),
-        })
-    }
-}
+pub(super) mod fail_start;
 
 /// Grant and retirement service of one owner control actor.
 #[allow(
@@ -2503,13 +2492,13 @@ fn prefetch_owner(
             .open_live_archive(epoch)
             .map_err(transport_error)?;
     }
-    let connect_deadline = Instant::now() + Duration::from_millis(cache.connect_timeout_ms());
+    let connect_timeout = Duration::from_millis(cache.connect_timeout_ms());
     if exports.is_ok() {
-        cache.prefetch_current_grants(&mut client_guard, epoch, connect_deadline);
+        cache.prefetch_current_grants(&mut client_guard, epoch, connect_timeout);
     }
     if client_guard.has_archive_plan() {
         cache
-            .prefetch_archive_grants(&mut client_guard, epoch, connect_deadline)
+            .prefetch_archive_grants(&mut client_guard, epoch, connect_timeout)
             .map_err(transport_error)?;
     }
     if exports.is_ok() {
@@ -2585,11 +2574,11 @@ fn run_reaper(shared: &ReaperShared) {
         let mut timeout_ms = i32::MAX;
         let mut polled = false;
         for job in &jobs {
-            if job.ring.polled() {
+            if job.ring.io.polled() {
                 polled = true;
             }
             let remaining = job.drain_deadline.saturating_duration_since(now);
-            if remaining.is_zero() && job.ring.outstanding() > 0 {
+            if remaining.is_zero() && job.ring.io.outstanding() > 0 {
                 abort_reaper(
                     shared,
                     "quarantined read ring did not retire within the drain bound",
@@ -2608,9 +2597,9 @@ fn run_reaper(shared: &ReaperShared) {
             revents: 0,
         });
         for job in &jobs {
-            if !job.ring.polled() {
+            if !job.ring.io.polled() {
                 fds.push(libc::pollfd {
-                    fd: job.ring.ring_fd(),
+                    fd: job.ring.io.ring_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 });
@@ -2630,15 +2619,15 @@ fn run_reaper(shared: &ReaperShared) {
         }
         let mut keep = Vec::with_capacity(jobs.len());
         for mut job in jobs.drain(..) {
-            let progress = job.ring.progress();
+            let progress = job.ring.io.progress();
             match progress {
                 Ok(_) => {
-                    if job.ring.outstanding() == 0 {
+                    if job.ring.io.outstanding() == 0 {
                         finish_job(shared, job);
                         continue;
                     }
                 }
-                Err(error) if job.ring.outstanding() == 0 => {
+                Err(error) if job.ring.io.outstanding() == 0 => {
                     super::super::record_first_failure(
                         &shared.state.first_failure,
                         None,
@@ -2653,11 +2642,11 @@ fn run_reaper(shared: &ReaperShared) {
             }
             // With only entries the kernel never took left, no completion can
             // arrive: drop them now instead of keeping them to the drain bound.
-            if job.ring.abandon_unsubmitted() {
+            if job.ring.io.abandon_unsubmitted() {
                 finish_job(shared, job);
                 continue;
             }
-            if Instant::now() >= job.drain_deadline && job.ring.outstanding() > 0 {
+            if Instant::now() >= job.drain_deadline && job.ring.io.outstanding() > 0 {
                 abort_reaper(
                     shared,
                     "quarantined read ring did not retire within the drain bound",
@@ -2670,7 +2659,7 @@ fn run_reaper(shared: &ReaperShared) {
 }
 
 fn finish_job(shared: &ReaperShared, mut job: QuarantineJob) {
-    if job.ring.outstanding() != 0 {
+    if job.ring.io.outstanding() != 0 {
         abort_reaper(shared, "reaper released a ring with outstanding operations");
     }
     while let Some((slot, node)) = job.files.pop() {
@@ -2695,11 +2684,11 @@ fn finish_job(shared: &ReaperShared, mut job: QuarantineJob) {
         }
     }
     drop(job.bytes);
-    record_ring_stats(shared.slab.counters(job.slot), &job.ring, &mut job.recorded);
-    if job.ring.fatal() {
+    job.ring.record_stats(shared.slab.counters(job.slot));
+    if job.ring.io.fatal() {
         shared.slab.discard(job.slot, job.ring);
     } else {
-        shared.slab.put(job.slot, job.ring, job.recorded);
+        shared.slab.put(job.slot, job.ring);
     }
 }
 

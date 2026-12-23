@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-/// Four keys of one cell, unloading enabled, every version durable.
+/// Four keys of one cell, unloading enabled.
 fn fixture(name: &str) -> Order {
-    let fixture = Order::new(
+    Order::new(
         name,
         Layout {
             keys: 4,
@@ -22,9 +22,7 @@ fn fixture(name: &str) -> Order {
             disable_unload: false,
         },
         small_config(),
-    );
-    fixture.durable(100);
-    fixture
+    )
 }
 
 /// Whether the cell of the fixture's keys holds writes in its BTree overlay.
@@ -33,13 +31,12 @@ fn in_overlay(fixture: &Order) -> bool {
     let cut = table.last_processed();
     table
         .large_table()
-        .update_cell_index_with_cleanup(
+        .update_cell_index(
             table.contexts().ks_context(fixture.ks),
             &fixture.cell(0),
             table.loader(),
             // Under `cfg(test)` any overlay key is over the promote threshold.
             |index, _| Ok((index.should_promote_to_flat(cut), false)),
-            |_, _| {},
         )
         .expect("read the cell index")
         .expect("the cell exists")

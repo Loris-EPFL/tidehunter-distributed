@@ -12,7 +12,7 @@ use super::super::native_publication::member_positions;
 // Private implementation shares its parent's internal types.
 use super::*;
 use crate::lock_metrics::ProbedMutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 pub(in crate::distributed::remote_db) use tidehunter_sync_core::ledger::{
     Charge as WriteGrant, OwnerCharge,
 };
@@ -1126,10 +1126,9 @@ impl ConcurrentRemoteDatabase {
     /// format-5 batches as the batch limits require. A relocated batch takes an
     /// allocator version and publishes in order but inserts nothing into the
     /// index and is skipped by replay, so a copy can never override a later
-    /// write of its key. The caller must wait for the owners to make the copies
-    /// durable ([`WriteCore::await_copies_durable`]) before it re-points the
-    /// index at them: a native-tier acknowledgement is only the owner's page
-    /// cache.
+    /// write of its key. A native-tier acknowledgement is only the owner's page
+    /// cache; the control-region store waits for the copies before it names
+    /// them.
     ///
     /// # Errors
     /// A copy that cannot fit one batch, or any storage, publication or owner
@@ -1139,7 +1138,7 @@ impl ConcurrentRemoteDatabase {
         keyspace: KeySpace,
         cell: &crate::cell::CellId,
         copies: &[(Bytes, Bytes, BatchVersion)],
-    ) -> Result<RelocatedCopies, LocalDbError> {
+    ) -> Result<(Vec<RelocatedMember>, BatchVersion), LocalDbError> {
         let limits = self.config.storage.batch_limits;
         let mutations: Vec<Mutation> = copies
             .iter()
@@ -1150,7 +1149,7 @@ impl ConcurrentRemoteDatabase {
             })
             .collect();
         let mut members = Vec::with_capacity(mutations.len());
-        let mut last_version: Option<BatchVersion> = None;
+        let mut through = <BatchVersion as crate::wal::position::IndexCut>::NONE;
         let mut start = 0;
         while start < mutations.len() {
             let take = CompleteBatch::fitting_prefix_len(&mutations[start..], limits);
@@ -1162,35 +1161,22 @@ impl ConcurrentRemoteDatabase {
             let (written, version) =
                 self.write_relocated_chunk(mutations[start..start + take].to_vec())?;
             members.extend(written);
-            last_version =
-                Some(last_version.map_or(version, |last: BatchVersion| last.max(version)));
+            through = through.max(BatchVersion {
+                epoch: version.epoch,
+                sequence: version.sequence.saturating_add(1),
+            });
             start += take;
         }
-        let last_version = last_version
-            .ok_or_else(|| LocalDbError::new("a relocation copy chunk wrote no batch"))?;
-        Ok(RelocatedCopies {
-            members,
-            last_version,
-        })
+        Ok((members, through))
     }
 
     fn write_relocated_chunk(
         &self,
         mutations: Vec<Mutation>,
     ) -> Result<(Vec<RelocatedMember>, BatchVersion), LocalDbError> {
-        let (version, address) = self.database.core.write_relocated(mutations.clone())?;
-        // The batch is deterministic in (version, members): encoding it again
-        // yields the frame the owner stored, from which every member address and
-        // payload CRC follows exactly as publication derives them.
-        let id = BatchId::of_version(self.config.storage.database, version);
-        let batch = CompleteBatch::new_relocated(
-            &self.shape,
-            id,
-            version,
-            mutations,
-            self.config.storage.batch_limits,
-        )
-        .map_err(LocalDbError::component)?;
+        // Every member address and payload CRC follows from the written batch
+        // exactly as publication derives them.
+        let (version, address, batch) = self.database.core.write_relocated(mutations)?;
         let members = member_positions(&batch, address)
             .map_err(LocalDbError::component)?
             .into_iter()
@@ -1263,7 +1249,8 @@ impl ConcurrentRemoteDatabase {
     pub(crate) fn force_rebuild_index(&self) -> Result<StoredSnapshot, LocalDbError> {
         self.ensure_healthy()?;
         let frontier = self.table.last_processed();
-        self.write_core().snapshot_table_for_relocation(frontier)
+        self.write_core()
+            .snapshot_table_for_relocation(frontier, &AtomicBool::new(false))
     }
 
     pub fn read_cache_stats(&self) -> ReadCacheStats {
@@ -1451,14 +1438,4 @@ mod trace_tests;
 pub(crate) struct RelocatedMember {
     pub(crate) address: super::super::types::PhysicalValueAddress,
     pub(crate) payload_crc: u32,
-}
-
-/// The copies of one chunk, as written: where each landed (input order) and
-/// the highest version a copy batch took. A relocated batch inserts nothing
-/// into the index, so that version is what the durable cut has to cover before
-/// the caller re-points at the copies.
-#[derive(Clone, Debug)]
-pub(crate) struct RelocatedCopies {
-    pub(crate) members: Vec<RelocatedMember>,
-    pub(crate) last_version: BatchVersion,
 }

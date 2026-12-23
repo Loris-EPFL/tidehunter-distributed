@@ -1,7 +1,6 @@
 //! Stream positions: complete seeding, fail-closed admission and the bound.
 
 use super::*;
-use crate::distributed::remote_db::fencing_generations::generation_unused;
 
 fn tail(partition: u32, generation: u64, durable_end: u64, complete: bool) -> OwnerTail {
     OwnerTail {
@@ -23,7 +22,7 @@ fn position(partition: u32, generation: u64) -> StreamPosition {
 }
 
 #[test]
-fn seeding_gives_every_owner_and_retained_generation_an_entry() {
+fn seeding_gives_every_owner_and_served_generation_an_entry() {
     // Generation 2 is served and reported by both owners; generation 3 is an
     // aborted reservation only owner 0 ever fenced to.
     let positions = seed_positions(
@@ -36,16 +35,12 @@ fn seeding_gives_every_owner_and_retained_generation_an_entry() {
         ],
     )
     .expect("seed");
-    assert_eq!(positions.len(), 4);
+    assert_eq!(positions.len(), 2);
     assert_eq!(positions[&(0, 2)].durable_end, 8 << 20);
     assert!(positions[&(0, 2)].complete);
     // An owner still reporting an incomplete tail seeds an incomplete stream.
     assert_eq!(positions[&(1, 2)].durable_end, 4 << 20);
     assert!(!positions[&(1, 2)].complete);
-    // Owner 1 never saw the aborted generation: recorded empty and complete,
-    // not an absent entry.
-    assert_eq!(positions[&(1, 3)].durable_end, 0);
-    assert!(positions[&(1, 3)].complete);
     assert!(
         positions
             .iter()
@@ -68,13 +63,17 @@ fn a_served_generation_an_owner_did_not_report_fails_the_open() {
 #[test]
 fn the_seed_never_exceeds_the_stream_bound() {
     let retained: Vec<(u64, bool)> = (1..=(MAX_REGION_STREAMS as u64 + 1))
-        .map(|generation| (generation, true))
+        .map(|generation| (generation, false))
         .collect();
-    let error = seed_positions(&[0], &retained, &[]).expect_err("one stream too many");
+    let tails: Vec<OwnerTail> = retained
+        .iter()
+        .map(|&(generation, _)| tail(0, generation, 0, true))
+        .collect();
+    let error = seed_positions(&[0], &retained, &tails).expect_err("one stream too many");
     assert!(error.to_string().contains("stream bound"), "{error}");
     let at_bound = &retained[..MAX_REGION_STREAMS - 1];
     assert_eq!(
-        seed_positions(&[0], at_bound, &[])
+        seed_positions(&[0], at_bound, &tails)
             .expect("at the bound")
             .len(),
         MAX_REGION_STREAMS - 1,
@@ -88,7 +87,7 @@ fn the_seed_never_exceeds_the_stream_bound() {
 #[test]
 fn the_seed_path_reports_the_short_invariant_and_the_reservation_the_operator_message() {
     let retained: Vec<(u64, bool)> = (1..=(MAX_REGION_STREAMS as u64 / 2))
-        .map(|generation| (generation, true))
+        .map(|generation| (generation, false))
         .collect();
     let seed = seed_positions(&[0, 1], &retained, &[]).expect_err("over the bound");
     let seed = seed.to_string();
@@ -104,27 +103,6 @@ fn the_seed_path_reports_the_short_invariant_and_the_reservation_the_operator_me
             .contains("No generation was reserved"),
         "{reservation}"
     );
-}
-
-#[test]
-fn a_seeded_aborted_generation_is_retirable_and_an_unseeded_one_is_not() {
-    // The owner's ledger proves an aborted generation empty: trim-eligible.
-    let seeded = seed_positions(&[0, 1], &[(3, true)], &[tail(0, 3, 0, true)]).expect("seed");
-    assert!(generation_unused(
-        &seeded,
-        &BTreeMap::new(),
-        &[],
-        3,
-        &[0, 1]
-    ));
-    // Without the seed the predicate has no proof (fail closed).
-    assert!(!generation_unused(
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &[],
-        3,
-        &[0, 1]
-    ));
 }
 
 #[test]

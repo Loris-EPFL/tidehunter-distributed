@@ -220,7 +220,6 @@ impl Fixture {
                 archive_queue_size: None,
                 archive_read_io_cap: None,
             },
-            durable_cut: Default::default(),
             frame_packing: Default::default(),
             // These fixtures exercise full-budget relocation against
             // native_config's 100%; the production default of 5% is pinned

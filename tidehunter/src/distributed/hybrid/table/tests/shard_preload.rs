@@ -106,7 +106,6 @@ fn cell_levels(
 
 struct ShardedFixture {
     table: HybridTable,
-    cuts: CutSources,
     ks: KeySpace,
     cell: CellId,
     shards: Vec<(Vec<u8>, IndexShard)>,
@@ -133,7 +132,7 @@ impl ShardedFixture {
             dir.path(),
             sharded_shape(),
             &config,
-            cuts.clone(),
+            cuts,
             Metrics::new(),
             &[0],
         )
@@ -158,8 +157,7 @@ impl ShardedFixture {
         }
         let head = version(u64::from(SHARDED_KEYS) + 1);
         table.advance_applied(head);
-        cuts.set_durable(head);
-        let stored = rebuild_control_region(&table, true, Some(head), &[], &[])
+        let stored = rebuild_control_region(&table, true, Some(head), &[], &[], |_| Ok(true))
             .expect("promote and unload sharded cell");
         assert!(stored.stored, "initial promotion must store a region");
 
@@ -183,7 +181,6 @@ impl ShardedFixture {
         let shards: Vec<(Vec<u8>, IndexShard)> = shard_map.into_iter().collect();
         Self {
             table,
-            cuts,
             ks,
             cell,
             shards,
@@ -330,7 +327,6 @@ fn sharded_cell_relocation_caches_shards_for_unsorted_updates_and_skips_l0_and_o
         )
         .expect("publish L0 overwrite");
     fixture.table.advance_applied(version(overwrite_seq + 1));
-    fixture.cuts.set_durable(version(overwrite_seq + 1));
 
     let old_s1_a = fixture.expected_position(s1_a);
     let old_s1_b = fixture.expected_position(s1_b);
@@ -421,8 +417,8 @@ fn sharded_cell_unmatched_expectations_keep_narrow_loads() {
     let published = fixture.table.current();
     let targets = [(0u32, 1u64, 20_000u64)];
 
-    // (a) Stale expectation in shard 1: loads shard 1 once and keeps the
-    // cell clean (`Loaded`).
+    // (a) Stale expectation in shard 1: loads shard 1 once and leaves the
+    // cell unloaded.
     let s1_min = fixture.shard_min_seed(1);
     let s1_actual = fixture.expected_position(s1_min);
     let stale_expected = position(u64::from(s1_min), 500);
@@ -450,8 +446,8 @@ fn sharded_cell_unmatched_expectations_keep_narrow_loads() {
         &fixture.cell,
     );
     assert_eq!(
-        state, "Loaded",
-        "unchanged relocation_apply must not dirty the cell, got {state}"
+        state, "Unloaded",
+        "unchanged relocation_apply must not dirty or load the cell, got {state}"
     );
 
     // (b) Key in the gap between shard 0's max_key and shard 1's min_key:
