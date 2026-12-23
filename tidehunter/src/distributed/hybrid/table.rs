@@ -1119,7 +1119,7 @@ impl TableInner {
     /// all. A cut read (a held checkpoint, a snapshot walk, a relocation view)
     /// also applies committed pending entries, filters by its cut and serves
     /// the LRU only when the key is unchanged below it.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     pub(crate) fn get_value(
         &self,
         ks: KeySpace,

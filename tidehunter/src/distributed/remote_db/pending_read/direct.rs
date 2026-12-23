@@ -1812,10 +1812,6 @@ impl DirectReads {
         }
     }
 
-    pub(super) fn owner_count(&self) -> usize {
-        self.owners.len()
-    }
-
     #[cfg(test)]
     pub(super) fn live_archive_for_test(
         &self,
@@ -1948,6 +1944,7 @@ impl DirectReads {
     }
 
     /// Whether no read call is in progress.
+    #[cfg(all(target_os = "linux", feature = "test-utils"))]
     pub(super) fn idle(&self) -> bool {
         self.active_reads.idle()
     }

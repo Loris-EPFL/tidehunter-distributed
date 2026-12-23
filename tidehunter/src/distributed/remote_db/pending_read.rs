@@ -402,6 +402,7 @@ impl ReadService {
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "test-utils"))]
     pub(super) fn ensure_idle(&self) -> Result<(), LocalDbError> {
         if !self.direct.idle() {
             return Err(LocalDbError::new(
