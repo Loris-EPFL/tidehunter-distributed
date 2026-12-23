@@ -230,7 +230,7 @@ fn remote_config(db: u8, addresses: &[String]) -> BackendResult<RemoteDatabaseCo
     let partitions = (0..addresses.len())
         .map(u32::try_from)
         .collect::<Result<Vec<u32>, _>>()?;
-    let mut document = json!({
+    let document = json!({
         "storage": {
             "partitions": partitions,
             "batch_limits": {"max_operations": 519, "max_encoded_bytes": 500_000},
