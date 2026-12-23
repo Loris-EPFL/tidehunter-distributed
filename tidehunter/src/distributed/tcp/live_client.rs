@@ -691,7 +691,10 @@ impl SlotRing {
 
     #[cfg(test)]
     fn back_mut(&mut self) -> Option<&mut Slot> {
-        let index = self.next_seq.checked_sub(1).filter(|seq| *seq >= self.release_seq)?;
+        let index = self
+            .next_seq
+            .checked_sub(1)
+            .filter(|seq| *seq >= self.release_seq)?;
         self.slots
             .get_mut(usize::try_from(index % self.slots.len() as u64).ok()?)
             .and_then(Option::as_mut)
