@@ -2208,11 +2208,23 @@ fn create_target_id(
     }
 }
 
+/// Test hook: each path fails its next sync before a marker.
+#[cfg(test)]
+static FAIL_MARKED_SYNC: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
 /// A sealed marker records its file's size, so the file and its name are durable
 /// before the marker is: a power loss never leaves a marker that its own file
 /// fails. A retired file or directory is unlinked already and has nothing left
 /// to sync.
 fn sync_if_present(path: &Path, sync: fn(&File) -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let mut failing = FAIL_MARKED_SYNC.lock();
+        if let Some(index) = failing.iter().position(|failed| failed == path) {
+            failing.swap_remove(index);
+            return Err(io::Error::other("injected sync failure"));
+        }
+    }
     match File::open(path) {
         Ok(file) => sync(&file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),

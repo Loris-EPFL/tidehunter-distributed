@@ -83,10 +83,9 @@ end, fails the open: synced data is lost (`storage/wal_replay.rs`). Recovery
 syncs the files it keeps before it seals the stream, as native's next region
 store syncs its value WAL.
 
-A missing WAL file between two present ones fails the open too. A new file is
-not synced at creation, so this assumes that the filesystem does not lose the
-directory entry of an earlier file in a power loss that keeps a later one. ext4
-and XFS are expected to behave so; no test cuts power.
+Recovery also refuses a missing file between two present ones. This relies on
+the filesystem persisting directory entries in order, as ext4 and XFS do; POSIX
+does not promise it.
 
 A directory with a `commit-<partition>.log` ledger is refused at open.
 
