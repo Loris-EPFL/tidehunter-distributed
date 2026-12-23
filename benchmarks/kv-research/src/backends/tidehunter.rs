@@ -1558,7 +1558,6 @@ impl KvBackend for TidehunterBackend {
                 "live_frontier_installs": stats.live_frontier_installs,
                 "live_frontier_bytes": stats.live_frontier_bytes,
                 "live_frontier_deferred": stats.live_frontier_deferred,
-                "read_persist_requests": stats.read_persist_requests,
                 "deferred_retirements": stats.deferred_retirements,
                 "live_frontier_file_syncs": stats.live_frontier_file_syncs,
                 "live_frontier_namespace_syncs": stats.live_frontier_namespace_syncs,
