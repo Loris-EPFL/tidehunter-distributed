@@ -100,6 +100,9 @@ impl Charge {
 pub struct Limits {
     pub requests: usize,
     /// Bytes of all owners; while none are held, one grant of any size fits.
+    /// Such a grant waits for an empty budget and later callers queue behind
+    /// it, so an owner that stalls while it holds bytes stops the new writes of
+    /// every owner until the waiting grant's admission deadline.
     pub bytes: usize,
     pub slots: usize,
     /// Batches of one owner.
