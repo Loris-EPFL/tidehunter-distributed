@@ -1609,7 +1609,7 @@ pub(super) fn serve_session(
     stream.attach_owner_transport(&node.control_context.transport);
     let result = (|| {
         while !shutdown.is_stopped() && !node.is_closed() {
-            progress.begin_sweep()?;
+            progress.begin_sweep(limits.polling)?;
             let now = Instant::now();
             let sweep_gap = if let Some(profile) = diagnostics.as_mut() {
                 profile.polling.progress_sweeps += 1;
@@ -2040,7 +2040,7 @@ pub(super) fn serve_session(
                     queue_response(&mut pending, id, Response::Error(reason.into()))?;
                 } else {
                     let is_progress = matches!(request, Request::DurableProgress { .. });
-                    let notify = progress.notify()?;
+                    let notify = progress.notify(limits.polling, &request)?;
                     let work = control::ControlWork {
                         id,
                         session: session_id,
@@ -2051,7 +2051,7 @@ pub(super) fn serve_session(
                         submitted: pending[&id].measured.then(Instant::now),
                         charge: pending[&id].charge,
                         completed: completed.clone(),
-                        progress: Some(notify),
+                        progress: notify,
                     };
                     match node.control.try_submit(work) {
                         control::Submit::Accepted => {

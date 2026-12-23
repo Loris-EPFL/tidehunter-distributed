@@ -189,14 +189,26 @@ impl<'a> OwnerProgress<'a> {
     }
 
     /// Start of a sweep, before the completion inbox is harvested: a racing
-    /// producer is then either harvested or leaves the eventfd readable.
-    pub(super) fn begin_sweep(&self) -> Result<(), TcpError> {
+    /// producer is then either harvested or leaves the eventfd readable. Under
+    /// `Busy` only a long poll signals it.
+    pub(super) fn begin_sweep(&self, polling: PollingPolicy) -> Result<(), TcpError> {
+        if polling == PollingPolicy::Busy && self.long_poll.is_none() {
+            return Ok(());
+        }
         self.completion.consume()
     }
 
-    /// The wake one request signals after it published its reply.
-    pub(super) fn notify(&mut self) -> Result<CompletionNotify, TcpError> {
-        self.completion.notify()
+    /// The wake `request` signals after it published its reply. Under `Busy`
+    /// the session sweeps instead of waiting, except for a long poll.
+    pub(super) fn notify(
+        &mut self,
+        polling: PollingPolicy,
+        request: &Request,
+    ) -> Result<Option<CompletionNotify>, TcpError> {
+        if polling == PollingPolicy::Busy && !matches!(request, Request::DurableProgress { .. }) {
+            return Ok(None);
+        }
+        self.completion.notify().map(Some)
     }
 
     /// A durable-progress poll this session cannot park without spinning: its
@@ -245,7 +257,9 @@ impl<'a> OwnerProgress<'a> {
     /// queued request. `workers`: requests on the control workers. Each of them
     /// signals the completion eventfd after it published its reply, so when
     /// every pending request is on a worker, only such a reply, the peer, a
-    /// stop or the earliest request deadline can give this session work.
+    /// stop or the earliest request deadline can give this session work. Under
+    /// `Busy` the only wait is for a long poll that is alone on the workers:
+    /// no other reply signals.
     #[allow(
         clippy::too_many_arguments,
         reason = "the sweep's own locals, read once each"
@@ -260,7 +274,7 @@ impl<'a> OwnerProgress<'a> {
         pending: &HashMap<u64, ServerPending>,
         profile: Option<&mut ConnectionProfile>,
     ) -> Result<bool, TcpError> {
-        if polling == PollingPolicy::Busy && self.long_poll.is_none() {
+        if polling == PollingPolicy::Busy && (self.long_poll.is_none() || workers != 1) {
             return Ok(false);
         }
         #[cfg(test)]
