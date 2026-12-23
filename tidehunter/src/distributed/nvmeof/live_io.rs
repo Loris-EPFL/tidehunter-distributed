@@ -554,7 +554,7 @@ impl LiveIo {
     /// A private read ring with no own namespace and no fixed-file table.
     /// Every read names its namespace descriptor in the SQE. The ring keeps a
     /// small idle block cache so one reading thread does not allocate on every
-    /// call; active calls are charged to the global pending-read byte credit.
+    /// call; the pending-read byte budget bounds the blocks of active calls.
     pub(crate) fn new_read_ring(
         block_size: u32,
         entries: usize,

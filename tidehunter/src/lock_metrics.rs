@@ -182,8 +182,9 @@ pub(crate) fn shard() -> usize {
 /// A counter for events that every operation records: a write goes to the
 /// calling thread's own cache line, a read sums the lines. The orderings are
 /// the caller's, per shard, as on an `AtomicU64`; the sum is not a snapshot of
-/// one instant.
-pub(crate) struct ShardedCounter([CacheLine<AtomicU64>; SHARDS]);
+/// one instant. Public, with `load`, because the Sui adapter exposes read
+/// counters of this type.
+pub struct ShardedCounter([CacheLine<AtomicU64>; SHARDS]);
 
 impl ShardedCounter {
     pub(crate) const fn new() -> Self {
@@ -200,7 +201,7 @@ impl ShardedCounter {
         self.0[shard()].fetch_sub(value, order);
     }
 
-    pub(crate) fn load(&self, order: Ordering) -> u64 {
+    pub fn load(&self, order: Ordering) -> u64 {
         self.0
             .iter()
             .fold(0, |sum, shard| sum.wrapping_add(shard.load(order)))

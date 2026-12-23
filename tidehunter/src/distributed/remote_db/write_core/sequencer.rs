@@ -1,4 +1,4 @@
-use super::super::{CompleteBatch, MutationVersion, NativePublicationRouting};
+use super::super::{CompleteBatch, MutationVersion};
 use super::core::PendingExtent;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
@@ -37,7 +37,6 @@ pub(super) enum Resolution {
 pub(super) struct SlotPublication {
     /// Shared with the owner queue and the frame that carries it.
     pub(super) batch: Arc<CompleteBatch>,
-    pub(super) routing: NativePublicationRouting,
     pub(super) last_mutation: MutationVersion,
 }
 

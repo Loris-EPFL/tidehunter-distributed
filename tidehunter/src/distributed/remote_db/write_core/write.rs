@@ -8,7 +8,6 @@ use super::owner_queue::OwnerQueue;
 use super::publisher_actor::ColdWaiterGuard;
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::codec::ValidatedMutations;
-use crate::distributed::native_publication::UnboundNativePublicationRouting;
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::RecentReceipt;
@@ -41,7 +40,6 @@ struct Segment {
 struct Planned<'a> {
     operation: [u8; 16],
     validated: ValidatedMutations<'a>,
-    routing: Option<UnboundNativePublicationRouting<'a>>,
     owner: usize,
     bytes: usize,
     /// Inputs of the window this plan answers: itself and its duplicates.
@@ -507,16 +505,13 @@ impl WriteCore {
             } else {
                 owner
             };
-            let routing = UnboundNativePublicationRouting::prepare(&self.shape, &validated)
-                .map_err(LocalDbError::component)?;
             // Two complete-batch metadata vectors (slot and owner, each with
-            // the member CRCs) and one routing vector. Values have only the
-            // caller input and one canonical encoding.
+            // the member CRCs) and the reduced keys publication derives. Values
+            // have only the caller input and one canonical encoding.
             let credit = validated
                 .encoded_len()
                 .checked_mul(2)
                 .and_then(|n| n.checked_add(validated.routing_heap_bound()))
-                .and_then(|n| n.checked_add(routing.owned_bytes(&self.shape)?))
                 .and_then(|n| {
                     n.checked_add(mutations.len().checked_mul(
                         2 * (std::mem::size_of::<Mutation>()
@@ -534,7 +529,6 @@ impl WriteCore {
             plans.push(Planned {
                 operation: *operation,
                 validated,
-                routing: Some(routing),
                 owner,
                 bytes: credit,
                 inputs: 1,
@@ -1049,11 +1043,10 @@ impl WriteCore {
                 // Every caller-caused encoding rejection (operation count,
                 // encoded size, unknown or destroyed keyspace, key length,
                 // routing shape, DropCells singleton) was checked by
-                // `validated_mutations`/`validated_relocated` and
-                // `routing.prepare` before allocation above. Remaining
-                // encode/bind errors are internal contract violations on an
-                // already-validated batch and fail-stop rather than leaving an
-                // allocated hole.
+                // `validated_mutations`/`validated_relocated` before allocation
+                // above. Remaining encode errors are internal contract
+                // violations on an already-validated batch and fail-stop rather
+                // than leaving an allocated hole.
                 // Encode the whole validated window before any owner READY.
                 for plan in plans.iter_mut() {
                     let Some(allocation) = &plan.allocation else {
@@ -1094,18 +1087,11 @@ impl WriteCore {
                         None,
                         None,
                     );
-                    let routing = plan
-                        .routing
-                        .take()
-                        .ok_or_else(|| LocalDbError::new("allocation lost its routing token"))?
-                        .bind(&batch)
-                        .map_err(LocalDbError::component)?;
                     let last_mutation = batch
                         .mutation_version(batch.mutations().len() - 1)
                         .ok_or_else(|| LocalDbError::new("empty admitted batch"))?;
                     plan.publication = Some(SlotPublication {
                         batch,
-                        routing,
                         last_mutation,
                     });
                 }

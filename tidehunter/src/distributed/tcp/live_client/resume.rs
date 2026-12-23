@@ -264,7 +264,7 @@ impl Client {
     pub(crate) fn set_resume_writes(
         &mut self,
         enabled: bool,
-        reaper: Option<std::sync::mpsc::SyncSender<LiveWriteQueue>>,
+        reaper: Option<std::sync::mpsc::SyncSender<Option<LiveWriteQueue>>>,
     ) {
         self.resume_writes = enabled;
         self.resume_reaper = reaper;
@@ -1109,10 +1109,10 @@ impl Client {
             // A full or stopped reaper must not make the worker wait for DMA, so
             // the queue is parked for the shutdown drain instead of dropped.
             Some(reaper) => {
-                let parked = match reaper.try_send(queue) {
+                let parked = match reaper.try_send(Some(queue)) {
                     Ok(()) => None,
-                    Err(std::sync::mpsc::TrySendError::Full(queue)) => Some(queue),
-                    Err(std::sync::mpsc::TrySendError::Disconnected(queue)) => Some(queue),
+                    Err(std::sync::mpsc::TrySendError::Full(queue)) => queue,
+                    Err(std::sync::mpsc::TrySendError::Disconnected(queue)) => queue,
                 };
                 match parked {
                     Some(queue) => {

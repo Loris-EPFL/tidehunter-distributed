@@ -1801,10 +1801,6 @@ impl DirectReads {
         }
     }
 
-    pub(super) fn owner_count(&self) -> usize {
-        self.owners.len()
-    }
-
     pub(super) fn profiles(
         &self,
         enabled: bool,
