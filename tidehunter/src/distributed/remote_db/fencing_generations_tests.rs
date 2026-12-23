@@ -14,6 +14,7 @@
 
 use super::super::pipeline_tests::Fixture;
 use super::super::tests::fail_stop_without_checkpoint;
+use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::codec::Mutation;
 use crate::distributed::tcp::OwnerTrimCrash;
@@ -71,15 +72,13 @@ impl Harness {
     }
 
     fn put(&self, db: &RemoteDatabase, key: u32, value: u8) {
-        db.write_batch(
-            self.fixture
-                .operation(key % 2, u64::from(key) + 1_000 * u64::from(value)),
-            vec![Mutation::Put {
+        on_owner(key % 2, || {
+            db.write_batch(vec![Mutation::Put {
                 keyspace: KeySpace(0),
                 key: key.to_be_bytes().to_vec().into(),
                 value: vec![value; 32].into(),
-            }],
-        )
+            }])
+        })
         .unwrap();
     }
 

@@ -12,7 +12,7 @@ page read. There are no read-lane threads, grants, or settings.
 | `max_pending_reads` | 256 | Number of private read rings. |
 | `max_pending_read_bytes` | 64 MiB | Block bytes of the reads in flight. |
 | `read_memory_allowance_bytes` | 512 MiB | Upper bound validated at open for rings, grant and pin metadata, value cache and pending read bytes. |
-| `read_grants_per_owner` | 32 | Cached subsystem grants per owner, shared by every reader. |
+| `read_grants_per_owner` | 32 | Cached subsystem grants per owner, shared by every reader. A database whose archive and current shards need more gets more at open, within the allowance. |
 | `live_nvme.queue_geometry.io_queues` | 4 | Current-generation controller I/O queues per owner. |
 | `live_nvme.queue_geometry.queue_size` | 128 | Current-generation controller queue size. |
 | `live_nvme.queue_geometry.poll_queues` | 0 | Current-generation IOPOLL queues. |

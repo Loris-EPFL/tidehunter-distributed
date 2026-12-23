@@ -434,10 +434,10 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
     prepare_external_case_file(&input, &derived_output).unwrap();
     let derived: serde_json::Value =
         serde_json::from_slice(&fs::read(derived_output.join("remote.json")).unwrap()).unwrap();
-    // 256 rings of 160 KiB, then 32 grants and 960 pins of metadata for each
+    // 256 rings of 160 KiB, then 32 grants and 16,320 pins of metadata for each
     // of the five owners, the cache and the pending window.
     let rings = 256_u64 * 160 * 1024;
-    let owners = 5 * (32 * 8448 + 960 * 128);
+    let owners = 5 * (32 * 8448 + 16_320 * 128);
     let expected = rings + owners + 1024 * 1024 * 1024 + 64 * 1024 * 1024;
     assert_eq!(
         derived["read_memory_allowance_bytes"], expected,
