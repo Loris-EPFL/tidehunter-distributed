@@ -135,7 +135,6 @@ impl StaticInventory {
     }
 }
 
-pub use super::reference_directory::AuthorityCacheStats;
 pub use crate::wal::WalMemberReadPolicy;
 
 /// Original engine defaults (`Config::default()` in `config.rs`).
@@ -378,7 +377,7 @@ struct OpenLiveExtent {
 
 // Lock order: round gate -> state. Clone the gate under state, then release
 // state BEFORE taking it. Each hold spans one bounded background round, never
-// pressure work or persistence. Grants, close and position proofs do not take
+// persistence. Grants, close and position proofs do not take
 // it; read/maintenance/seal scans enter without state or persistence held.
 // Lifecycle FIFO ordering stays unchanged: a queued fence can wait for the
 // active request, bounded by the extent's frames and retry count.
@@ -416,27 +415,9 @@ struct PreparedLiveFrame {
     validated: Result<ValidatedLiveFrame, StorageError>,
 }
 
-#[derive(Clone, Copy)]
-struct LiveFrameDemand {
-    batches: usize,
-    descriptors: usize,
-    bytes: u64,
-}
-
-impl LiveFrameDemand {
-    fn fits(self, state: &State, root_end: u64) -> bool {
-        state
-            .references
-            .check_capacity(self.batches, self.descriptors)
-            .is_ok()
-            && state.appended_end.saturating_sub(root_end) + self.bytes <= 64 * 1024 * 1024
-    }
-}
-
 enum LiveFrameStep {
     Adopted,
     End,
-    Pressure(LiveFrameDemand),
 }
 
 #[cfg(test)]
@@ -1850,10 +1831,10 @@ impl PartitionLog {
             if authority.epoch != self.config().inventory.epoch {
                 return Err(StorageError::Fenced);
             }
-            // A round publishes up to 32 frames or drains pressure. Larger
-            // rounds reduce attempts; each successful frame still advances by
-            // at least 4 KiB. Retain three attempts per minimum-size frame for
-            // drains/rechecks, including stale rounds, and the fatal loop bound.
+            // A round publishes up to 32 frames. Larger rounds reduce
+            // attempts; each successful frame still advances by at least 4 KiB.
+            // Retain three attempts per minimum-size frame for rechecks,
+            // including stale rounds, and the fatal loop bound.
             let steps = self.config().fragment_bytes / 4096 * 3 + 3;
             'rounds: for _ in 0..steps {
                 let gate = {
@@ -2043,7 +2024,6 @@ impl PartitionLog {
                         .count();
                     self.test_adoption_pause(cursor, through, validated_frames);
                 }
-                let mut pressure = None;
                 let mut incomplete_summary = None;
                 #[cfg(test)]
                 let frames_before = profile.frames;
@@ -2105,10 +2085,6 @@ impl PartitionLog {
                     }
                     match result {
                         Ok(LiveFrameStep::Adopted) => profile.frames += 1,
-                        Ok(LiveFrameStep::Pressure(demand)) => {
-                            pressure = Some(demand);
-                            break;
-                        }
                         Err(StorageError::IncompleteLiveFrame) if opportunistic.is_some() => {
                             incomplete_summary = Some(open.adoption.clone());
                             break;
@@ -2146,11 +2122,7 @@ impl PartitionLog {
                 }
                 adoption_round_span.end_at(adopted_end);
                 drop(round);
-                if let Some(demand) = pressure {
-                    self.drain_adoption_pressure(state, demand)?;
-                } else {
-                    drop(state);
-                }
+                drop(state);
                 #[cfg(test)]
                 if profile.frames > frames_before {
                     self.pause_live_at(LivePausePoint::AfterFrame);
@@ -2228,20 +2200,6 @@ impl PartitionLog {
             return Err(StorageError::Invalid("adoption outside live extent"));
         }
         Ok(None)
-    }
-
-    fn drain_adoption_pressure(
-        &self,
-        mut state: parking_lot::MutexGuard<'_, State>,
-        demand: LiveFrameDemand,
-    ) -> Result<(), StorageError> {
-        let files = state.appended_end.saturating_sub(1) / self.config().wal_file_bytes + 1;
-        state.references.persist_pending(files)?;
-        if demand.fits(&state, self.references.root().end) {
-            Ok(())
-        } else {
-            Err(StorageError::Capacity)
-        }
     }
 
     fn plan_adoption_round(
@@ -2573,18 +2531,6 @@ impl PartitionLog {
             count,
             descriptors,
         )?;
-        // Only an already adopted backlog can be drained by persistence. The
-        // next frame may follow a valid skip region larger than this window;
-        // charging that physical gap before adopting its bridging frame would
-        // demand an impossible history-root advance and poison a legal layout.
-        let demand = LiveFrameDemand {
-            batches: count,
-            descriptors,
-            bytes: len,
-        };
-        if !demand.fits(state, self.references.root().end) {
-            return Ok(LiveFrameStep::Pressure(demand));
-        }
         check_stream_end(start, len)?;
         let mut credit = state.references.reserve_group(count, descriptors)?;
         state.poison = Some(WriterPoison::Fatal);
@@ -3074,7 +3020,8 @@ impl PartitionLog {
             group.batches().len(),
             descriptor_count,
         )?;
-        let rooted_end = self.references.root().end;
+        // Every published group advances both the window and this end.
+        let rooted_end = state.appended_end;
         let frame_bytes = group.encoded().len() as u64 + 8;
         if frame_bytes > 64 * 1024 * 1024 {
             return Err(StorageError::Capacity);
@@ -3093,38 +3040,15 @@ impl PartitionLog {
             })
             .saturating_add(frame_bytes);
         timing.stage(Some(WriteStage::AppendMetadataReservation));
-        if state
-            .references
-            .check_capacity(group.batches().len(), descriptor_count)
-            .is_err()
-            || predicted_end.saturating_sub(rooted_end) > 64 * 1024 * 1024
-        {
-            let files = state.appended_end.saturating_sub(1) / config.wal_file_bytes + 1;
-            state.references.persist_pending(files)?;
-            state
-                .references
-                .check_capacity(group.batches().len(), descriptor_count)?;
-            if predicted_end.saturating_sub(self.references.root().end) > 64 * 1024 * 1024 {
-                return Err(StorageError::Capacity);
-            }
-        }
         state
             .references
             .check_capacity(group.batches().len(), descriptor_count)?;
-        let mut authority_credit = match state
+        if predicted_end.saturating_sub(rooted_end) > 64 * 1024 * 1024 {
+            return Err(StorageError::Capacity);
+        }
+        let mut authority_credit = state
             .references
-            .reserve_group(group.batches().len(), descriptor_count)
-        {
-            Ok(credit) => credit,
-            Err(StorageError::Capacity) => {
-                let files = state.appended_end.saturating_sub(1) / config.wal_file_bytes + 1;
-                state.references.persist_pending(files)?;
-                state
-                    .references
-                    .reserve_group(group.batches().len(), descriptor_count)?
-            }
-            Err(error) => return Err(error),
-        };
+            .reserve_group(group.batches().len(), descriptor_count)?;
         timing.stage(Some(WriteStage::AppendDescriptorPreparation));
         // Allocate descriptors before emitting authority bytes.
         let descriptors: Vec<Box<[_]>> = group
@@ -4689,11 +4613,6 @@ impl PartitionLog {
         self.state.lock().live_test_diagnostics.clone()
     }
 
-    /// Metadata residency counters, not value-cache hits or physical read IOPS.
-    pub fn authority_cache_stats(&self) -> AuthorityCacheStats {
-        self.references.read_stats()
-    }
-
     /// A stopped worker may have emitted an unreported group. Preserve it for
     /// sealed recovery instead of allowing another writer to guess its outcome.
     pub(crate) fn poison_writer(&self) {
@@ -4871,8 +4790,8 @@ impl PartitionLog {
     }
 
     fn finish_live_extent_for_seal(&self) -> Result<(), StorageError> {
-        // Revocation has drained external writes. Each retry either discovers
-        // another frame or drains pressure; the finite extent bounds progress.
+        // Revocation has drained external writes. Each retry discovers another
+        // frame; the finite extent bounds progress.
         for _ in 0..2 * (self.config().fragment_bytes / 4096 + 2) {
             self.self_adopt_live_extent()?;
             let adopted = self.state.lock().appended_end;
@@ -4965,7 +4884,7 @@ impl PartitionLog {
                     drop(open);
                     return Ok(());
                 }
-                Ok(LiveFrameStep::Adopted | LiveFrameStep::Pressure(_)) => {
+                Ok(LiveFrameStep::Adopted) => {
                     state.open_live_extent = Some(open);
                 }
                 Err(error) => {
@@ -5068,8 +4987,7 @@ impl PartitionLog {
         let result = (|| -> Result<SealedEnd, StorageError> {
             let file_count =
                 highest_wal_end(&self.path, self.config())?.div_ceil(self.config().wal_file_bytes);
-            state.references.persist_pending(file_count)?;
-            file_inventory::remove_covered(&self.path, self.references.root().file_count)?;
+            file_inventory::remove_covered(&self.path, file_count.max(1))?;
             let end = SealedEnd {
                 format: 5,
                 epoch: authority.epoch,

@@ -78,21 +78,21 @@ fn wal_replay_window_eviction_keeps_the_newer_batch_of_a_repeated_id() {
             offset: sequence,
             len: 1,
         };
-        [Arc::new(RegisteredBatch::new(
+        [RegisteredBatch::new(
             id_for(&config, id),
             version(sequence),
             PayloadDigest([0; 32]),
             address,
             Box::default(),
             sequence + 1,
-        ))]
+        )]
     };
     let mut history = History::new();
     // Id 0 at versions 0 and 1, then enough others to evict version 0 only.
-    history.append(&entry(0, 0), 1).unwrap();
-    history.append(&entry(0, 1), 1).unwrap();
+    history.append(&entry(0, 0)).unwrap();
+    history.append(&entry(0, 1)).unwrap();
     for n in 2..=WAL_REPLAY_WINDOW_BATCHES as u64 {
-        history.append(&entry(n, n), 1).unwrap();
+        history.append(&entry(n, n)).unwrap();
     }
     let reader = history.reader();
     assert!(reader.lookup_version(version(0)).unwrap().is_none());

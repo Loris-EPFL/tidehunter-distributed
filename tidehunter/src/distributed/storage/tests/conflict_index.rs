@@ -1,5 +1,5 @@
-//! Exactness of the owner's identity/version conflict lookup, which uses a
-//! hash index over pending entries and the WAL-replay history window.
+//! Exactness of the owner's identity/version conflict lookup over the
+//! WAL-replay history window.
 use super::*;
 
 fn batch_with(config: &PartitionConfig, id_number: u64, sequence: u64, fill: u8) -> CompleteBatch {
@@ -31,8 +31,8 @@ fn group_of(config: &PartitionConfig, batch: CompleteBatch) -> CompleteGroup {
 }
 
 #[test]
-fn pending_conflicts_are_exact_and_cost_is_independent_of_pending_length() {
-    let temp = tempdir::TempDir::new("storage-conflict-pending").unwrap();
+fn conflicts_are_exact_and_cost_is_independent_of_the_window_length() {
+    let temp = tempdir::TempDir::new("storage-conflict-window").unwrap();
     let config = config(vec![3], 3);
     let log = PartitionLog::create(
         &temp.path().join("stream"),
@@ -99,15 +99,10 @@ fn pending_conflicts_are_exact_and_cost_is_independent_of_pending_length() {
     log.append_group_profiled(authority(&config), &fresh, &mut profile)
         .unwrap();
     assert_eq!(profile.append_conflict_lookups, 1);
-    assert!(
-        profile.append_conflict_pending_probes <= 8,
-        "probes {} for 40 pending entries",
-        profile.append_conflict_pending_probes
-    );
     // With a non-empty WAL-replay window, a fresh key costs exactly one
     // bounded identity probe and one version probe (`lookup_conflict`;
     // OnDisk's never-forgetting filter that skipped them was removed).
-    assert!(log.references.root().count > 0);
+    assert!(log.receipt_count() > 0);
     assert_eq!(profile.append_conflict_history_lookups, 2);
 }
 
@@ -138,7 +133,7 @@ fn conflicts_stay_exact_after_pending_entries_move_to_history() {
         log.persist_through(receipt).unwrap();
         receipts.push(receipt);
     }
-    assert!(log.references.root().count > 0, "history must hold entries");
+    assert!(log.receipt_count() > 0, "history must hold entries");
     // Entries now in the WAL-replay window are found, retried and conflict exactly.
     for n in [0u64, 1, 5] {
         let found = log.lookup(id_for(&config, n)).unwrap();

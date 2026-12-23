@@ -52,7 +52,8 @@ pub struct StorageWriteProfile {
     /// Identity/version lookups, one per batch checked by an append.
     #[serde(default)]
     pub append_conflict_lookups: u64,
-    /// Pending-table slots examined by those lookups.
+    /// Stays 0: there is no pending table. Leaves the wire with the next
+    /// format change.
     #[serde(default)]
     pub append_conflict_pending_probes: u64,
     /// Receipt-window reads performed by those lookups.
@@ -209,9 +210,6 @@ impl StorageWriteProfile {
 
     pub(super) fn add_lookup(&mut self, work: LookupWork) {
         self.append_conflict_lookups = self.append_conflict_lookups.saturating_add(1);
-        self.append_conflict_pending_probes = self
-            .append_conflict_pending_probes
-            .saturating_add(work.pending_probes);
         self.append_conflict_history_lookups = self
             .append_conflict_history_lookups
             .saturating_add(work.history_lookups);

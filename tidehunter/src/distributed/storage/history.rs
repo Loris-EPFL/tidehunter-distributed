@@ -13,7 +13,7 @@ struct MemoryEntry {
     group_end: u64,
 }
 
-// Lock order: state, authority, memory history. No I/O under the memory-history lock.
+// Lock order: state, history view, memory history. No I/O under the memory-history lock.
 struct MemoryHistory {
     entries: std::collections::VecDeque<MemoryEntry>,
     ids: std::collections::HashMap<u128, usize>,
@@ -36,7 +36,6 @@ impl MemoryHistory {
 pub(crate) struct HistoryRoot {
     pub(crate) count: usize,
     pub(crate) end: u64,
-    pub(crate) file_count: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -66,11 +65,7 @@ impl History {
     pub(crate) fn new() -> Self {
         Self {
             reader: HistoryReader {
-                root: HistoryRoot {
-                    count: 0,
-                    end: 0,
-                    file_count: 1,
-                },
+                root: HistoryRoot { count: 0, end: 0 },
                 memory: Arc::new(parking_lot::RwLock::new(MemoryHistory::new())),
             },
         }
@@ -80,11 +75,7 @@ impl History {
         self.reader.clone()
     }
 
-    pub(crate) fn append(
-        &mut self,
-        batches: &[Arc<RegisteredBatch>],
-        file_count: u64,
-    ) -> Result<(), StorageError> {
+    pub(crate) fn append(&mut self, batches: &[RegisteredBatch]) -> Result<(), StorageError> {
         let mut memory = self.reader.memory.write();
         for batch in batches {
             let receipt = batch.receipt();
@@ -124,7 +115,6 @@ impl History {
             root.count += 1;
             root.end = batch.group_end();
         }
-        root.file_count = root.file_count.max(file_count);
         self.reader.root = root;
         Ok(())
     }
