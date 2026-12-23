@@ -1037,29 +1037,6 @@ impl ConcurrentRemoteDatabase {
         self.database.drain()
     }
 
-    /// The publication watermark: every batch below it is visible.
-    ///
-    /// # Errors
-    /// Rejects reads after an observed authority, transport, or shutdown failure.
-    pub fn published_cut(&self) -> Result<BatchVersion, LocalDbError> {
-        self.ensure_healthy()?;
-        let cut = self.table.current();
-        self.ensure_healthy()?;
-        Ok(cut)
-    }
-
-    /// Submit one complete batch and wait for synced, ordered publication.
-    ///
-    /// Each call is a new write. A repeat after an unknown outcome is a second
-    /// write with a later version, which replaces newer writes of its keys.
-    ///
-    /// # Errors
-    /// Returns validation, admission-budget, storage, publication, or owner errors.
-    /// An uncertain version requires recovery, not an assumed failed append.
-    pub fn write_batch(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
-        self.database.core.write(mutations, None)
-    }
-
     pub(crate) fn write_batch_traced(
         &self,
         mutations: Vec<Mutation>,
