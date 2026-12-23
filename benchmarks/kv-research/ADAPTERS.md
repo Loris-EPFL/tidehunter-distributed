@@ -663,12 +663,6 @@ Disabling the coordinator cache forces remote value reads but does not disable
 the Linux page cache or metadata residency. Pure-hit claims require observed
 paths, not a configured budget.
 
-The opt-in `read-tier` campaign uses labelled remote, coordinator-cache,
-warm-WAL, storage-observation and bounded-mixed controls. Baseline/profiled
-twins are separate populations with the same input data. Backend-independent
-`data_id` binds matching key/value bytes; `source_id` identifies each population.
-Warm-up does not prove that every WAL read hit the Linux page cache.
-
 The comparison runner provides one dedicated OS worker per configured
 concurrency slot, or the shard's own dispatch thread when the adapter completes
 a call on its caller and the shard is single-flight. Native and Tidehunter

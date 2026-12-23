@@ -233,8 +233,8 @@ are synced side by side, then their directory once. The fence request waits
 
 The owner exports every retained sealed file under new NQNs, up to 1024 per
 shard, and links each shard once. It does not write-protect them: single-node
-does not protect its old WAL files either, and the protection cost tens of
-milliseconds per file. The software guards stay: the coordinator opens a sealed
+does not protect its old WAL files either. The software guards stay: the
+coordinator opens a sealed
 file read-only and sets its host block device read-only (`BLKROSET`), each file
 has its sealed marker, so no later export of it is writable, and the old
 epoch's requests fail the epoch check. The old epoch's subsystems lose their
@@ -244,20 +244,20 @@ namespaces, 64 per hold of the lifecycle gate. A file that is deleted or
 exported again meanwhile is revoked first (`nvmeof/live_target.rs`).
 
 The open waits `LIFECYCLE_TIMEOUT` plus 30 s for each archive shard (`tcp.rs`
-`ARCHIVE_SHARD_BUDGET`). Kernel target costs per file, 256 files in one
-subsystem, NVMe/TCP over loopback on a CI runner (run 51267020458,
-`nvmeof/kernel_write_protect_tests.rs`
+`ARCHIVE_SHARD_BUDGET`). Kernel target costs for one subsystem of 256 files,
+total time divided by 256, NVMe/TCP over loopback on a CI runner (run
+51267020458, `nvmeof/kernel_write_protect_tests.rs`
 `measure_per_namespace_operation_costs`):
 
 | Operation | ms per file |
 |---|---|
-| Export and connect | 1.26 |
-| Connect and scan | 2.05 |
+| Export each file, then one connect | 1.26 |
+| One connect and scan of the subsystem | 2.05 |
 | Write-protect by Set Features | 0.55 |
 | Disable and enable, host attached (drain) | 6.76 |
 | Sealed marker write and fsync, one by one | 1.70 |
-| Remove the export | 9.21 |
-| Disconnect | 18.81 |
+| Remove the exports | 9.21 |
+| One disconnect of the subsystem | 18.81 |
 
 ## 7. Lifecycle
 
