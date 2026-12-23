@@ -4,8 +4,8 @@
 //! (paper §3.1/§5): writers finish in any order, and the *appended frontier* is the
 //! highest WAL offset below which every position is complete. One [`Syncer`] thread
 //! per owner WAL fsyncs up to the current appended frontier in a single call and then
-//! publishes the *synced frontier*. An acknowledgement waits only for the appended
-//! frontier (see `native.rs`).
+//! publishes the *synced frontier*. An acknowledgement needs only the appended
+//! frontier, as in native Tidehunter; it never waits for an fsync.
 //!
 //! Positions are WAL byte offsets. A range is `[start, end)`; frontiers are exclusive ends.
 //!
@@ -166,29 +166,13 @@ pub struct FrontierStats {
     pub fsync_bytes: u64,
     pub fsync_batches: u64,
     pub max_batches_per_fsync: u64,
-    /// Acknowledgement waits that blocked on the condition variable, with their total
-    /// time from the call to the return. A wait that finds its condition already true (or
-    /// the frontier failed or stopped) without parking is not counted.
-    pub appended_waits: u64,
-    pub appended_wait_ns: u64,
-    /// Explicit flush requests, the subset whose wait blocked on the condition variable
-    /// (same rule as above), and their blocked time.
+    /// Explicit flush requests, the subset whose wait blocked on the condition
+    /// variable, and their blocked time. A wait that finds its condition already
+    /// true (or the frontier failed or stopped) without parking is not counted.
     pub flush_requests: u64,
     pub flush_waits: u64,
     pub flush_wait_ns: u64,
     pub flush_wait_max_ns: u64,
-}
-
-impl FrontierStats {
-    /// Mean batches made durable per fsync; zero before the first fsync.
-    #[must_use]
-    pub fn batches_per_fsync(&self) -> f64 {
-        if self.fsync_calls == 0 {
-            0.0
-        } else {
-            self.fsync_batches as f64 / self.fsync_calls as f64
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -210,8 +194,6 @@ struct Counters {
     fsync_bytes: u64,
     fsync_batches: u64,
     max_batches_per_fsync: u64,
-    appended_waits: u64,
-    appended_wait_ns: u64,
     flush_requests: u64,
     flush_waits: u64,
     flush_wait_ns: u64,
@@ -266,12 +248,6 @@ pub(super) struct Capture {
     taken: Instant,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum WaitKind {
-    Appended,
-    Flush,
-}
-
 /// See the module documentation.
 pub struct Frontier {
     max_pending: usize,
@@ -281,8 +257,6 @@ pub struct Frontier {
     /// Mirror of `State::synced_end`; same ordering.
     synced: AtomicU64,
     state: Mutex<State>,
-    /// Notified when the appended frontier advances, on stop and on failure.
-    appended_cv: Condvar,
     /// Notified when the synced frontier advances, on syncer exit and on failure.
     synced_cv: Condvar,
     /// Wakes the single syncer: appended advanced, demand rose, stop, or failure.
@@ -331,7 +305,6 @@ impl Frontier {
                 #[cfg(test)]
                 undue_rounds: 0,
             }),
-            appended_cv: Condvar::new(),
             synced_cv: Condvar::new(),
             syncer_cv: Condvar::new(),
             space_cv: Condvar::new(),
@@ -437,7 +410,6 @@ impl Frontier {
                 // A blocked writer proceeds when the buffer drains or when the
                 // frontier reaches its start, so every advance wakes them.
                 self.space_cv.notify_all();
-                self.appended_cv.notify_all();
                 self.syncer_cv.notify_one();
                 return Ok(());
             }
@@ -487,14 +459,6 @@ impl Frontier {
         }
         // Release: pairs with the Acquire in `appended()`.
         self.appended.store(st.appended_end, Ordering::Release);
-    }
-
-    /// Wait until the appended frontier reaches `end`.
-    pub fn wait_appended(&self, end: u64, deadline: Option<Instant>) -> Result<(), FrontierError> {
-        if self.appended() >= end {
-            return Ok(());
-        }
-        self.wait(end, deadline, WaitKind::Appended)
     }
 
     /// Ask the syncer to cover everything appended now, without waiting. Returns the
@@ -606,20 +570,15 @@ impl Frontier {
     /// return the synced frontier. Counted as a flush wait if it blocks.
     pub fn wait_flush(&self, target: u64, deadline: Option<Instant>) -> Result<u64, FrontierError> {
         if self.synced() < target {
-            self.wait(target, deadline, WaitKind::Flush)?;
+            self.wait_synced(target, deadline)?;
         }
         Ok(self.synced())
     }
 
-    fn wait(
-        &self,
-        target: u64,
-        deadline: Option<Instant>,
-        kind: WaitKind,
-    ) -> Result<(), FrontierError> {
+    fn wait_synced(&self, target: u64, deadline: Option<Instant>) -> Result<(), FrontierError> {
         let began = Instant::now();
         let mut st = self.state.lock();
-        if kind != WaitKind::Appended && st.demand_end < target {
+        if st.demand_end < target {
             st.demand_end = target;
             self.syncer_cv.notify_one();
         }
@@ -627,21 +586,13 @@ impl Frontier {
         // the lock-free fast path and the re-check under the lock both return unparked.
         let mut parked = false;
         let outcome = loop {
-            let reached = match kind {
-                WaitKind::Appended => st.appended_end >= target,
-                WaitKind::Flush => st.synced_end >= target,
-            };
-            if reached {
+            if st.synced_end >= target {
                 break Ok(());
             }
             if st.failure.is_some() {
                 break Err(FrontierError::Failed);
             }
-            let (stopped, condvar) = match kind {
-                WaitKind::Appended => (st.stopping, &self.appended_cv),
-                WaitKind::Flush => (st.syncer_exited, &self.synced_cv),
-            };
-            if stopped {
+            if st.syncer_exited {
                 break Err(FrontierError::Stopped);
             }
             // First park of this call. The waiter holds the state lock from here until the
@@ -650,24 +601,17 @@ impl Frontier {
             if !parked {
                 parked = true;
                 #[cfg(test)]
-                match kind {
-                    WaitKind::Flush => {
-                        st.parked_flush_waits += 1;
-                        self.parked_cv.notify_all();
-                    }
-                    WaitKind::Appended => {}
+                {
+                    st.parked_flush_waits += 1;
+                    self.parked_cv.notify_all();
                 }
             }
             match deadline {
-                None => condvar.wait(&mut st),
+                None => self.synced_cv.wait(&mut st),
                 Some(deadline) => {
-                    if condvar.wait_until(&mut st, deadline).timed_out() {
+                    if self.synced_cv.wait_until(&mut st, deadline).timed_out() {
                         // One last look: the condition may have held at the deadline.
-                        let reached = match kind {
-                            WaitKind::Appended => st.appended_end >= target,
-                            WaitKind::Flush => st.synced_end >= target,
-                        };
-                        break if reached {
+                        break if st.synced_end >= target {
                             Ok(())
                         } else {
                             Err(FrontierError::Timeout)
@@ -681,17 +625,9 @@ impl Frontier {
         }
         let blocked = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let counters = &mut st.counters;
-        match kind {
-            WaitKind::Appended => {
-                counters.appended_waits += 1;
-                counters.appended_wait_ns = counters.appended_wait_ns.saturating_add(blocked);
-            }
-            WaitKind::Flush => {
-                counters.flush_waits += 1;
-                counters.flush_wait_ns = counters.flush_wait_ns.saturating_add(blocked);
-                counters.flush_wait_max_ns = counters.flush_wait_max_ns.max(blocked);
-            }
-        }
+        counters.flush_waits += 1;
+        counters.flush_wait_ns = counters.flush_wait_ns.saturating_add(blocked);
+        counters.flush_wait_max_ns = counters.flush_wait_max_ns.max(blocked);
         outcome
     }
 
@@ -803,7 +739,6 @@ impl Frontier {
     }
 
     fn wake_all(&self) {
-        self.appended_cv.notify_all();
         self.synced_cv.notify_all();
         self.syncer_cv.notify_all();
         self.space_cv.notify_all();
@@ -852,8 +787,6 @@ impl Frontier {
             fsync_bytes: c.fsync_bytes,
             fsync_batches: c.fsync_batches,
             max_batches_per_fsync: c.max_batches_per_fsync,
-            appended_waits: c.appended_waits,
-            appended_wait_ns: c.appended_wait_ns,
             flush_requests: c.flush_requests,
             flush_waits: c.flush_waits,
             flush_wait_ns: c.flush_wait_ns,

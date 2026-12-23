@@ -30,7 +30,6 @@ pub mod pm_qos;
 pub mod r1_events;
 pub mod reference_directory;
 pub mod remote_db;
-pub mod sequence;
 pub(crate) mod shape_compat;
 pub mod shard_lock;
 pub mod storage;
