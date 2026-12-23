@@ -515,45 +515,37 @@ fn trim_live_gap(next_fragment: bool) {
     assert_eq!(bytes, frame[start..start + bytes.len()]);
     drop(lease);
     drop(log);
-    if next_fragment {
-        assert_eq!(
-            NodeInventory::trim_readiness(&mut node.inventory.lock(), 2, 1)
-                .unwrap()
-                .0,
-            TrimReadiness::Blocked
-        );
-        assert!(
-            node.with_lifecycle(|inventory, slot| NodeInventory::trim_generation(
-                inventory, slot, 2, 1
-            ))
-            .is_err()
-        );
-        assert_eq!(node.inventory.lock().manifest.trim_pending, None);
-        assert!(extent.segment.path.exists());
-    } else {
-        // Native replay stops at the first bad CRC; later bytes are torn tail.
-        // A direct owner read can still reach them before the file is trimmed.
-        assert_eq!(
-            NodeInventory::trim_readiness(&mut node.inventory.lock(), 2, 1)
-                .unwrap()
-                .0,
-            TrimReadiness::EmptySealed
-        );
-        node.with_lifecycle(|inventory, slot| {
-            NodeInventory::trim_generation(inventory, slot, 2, 1)
-        })
+    // Only the incarnation whose scan found a hole is unclean: a later one
+    // loads the SEAL, so owner sessions can resume again.
+    let clean = |node: &StorageNode| node.inventory.lock().status().unwrap().recovery_clean;
+    assert_eq!(clean(&node), !next_fragment);
+    drop(node);
+    let node = open();
+    assert!(clean(&node));
+    // Native replay stops at the first bad CRC; later bytes are torn tail in
+    // the same fragment and in a later one, and the trim discards them.
+    node.with_lifecycle(|inventory, slot| {
+        NodeInventory::fence(inventory, slot, 3, &[], false, |_| Ok(()))
+    })
+    .unwrap();
+    assert_eq!(
+        NodeInventory::trim_readiness(&mut node.inventory.lock(), 3, 1)
+            .unwrap()
+            .0,
+        TrimReadiness::EmptySealed
+    );
+    node.with_lifecycle(|inventory, slot| NodeInventory::trim_generation(inventory, slot, 3, 1))
         .unwrap();
-        assert!(!extent.segment.path.exists());
-        assert_eq!(node.inventory.lock().manifest.trim_pending, None);
-        drop(node);
-        let reopened = open();
-        assert!(!reopened.inventory.lock().logs.contains_key(&1));
-        assert!(!extent.segment.path.exists());
-    }
+    assert!(!extent.segment.path.exists());
+    assert_eq!(node.inventory.lock().manifest.trim_pending, None);
+    drop(node);
+    let reopened = open();
+    assert!(!reopened.inventory.lock().logs.contains_key(&1));
+    assert!(!extent.segment.path.exists());
 }
 
 #[test]
-fn trim_blocks_recovered_gap() {
+fn trim_discards_recovered_gap() {
     trim_live_gap(true);
 }
 

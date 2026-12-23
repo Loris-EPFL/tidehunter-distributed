@@ -1377,8 +1377,9 @@ impl PartitionLog {
         };
         // A sealed stream was synced whole before its SEAL, and nothing behind
         // the SEAL belongs to it: it is loaded without reading a frame.
+        // A hole is reported only by the recovery whose scan found it.
         let (end, recovery_hole) = match recorded {
-            Some(sealed) => (sealed.physical_end, sealed.recovery_hole),
+            Some(sealed) => (sealed.physical_end, false),
             None => {
                 let (end, recovery_hole) = log.scan_unsealed(&root, start, scan_end)?;
                 let expected = log.config();
@@ -1387,7 +1388,6 @@ impl PartitionLog {
                     epoch: expected.inventory.epoch,
                     generation: expected.inventory.segment_generation,
                     physical_end: end,
-                    recovery_hole,
                 };
                 install_metadata(&log.path, SEAL, &encode_metadata(&seal)?)?;
                 (end, recovery_hole)
@@ -1434,7 +1434,8 @@ impl PartitionLog {
         // a lost skip marker) with a valid frame later left a hole below the recovered
         // tail. Unwritten space at the tail is not a hole.
         let mut gap = false;
-        let mut recovery_hole = false;
+        // Where the first valid frame above the hole starts.
+        let mut hole_at = None;
         // The first rejected record that was written (not unwritten space),
         // where it costs nothing to tell: the header is read already.
         let mut damaged_at = None;
@@ -1574,7 +1575,9 @@ impl PartitionLog {
                 .map(|batch| batch.version().sequence);
             // Owner-RPC streams scan fragments independently: a group adopted after an
             // early fragment end lies above a hole.
-            recovery_hole |= gap;
+            if gap {
+                hole_at.get_or_insert(cursor);
+            }
             self.state
                 .lock()
                 .references
@@ -1591,10 +1594,10 @@ impl PartitionLog {
         // fragment (bounded by the scan end) for a valid frame above it. An I/O error
         // leaves continuity unknown, so it fails recovery instead of reading as clean.
         let mut probe = (cursor / expected.fragment_bytes + 1) * expected.fragment_bytes;
-        while live && gap && !recovery_hole && probe < scan_end {
+        while live && gap && hole_at.is_none() && probe < scan_end {
             let file_start = probe / expected.wal_file_bytes * expected.wal_file_bytes;
-            if !root.retired.contains(file_start) {
-                recovery_hole = self.probe_valid_frame(&mut file, probe)?;
+            if !root.retired.contains(file_start) && self.probe_valid_frame(&mut file, probe)? {
+                hole_at = Some(probe);
             }
             probe = probe
                 .checked_add(expected.fragment_bytes)
@@ -1631,7 +1634,15 @@ impl PartitionLog {
         } else {
             physical_end
         };
-        Ok((end, recovery_hole))
+        // Nothing keeps the frames above a hole, so this line is the evidence.
+        if let Some(offset) = hole_at {
+            eprintln!(
+                "warning: owner partition {} generation {}: recovery left a hole, recovered up \
+                 to {end}, valid frame above it at offset {offset}",
+                expected.partition, expected.inventory.epoch,
+            );
+        }
+        Ok((end, hole_at.is_some()))
     }
 
     /// The start of the frame that holds `target`, or `target` itself at a frame

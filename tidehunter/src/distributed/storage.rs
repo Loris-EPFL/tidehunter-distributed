@@ -221,14 +221,9 @@ struct SealedEnd {
     epoch: u64,
     generation: u64,
     physical_end: u64,
-    /// The scan that sealed the stream left a valid frame above a hole (see
-    /// [`PartitionLog::recovery_found_hole`]). Older formats lack it and are
-    /// refused by their `format`.
-    #[serde(default)]
-    recovery_hole: bool,
 }
 
-/// Version 6: without the frame count, with `recovery_hole`.
+/// Version 6: without the frame count.
 const SEAL_FORMAT: u32 = 6;
 
 /// The stored SEAL of stream `(epoch, generation)` in `path`.
@@ -287,7 +282,6 @@ pub(crate) fn install_empty_trim_seal(path: &Path, generation: u64) -> Result<()
         epoch: generation,
         generation,
         physical_end: 0,
-        recovery_hole: false,
     };
     install_metadata(path, SEAL, &encode_metadata(&seal)?)?;
     Ok(())
@@ -4480,7 +4474,6 @@ impl PartitionLog {
                 epoch: authority.epoch,
                 generation: self.config().inventory.segment_generation,
                 physical_end: physical_end(&state),
-                recovery_hole: self.recovery_hole,
             };
             if let Some(root) = state.wal_root.as_mut().map(Arc::make_mut) {
                 root.generation = root
