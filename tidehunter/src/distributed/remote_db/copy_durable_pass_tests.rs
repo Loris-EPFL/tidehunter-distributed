@@ -205,9 +205,9 @@ pub(super) fn fill(db: &Arc<Db>) -> KeySpace {
 /// synced, and returns that appended end. Adoption of a frame written before
 /// `fill` returned can finish after the data set's certification, and a
 /// descheduled test thread can observe the certification before the owner's
-/// syncer runs (`persist_live_root` does not sync the data end). Nudging the
-/// live progress persist and waiting on the frontier turn the premise "the
-/// owner is synced before the pass" into an event, not a moment.
+/// syncer runs. Nudging the live progress persist and waiting on the frontier
+/// turn the premise "the owner is synced before the pass" into an event, not a
+/// moment.
 pub(super) fn await_owner_synced(log: &crate::distributed::storage::PartitionLog) -> u64 {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -397,13 +397,8 @@ fn a_pass_whose_copies_cannot_be_synced_stores_nothing_and_the_next_pass_complet
         pre_pass_appended,
         "premise: the owner is synced before the pass"
     );
-    // A lagging live root would let a root-only barrier persist take the hold
-    // before the copies are appended, with the same lock hazard. Catch it up
-    // first (a no-op when it is current).
-    log.persist_live_root()
-        .expect("the live root catches up before the pass");
-    // Park the persist that actually covers the copies: a root-only catch-up
-    // or a lease namespace sync that runs first must not take the pause.
+    // Park the persist that actually covers the copies: a lease namespace sync
+    // that runs first must not take the pause.
     let (entered, resume) = log.pause_persist_covering(pre_pass_appended.saturating_add(1));
     let cancel = AtomicBool::new(false);
     let targeted_syncs = core.durable_cut_stats().targeted_syncs;
@@ -618,14 +613,6 @@ fn a_failed_owner_persist_of_the_copies_never_reaches_a_stored_region() {
         pre_pass_appended,
         "premise: the owner is synced before the pass"
     );
-    // A lagging live root would let a root-only barrier take the hold before
-    // the pass appends its copies (a barrier persist has work while the root
-    // lags the durable end, even when every byte is synced). Catch the root up
-    // now with the explicit barrier that flush, fence and shutdown use; it is
-    // a no-op when the root is current. The root's `synced_end` is not the
-    // live root end, so it cannot serve as the premise.
-    log.persist_live_root()
-        .expect("the live root catches up before the pass");
     // Byte-exact reads of the keys a re-point would move, while nothing else
     // runs.
     for sequence in (0..SURVIVORS).chain(PAD_BASE..PAD_BASE + PADDING) {
@@ -732,8 +719,6 @@ fn shutdown_after_a_failed_owner_persist_returns_without_the_owner_deadline() {
     let log = fixture.nodes[0].log_for_test(core.epoch);
     let frontier = log.frontier().unwrap();
     let pre_pass_appended = await_owner_synced(&log);
-    log.persist_live_root()
-        .expect("the live root catches up before the pass");
     let (entered, resume) =
         log.pause_live(crate::distributed::storage::LivePausePoint::AppendedPersistenceLocked);
     let cancel = AtomicBool::new(false);
@@ -976,14 +961,8 @@ fn a_native_tier_crash_after_a_cancelled_pass_loses_no_value() {
         "premise: the owner is synced before the pass, so `synced` is a frame boundary \
          and every byte below it survives a power cut"
     );
-    // A lagging live root would let a root-only barrier persist take the hold
-    // before the copies are appended; it holds the persistence lock, and the
-    // next append's lease request would block on it until the owner deadline.
-    // Catch it up first (a no-op when it is current).
-    log.persist_live_root()
-        .expect("the live root catches up before the pass");
-    // Park the persist that actually covers the copies: a root-only catch-up
-    // or a lease namespace sync that runs first must not take the pause.
+    // Park the persist that actually covers the copies: a lease namespace sync
+    // that runs first must not take the pause.
     let (entered, resume) = log.pause_persist_covering(synced.saturating_add(1));
     drop(log);
     let cancel = AtomicBool::new(false);
@@ -1435,9 +1414,6 @@ fn a_deferred_drop_store_over_an_unsynced_write_opens_after_a_power_cut() {
     let owner_log = |node: usize| fixture.nodes[node].log_for_test(epoch);
     let dropping = owner_log(0);
     let synced = await_owner_synced(&dropping);
-    dropping
-        .persist_live_root()
-        .expect("the live root catches up before the park");
     // Park the sync that would make the drop durable, so the store waits.
     let (entered, resume) = dropping.pause_persist_covering(synced.saturating_add(1));
     drop(dropping);
@@ -1544,9 +1520,6 @@ fn a_shutdown_store_over_an_unsynced_write_opens_after_a_power_cut() {
     flush_durable(&db);
     let owner = fixture.nodes[1].log_for_test(epoch);
     let synced = await_owner_synced(&owner);
-    owner
-        .persist_live_root()
-        .expect("the live root catches up before the park");
     // Park the first sync that would cover the overwrite: the seal's.
     let (entered, resume) = owner.pause_persist_covering(synced.saturating_add(1));
     drop(owner);
@@ -1745,8 +1718,6 @@ fn stick_owner_1(
 ) {
     let log = fixture.nodes[1].log_for_test(epoch);
     let synced = await_owner_synced(&log);
-    log.persist_live_root()
-        .expect("the live root catches up before the park");
     let pause = log.pause_persist_covering(synced.saturating_add(1));
     put_on(db, 1, 500, 0xb2);
     pause

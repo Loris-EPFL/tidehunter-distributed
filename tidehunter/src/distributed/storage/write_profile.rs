@@ -103,19 +103,6 @@ pub struct StorageWriteProfile {
     pub inventory_file_persist_successes: u64,
     pub inventory_namespace_persist_calls: u64,
     pub inventory_namespace_persist_successes: u64,
-    /// Live durable-frontier root file and directory barriers, separate from WAL.
-    #[serde(default)]
-    pub live_frontier_file_ns: u64,
-    #[serde(default)]
-    pub live_frontier_namespace_ns: u64,
-    #[serde(default)]
-    pub live_frontier_file_calls: u64,
-    #[serde(default)]
-    pub live_frontier_file_successes: u64,
-    #[serde(default)]
-    pub live_frontier_namespace_calls: u64,
-    #[serde(default)]
-    pub live_frontier_namespace_successes: u64,
     /// Post-I/O error/poison handling, counters and durable-frontier publication.
     pub persist_publication_ns: u64,
     /// Actual native WAL file-persistence calls attempted.
@@ -187,12 +174,6 @@ impl StorageWriteProfile {
             inventory_file_persist_successes,
             inventory_namespace_persist_calls,
             inventory_namespace_persist_successes,
-            live_frontier_file_ns,
-            live_frontier_namespace_ns,
-            live_frontier_file_calls,
-            live_frontier_file_successes,
-            live_frontier_namespace_calls,
-            live_frontier_namespace_successes,
             persist_publication_ns,
             file_persist_calls,
             file_persist_successes,
@@ -233,8 +214,6 @@ pub(super) enum WriteStage {
     PersistNamespace,
     PersistInventoryFile,
     PersistInventoryNamespace,
-    LiveFrontierFile,
-    LiveFrontierNamespace,
     PersistPublication,
 }
 
@@ -255,8 +234,6 @@ impl WriteStage {
             Self::PersistNamespace => &mut profile.persist_namespace_ns,
             Self::PersistInventoryFile => &mut profile.persist_inventory_file_ns,
             Self::PersistInventoryNamespace => &mut profile.persist_inventory_namespace_ns,
-            Self::LiveFrontierFile => &mut profile.live_frontier_file_ns,
-            Self::LiveFrontierNamespace => &mut profile.live_frontier_namespace_ns,
             Self::PersistPublication => &mut profile.persist_publication_ns,
         }
     }

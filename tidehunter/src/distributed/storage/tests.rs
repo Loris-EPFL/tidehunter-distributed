@@ -334,12 +334,6 @@ fn live_multi_frame_config() -> PartitionConfig {
     config
 }
 
-fn live_root_end(path: &Path) -> u64 {
-    read_metadata::<LiveFrontier>(&path.join(LIVE_FRONTIER))
-        .unwrap()
-        .end
-}
-
 fn live_log_for(path: &Path, config: &PartitionConfig) -> PartitionLog {
     let log = PartitionLog::create_live(path, config.clone(), &shape(), metrics()).unwrap();
     log.attach_frontier(&crate::distributed::durability::DurabilityConfig::default())
@@ -347,130 +341,36 @@ fn live_log_for(path: &Path, config: &PartitionConfig) -> PartitionLog {
     log
 }
 
-/// The syncer syncs the WAL but defers the root inside a fragment (WAL-replay
-/// history, the only history). A crash recovers every synced frame by
-/// scanning past the root.
+/// Each syncer round syncs the WAL and reports every frame it synced. A crash
+/// recovers every synced frame.
 #[test]
-fn syncer_defers_live_root_and_recovers_by_scan() {
-    {
-        let temp = tempdir::TempDir::new("live-root-deferred").unwrap();
-        let config = live_multi_frame_config();
-        let path = temp.path().join("stream");
-        let log = live_log_for(&path, &config);
-        let first = append_live_fixture(&log, &config, 0);
-        log.sync_for_frontier().unwrap();
-        let second = append_live_fixture(&log, &config, 1);
-        log.sync_for_frontier().unwrap();
-        let stats = log.stats();
-        assert_eq!(stats.wal_file_syncs, 2);
-        log.validate_durable_receipt(DurableBatch(second)).unwrap();
-        assert_eq!(
-            (stats.live_frontier_installs, stats.live_frontier_deferred),
-            (0, 2)
-        );
-        assert_eq!(live_root_end(&path), 0);
-        drop(log);
-        let recovered =
-            PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
-        assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
-        assert_eq!(recovered.lookup(second.id()).unwrap(), Some(second));
-    }
-}
-
-/// A fail-stopped live stream has no position proof, so the durable frontier
-/// its acknowledgements installed is the witness a restart compares a
-/// truncated WAL against. Only the frontier covers the acknowledged end here.
-#[test]
-fn live_synced_end_includes_the_durable_frontier() {
-    let temp = tempdir::TempDir::new("live-synced-frontier").unwrap();
-    let config = live_config();
-    let path = temp.path().join("stream");
-    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    let acknowledged = append_live_fixture(&log, &config, 0);
-    log.persist_through(acknowledged).unwrap();
-    let frontier = live_root_end(&path);
-    assert_eq!(
-        frontier, 4096,
-        "the barrier installed the durable frontier before the receipt"
-    );
-    let root_end = WalRoot::open(&path, &config).unwrap().synced_end;
-    assert!(
-        root_end < frontier,
-        "no position proof ran, so the WAL root must lag the frontier: {root_end} >= {frontier}"
-    );
-    assert_eq!(
-        PartitionLog::live_synced_end(&path, &config).unwrap(),
-        Some(frontier),
-        "the acknowledged end is the pre-restart witness without a position proof"
-    );
-}
-
-/// Crash at every step of the explicit root catch-up after a deferral: the
-/// failed barrier reports an unknown outcome, and recovery still finds every
-/// synced frame whichever root (old or new) survived.
-#[test]
-fn live_root_catch_up_crash_cuts_recover_every_synced_frame() {
-    {
-        for phase in 0..=3 {
-            let temp = tempdir::TempDir::new("live-root-catch-up").unwrap();
-            let config = live_multi_frame_config();
-            let path = temp.path().join("stream");
-            let log = live_log_for(&path, &config);
-            let first = append_live_fixture(&log, &config, 0);
-            let second = append_live_fixture(&log, &config, 1);
-            log.sync_for_frontier().unwrap();
-            assert_eq!(live_root_end(&path), 0);
-            log.fail_live_frontier.store(phase, Ordering::Release);
-            let result = log.persist_live_root();
-            if phase == 0 {
-                result.unwrap();
-                assert_eq!(live_root_end(&path), 8192);
-                assert_eq!(log.stats().live_frontier_installs, 1);
-                // The root is current: a second barrier installs nothing.
-                log.persist_live_root().unwrap();
-                assert_eq!(log.stats().live_frontier_installs, 1);
-            } else {
-                assert!(matches!(result, Err(StorageError::Unknown(_))));
-                assert_eq!(live_root_end(&path), if phase == 3 { 8192 } else { 0 });
-            }
-            drop(log);
-            let recovered =
-                PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
-            assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
-            assert_eq!(recovered.lookup(second.id()).unwrap(), Some(second));
-        }
-    }
-}
-
-#[test]
-fn syncer_installs_live_root_on_fragment_crossing() {
-    let temp = tempdir::TempDir::new("live-root-crossing").unwrap();
-    let mut config = live_multi_frame_config();
-    config.fragment_bytes = 8192;
+fn syncer_reports_every_synced_frame() {
+    let temp = tempdir::TempDir::new("live-syncer-report").unwrap();
+    let config = live_multi_frame_config();
     let path = temp.path().join("stream");
     let log = live_log_for(&path, &config);
-    append_live_fixture(&log, &config, 0);
+    let first = append_live_fixture(&log, &config, 0);
     log.sync_for_frontier().unwrap();
-    assert_eq!(log.stats().live_frontier_installs, 0);
-    let deferred = log.durable_progress();
-    assert_eq!((deferred.synced, deferred.synced_end), (None, 0));
-    append_live_fixture(&log, &config, 1);
+    let second = append_live_fixture(&log, &config, 1);
     log.sync_for_frontier().unwrap();
-    assert_eq!(log.stats().live_frontier_installs, 1);
-    assert_eq!(live_root_end(&path), 8192);
-    let rooted = log.durable_progress();
+    assert_eq!(log.stats().wal_file_syncs, 2);
+    log.validate_durable_receipt(DurableBatch(second)).unwrap();
+    let report = log.durable_progress();
     assert_eq!(
-        (rooted.synced, rooted.synced_end, rooted.generation),
-        (Some(version(&config, 1)), 8192, 1)
+        (report.synced, report.synced_end),
+        (Some(version(&config, 1)), log.appended_frontier())
     );
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
+    assert_eq!(recovered.lookup(second.id()).unwrap(), Some(second));
 }
 
 /// An abrupt crash after one synced live append, then the owner operations of
 /// a recovery open on the recovered sealed log: per-receipt persistence
-/// barriers, flush, the fence/retire root catch-up and durable-progress status.
-/// Recovery leaves no unsynced data and no root debt, so none of them may need
-/// a live tail. A second recovery proves these operations leave the stream
-/// recoverable.
+/// barriers, flush and durable-progress status. A second recovery proves these
+/// operations leave the stream recoverable.
 #[test]
 fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
     use crate::distributed::durability::DurabilityConfig;
@@ -495,8 +395,6 @@ fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
                 let recovered =
                     PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(()))
                         .unwrap();
-                // Recovery itself leaves a root covering the recovered end.
-                assert_eq!(live_root_end(&path), 4096);
                 let receipts = recovered.receipt_page(0, 16).unwrap();
                 assert_eq!(receipts, vec![appended]);
                 assert_eq!(
@@ -508,9 +406,6 @@ fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
                     vec![DurableBatch(appended)]
                 );
                 assert_eq!(recovered.persist_appended().unwrap(), 4096);
-                recovered.persist_live_root().unwrap();
-                // The recovered handle owes no root: the barriers install none.
-                assert_eq!(recovered.stats().live_frontier_installs, 0);
                 let progress = recovered.durable_progress();
                 assert_eq!((progress.appended_end, progress.synced_end), (4096, 4096));
                 assert_eq!(recovered.lookup(appended.id()).unwrap(), Some(appended));
@@ -518,40 +413,34 @@ fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
                     recovered.read_batch(appended).unwrap().encoded(),
                     batch(&config, 0).encoded()
                 );
-                let state = (
-                    read_metadata::<LiveFrontier>(&path.join(LIVE_FRONTIER)).unwrap(),
-                    read_metadata::<SealedEnd>(&path.join(SEAL)).unwrap(),
-                );
-                assert_eq!(state.1.physical_end, 4096);
+                let state = read_metadata::<SealedEnd>(&path.join(SEAL)).unwrap();
+                assert_eq!(state.physical_end, 4096);
                 assert_eq!(*durable_state.get_or_insert_with(|| state.clone()), state);
             }
         }
     }
 }
 
-/// With a lagging root, recovery scans forward and stops at the first invalid
-/// frame beyond it (a torn tail), keeping every valid frame before it.
+/// Recovery scans forward and stops at the first invalid frame (a torn tail),
+/// keeping every valid frame before it.
 #[test]
-fn lagging_live_root_recovery_stops_at_first_invalid_frame() {
-    {
-        let temp = tempdir::TempDir::new("live-root-lagging").unwrap();
-        let config = live_multi_frame_config();
-        let path = temp.path().join("stream");
-        let log = live_log_for(&path, &config);
-        let first = append_live_fixture(&log, &config, 0);
-        let second = append_live_fixture(&log, &config, 1);
-        let third = append_live_fixture(&log, &config, 2);
-        log.sync_for_frontier().unwrap();
-        assert_eq!(live_root_end(&path), 0);
-        drop(log);
-        // Tear the middle frame: everything from it on is an unproven tail.
-        tear_live_frame(&path, &config, second);
-        let recovered =
-            PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
-        assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
-        assert_eq!(recovered.lookup(second.id()).unwrap(), None);
-        assert_eq!(recovered.lookup(third.id()).unwrap(), None);
-    }
+fn recovery_stops_at_first_invalid_frame() {
+    let temp = tempdir::TempDir::new("live-torn-tail").unwrap();
+    let config = live_multi_frame_config();
+    let path = temp.path().join("stream");
+    let log = live_log_for(&path, &config);
+    let first = append_live_fixture(&log, &config, 0);
+    let second = append_live_fixture(&log, &config, 1);
+    let third = append_live_fixture(&log, &config, 2);
+    log.sync_for_frontier().unwrap();
+    drop(log);
+    // Tear the middle frame: everything from it on is an unproven tail.
+    tear_live_frame(&path, &config, second);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
+    assert_eq!(recovered.lookup(second.id()).unwrap(), None);
+    assert_eq!(recovered.lookup(third.id()).unwrap(), None);
 }
 
 fn version(config: &PartitionConfig, sequence: u64) -> BatchVersion {

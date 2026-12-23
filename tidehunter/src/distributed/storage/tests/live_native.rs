@@ -78,12 +78,9 @@ fn process_crash_with_no_root_progress_recovers_all_frames() {
 }
 
 #[test]
-fn adopted_suffix_is_covered_by_the_frontier_root_and_recovers_again() {
+fn adopted_suffix_recovers_again() {
     let (_temp, path, config, receipts) = crashed(1, 3);
     drop(recover(&path, &config).unwrap());
-    // The root now covers every adopted frame, so history never outruns it.
-    let root: LiveFrontier = read_metadata(&path.join(LIVE_FRONTIER)).unwrap();
-    assert_eq!(root.end, receipts.len() as u64 * 4096);
     let again = recover(&path, &config).unwrap();
     assert_eq!(again.receipt_count(), receipts.len());
     for receipt in receipts {
@@ -325,8 +322,11 @@ fn syncer_shutdown_drains_only_the_validated_prefix_after_an_incomplete_live_fra
     syncer.shutdown().unwrap();
     assert_eq!(frontier.synced(), 4096);
     assert_eq!(log.synced_frontier(), 4096);
-    let root: LiveFrontier = read_metadata(&log.path.join(LIVE_FRONTIER)).unwrap();
-    assert_eq!(root.end, 4096, "the unwritten frame is never covered");
+    assert_eq!(
+        log.durable_progress().synced_end,
+        4096,
+        "the unwritten frame is never covered"
+    );
     assert!(matches!(
         log.lease_live_extent(authority(&config)),
         Err(StorageError::Poisoned)

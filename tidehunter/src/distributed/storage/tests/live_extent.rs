@@ -418,7 +418,7 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
         let granted = rx.recv_timeout(PROGRESS_CAP);
         let before_resume = (log.synced_frontier(), log.appended_frontier(), log.stats());
         if fail {
-            log.fail_live_frontier.store(1, Ordering::Release);
+            log.fail_namespace_persist.store(true, Ordering::Release);
         }
         resume.send(()).unwrap();
         grant.join().unwrap();

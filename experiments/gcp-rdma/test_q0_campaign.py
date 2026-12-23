@@ -182,12 +182,12 @@ class SelectionTests(unittest.TestCase):
 
     def test_counter_delta_never_interprets_missing_or_reset_as_zero(self):
         evidence = {'measurement_drained': True, 'measurement_attempted': True,
-                    'start': {'owner_storage': {'available': True, 'live_frontier_installs': 7},
+                    'start': {'owner_storage': {'available': True},
                               'durable_cut': {'enabled': True, 'epoch': 1, 'nudges': 2}},
-                    'end': {'owner_storage': {'available': True, 'live_frontier_installs': 37},
+                    'end': {'owner_storage': {'available': True},
                             'durable_cut': {'enabled': True, 'epoch': 1, 'nudges': 8}}}
         self.assertEqual(q0.overhead_counts(evidence, 2_000_000_000)['counts'],
-                         {'live_frontier_installs': 30, 'durable_cut_nudges': 6})
+                         {'durable_cut_nudges': 6})
         for field, value, failure in (('nudges', 1, 'decreased'), ('epoch', 2, 'population'),
                                       ('enabled', False, 'population')):
             altered = copy.deepcopy(evidence)

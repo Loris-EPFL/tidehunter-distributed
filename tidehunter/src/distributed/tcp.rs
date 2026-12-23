@@ -1256,8 +1256,6 @@ enum Response {
         barriers: u64,
         namespace_syncs: u64,
         inventory_witnesses: u64,
-        live_frontier_file_syncs: u64,
-        live_frontier_namespace_syncs: u64,
         records: usize,
         metadata: usize,
     },

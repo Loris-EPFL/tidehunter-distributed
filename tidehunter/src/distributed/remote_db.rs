@@ -3688,13 +3688,7 @@ impl RemoteDatabase {
             total.persistence_barriers += stats.persistence_barriers;
             total.namespace_syncs += stats.namespace_syncs;
             total.inventory_witnesses += stats.inventory_witnesses;
-            total.live_frontier_file_syncs += stats.live_frontier_file_syncs;
-            total.live_frontier_namespace_syncs += stats.live_frontier_namespace_syncs;
             total.wal_file_syncs += stats.wal_file_syncs;
-            total.live_frontier_requests += stats.live_frontier_requests;
-            total.live_frontier_installs += stats.live_frontier_installs;
-            total.live_frontier_bytes += stats.live_frontier_bytes;
-            total.live_frontier_deferred += stats.live_frontier_deferred;
             total.deferred_retirements += stats.deferred_retirements;
             total.registered_records += stats.registered_records;
             total.reference_metadata_bytes += stats.reference_metadata_bytes;

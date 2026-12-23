@@ -132,7 +132,6 @@ def overhead_counts(evidence, elapsed_ns):
         return b - a
 
     return {"elapsed_ns": elapsed_ns, "counts": {
-        "live_frontier_installs": difference(owners, "live_frontier_installs"),
         "durable_cut_nudges": difference(cuts, "nudges"),
     }}
 
