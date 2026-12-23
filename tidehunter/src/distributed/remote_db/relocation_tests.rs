@@ -143,6 +143,17 @@ struct Fixture {
 
 impl Fixture {
     fn new(owners: u32, shape: KeyShape) -> Self {
+        Self::with(owners, shape, TcpLimits::default(), |_| {})
+    }
+
+    /// Owners that negotiate `limits`, and a coordinator configuration that
+    /// `configure` changes before it is provisioned.
+    fn with(
+        owners: u32,
+        shape: KeyShape,
+        limits: TcpLimits,
+        configure: impl FnOnce(&mut RemoteDatabaseConfig),
+    ) -> Self {
         let root = tempdir::TempDir::new("r1-relocation").unwrap();
         let tls = TlsFiles {
             transport: Transport::TcpTrusted,
@@ -238,16 +249,14 @@ impl Fixture {
             let serving = host;
             let stopping = Arc::clone(&stop);
             let tls = config.tls.clone();
-            let server = thread::spawn(move || {
-                serving
-                    .serve(listener, tls, TcpLimits::default(), stopping)
-                    .unwrap()
-            });
+            let server =
+                thread::spawn(move || serving.serve(listener, tls, limits, stopping).unwrap());
             started.push(Owner {
                 stop,
                 server: Some(server),
             });
         }
+        configure(&mut config);
         authority_lifecycle::provision_for_test(
             &root.path().join("authority"),
             &shape,
@@ -354,6 +363,62 @@ fn observe(db: &Db) -> RelocationObservation {
     db.start_relocation_for_test(Instant::now() + Duration::from_secs(120))
         .unwrap()
         .0
+}
+
+/// A relocation page reply holds at most one TCP frame: a batch of many tiny
+/// puts splits over several replies, and the pass still filters its members in
+/// order, stops at the Stop member inside it, reclaims the files before it and
+/// leaves the database serving.
+#[test]
+fn a_batch_split_across_relocation_replies_keeps_its_order_and_stop() {
+    const FILLERS: u64 = 200;
+    const TINY: u64 = 600;
+    const STOP: u64 = 400;
+    const FIRST_TINY: u64 = 10_000;
+    let policy = Policy::new();
+    let fixture = Fixture::with(
+        1,
+        shape(&policy, &["a"]),
+        TcpLimits {
+            max_frame_bytes: 8192,
+            ..TcpLimits::default()
+        },
+        |config| config.storage.batch_limits.max_operations = 1024,
+    );
+    let db = fixture.open();
+    let a = db.ks("a");
+    for sequence in 0..FILLERS {
+        write(&db, sequence, &[a]);
+    }
+    let mut batch = db.write_batch();
+    for sequence in FIRST_TINY..FIRST_TINY + TINY {
+        let mut tiny = sequence.to_be_bytes().to_vec();
+        tiny.push(0);
+        batch.write(a, key(sequence, 0), tiny);
+    }
+    batch.commit().unwrap();
+    let generation = address(&db, a, 0).segment_generation;
+    assert!(fixture.wal_file_exists(0, generation, 0));
+
+    policy.set(Some((FIRST_TINY + STOP, 0)), FIRST_TINY + STOP);
+    let observation = observe(&db);
+    let mut expected: Vec<_> = (0..FILLERS)
+        .chain(FIRST_TINY..FIRST_TINY + STOP)
+        .map(|sequence| (a, sequence, 0, Decision::Remove))
+        .collect();
+    expected.push((a, FIRST_TINY + STOP, 0, Decision::StopRelocation));
+    assert_eq!(callbacks(&observation), expected);
+    for sequence in FIRST_TINY..FIRST_TINY + TINY {
+        assert_eq!(
+            exists(&db, a, sequence, 0),
+            sequence >= FIRST_TINY + STOP,
+            "put {sequence} of the split batch"
+        );
+    }
+    assert!(!exists(&db, a, 0, 0));
+    assert!(!fixture.wal_file_exists(0, generation, 0));
+    write(&db, FILLERS, &[a]);
+    assert!(exists(&db, a, FILLERS, 0));
 }
 
 /// `(keyspace, sequence, member, decision)` of each callback, in order.

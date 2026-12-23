@@ -51,22 +51,17 @@ fn completed_writes_retain_no_slot_across_lifetime_capacity_and_reopens() {
 }
 
 #[test]
-fn skewed_submit_window_spills_one_partition_without_lifetime_rejection() {
+fn skewed_writes_spill_one_partition_without_lifetime_rejection() {
     let mut fixture = Fixture::new_with_capacity(4);
     fixture.config.max_pending_batches = 64;
     let mut db = fixture.open();
-    // One prevalidated window is larger than this node's four-batch metadata
-    // window. Every identity deliberately maps to the same physical partition.
-    let writes: Vec<_> = (0..19u64)
-        .map(|sequence| vec![put(sequence as u8)])
-        .collect();
-    let versions = on_owner(0, || db.submit_many(&writes)).unwrap();
-    db.drain().unwrap();
-    assert_eq!(versions.len(), writes.len());
-    for (sequence, version) in versions.iter().enumerate() {
-        assert_eq!(version.sequence, sequence as u64);
+    // More writes than this node's four-batch metadata window holds, all to
+    // the same physical partition.
+    for sequence in 0..19u64 {
+        let version = on_owner(0, || db.write_batch(vec![put(sequence as u8)])).unwrap();
+        assert_eq!(version.sequence, sequence);
     }
-    assert_eq!(db.stats().admitted_batches, writes.len() as u64);
+    assert_eq!(db.stats().admitted_batches, 19);
     db.core.wait_settled().unwrap();
     assert_eq!(db.core.retained_slots(), 0);
     assert_eq!(db.core.admission.charges().partition_batches, 0);

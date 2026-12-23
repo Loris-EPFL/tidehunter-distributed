@@ -42,12 +42,6 @@ pub struct GroupLimits {
 }
 
 impl GroupLimits {
-    /// Only the format's own bounds, for a reader of the log.
-    pub(crate) const UNBOUNDED: Self = Self {
-        max_batches: 65_536,
-        max_encoded_bytes: FRAME_MAX_EXCLUSIVE - FRAME_HEADER_LEN - 1,
-    };
-
     pub fn validate(self) -> Result<(), GroupError> {
         if self.max_batches == 0
             || self.max_batches > 65_536
@@ -138,14 +132,15 @@ pub(crate) struct LiveFrame {
 }
 
 impl LiveFrame {
+    /// The members are not validated again: every `CompleteBatch` constructor
+    /// checks its mutations against a schema and limits, and the batches of a
+    /// frame are built under its log's.
     pub(crate) fn new(
-        shape: &KeyShape,
         batches: impl IntoFrameBatches,
-        batch_limits: BatchLimits,
         limits: GroupLimits,
     ) -> Result<Self, GroupError> {
         let batches = batches.into_frame_batches();
-        let len = check_batches(shape, &batches, batch_limits, limits)?;
+        let len = frame_len_of(&batches, limits)?;
         Ok(Self { batches, len })
     }
 
@@ -196,16 +191,16 @@ impl LiveFrame {
         Ok(())
     }
 
-    /// Fill `out` with bytes `from..from + out.len()` of the frame at `offset`
-    /// of `stream`.
+    /// Fill `out` with bytes `from..from + out.len()` of the frame at `offset`,
+    /// whose [`Self::crc`] is `crc`.
     pub(crate) fn encode_range_into(
         &self,
-        stream: &Stream,
         offset: u64,
+        crc: u32,
         from: usize,
         out: &mut [u8],
     ) -> Result<(), GroupError> {
-        frame::encode_range(stream, offset, &sources(&self.batches), from, out)?;
+        frame::encode_range(offset, &sources(&self.batches), crc, from, out)?;
         Ok(())
     }
 
@@ -233,8 +228,20 @@ fn check_batches<B: Borrow<CompleteBatch>>(
     batch_limits: BatchLimits,
     limits: GroupLimits,
 ) -> Result<usize, GroupError> {
-    limits.validate()?;
     batch_limits.validate()?;
+    let len = frame_len_of(batches, limits)?;
+    for batch in batches {
+        batch.borrow().validate_for(shape, batch_limits)?;
+    }
+    Ok(len)
+}
+
+/// The frame length of `batches`, if they fit `limits` and are in log order.
+fn frame_len_of<B: Borrow<CompleteBatch>>(
+    batches: &[B],
+    limits: GroupLimits,
+) -> Result<usize, GroupError> {
+    limits.validate()?;
     check_count(batches.len(), limits)?;
     let body = CompleteGroup::encoded_len_for_batches(batches)?;
     if body > limits.max_encoded_bytes {
@@ -243,7 +250,6 @@ fn check_batches<B: Borrow<CompleteBatch>>(
     let mut previous: Option<&CompleteBatch> = None;
     for batch in batches {
         let batch = batch.borrow();
-        batch.validate_for(shape, batch_limits)?;
         if previous.is_some_and(|previous| {
             previous.id().database != batch.id().database
                 || previous.version().epoch != batch.version().epoch
@@ -284,35 +290,23 @@ impl CompleteGroup {
         })
     }
 
-    /// Accept the frame that is exactly `frame`, at `offset` of `stream`, and
-    /// decode its batches as zero-copy slices of it.
-    pub(crate) fn decode(
-        shape: &KeyShape,
-        stream: &Stream,
-        offset: u64,
-        frame: Bytes,
-        batch_limits: BatchLimits,
-        limits: GroupLimits,
-    ) -> Result<Self, GroupError> {
-        limits.validate()?;
+    /// Accept the frame that is exactly `frame`, at `offset` of `stream`, as
+    /// every reader of the log holds a frame valid, and decode its batches as
+    /// zero-copy slices of it. No table schema and no configured limit
+    /// applies: a reader that uses the keys checks them.
+    pub(crate) fn accept(stream: &Stream, offset: u64, frame: Bytes) -> Result<Self, GroupError> {
         let accepted = frame::accept(&frame, stream, offset)?;
         let len = accepted.encoded_len();
         if len != frame.len() {
             return Err(GroupError::TrailingBytes);
         }
-        if len - FRAME_HEADER_LEN > limits.max_encoded_bytes {
-            return Err(GroupError::TooLarge);
-        }
         let mut batches = Vec::new();
         let mut batch_offsets = Vec::new();
         for batch in accepted.batches() {
-            check_count(batches.len() + 1, limits)?;
             batch_offsets.push(batch.offset as u32);
             batches.push(CompleteBatch::from_accepted(
-                shape,
                 stream,
                 frame.slice(batch.offset..batch.offset + batch.encoded_len()),
-                batch_limits,
             )?);
         }
         Ok(Self {

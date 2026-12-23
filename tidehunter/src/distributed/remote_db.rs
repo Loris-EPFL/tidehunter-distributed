@@ -23,9 +23,12 @@ use super::hybrid::region::{HybridRegionStore, StreamFront};
 use super::hybrid::replay::{ReplayTransport, replay_into};
 use super::hybrid::table::{HybridTable, ResolvedValue};
 use super::reference_directory::ReferenceDirectory;
+#[cfg(test)]
+use super::storage::read_metadata;
 use super::storage::{
     DurableBatch, PartitionConfig, PartitionStats, ScanStart, StaticInventory,
-    WAL_REPLAY_WINDOW_BATCHES, encode_metadata, install_metadata, read_metadata,
+    WAL_REPLAY_WINDOW_BATCHES, decode_metadata, encode_metadata, install_metadata,
+    read_metadata_payload,
 };
 use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig};
 use super::tcp::{
@@ -1685,26 +1688,6 @@ impl RemoteDatabase {
         } = authority_lifecycle::open_authority(path, &mut config, shape, |config, shape_yaml| {
             new_authority_manifest(config, shape_yaml)
         })?;
-        let manifest_shape =
-            super::shape_compat::parse_shape(&manifest.shape_yaml, "authority manifest shape")
-                .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
-        super::shape_compat::same_compatible(&manifest_shape, &shape).map_err(|error| {
-            LocalDbError::with_kind(error.kind(), format!("authority shape: {error}"))
-        })?;
-        if manifest.storage != config.storage
-            || manifest.endpoints != config.endpoints
-            || manifest
-                .live_nvme_identity
-                .as_ref()
-                .map(|(host_nqn, host_id)| (host_nqn.as_str(), *host_id))
-                != Some((config.live_nvme.host_nqn.as_str(), config.live_nvme.host_id))
-            || config.live_nvme.owner_identities != manifest.live_nvme_owner_identities
-        {
-            return Err(LocalDbError::new(
-                "authority configuration differs from the recorded authority",
-            ));
-        }
-        fencing_generations::validate(&manifest)?;
         // Use the configured identity for comparisons, and the provisioned
         // per-database identity for actual namespace grants and connections.
         authority_lifecycle::apply_effective_initiators(&mut config);
@@ -2276,6 +2259,9 @@ impl RemoteDatabase {
         let resume_sender = resume_reaper.sender();
         let resume_writes = config.resume_transient_writes;
         let mut workers = Vec::new();
+        // The read lanes take the map these sessions paged: the workers own
+        // the sessions from here on.
+        let archive_maps: Vec<_> = clients.iter().map(Client::shared_live_archive).collect();
         let write_profile = Arc::new(Mutex::new(WriteProfileSnapshot {
             limit_per_connection: config.write_profile_limit,
             expected_connections: clients.len(),
@@ -2354,6 +2340,9 @@ impl RemoteDatabase {
             let owner = index / lanes_per_owner;
             if let Some(plan) = archive_plans.get(owner) {
                 client.set_archive_plan(*plan);
+            }
+            if let Some(Some(map)) = archive_maps.get(owner) {
+                client.share_live_archive(Arc::clone(map));
             }
         }
         #[cfg(test)]
@@ -2631,17 +2620,6 @@ impl RemoteDatabase {
     #[cfg(test)]
     fn submit(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
         self.core.submit(mutations)
-    }
-
-    /// Validate the entire window before allocating any member. A window is
-    /// admitted in consecutive segments, one per run of one owner within its
-    /// share; later segments wait for their owner's credit. A capacity,
-    /// deadline or closed error in a later segment can leave earlier segments
-    /// admitted (an uncertain prefix).
-    /// `drain` remains the durable acknowledgement.
-    #[cfg(test)]
-    fn submit_many(&self, batches: &[Vec<Mutation>]) -> Result<Vec<BatchVersion>, LocalDbError> {
-        self.core.submit_many(batches)
     }
 
     pub fn drain(&self) -> Result<(), LocalDbError> {
