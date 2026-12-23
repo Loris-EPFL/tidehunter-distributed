@@ -95,7 +95,6 @@ fn read_result<T>(
 pub(super) const ROOT: &str = "partition-wal-root-v1";
 /// Format 3 roots cover log frames; format 2 covered persistence groups.
 const ROOT_FORMAT: u32 = 3;
-const MEMBER_MISMATCH: &str = "WAL member differs from the reference";
 /// Read bound of the WAL root: `MAX_ROOT_ENTRIES` seals of 49 bytes and as
 /// many retired ranges of 16 bytes, with room to spare.
 const MAX_ROOT_BYTES: u64 = 2 * 1024 * 1024;
@@ -256,43 +255,8 @@ impl WalRoot {
     }
 }
 
-/// One batch decoded from its member frame, for a read by receipt or record
-/// reference.
-pub(super) struct MemberBatch {
-    pub(super) batch: CompleteBatch,
-    pub(super) receipt: AppendedBatch,
-    /// End of the group frame that holds the member.
-    pub(super) group_end: u64,
-}
-
-impl MemberBatch {
-    pub(super) fn validate_reference(
-        &self,
-        reference: &ValueRecordReference,
-    ) -> Result<(), StorageError> {
-        if self.reference(reference.descriptor.operation_index)? != *reference {
-            return Err(StorageError::Invalid("foreign record reference"));
-        }
-        Ok(())
-    }
-
-    pub(super) fn reference(
-        &self,
-        operation_index: u32,
-    ) -> Result<ValueRecordReference, StorageError> {
-        let descriptor = *self
-            .batch
-            .record_descriptors()
-            .get(operation_index as usize)
-            .ok_or(StorageError::Invalid("unknown operation reference"))?;
-        Ok(ValueRecordReference {
-            batch_id: self.receipt.id(),
-            batch_version: self.receipt.version(),
-            batch_address: self.receipt.address(),
-            descriptor,
-        })
-    }
-}
+/// End, retired set, liveness and durable end of a sealed stream.
+pub(super) type SealedBounds = (u64, Option<Arc<WalRoot>>, bool, u64);
 
 /// A whole accepted frame. Batch addresses are in `receipts`. No schema applied:
 /// a reader that uses the keys checks them.
@@ -389,27 +353,6 @@ impl PartitionLog {
         root.install(&self.path)
     }
 
-    /// Retire whole files of this older sealed stream. The caller supplies no
-    /// inode; the owner binds the inode it observes. `file_retirement` owns the
-    /// durable record -> unlink -> directory sync order.
-    pub fn retire_wal_files(&self, files: &[u64]) -> Result<(), StorageError> {
-        let proofs: Vec<_> = files
-            .iter()
-            .map(|&file_start| RetireProof {
-                file_start,
-                inode: None,
-                seal_generation: None,
-            })
-            .collect();
-        match self.retire_proved_files(&proofs, None)? {
-            RetirementOutcome::Completed => Ok(()),
-            RetirementOutcome::Busy => Err(StorageError::Io(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "WAL retirement is busy",
-            ))),
-        }
-    }
-
     pub(super) fn open_replay_file(&self, offset: u64) -> Result<File, StorageError> {
         let id = crate::wal::position::WalFileId::from_u64(offset / self.config().wal_file_bytes);
         Ok(File::open(
@@ -493,12 +436,6 @@ impl PartitionLog {
         }
     }
 
-    /// Decode one complete, CRC-checked group at an exact WAL frame boundary.
-    pub fn decode_group_at(&self, offset: u64) -> Result<DecodedGroup, StorageError> {
-        let file = self.open_replay_file(offset)?;
-        self.decode_group_from_file(&file, offset)
-    }
-
     /// Accept the frame at `offset`. No configured limit applies: the frame
     /// format and the fragment end bound it.
     pub(super) fn decode_group_from_file(
@@ -541,7 +478,7 @@ impl PartitionLog {
         })
     }
 
-    fn read_bytes(
+    pub(super) fn read_bytes(
         &self,
         file: &File,
         offset: u64,
@@ -553,92 +490,35 @@ impl PartitionLog {
         Ok(bytes.into())
     }
 
-    pub(super) fn leased_address(state: &State, address: PhysicalValueAddress) -> bool {
-        if let Some(open) = &state.open_live_extent {
-            let end = state
-                .next_live_extent
-                .as_ref()
-                .map_or(open.extent.end, |next| next.extent.end);
-            return address.offset >= open.extent.start
-                && address
-                    .offset
-                    .checked_add(u64::from(address.len))
-                    .is_some_and(|at| at <= end);
-        }
-        let _ = (state, address);
-        false
-    }
-
-    pub(super) fn member_batch(
+    /// End, retired set, liveness and durable end of this sealed stream, which
+    /// must cover `require_end`.
+    pub(super) fn sealed_replay_bounds(
         &self,
-        address: PhysicalValueAddress,
-    ) -> Result<MemberBatch, StorageError> {
-        let file = self
-            .open_replay_file(address.offset)
-            .map_err(|_| StorageError::Invalid(MEMBER_MISMATCH))?;
-        self.member_batch_from_file(address, &file)
-    }
-
-    /// Validate against a captured final inode, not a pathname reopened after
-    /// the extent snapshot. This names one member, never a WAL prefix.
-    pub(super) fn member_batch_from_file(
-        &self,
-        address: PhysicalValueAddress,
-        file: &File,
-    ) -> Result<MemberBatch, StorageError> {
-        let invalid = || StorageError::Invalid(MEMBER_MISMATCH);
-        let end = address
-            .offset
-            .checked_add(u64::from(address.len))
-            .ok_or_else(invalid)?;
-        if address.partition != self.config().partition
-            || address.segment_generation != self.config().inventory.segment_generation
-            || address.len as usize <= crate::distributed::codec::HEADER_LEN
-            || address.offset % self.config().fragment_bytes + u64::from(address.len)
-                > self.config().fragment_bytes
-        {
-            return Err(invalid());
+        require_end: u64,
+    ) -> Result<SealedBounds, StorageError> {
+        let state = self.state.lock();
+        if !state.sealed || state.writer.is_some() {
+            return Err(StorageError::Invalid(
+                "replay requires sealed immutable epoch",
+            ));
         }
-        let bytes = self
-            .read_bytes(file, address.offset, address.len as usize)
-            .map_err(|_| invalid())?;
-        let shape = self.shape.load();
-        let batch = CompleteBatch::decode(
-            shape.as_ref(),
-            &log_stream(self.config()),
-            bytes,
-            BatchLimits::UNBOUNDED,
-        )
-        .map_err(|_| invalid())?;
-        validate_batch(self.config(), &batch).map_err(|_| invalid())?;
-        let receipt = receipt_for(
-            self.config(),
-            &batch,
-            WalPosition::new(address.offset, address.len),
-        );
-        // A group that left the window is older than every reader frontier;
-        // its member end then bounds the read.
-        let group_end = self.references.group_end(receipt).unwrap_or(end);
-        Ok(MemberBatch {
-            batch,
-            receipt,
-            group_end,
-        })
+        if state.appended_end < require_end {
+            return Err(StorageError::Invalid(
+                "sealed WAL ends below the required position",
+            ));
+        }
+        Ok((
+            state.appended_end,
+            state.wal_root.clone(),
+            state.live,
+            state.wal_root.as_ref().map_or(0, |root| root.synced_end),
+        ))
     }
 
-    /// Replay whole groups. The cursor is a WAL offset, never a receipt ordinal.
+    /// Replay whole groups; the cursor is a WAL offset, never a receipt ordinal.
     /// `max_bytes` bounds the sum of member frame lengths plus 256 bytes per
     /// receipt. A first group larger than either page bound is returned whole.
-    pub fn replay_page(
-        &self,
-        from: u64,
-        limit: usize,
-        max_bytes: usize,
-        require_end: u64,
-    ) -> Result<ReplayPage, StorageError> {
-        self.replay_page_bounded(from, limit, max_bytes, require_end, false)
-    }
-
+    ///
     /// Replay bounded by the committed-prefix witness, starting at the largest
     /// group boundary at or below `from`.
     ///
@@ -669,49 +549,13 @@ impl PartitionLog {
         max_bytes: usize,
         require_end: u64,
     ) -> Result<ReplayPage, StorageError> {
-        self.replay_page_bounded(from, limit, max_bytes, require_end, true)
-    }
-
-    fn replay_page_bounded(
-        &self,
-        from: u64,
-        limit: usize,
-        max_bytes: usize,
-        require_end: u64,
-        align_start: bool,
-    ) -> Result<ReplayPage, StorageError> {
-        let (end, retired, live, strict_end) = {
-            let state = self.state.lock();
-            if !state.sealed || state.writer.is_some() {
-                return Err(StorageError::Invalid(
-                    "replay requires sealed immutable epoch",
-                ));
-            }
-            (
-                state.appended_end,
-                state.wal_root.clone(),
-                state.live,
-                state.wal_root.as_ref().map_or(0, |root| root.synced_end),
-            )
-        };
-        if end < require_end {
-            return Err(StorageError::Invalid(
-                "sealed WAL ends below the required position",
-            ));
-        }
-        let (from, proof) = if align_start {
-            (
-                self.replay_start_at_or_below(from, end, retired.as_deref(), live)?,
-                StartProof::Resolved,
-            )
-        } else {
-            (from, StartProof::Walk)
-        };
+        let (end, retired, live, strict_end) = self.sealed_replay_bounds(require_end)?;
+        let from = self.replay_start_at_or_below(from, end, retired.as_deref(), live)?;
         self.replay_groups(
             ReplayStart {
                 at: from,
                 end,
-                proof,
+                proof: StartProof::Resolved,
                 live,
             },
             end,
@@ -1126,7 +970,6 @@ impl PartitionLog {
             }
         }
         let physical_end = recorded.as_ref().map_or(0, |sealed| sealed.physical_end);
-        let (references, reference_writer) = ReferenceDirectory::open(expected)?;
         let wal = Wal::open_retained(&path, expected.layout(), metrics)?;
         // Repeat the unlink of every pending dirent, then sync the directory
         // even if none remained: an earlier unlink may not be durable yet.
@@ -1170,7 +1013,8 @@ impl PartitionLog {
                 lifecycle: Lifecycle::Running,
                 writer: None,
                 wal_root: Some(Arc::new(root.clone())),
-                references: reference_writer,
+                #[cfg(test)]
+                published: Vec::new(),
                 appended_end: physical_end,
                 durable_end: physical_end,
                 progress: ProgressTail::recovered(physical_end),
@@ -1185,7 +1029,6 @@ impl PartitionLog {
                 #[cfg(test)]
                 live_test_diagnostics: LiveTestDiagnostics::default(),
             }),
-            references,
             durable_frontier: AtomicU64::new(physical_end),
             replay_next: AtomicU64::new(u64::MAX),
             #[cfg(test)]
@@ -1197,7 +1040,6 @@ impl PartitionLog {
             #[cfg(test)]
             listing_stats: AtomicU64::new(0),
             frontier: std::sync::OnceLock::new(),
-            sync_profile: Mutex::new(StorageWriteProfile::default()),
             persistence: Mutex::new(()),
             read_admission: parking_lot::RwLock::new(true),
             serving_retirement: Mutex::new(()),
@@ -1400,18 +1242,16 @@ impl PartitionLog {
                     }
                 };
             // Only the version names a batch; a late retry repeats an
-            // operation id under a new one. The order rule is adoption's.
+            // operation id under a new one. The order rule is adoption's: a
+            // frame's sequences rise (`frame::accept`), so a first sequence
+            // above the last frame makes every one new.
             let duplicate = last_sequence.is_some_and(|last| {
                 decoded
                     .group
                     .batches()
                     .first()
                     .is_some_and(|batch| batch.version().sequence <= last)
-            }) || decoded
-                .group
-                .batches()
-                .iter()
-                .any(|batch| self.references.lookup_version(batch.version()).is_some());
+            });
             if duplicate {
                 if cursor >= strict_end {
                     gap = true;
@@ -1427,10 +1267,13 @@ impl PartitionLog {
                 .batches()
                 .last()
                 .map(|batch| batch.version().sequence);
-            self.state
-                .lock()
-                .references
-                .publish_group(&decoded.receipts, decoded.frame_end)?;
+            #[cfg(test)]
+            self.state.lock().published.extend(
+                decoded
+                    .receipts
+                    .iter()
+                    .map(|&receipt| (receipt, decoded.frame_end)),
+            );
             physical_end = physical_end.max(decoded.frame_end);
             cursor = decoded
                 .frame_end

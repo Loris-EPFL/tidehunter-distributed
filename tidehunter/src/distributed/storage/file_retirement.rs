@@ -299,45 +299,12 @@ impl PartitionLog {
             .map_or(0, |bytes| bytes.len())
     }
 
-    /// Retire without a target manager: decision, unlink, directory sync and
-    /// cleanup clear in one call. The node inventory instead calls the steps
-    /// and finishes target tombstones between the directory sync and the clear.
-    pub fn retire_proved_files(
-        &self,
-        proofs: &[RetireProof],
-        witness: Option<&RetirementWitness>,
-    ) -> Result<RetirementOutcome, StorageError> {
-        let (outcome, done) = if self.state.lock().sealed {
-            if witness.is_some() {
-                return Err(StorageError::Invalid(
-                    "older sealed stream retirement takes no watermark witness",
-                ));
-            }
-            let outcome = self.retire_sealed_stream_files(proofs)?;
-            // Completed: every pending entry was unlinked and its directory synced.
-            let done = if outcome == RetirementOutcome::Completed {
-                self.pending_file_retirements()
-            } else {
-                Vec::new()
-            };
-            (outcome, done)
-        } else {
-            let witness = witness.ok_or(StorageError::Invalid(
-                "active stream retirement requires the value watermark witness",
-            ))?;
-            let outcome = self.authorize_file_retirement(proofs, witness)?;
-            (outcome, self.finish_file_retirement()?)
-        };
-        self.clear_retirement_cleanup(&done)?;
-        Ok(outcome)
-    }
-
     /// Validate an active-stream retirement against the current root, the
     /// observed inodes and the witness without any durable change. The node
     /// calls this before it revokes any namespace, so a wrong or stale proof
     /// never disables a healthy binding. Seals are only added and the root
     /// windows only grow, so a request valid here stays valid at
-    /// `authorize_file_retirement` unless another retirement or the pending
+    /// `authorize_file_retirement_recorded` unless another retirement or the pending
     /// bound intervenes (that call rechecks everything).
     pub(crate) fn precheck_file_retirement(
         &self,
@@ -363,19 +330,10 @@ impl PartitionLog {
     /// witness, then installs a root that retires the offsets, moves their
     /// identities to `cleanup_pending` and drops their seals. Repeating an
     /// already retired file with the same identity is a no-op.
-    pub(crate) fn authorize_file_retirement(
-        &self,
-        proofs: &[RetireProof],
-        witness: &RetirementWitness,
-    ) -> Result<RetirementOutcome, StorageError> {
-        Ok(self
-            .authorize_file_retirement_recorded(proofs, witness)?
-            .outcome)
-    }
-
-    /// `authorize_file_retirement`, also reporting the entries this call
-    /// recorded and the generation of the root that made them durable (both
-    /// empty/`None` when every proof repeated an already retired file).
+    ///
+    /// Also reports the entries this call recorded and the generation of the
+    /// root that made them durable (both empty/`None` when every proof
+    /// repeated an already retired file).
     pub(crate) fn authorize_file_retirement_recorded(
         &self,
         proofs: &[RetireProof],
@@ -440,16 +398,8 @@ impl PartitionLog {
     /// caller finishes target tombstones and then clears them. An empty
     /// result with pending entries left means a victim is still mapped
     /// writable on this live mapper; a later call repeats the work.
-    pub(crate) fn finish_file_retirement(&self) -> Result<Vec<PendingRetirement>, StorageError> {
-        Ok(self
-            .finish_file_retirement_outcomes()?
-            .into_iter()
-            .map(|(entry, _)| entry)
-            .collect())
-    }
-
-    /// `finish_file_retirement`, also reporting what the unlink of each
-    /// entry found (for the ordered R1 evidence stream).
+    /// Also reports what the unlink of each entry found (for the ordered R1
+    /// evidence stream).
     pub(crate) fn finish_file_retirement_outcomes(
         &self,
     ) -> Result<Vec<(PendingRetirement, UnlinkOutcome)>, StorageError> {
@@ -879,19 +829,6 @@ impl PartitionLog {
         let pending = self.install_sealed_retirement_root(reservation)?;
         self.unlink_pending_retirements(&pending)?;
         Ok(RetirementOutcome::Completed)
-    }
-
-    pub(crate) fn retire_sealed_stream_files(
-        &self,
-        proofs: &[RetireProof],
-    ) -> Result<RetirementOutcome, StorageError> {
-        if proofs.is_empty() {
-            return Ok(RetirementOutcome::Completed);
-        }
-        let Some(reservation) = self.reserve_sealed_retirement(proofs)? else {
-            return Ok(RetirementOutcome::Busy);
-        };
-        self.finish_sealed_retirement(reservation)
     }
 
     fn check_active_retirement_state(state: &State) -> Result<(), StorageError> {

@@ -110,6 +110,7 @@ impl std::fmt::Display for FrontierError {
 impl std::error::Error for FrontierError {}
 
 /// A WAL position with the number of batches covered up to it since the frontier started.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FrontierPoint {
     pub end: u64,
@@ -117,6 +118,7 @@ pub struct FrontierPoint {
 }
 
 /// Snapshot of the frontier counters. Lag is appended minus synced.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrontierStats {
     pub appended: FrontierPoint,
@@ -249,6 +251,7 @@ pub struct Frontier {
 impl Frontier {
     /// A frontier with the default capacity and the native sync cadence for owner WAL
     /// fragments of `fragment_bytes`, starting at `start`.
+    #[cfg(test)]
     pub fn new(start: u64, fragment_bytes: u64) -> Result<Arc<Self>, FrontierError> {
         Self::with_config(FrontierConfig::new(start, fragment_bytes))
     }
@@ -294,6 +297,7 @@ impl Frontier {
     }
 
     /// Highest position below which every position is appended. Lock-free.
+    #[cfg(test)]
     #[must_use]
     pub fn appended(&self) -> u64 {
         self.appended.load(Ordering::Acquire)
@@ -306,6 +310,7 @@ impl Frontier {
     }
 
     /// Both frontiers with their batch counts, read under one lock acquisition.
+    #[cfg(test)]
     #[must_use]
     pub fn points(&self) -> (FrontierPoint, FrontierPoint) {
         let st = self.state.lock();
@@ -331,6 +336,7 @@ impl Frontier {
     /// in any order relative to other completions. Advances the appended frontier over
     /// every now-contiguous completion. Blocks while the out-of-order buffer is full
     /// (see the module documentation).
+    #[cfg(test)]
     pub fn complete(&self, start: u64, end: u64, batches: u64) -> Result<(), FrontierError> {
         let mut st = self.state.lock();
         self.complete_locked(&mut st, Some(start), end, batches)
@@ -723,6 +729,7 @@ impl Frontier {
     }
 
     /// True once [`Frontier::stop`] ran: the syncer is on its final drain.
+    #[cfg(test)]
     #[must_use]
     pub fn stopping(&self) -> bool {
         self.state.lock().stopping
@@ -742,6 +749,7 @@ impl Frontier {
         self.space_cv.notify_all();
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn stats(&self) -> FrontierStats {
         self.stats_with(Instant::now)
@@ -757,6 +765,7 @@ impl Frontier {
 
     /// `clock` is called inside the state lock and only when unsynced data exists, as
     /// `Instant::elapsed` was before the split.
+    #[cfg(test)]
     fn stats_with(&self, clock: impl FnOnce() -> Instant) -> FrontierStats {
         let st = self.state.lock();
         let c = &st.counters;
@@ -955,6 +964,7 @@ impl Syncer {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn frontier(&self) -> &Arc<Frontier> {
         &self.frontier

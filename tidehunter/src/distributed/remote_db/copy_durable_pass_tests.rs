@@ -728,7 +728,7 @@ fn a_slow_owner_sync_defers_the_background_pass() {
 ///
 /// The hold is the persistence lock, not the syncer. One path persists the
 /// appended copies: the log syncer. The store's nudge raises a barrier demand
-/// on the syncer and parks (`request_live_barrier`); it never syncs on its
+/// on the syncer and parks (`request_barrier_sync`); it never syncs on its
 /// worker. `AppendedPersistenceLocked` parks the first appended persist inside
 /// `persist_scope_inner`, after it took the persistence lock and before the
 /// injected failure is checked, so nothing syncs the copies until the test

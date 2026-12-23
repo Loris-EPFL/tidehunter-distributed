@@ -1,6 +1,6 @@
 use super::super::{
-    AppendByteBudget, Client, LeasedSealPolicy, LocalDbError, PartitionConfig, ReferenceDirectory,
-    WorkerItem,
+    AppendByteBudget, Client, LeasedSealPolicy, LocalDbError, PartitionConfig, WorkerItem,
+    check_frame_capacity,
 };
 use super::completion::{AppendCompletion, DrainStop, GroupCompletion, WorkerAccounting};
 use super::owner_queue::{HeadStop, OwnerQueue};
@@ -119,7 +119,7 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
                 return false;
             };
             if next_payload > limits.max_encoded_bytes
-                || ReferenceDirectory::check_fresh_total_capacity(
+                || check_frame_capacity(
                     policy.storage.max_batches.min(1024),
                     policy.storage.max_reference_metadata_bytes,
                     count + 1,

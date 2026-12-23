@@ -10,10 +10,9 @@ use super::codec::{BatchLimits, CodecError, CompleteBatch, Mutation};
 use super::durability::frontier::FrontierError;
 use super::frame::{self, Kind, Stream};
 use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits};
-use super::reference_directory::{DirectoryError, ReferenceDirectory, ReferenceDirectoryWriter};
-use super::types::{
-    BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority, ValueRecordReference,
-};
+#[cfg(test)]
+use super::types::ValueRecordReference;
+use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
 use crate::crc::CrcFrame;
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
@@ -55,12 +54,18 @@ fn check_stream_end(start: u64, len: u64) -> Result<(), StorageError> {
     }
     Ok(())
 }
-pub(crate) mod history;
-pub use history::WAL_REPLAY_WINDOW_BATCHES;
+/// Bound of the batches a coordinator keeps a retry window for.
+pub const WAL_REPLAY_WINDOW_BATCHES: usize = 4096;
+mod frame_limit;
+pub(crate) use frame_limit::check_frame_capacity;
 mod wal_replay;
+use wal_replay::WalRoot;
 pub(crate) use wal_replay::aligned_replay_start;
 pub use wal_replay::{DecodedGroup, ReplayPage};
-use wal_replay::{MemberBatch, WalRoot};
+#[cfg(test)]
+mod test_access;
+#[cfg(test)]
+use test_access::pending_persistence;
 mod durable_progress;
 pub use durable_progress::LogDurableProgress;
 use durable_progress::ProgressTail;
@@ -137,7 +142,7 @@ pub struct PartitionConfig {
     /// Batches of one WAL frame (also capped at 1024).
     pub max_batches: usize,
     /// Limit of one frame's batches and record descriptors, by the fixed charges
-    /// of [`ReferenceDirectory::check_fresh_total_capacity`]. Nothing of this
+    /// of [`check_frame_capacity`]. Nothing of this
     /// size is allocated: the owner retains no descriptors.
     pub max_reference_metadata_bytes: usize,
 }
@@ -185,12 +190,7 @@ impl PartitionConfig {
             );
         }
         // Refuse a limit no frame can satisfy before filesystem effects.
-        ReferenceDirectory::check_fresh_total_capacity(
-            self.max_batches,
-            self.max_reference_metadata_bytes,
-            0,
-            0,
-        )?;
+        check_frame_capacity(self.max_batches, self.max_reference_metadata_bytes, 0, 0)?;
         Ok(())
     }
 
@@ -395,8 +395,10 @@ struct ValidatedLiveFrame {
 struct AdoptedBatch {
     sequence: u64,
     /// Offset of the batch header from the start of the frame.
+    #[cfg(test)]
     offset: u32,
     /// The batch header and its records, without padding.
+    #[cfg(test)]
     len: u32,
     /// Records with a value reference: none for a `DropCells` batch.
     records: u32,
@@ -466,7 +468,9 @@ struct State {
     // Shared immutable snapshot: lock holders clone the `Arc`, never the seal
     // set. Writers copy it outside `state` under `persistence`, then swap it.
     wal_root: Option<Arc<WalRoot>>,
-    references: ReferenceDirectoryWriter,
+    /// Every batch this handle adopted or recovered, with its frame end.
+    #[cfg(test)]
+    published: Vec<(AppendedBatch, u64)>,
     /// Sequence of the last batch of the last adopted or recovered frame; a
     /// live frame must start above it.
     last_sequence: Option<u64>,
@@ -616,7 +620,6 @@ pub struct PartitionLog {
     #[cfg(test)]
     busy_events: Mutex<BusyEvents>,
     state: Mutex<State>,
-    references: Arc<ReferenceDirectory>,
     durable_frontier: AtomicU64,
     // A successful sealed-stream page proves its next cursor is a frame boundary.
     replay_next: AtomicU64,
@@ -635,8 +638,6 @@ pub struct PartitionLog {
     // control owner, which also owns the single syncer thread. Appends publish
     // into it under `state`, so the frontier follows WAL order exactly.
     frontier: std::sync::OnceLock<Arc<super::durability::frontier::Frontier>>,
-    // Stage timings of background syncs, taken by whoever waits for them.
-    sync_profile: Mutex<StorageWriteProfile>,
     // Serialize disk barriers/sealing without blocking immutable reference reads.
     persistence: Mutex<()>,
     // New file pins serialize only with retirement, never ordinary WAL fsync.
@@ -791,7 +792,6 @@ impl PartitionLog {
         )?
         .sync_all()?;
         let lock = DbLock::acquire(&path, Duration::ZERO)?;
-        let (references, reference_writer) = ReferenceDirectory::open(&registration.config)?;
         // An owner never writes frames through its WAL maps: frames arrive over
         // NVMe-oF into the target file and adoption/replay read with `pread`.
         // `MAP_POPULATE` would only pre-fault the writer fragment and its two
@@ -814,7 +814,8 @@ impl PartitionLog {
                 lifecycle: Lifecycle::Running,
                 writer: Some(writer),
                 wal_root: Some(Arc::new(wal_root)),
-                references: reference_writer,
+                #[cfg(test)]
+                published: Vec::new(),
                 appended_end: 0,
                 durable_end: 0,
                 progress: ProgressTail::default(),
@@ -829,7 +830,6 @@ impl PartitionLog {
                 #[cfg(test)]
                 live_test_diagnostics: LiveTestDiagnostics::default(),
             }),
-            references,
             durable_frontier: AtomicU64::new(0),
             replay_next: AtomicU64::new(u64::MAX),
             #[cfg(test)]
@@ -841,7 +841,6 @@ impl PartitionLog {
             #[cfg(test)]
             listing_stats: AtomicU64::new(0),
             frontier: std::sync::OnceLock::new(),
-            sync_profile: Mutex::new(StorageWriteProfile::default()),
             persistence: Mutex::new(()),
             read_admission: parking_lot::RwLock::new(true),
             serving_retirement: Mutex::new(()),
@@ -892,15 +891,6 @@ impl PartitionLog {
 
     /// Create an exclusively block-aligned external-write stream. Selection is
     /// persisted before the handle can be exposed to a target manager.
-    pub fn create_live(
-        path: &Path,
-        config: PartitionConfig,
-        shape: &KeyShape,
-        metrics: Arc<Metrics>,
-    ) -> Result<Self, StorageError> {
-        Self::create_live_with_prewrite(path, config, shape, metrics, false)
-    }
-
     pub(crate) fn create_live_with_prewrite(
         path: &Path,
         config: PartitionConfig,
@@ -942,46 +932,12 @@ impl PartitionLog {
         Ok(Some(wal_replay::WalRoot::open(path, config)?.synced_end))
     }
 
-    /// The callback must synchronously revoke and drain all writable targets
-    /// for this stream before recovery touches any WAL inode.
-    pub fn recover_live_sealed(
-        path: &Path,
-        expected: &PartitionConfig,
-        metrics: Arc<Metrics>,
-        revoke_and_drain: impl FnOnce() -> Result<(), StorageError>,
-    ) -> Result<Self, StorageError> {
-        revoke_and_drain()?;
-        Self::recover_from(path, expected, metrics, true, ScanStart::default())
-    }
-
-    /// Recover surviving complete frames and permanently seal this old epoch.
-    /// The directory lock excludes local writers only; callers must not equate
-    /// it with cluster fencing. An unavailable partition cannot be omitted from
-    /// database recovery; use `recover_inventory` for the complete static set.
-    pub fn recover_sealed(
-        path: &Path,
-        expected: &PartitionConfig,
-        metrics: Arc<Metrics>,
-    ) -> Result<Self, StorageError> {
-        Self::recover_from(path, expected, metrics, false, ScanStart::default())
-    }
-
     /// Load a sealed stream, or scan an unsealed one from `start` and seal it.
     /// A live stream requires `live_revoked`: its writable targets are revoked
-    /// and drained.
-    pub(crate) fn recover_from(
-        path: &Path,
-        expected: &PartitionConfig,
-        metrics: Arc<Metrics>,
-        live_revoked: bool,
-        start: ScanStart,
-    ) -> Result<Self, StorageError> {
-        Self::recover_adopting(path, expected, None, metrics, live_revoked, start)
-    }
-
-    /// [`Self::recover_from`] that first adopts `adopt`, a compatible
-    /// canonical shape: the stored registration must keep the same entries and
-    /// may only be extended by appended keyspaces.
+    /// and drained. The directory lock excludes local writers only; callers must
+    /// not equate it with cluster fencing. `adopt` is first adopted as a
+    /// compatible canonical shape: the stored registration must keep the same
+    /// entries and may only be extended by appended keyspaces.
     pub(crate) fn recover_adopting(
         path: &Path,
         expected: &PartitionConfig,
@@ -1087,20 +1043,6 @@ impl PartitionLog {
         Ok(())
     }
 
-    /// Check local evidence for this exact immutable receipt without initiating
-    /// I/O. A token from a different copy of the same configured stream must not
-    /// promote this log's still-unpersisted group.
-    #[cfg(test)]
-    pub(crate) fn validate_durable_receipt(
-        &self,
-        durable: DurableBatch,
-    ) -> Result<(), StorageError> {
-        if pending_persistence(&self.state.lock(), durable.appended())?.is_some() {
-            return Err(StorageError::NeedsPersistence);
-        }
-        Ok(())
-    }
-
     /// Whether monotonic allocation has permanently passed a live WAL file.
     /// The target owner must separately wait for its namespace/read I/O pins
     /// and synchronously revoke/drain before removing a binding.
@@ -1129,24 +1071,10 @@ impl PartitionLog {
         })
     }
 
-    /// Grant exactly one native fragment remainder to the single live writer.
-    pub fn lease_live_extent(
-        &self,
-        authority: RequestAuthority,
-    ) -> Result<
-        (
-            super::nvmeof::live_storage::LiveWriteExtent,
-            super::tcp::LeaseProfile,
-        ),
-        StorageError,
-    > {
-        self.lease_live_extent_impl(authority, None, false, None)
-            .map(|(extent, profile, _)| (extent, profile))
-    }
-
-    /// Grant as [`Self::lease_live_extent`], or answer a repeat of `request`
-    /// with the extent it already granted while nothing of it is adopted. The
-    /// returned flag is true only when this call created the grant.
+    /// Grant exactly one native fragment remainder to the single live writer, or
+    /// answer a repeat of `request` with the extent it already granted while
+    /// nothing of it is adopted. The returned flag is true only when this call
+    /// created the grant.
     pub(crate) fn lease_live_extent_or_repeated(
         &self,
         authority: RequestAuthority,
@@ -1160,21 +1088,6 @@ impl PartitionLog {
         StorageError,
     > {
         self.lease_live_extent_impl(authority, None, false, Some(request))
-    }
-
-    pub fn prelease_live_extent(
-        &self,
-        authority: RequestAuthority,
-        after: [u8; 16],
-    ) -> Result<
-        (
-            super::nvmeof::live_storage::LiveWriteExtent,
-            super::tcp::LeaseProfile,
-        ),
-        StorageError,
-    > {
-        self.lease_live_extent_impl(authority, Some(after), false, None)
-            .map(|(extent, profile, _)| (extent, profile))
     }
 
     /// Grant the successor after `after`, or return the reservation an earlier
@@ -2331,7 +2244,9 @@ impl PartitionLog {
             batches.push(AdoptedBatch {
                 sequence: batch.sequence,
                 // Both are below `MAX_FRAME_BYTES`, so they fit.
+                #[cfg(test)]
                 offset: batch.offset as u32,
+                #[cfg(test)]
                 len: batch.encoded_len() as u32,
                 records: match batch.kind {
                     Kind::DropCells => 0,
@@ -2404,7 +2319,7 @@ impl PartitionLog {
         {
             return Err(StorageError::IncompleteLiveFrame);
         }
-        ReferenceDirectory::check_fresh_total_capacity(
+        check_frame_capacity(
             self.config().max_batches.min(1024),
             self.config().max_reference_metadata_bytes,
             validated.batches.len(),
@@ -2718,26 +2633,31 @@ impl PartitionLog {
         position: WalPosition,
     ) -> Result<(), StorageError> {
         use super::nvmeof::live_storage::extend_live_receipt_digest;
-        let config = self.config();
         let group_end = position.offset() + position.frame_len() as u64;
-        let mut receipt_digest = adoption.receipt_digest;
-        let mut receipt_count = adoption.receipt_count;
-        let mut receipts = Vec::with_capacity(frame.batches.len());
-        for batch in &frame.batches {
-            let version = BatchVersion {
-                epoch: config.inventory.epoch,
-                sequence: batch.sequence,
-            };
-            receipts.push(receipt_of(
-                config,
-                BatchId::of_version(config.inventory.database, version),
-                version,
-                WalPosition::new(position.offset() + u64::from(batch.offset), batch.len),
-            ));
-            receipt_count += 1;
+        let receipt_digest = extend_live_receipt_digest(adoption.receipt_digest, frame.crc);
+        let receipt_count = adoption.receipt_count + frame.batches.len() as u64;
+        let last_sequence = frame.batches.last().map(|batch| batch.sequence);
+        #[cfg(test)]
+        {
+            let config = self.config();
+            state.published.extend(frame.batches.iter().map(|batch| {
+                let version = BatchVersion {
+                    epoch: config.inventory.epoch,
+                    sequence: batch.sequence,
+                };
+                let receipt = AppendedBatch {
+                    id: BatchId::of_version(config.inventory.database, version),
+                    version,
+                    address: PhysicalValueAddress {
+                        partition: config.partition,
+                        segment_generation: config.inventory.segment_generation,
+                        offset: position.offset() + u64::from(batch.offset),
+                        len: batch.len,
+                    },
+                };
+                (receipt, group_end)
+            }));
         }
-        receipt_digest = extend_live_receipt_digest(receipt_digest, frame.crc);
-        state.references.publish_group(&receipts, group_end)?;
         #[cfg(test)]
         // AcqRel consumes the one-shot test fault published by its Release store.
         if self.fail_after_live_publish.swap(false, Ordering::AcqRel) {
@@ -2746,13 +2666,16 @@ impl PartitionLog {
             ))));
         }
         state.appended_end = group_end;
-        if let Some(last) = receipts.last() {
-            state.progress.appended(last.version());
+        if let Some(sequence) = last_sequence {
+            state.progress.appended(BatchVersion {
+                epoch: self.config().inventory.epoch,
+                sequence,
+            });
         }
         // Adoption proves APPENDED bytes only. Checkpoint proofs still require
         // the owner's separate covering persistence barrier.
         if let Some(frontier) = self.frontier.get() {
-            match frontier.publish_appended(group_end, receipts.len() as u64) {
+            match frontier.publish_appended(group_end, frame.batches.len() as u64) {
                 Ok(()) => {}
                 // A lifecycle transition owns adoption while its frontier is
                 // stopped. The syncer drain at retirement adopts frames that
@@ -2770,8 +2693,8 @@ impl PartitionLog {
                 }
             }
         }
-        state.last_sequence = frame.batches.last().map(|batch| batch.sequence);
-        if let Some(last) = state.last_sequence {
+        state.last_sequence = last_sequence;
+        if let Some(last) = last_sequence {
             let size = self.config().wal_file_bytes;
             let start = position.offset() - position.offset() % size;
             state.file_last_sequences.insert(start, last);
@@ -2780,61 +2703,6 @@ impl PartitionLog {
         adoption.receipt_digest = receipt_digest;
         adoption.receipt_count = receipt_count;
         Ok(())
-    }
-
-    /// Persist the fully appended prefix captured by the serialized flusher.
-    /// Later concurrent appends are not covered by this publication.
-    /// Allocation alone never promotes durability.
-    pub fn persist_through(&self, appended: AppendedBatch) -> Result<DurableBatch, StorageError> {
-        self.persist_receipts(std::slice::from_ref(&appended), None)?;
-        Ok(DurableBatch(appended))
-    }
-
-    /// Validate and persist a set of exact receipts together, preserving input
-    /// order (including duplicate retries). All receipts are checked before I/O.
-    /// Already-durable receipts may accompany any pending prefix members.
-    /// Several complete groups may be appended before the flusher captures its
-    /// contiguous prefix; later appends are never inferred durable.
-    ///
-    /// Like a write barrier, receipts complete after their shared sync; unlike
-    /// group-local barriers, this one may cover multiple captured groups.
-    pub fn persist_many(
-        &self,
-        appended: &[AppendedBatch],
-    ) -> Result<Vec<DurableBatch>, StorageError> {
-        self.persist_receipts(appended, None)?;
-        Ok(appended.iter().copied().map(DurableBatch).collect())
-    }
-
-    /// Identical persistence semantics with opt-in, accumulating local stage timings.
-    /// `persist_total_ns` excludes allocation of the returned receipt vector.
-    pub fn persist_many_profiled(
-        &self,
-        appended: &[AppendedBatch],
-        profile: &mut StorageWriteProfile,
-    ) -> Result<Vec<DurableBatch>, StorageError> {
-        self.persist_receipts(appended, Some(profile))?;
-        Ok(appended.iter().copied().map(DurableBatch).collect())
-    }
-
-    /// Barrier covering everything appended so far, not only named receipts.
-    /// This is the explicit flush and the background syncer's group commit: one
-    /// call makes every group appended before it captured the frontier durable.
-    /// Returns the durable frontier after the call.
-    pub fn persist_appended(&self) -> Result<u64, StorageError> {
-        self.self_adopt_live_extent()?;
-        self.persist_scope(PersistScope::Appended, None)?;
-        Ok(self.durable_frontier.load(Ordering::Acquire))
-    }
-
-    /// `persist_appended` with opt-in stage timings.
-    pub fn persist_appended_profiled(
-        &self,
-        profile: &mut StorageWriteProfile,
-    ) -> Result<u64, StorageError> {
-        self.self_adopt_live_extent()?;
-        self.persist_scope(PersistScope::Appended, Some(profile))?;
-        Ok(self.durable_frontier.load(Ordering::Acquire))
     }
 
     /// End of the contiguous appended (acknowledged-in-memory) WAL prefix.
@@ -2916,27 +2784,6 @@ impl PartitionLog {
         (state.progress.snapshot(state.appended_end), unadopted)
     }
 
-    /// The worker-side step of a durable-progress nudge: a barrier demand is
-    /// raised on the log's syncer. This never syncs on the calling thread: the
-    /// nudge parks in the progress hub, and the syncer's barrier round serves
-    /// the demand and publishes the report the poll wakes on. The nudge's test
-    /// hooks run before this, on every live nudge, in
-    /// [`Self::progress_nudge_hooks`]. Returns the frontier position the demand
-    /// covers and the raise epoch: the count of demands raised so far. The
-    /// serving round publishes the epoch through
-    /// [`super::durability::frontier::Frontier::note_barrier_served`], which is
-    /// what a parked nudge waits for. A failed or ended syncer is an error, so
-    /// the poll answers with a retryable class instead of waiting for a
-    /// barrier that can never run.
-    pub fn request_live_barrier(
-        &self,
-        frontier: &super::durability::frontier::Frontier,
-    ) -> Result<(u64, u64), StorageError> {
-        frontier
-            .request_barrier_sync()
-            .map_err(|error| StorageError::Io(io::Error::other(error.to_string())))
-    }
-
     /// The durability layer's frontier, once the node attached it.
     pub fn frontier(&self) -> Option<&Arc<super::durability::frontier::Frontier>> {
         self.frontier.get()
@@ -2999,7 +2846,6 @@ impl PartitionLog {
     /// Syncer body: make everything appended durable and keep its stage timings
     /// for the waiter that triggered it. Runs on the single syncer thread.
     pub fn sync_for_frontier(&self) -> io::Result<u64> {
-        let mut profile = StorageWriteProfile::default();
         // The barrier demand is taken before the adoption scan: a round that
         // serves a nudge's demand must adopt after the demand was raised, so
         // its scan covers every byte written before that raise. A parked nudge
@@ -3025,7 +2871,7 @@ impl PartitionLog {
                     .store(true, Ordering::Release);
                 Self::run_live_pause(hook);
             }
-            self.persist_scope(PersistScope::Appended, Some(&mut profile))
+            self.persist_scope(None)
         });
         if result.is_ok()
             && let Some(epoch) = barrier_epoch
@@ -3036,37 +2882,13 @@ impl PartitionLog {
             // advance and the hub re-checks the parked nudges.
             frontier.note_barrier_served(epoch);
         }
-        let capture = profile.persistence_capture;
-        let mut accumulated = self.sync_profile.lock();
-        accumulated.add(profile);
-        // The newest non-noop capture identifies the sync that covered the waiter.
-        if capture.is_some() {
-            accumulated.persistence_capture = capture;
-        }
-        drop(accumulated);
         result.map_err(io::Error::other)?;
         Ok(self.durable_frontier.load(Ordering::Acquire))
     }
 
-    /// Stage timings of background syncs since the last call.
-    pub fn take_sync_profile(&self) -> StorageWriteProfile {
-        std::mem::take(&mut *self.sync_profile.lock())
-    }
-
-    fn persist_receipts(
-        &self,
-        receipts: &[AppendedBatch],
-        profile: Option<&mut StorageWriteProfile>,
-    ) -> Result<(), StorageError> {
-        self.persist_scope(PersistScope::Receipts(receipts), profile)
-    }
-
-    fn persist_scope(
-        &self,
-        scope: PersistScope<'_>,
-        profile: Option<&mut StorageWriteProfile>,
-    ) -> Result<(), StorageError> {
-        let result = self.persist_scope_inner(scope, profile);
+    /// Make everything appended when the barrier captures the frontier durable.
+    fn persist_scope(&self, profile: Option<&mut StorageWriteProfile>) -> Result<(), StorageError> {
+        let result = self.persist_scope_inner(profile);
         if let Err(error) = &result
             && matches!(error, StorageError::Unknown(_) | StorageError::Poisoned)
         {
@@ -3077,53 +2899,45 @@ impl PartitionLog {
 
     fn persist_scope_inner(
         &self,
-        scope: PersistScope<'_>,
         profile: Option<&mut StorageWriteProfile>,
     ) -> Result<(), StorageError> {
-        let receipt_count = scope.len();
         let mut timing = WriteTiming::new(profile);
         timing.record(|profile| profile.persistence_capture = None);
-        if receipt_count == Some(0) {
-            timing.record(|profile| {
-                profile.persist_noops = profile.persist_noops.saturating_add(1);
-            });
-            timing.success(0);
-            return Ok(());
-        }
 
         timing.stage(Some(WriteStage::StateLock));
         let state = self.state.lock();
         timing.stage(Some(WriteStage::Validation));
-        let pending = pending_scope(&state, scope)?;
+        let pending = pending_appended(&state)?;
         drop(state);
         if pending.is_none() {
             timing.record(|profile| {
                 profile.persist_noops = profile.persist_noops.saturating_add(1);
             });
-            timing.success(receipt_count.unwrap_or(0));
+            timing.success();
             return Ok(());
         }
 
         timing.stage(Some(WriteStage::SerializationLock));
         let _persistence = self.persistence.lock();
         #[cfg(test)]
-        if matches!(scope, PersistScope::Appended) {
-            self.pause_live_at(LivePausePoint::AppendedPersistenceLocked);
-        }
+        self.pause_live_at(LivePausePoint::AppendedPersistenceLocked);
         timing.stage(Some(WriteStage::StateLock));
         let (start, end, namespace_synced_file, captured, wal_root) = {
+            #[cfg_attr(
+                not(test),
+                expect(unused_mut, reason = "only the test fault poisons here")
+            )]
             let mut state = self.state.lock();
             timing.stage(Some(WriteStage::Validation));
-            let Some(requested_end) = pending_scope(&state, scope)? else {
+            if pending_appended(&state)?.is_none() {
                 timing.record(|profile| {
                     profile.persist_noops = profile.persist_noops.saturating_add(1);
                 });
-                timing.success(receipt_count.unwrap_or(0));
+                timing.success();
                 return Ok(());
-            };
+            }
             #[cfg(test)]
-            let fail_appended = matches!(scope, PersistScope::Appended)
-                && self.fail_appended_persist.swap(false, Ordering::AcqRel);
+            let fail_appended = self.fail_appended_persist.swap(false, Ordering::AcqRel);
             #[cfg(test)]
             if fail_appended {
                 self.failed_appended_persist.store(true, Ordering::Release);
@@ -3133,12 +2947,6 @@ impl PartitionLog {
                 state.poison = Some(WriterPoison::Fatal);
                 return Err(StorageError::Unknown(WalError::Io(io::Error::other(
                     "injected persistence failure after append",
-                ))));
-            }
-            if requested_end > state.appended_end {
-                state.poison = Some(WriterPoison::Fatal);
-                return Err(StorageError::Unknown(WalError::Io(io::Error::other(
-                    "receipt exceeds appended frontier",
                 ))));
             }
             timing.record(|profile| {
@@ -3178,14 +2986,12 @@ impl PartitionLog {
                 let offset = file_id
                     .checked_mul(self.config().wal_file_bytes)
                     .ok_or_else(|| io::Error::other("WAL file offset overflow"))?;
-                // Skip a file the WAL root names as retired, as
-                // `persist_wal_through` does.
+                // Skip a file the WAL root names as retired.
                 // (a) `state.durable_end` (the `start` of this loop) is assigned
-                // only in this function, in the graceful seal (after
-                // `persist_appended`) and in recovery (`wal_replay.rs`).
-                // `persist_wal_through` and the file-seal install move only the
-                // root's `synced_end`. So a sealed file of the RUNNING
-                // generation can retire while `durable_end` is still below it.
+                // only in this function and in recovery (`wal_replay.rs`). The
+                // file-seal install moves only the root's `synced_end`. So a
+                // sealed file of the RUNNING generation can retire while
+                // `durable_end` is still below it.
                 // (b) A retired file was durable when it retired: its exact
                 // seal is installed after `sync_sealed_file`, with
                 // `synced_end >= seal.end`. Skipping its sync is correct, and
@@ -3249,7 +3055,7 @@ impl PartitionLog {
             state.poison = Some(WriterPoison::Fatal);
             StorageError::Unknown(WalError::Io(error))
         })?;
-        if persistence_poisoned(&state, scope) {
+        if matches!(state.poison, Some(WriterPoison::Fatal)) {
             return Err(StorageError::Poisoned);
         }
         debug_assert!(state.durable_end <= end);
@@ -3266,187 +3072,11 @@ impl PartitionLog {
         timing.record(|profile| {
             profile.durable_publications = profile.durable_publications.saturating_add(1);
             profile.persist_barriers = profile.persist_barriers.saturating_add(1);
-            profile.persist_barrier_receipts = profile
-                .persist_barrier_receipts
-                .saturating_add(receipt_count.unwrap_or(0) as u64);
         });
-        timing.success(receipt_count.unwrap_or(0));
+        timing.success();
         Ok(())
     }
 
-    pub fn read_batch(&self, appended: AppendedBatch) -> Result<CompleteBatch, StorageError> {
-        let member = self.load_member(appended.address)?;
-        if member.receipt != appended {
-            return Err(StorageError::Invalid("unknown or foreign address"));
-        }
-        if self.live_stream && member.group_end > self.readable_frontier() {
-            return Err(StorageError::NeedsPersistence);
-        }
-        Ok(member.batch)
-    }
-
-    /// Produce a scalar reference only from already-validated batch membership.
-    pub fn record_reference(
-        &self,
-        appended: AppendedBatch,
-        operation_index: u32,
-    ) -> Result<ValueRecordReference, StorageError> {
-        let reference = self
-            .load_member(appended.address)?
-            .reference(operation_index)?;
-        if reference.batch_id != appended.id || reference.batch_version != appended.version {
-            return Err(StorageError::Invalid("unknown or foreign address"));
-        }
-        Ok(reference)
-    }
-
-    /// The batch of the member frame at `address`, decoded from the WAL.
-    fn load_member(&self, address: PhysicalValueAddress) -> Result<MemberBatch, StorageError> {
-        let mismatch = || StorageError::Invalid("WAL member differs from the reference");
-        let end = address
-            .offset
-            .checked_add(u64::from(address.len))
-            .ok_or_else(mismatch)?;
-        if self.live_stream {
-            // Publish the member's group first when the frame is not adopted yet:
-            // its group end bounds what a reader may use.
-            let adopt = {
-                let state = self.state.lock();
-                end > state.appended_end
-                    && state.open_live_extent.as_ref().is_some_and(|open| {
-                        !open.closing
-                            && address.offset >= open.extent.start
-                            && end <= open.extent.end
-                    })
-            };
-            if adopt {
-                self.self_adopt_live_extent()?;
-            }
-        }
-        {
-            let state = self.state.lock();
-            let allocated = state
-                .writer
-                .as_ref()
-                .map_or(state.appended_end, WalWriter::position);
-            if end > allocated
-                || state.wal_root.as_ref().is_some_and(|root| {
-                    root.retired.contains(
-                        address.offset / self.config().wal_file_bytes
-                            * self.config().wal_file_bytes,
-                    )
-                })
-            {
-                return Err(mismatch());
-            }
-        }
-        let _admission = self.read_admission()?;
-        self.member_batch(address)
-    }
-
-    /// End of the WAL prefix a reader may use: the appended frontier. An
-    /// appended group is in the page cache and already indexed, so serving it
-    /// is correct for a live process; only a kernel crash can lose it.
-    fn readable_frontier(&self) -> u64 {
-        let durable = self.durable_frontier.load(Ordering::Acquire);
-        self.frontier
-            .get()
-            .map_or(durable, |frontier| durable.max(frontier.appended()))
-    }
-
-    fn validate_record_authority(
-        &self,
-        reference: &ValueRecordReference,
-        member: &MemberBatch,
-    ) -> Result<(), StorageError> {
-        member.validate_reference(reference)?;
-        if member.group_end > self.readable_frontier() {
-            // A caller may already have written a pre-leased frame while close
-            // of the old extent is pending. Its checked WAL member is readable
-            // without adoption, but never without a durable frontier.
-            if !Self::leased_address(&self.state.lock(), reference.batch_address) {
-                return Err(StorageError::NeedsPersistence);
-            }
-        }
-        Ok(())
-    }
-
-    fn load_durable_record_authority(
-        &self,
-        reference: &ValueRecordReference,
-    ) -> Result<MemberBatch, StorageError> {
-        let member = self.load_member(reference.batch_address)?;
-        self.validate_record_authority(reference, &member)?;
-        Ok(member)
-    }
-
-    /// Read one independently verified record of a batch decoded from the WAL.
-    /// Native file/mapping owners survive retirement. Retired addresses are
-    /// never reused.
-    pub fn read_record(&self, reference: &ValueRecordReference) -> Result<Mutation, StorageError> {
-        let shape = self.shape.load();
-        Ok(CompleteBatch::decode_record(
-            shape.as_ref(),
-            reference,
-            self.read_record_encoded(reference)?,
-        )?)
-    }
-
-    /// Transfer a member with exact authority membership and bounds checked.
-    /// The returned bytes still need `CompleteBatch::decode_record` at their
-    /// consuming boundary. This lets an authenticated TCP client verify once,
-    /// instead of forcing both storage and client to hash the same payload.
-    pub(crate) fn read_record_encoded(
-        &self,
-        reference: &ValueRecordReference,
-    ) -> Result<minibytes::Bytes, StorageError> {
-        self.read_record_encoded_with_policy(reference, WalMemberReadPolicy::Mapped)
-    }
-
-    /// Reference-directory membership can precede persistence. Expose a record
-    /// only after its physical group lies within the release-published frontier.
-    #[cfg(test)]
-    pub(crate) fn validate_durable_record_reference(
-        &self,
-        reference: &ValueRecordReference,
-    ) -> Result<(), StorageError> {
-        self.load_durable_record_authority(reference)?;
-        Ok(())
-    }
-    /// Record read plan for tests of the owner serving boundary. The returned
-    /// plan owns the native file.
-    #[cfg(test)]
-    pub(crate) fn plan_record_read(
-        self: &Arc<Self>,
-        reference: &ValueRecordReference,
-    ) -> Result<RecordReadPlan, StorageError> {
-        let member = self.load_durable_record_authority(reference)?;
-        let _admission = self.read_admission()?;
-        self.plan_reference_read(reference, &member)
-    }
-
-    #[cfg(test)]
-    fn plan_reference_read(
-        self: &Arc<Self>,
-        reference: &ValueRecordReference,
-        authority: &MemberBatch,
-    ) -> Result<RecordReadPlan, StorageError> {
-        self.validate_record_authority(reference, authority)?;
-        let address = reference.batch_address;
-        let start = reference.descriptor.offset as usize;
-        let end = start
-            .checked_add(reference.descriptor.len as usize)
-            .ok_or(StorageError::Invalid("record bounds overflow"))?;
-        let member = self
-            .wal
-            .plan_record_payload_range(WalPosition::new(address.offset, address.len), start..end)
-            .map_err(StorageError::Wal)?
-            .ok_or(StorageError::Invalid("authoritative record disappeared"))?;
-        Ok(RecordReadPlan {
-            member,
-            _log: self.clone(),
-        })
-    }
     /// Cold leased authority is scoped to this exact member. The captured inode
     /// outlives unlocked I/O; neither adoption's round gate nor the
     /// durable-metadata gate participates in this read barrier.
@@ -3506,77 +3136,6 @@ impl PartitionLog {
             return Ok(None);
         }
         Ok(Some(lease))
-    }
-
-    /// Resolve a durable record reference to an owner-pinned file range.
-    ///
-    /// Kept for the reference-directory callers that still exist until S11
-    /// deletes them. The descriptor is validated before it is reduced to the
-    /// member address [`Self::resolve_live_member`] serves, so a forged or
-    /// foreign reference fails here exactly as before.
-    #[cfg(test)]
-    pub(crate) fn resolve_live_record(
-        self: &Arc<Self>,
-        reference: &ValueRecordReference,
-    ) -> Result<super::nvmeof::live_storage::LiveRecordLease, StorageError> {
-        if self.live_stream {
-            let captured = {
-                let state = self.state.lock();
-                self.check_cold_read_state(&state, reference.batch_address)?;
-                Self::record_extent(&state, reference.batch_address)
-                    .map(|open| Arc::clone(&open.allocation.file))
-            };
-            if let Some(file) = captured {
-                self.member_batch_from_file(reference.batch_address, &file)?
-                    .validate_reference(reference)?;
-                let address = member_address_of_reference(reference)?;
-                if let Some(lease) = self.resolve_leased_member(address)? {
-                    return Ok(lease);
-                }
-            }
-        }
-        let member = self.load_durable_record_authority(reference)?;
-        let _admission = self.read_admission()?;
-        let plan = self.plan_reference_read(reference, &member)?;
-        self.live_lease(plan, reference.batch_address.offset)
-    }
-
-    /// [`Self::lease_batch_span`] for a batch decoded on its own.
-    #[cfg(test)]
-    pub(crate) fn resolve_live_batch(
-        self: &Arc<Self>,
-        receipt: AppendedBatch,
-    ) -> Result<super::nvmeof::live_storage::LiveRecordLease, StorageError> {
-        let member = self.load_member(receipt.address)?;
-        if member.receipt != receipt {
-            return Err(StorageError::Invalid("foreign batch receipt"));
-        }
-        self.lease_batch_span(receipt, member.group_end)
-    }
-
-    /// Lease the whole span of a batch. The caller decoded it from the WAL, so
-    /// `receipt` names that batch and `group_end` is the end of its frame.
-    #[cfg(test)]
-    pub(crate) fn lease_batch_span(
-        self: &Arc<Self>,
-        receipt: AppendedBatch,
-        group_end: u64,
-    ) -> Result<super::nvmeof::live_storage::LiveRecordLease, StorageError> {
-        if group_end > self.readable_frontier() {
-            return Err(StorageError::NeedsPersistence);
-        }
-        let _admission = self.read_admission()?;
-        let position = WalPosition::new(receipt.address.offset, receipt.address.len);
-        let member = self
-            .wal
-            .plan_record_payload_range(position, 0..position.frame_len())
-            .map_err(StorageError::Wal)?
-            .ok_or(StorageError::Invalid("authoritative batch disappeared"))?;
-        let plan = RecordReadPlan {
-            member,
-            _log: self.clone(),
-        };
-        self.live_lease(plan, receipt.address.offset)
     }
 
     pub fn live_file_count(&self) -> Result<u64, StorageError> {
@@ -3812,55 +3371,6 @@ impl PartitionLog {
         Ok(admission)
     }
 
-    pub(crate) fn read_record_encoded_with_policy(
-        &self,
-        reference: &ValueRecordReference,
-        policy: WalMemberReadPolicy,
-    ) -> Result<minibytes::Bytes, StorageError> {
-        self.load_durable_record_authority(reference)?;
-        let _admission = self.read_admission()?;
-        self.read_member_range(reference, policy)
-    }
-
-    fn read_member_range(
-        &self,
-        reference: &ValueRecordReference,
-        policy: WalMemberReadPolicy,
-    ) -> Result<minibytes::Bytes, StorageError> {
-        let policy = if self.live_stream && policy == WalMemberReadPolicy::Mapped {
-            WalMemberReadPolicy::Positional
-        } else {
-            policy
-        };
-        let address = reference.batch_address;
-        let start = reference.descriptor.offset as usize;
-        let end = start
-            .checked_add(reference.descriptor.len as usize)
-            .ok_or(StorageError::Invalid("record bounds overflow"))?;
-        let (_, bytes) = self
-            .wal
-            .read_record_payload_range(
-                WalPosition::new(address.offset, address.len),
-                start..end,
-                policy,
-            )
-            .map_err(StorageError::Wal)?;
-        bytes.ok_or(StorageError::Invalid("authoritative record disappeared"))
-    }
-
-    /// The newest batch of an operation id that is still in the window.
-    #[cfg(test)]
-    pub(crate) fn lookup(&self, id: BatchId) -> Result<Option<AppendedBatch>, StorageError> {
-        Ok(self.references.lookup_id(id))
-    }
-
-    pub fn lookup_version(
-        &self,
-        version: BatchVersion,
-    ) -> Result<Option<AppendedBatch>, StorageError> {
-        Ok(self.references.lookup_version(version))
-    }
-
     pub fn stats(&self) -> PartitionStats {
         self.state.lock().stats
     }
@@ -4031,21 +3541,6 @@ impl PartitionLog {
         self.fail_namespace_persist.store(true, Ordering::Release);
     }
 
-    /// Handle-local append count, including evicted replay-window receipts.
-    /// WAL replay restarts this count at the persisted scan position.
-    pub fn receipt_count(&self) -> usize {
-        self.references.len()
-    }
-
-    /// Bounded pageable authority. No lifetime vector is materialized.
-    pub fn receipt_page(
-        &self,
-        start: usize,
-        limit: usize,
-    ) -> Result<Vec<AppendedBatch>, StorageError> {
-        self.references.receipt_page(start, limit)
-    }
-
     /// The indices of the WAL files that no retirement removed or is removing,
     /// ascending: one directory read, no `stat` of a file. A log holds up to
     /// thousands of files, and a paged listing would read the directory again
@@ -4148,10 +3643,10 @@ impl PartitionLog {
         for _ in 0..2 * (self.config().fragment_bytes / 4096 + 2) {
             self.self_adopt_live_extent()?;
             let adopted = self.state.lock().appended_end;
-            self.persist_scope(PersistScope::Appended, None)?;
-            // Invariant: an appended persist that returns Ok covers every frame
-            // that was appended when it started. Persistence is monotone, and
-            // `PersistScope::Appended` names the whole appended prefix, so
+            self.persist_scope(None)?;
+            // Invariant: a persist that returns Ok covers every frame that was
+            // appended when it started. Persistence is monotone and covers the
+            // whole appended prefix, so
             // `durable_end` reaches `adopted`; a short persist is a defect, not
             // a seal state to recover from. The syncer is already retired: this
             // persist is the only barrier that makes the frames the seal just
@@ -4445,18 +3940,9 @@ pub(crate) fn receipt_for(
     batch: &CompleteBatch,
     pos: WalPosition,
 ) -> AppendedBatch {
-    receipt_of(config, batch.id(), batch.version(), pos)
-}
-
-fn receipt_of(
-    config: &PartitionConfig,
-    id: BatchId,
-    version: BatchVersion,
-    pos: WalPosition,
-) -> AppendedBatch {
     AppendedBatch {
-        id,
-        version,
+        id: batch.id(),
+        version: batch.version(),
         address: PhysicalValueAddress {
             partition: config.partition,
             segment_generation: config.inventory.segment_generation,
@@ -4464,38 +3950,6 @@ fn receipt_of(
             len: pos.frame_len_u32(),
         },
     }
-}
-
-fn pending_persistence(state: &State, receipt: AppendedBatch) -> Result<Option<u64>, StorageError> {
-    let end = state
-        .references
-        .receipt_group_end(receipt)
-        .map_err(|error| {
-            if state.wal_root.is_some()
-                && matches!(error, StorageError::Invalid("receipt not from this log"))
-            {
-                StorageError::Invalid("receipt outside the replay window")
-            } else {
-                error
-            }
-        })?;
-    if state.poison.is_some() {
-        return Err(StorageError::Poisoned);
-    }
-    Ok((end > state.durable_end).then_some(end))
-}
-
-fn pending_receipts(
-    state: &State,
-    receipts: &[AppendedBatch],
-) -> Result<Option<u64>, StorageError> {
-    let mut pending_end = None;
-    for &receipt in receipts {
-        if let Some(end) = pending_persistence(state, receipt)? {
-            pending_end = Some(pending_end.map_or(end, |previous: u64| previous.max(end)));
-        }
-    }
-    Ok(pending_end)
 }
 
 /// Test-only measurement arm: restore the pre-change write path (root on
@@ -4515,41 +3969,13 @@ pub(crate) fn baseline_write_path() -> bool {
     false
 }
 
-/// What one persistence call must make durable.
-#[derive(Clone, Copy)]
-enum PersistScope<'a> {
-    /// Exactly these receipts' groups (and every earlier appended group).
-    Receipts(&'a [AppendedBatch]),
-    /// Everything appended when the barrier captures the frontier.
-    Appended,
-}
-impl PersistScope<'_> {
-    fn len(&self) -> Option<usize> {
-        match self {
-            Self::Receipts(receipts) => Some(receipts.len()),
-            Self::Appended => None,
-        }
+/// The end a barrier must make durable, or `None` when it already is. An
+/// incomplete live frame does not block it.
+fn pending_appended(state: &State) -> Result<Option<u64>, StorageError> {
+    if matches!(state.poison, Some(WriterPoison::Fatal)) {
+        return Err(StorageError::Poisoned);
     }
-}
-
-fn persistence_poisoned(state: &State, _scope: PersistScope<'_>) -> bool {
-    match state.poison {
-        None => false,
-        Some(WriterPoison::IncompleteLiveFrame) => !matches!(_scope, PersistScope::Appended),
-        Some(WriterPoison::Fatal) => true,
-    }
-}
-
-fn pending_scope(state: &State, scope: PersistScope<'_>) -> Result<Option<u64>, StorageError> {
-    match scope {
-        PersistScope::Receipts(receipts) => pending_receipts(state, receipts),
-        PersistScope::Appended => {
-            if persistence_poisoned(state, scope) {
-                return Err(StorageError::Poisoned);
-            }
-            Ok((state.appended_end > state.durable_end).then_some(state.appended_end))
-        }
-    }
+    Ok((state.appended_end > state.durable_end).then_some(state.appended_end))
 }
 
 fn physical_end(state: &State) -> u64 {
@@ -4713,17 +4139,6 @@ impl From<CodecError> for StorageError {
 impl From<GroupError> for StorageError {
     fn from(e: GroupError) -> Self {
         Self::Group(e)
-    }
-}
-impl From<DirectoryError> for StorageError {
-    fn from(error: DirectoryError) -> Self {
-        match error {
-            DirectoryError::Capacity => Self::Capacity,
-            DirectoryError::InvalidLimits => Self::Invalid("invalid reference metadata budget"),
-            DirectoryError::InvalidMetadata => {
-                Self::Invalid("invalid authority reference metadata")
-            }
-        }
     }
 }
 impl std::fmt::Display for StorageError {
