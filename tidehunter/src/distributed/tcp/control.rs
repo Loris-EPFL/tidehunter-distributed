@@ -201,6 +201,9 @@ pub(super) struct ControlContext {
     /// a covering reply (see `StorageNode::live_exports_served`).
     #[cfg(test)]
     pub(super) live_exports_served: AtomicUsize,
+    /// Test-only: `OpenLiveArchive` requests this owner began serving.
+    #[cfg(test)]
+    pub(super) live_archives_served: AtomicUsize,
 }
 
 pub(super) struct ControlWork {
@@ -2649,6 +2652,10 @@ impl ControlContext {
                 archive_shards,
                 write_geometry,
             } => {
+                // Relaxed: a test-only counter of served exchanges. It is
+                // evidence, not a synchronization point.
+                #[cfg(test)]
+                self.live_archives_served.fetch_add(1, Ordering::Relaxed);
                 #[cfg(test)]
                 {
                     let before_archive = self.before_open_live_archive.lock().take();
@@ -3090,7 +3097,7 @@ impl ControlContext {
             Request::Status { protocol, database } => Ok(Response::Status(StatusReply::Database(
                 self.session_status(protocol, database, limits)?,
             ))),
-            Request::Fence { epoch, starts } => {
+            Request::Fence { epoch, starts, .. } => {
                 #[cfg(test)]
                 {
                     let before_fence = self.before_fence.lock().take();

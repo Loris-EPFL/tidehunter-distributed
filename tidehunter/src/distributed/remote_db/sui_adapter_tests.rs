@@ -1722,3 +1722,191 @@ fn damage_wal_value(root: &std::path::Path, marker: &[u8]) -> usize {
     }
     flipped
 }
+
+/// A live iterator answers each step with what is committed at that moment, as
+/// native: a row removed, overwritten or inserted between two `next` calls,
+/// inside the buffered page or beyond it, is never served from that page.
+#[test]
+fn live_iterator_steps_match_native_under_writes_between_them() {
+    use crate::distributed::sui::Db;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let remote =
+        Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+            .expect("open the fixture database");
+    let native_dir = tempdir::TempDir::new("sui-iter-native").expect("scratch directory");
+    let mut config = crate::config::Config::small();
+    config.snapshot_written_bytes = u64::MAX;
+    let native = Db::open_native(
+        native_dir.path(),
+        fixture.shape.clone(),
+        Arc::new(config),
+        crate::metrics::Metrics::new_in_enabled(&prometheus::Registry::new(), false),
+    )
+    .expect("open the native database");
+    let ks = remote.ks("root");
+    const FIRST: u32 = 1000;
+    const LAST: u32 = 3000;
+    let both = [&native, &remote];
+    let put = |key: u32, version: u8| {
+        for db in both {
+            db.insert(ks, key_bytes(key), vec![version, key as u8])
+                .expect("insert");
+        }
+    };
+    let delete = |key: u32| {
+        for db in both {
+            db.remove(ks, key_bytes(key)).expect("remove");
+        }
+    };
+    for prefetch in [1usize, 2, 4, 64] {
+        for reverse in [false, true] {
+            // What the round before left.
+            let left: Vec<_> = native
+                .iterator(ks)
+                .map(|row| row.expect("a scan row").0)
+                .collect();
+            for key in left {
+                for db in both {
+                    db.remove(ks, key.clone()).expect("clear the range");
+                }
+            }
+            for key in (FIRST..=LAST).step_by(10) {
+                put(key, 0);
+            }
+            let mut model = native.iterator_with_prefetch(ks, prefetch);
+            let mut iterator = remote.iterator_with_prefetch(ks, prefetch);
+            if reverse {
+                model.reverse();
+                iterator.reverse();
+            }
+            for step in 0usize.. {
+                let read = |row: Option<crate::db::DbResult<(Bytes, Bytes)>>| {
+                    row.map(|row| {
+                        let (key, value) = row.expect("a scan row");
+                        (key.to_vec(), value.to_vec())
+                    })
+                };
+                let expected = read(model.next());
+                assert_eq!(
+                    read(iterator.next()),
+                    expected,
+                    "prefetch={prefetch} reverse={reverse} step={step}"
+                );
+                let Some((key, _)) = expected else {
+                    assert!(step > 50, "the scan walked the range: {step} steps");
+                    break;
+                };
+                let at = u32::from_be_bytes(key.as_slice().try_into().expect("4 byte key"));
+                // Writes ahead of the caller, kept inside the range so that the
+                // scan ends.
+                let ahead = |distance: u32| {
+                    if reverse {
+                        at.checked_sub(distance)
+                    } else {
+                        at.checked_add(distance)
+                    }
+                    .filter(|key| (FIRST..=LAST).contains(key))
+                };
+                let (distance, write) = match step % 7 {
+                    0 => (10, None),
+                    1 => (10, Some(1)),
+                    2 => (5, Some(2)),
+                    3 => (40, Some(3)),
+                    4 => (20, None),
+                    5 => (300, None),
+                    _ => continue,
+                };
+                match (ahead(distance), write) {
+                    (Some(key), Some(version)) => put(key, version),
+                    (Some(key), None) => delete(key),
+                    (None, _) => {}
+                }
+            }
+        }
+    }
+    let _ = native.wait_for_background_threads_to_finish();
+    let _ = remote.wait_for_background_threads_to_finish();
+}
+
+/// A retired record makes the step look its key up again. A key inserted just
+/// before it in between must not hide it.
+#[test]
+fn live_iterator_keeps_a_moved_row_when_a_key_appears_before_it() {
+    use crate::distributed::sui::Db;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    let put = move |db: &Arc<Db>, key: u32, version: u8| {
+        db.insert(ks, key_bytes(key), vec![version; 8])
+            .expect("insert");
+    };
+    for key in [10, 20, 30] {
+        put(&db, key, 0);
+    }
+    let mut iterator = db.iterator(ks);
+    // The second page holds 20 and 30.
+    for _ in 0..2 {
+        iterator.next().expect("a row").expect("readable");
+    }
+    // The buffered 30 is stale now, so the step reads it by itself.
+    put(&db, 30, 1);
+    let writer = Arc::clone(&db);
+    db.remote_for_test()
+        .reader
+        .retire_next_read_for_test(Box::new(move || {
+            put(&writer, 25, 0);
+            // The same value at a new position, as a relocation leaves it.
+            put(&writer, 30, 1);
+        }));
+    let (key, value) = iterator.next().expect("the moved row").expect("readable");
+    assert_eq!(
+        (key.as_ref(), value.as_ref()),
+        (&key_bytes(30)[..], &[1; 8][..])
+    );
+    assert!(iterator.next().is_none());
+    drop(iterator);
+    let inserted = db.get(ks, &key_bytes(25)).expect("point read");
+    assert!(inserted.is_some(), "the hook ran");
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+/// A page deadline names its owner: the iterator fails at that owner's first
+/// row and does not wait for the owner a second time.
+#[test]
+fn live_iterator_waits_once_for_a_dead_owner() {
+    use crate::distributed::sui::Db;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    for first in (0..100u32).step_by(4) {
+        let mut batch = db.write_batch();
+        for key in first..first + 4 {
+            batch.write(ks, key_bytes(key), vec![key as u8; 32]);
+        }
+        batch.commit().expect("commit");
+    }
+    let reader = &db.remote_for_test().reader;
+    reader.set_dead_owner_for_test(Some(0));
+    let rows: Vec<_> = db.iterator(ks).collect();
+    let batches = reader.dead_owner_batches_for_test();
+    reader.set_dead_owner_for_test(None);
+    assert_eq!(batches, 1, "one page waits for the dead owner: {rows:?}");
+    let (last, served) = rows.split_last().expect("the scan yields");
+    let crate::db::DbError::Io(error) = last.as_ref().expect_err("the dead owner's row") else {
+        panic!("a late owner fails as an I/O error: {last:?}");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert!(
+        served.iter().all(Result::is_ok),
+        "one error ends the scan: {rows:?}"
+    );
+    let _ = db.wait_for_background_threads_to_finish();
+}

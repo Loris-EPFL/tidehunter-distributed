@@ -65,62 +65,39 @@ impl NodeInventory {
             let log = self
                 .logs
                 .get(&sealed_epoch)
-                .cloned()
                 .ok_or_else(|| TcpError::new("sealed archive generation missing"))?;
             let file_bytes = log.config().wal_file_bytes;
-            let mut after = None;
-            loop {
-                let page = log.wal_file_page(after, 256).map_err(TcpError::component)?;
-                let Some(last) = page.last().copied() else {
-                    break;
+            for file_index in log.retained_file_indices().map_err(TcpError::component)? {
+                let Some((path, metadata)) = log
+                    .live_file_metadata(file_index)
+                    .map_err(TcpError::component)?
+                else {
+                    continue;
                 };
-                for offset in page {
-                    if log.is_pending_file_retirement(offset) {
-                        continue;
-                    }
-                    let file_index = offset / file_bytes;
-                    match log.live_segment(file_index) {
-                        Ok(segment) => {
-                            let metadata =
-                                fs::metadata(&segment.path).map_err(TcpError::component)?;
-                            if metadata.blocks().saturating_mul(512) < segment.bytes {
-                                if let Some(target) = target
-                                    && target
-                                        .sealed_file(&segment.path)
-                                        .map_err(TcpError::component)?
-                                        .is_some()
-                                {
-                                    return Err(TcpError::new(
-                                        "marked sealed WAL file has invalid geometry",
-                                    ));
-                                }
-                                // An unallocated successor file has no live data.
-                                continue;
-                            }
-                            segments.push(segment);
-                        }
-                        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                        }
-                        // An unallocated successor file is empty or holds only
-                        // a preallocated fragment; it has no live segment. A
-                        // marked file with another length is a damaged retained
-                        // file and is refused before it can disappear silently.
-                        Err(StorageError::Invalid("invalid live namespace geometry")) => {
-                            if let Some(target) = target
-                                && target
-                                    .sealed_file(&log.live_file_path(file_index))
-                                    .map_err(TcpError::component)?
-                                    .is_some()
-                            {
-                                return Err(TcpError::new(
-                                    "marked sealed WAL file has invalid geometry",
-                                ));
-                            }
-                        }
-                        Err(error) => return Err(TcpError::component(error)),
-                    }
+                if !metadata.is_file() || metadata.len() > file_bytes {
+                    return Err(TcpError::component(StorageError::Invalid(
+                        "invalid WAL file",
+                    )));
                 }
-                after = Some(last);
+                if metadata.len() == file_bytes
+                    && metadata.blocks().saturating_mul(512) >= file_bytes
+                {
+                    segments.push(
+                        log.live_segment_of(file_index, path, &metadata)
+                            .map_err(TcpError::component)?,
+                    );
+                } else if let Some(target) = target
+                    && target
+                        .sealed_file(&path)
+                        .map_err(TcpError::component)?
+                        .is_some()
+                {
+                    // An unallocated successor file is empty or holds only a
+                    // preallocated fragment and has no live data. A marked
+                    // file in that state is a damaged retained file and is
+                    // refused before it can disappear silently.
+                    return Err(TcpError::new("marked sealed WAL file has invalid geometry"));
+                }
             }
         }
         segments.sort_by_key(|segment| (segment.generation, segment.file_index));
@@ -162,7 +139,12 @@ impl NodeInventory {
         let target = target_slot
             .as_mut()
             .ok_or_else(|| TcpError::new("live archive requires a configured live target"))?;
-        let segments = inventory.retained_archive_segments(epoch, Some(target))?;
+        // The fence of this epoch listed these files for its report. A retry
+        // after a failure lists them again.
+        let segments = match inventory.fenced_archive_files.take() {
+            Some((fenced, segments)) if fenced == epoch => segments,
+            _ => inventory.retained_archive_segments(epoch, Some(target))?,
+        };
         let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
         let expected_shards = u32::try_from(segments.len().div_ceil(files_per_shard))
             .map_err(|_| TcpError::new("archive shard count exceeds u32"))?;
