@@ -300,3 +300,32 @@ fn shutdown_control_keeps_a_deferred_slot_until_its_reader_releases() {
         "pins and grants finish draining"
     );
 }
+
+/// A dedicated pin session that breaks while a pin is referenced is replaced,
+/// and the loss is counted once so that its slots retire.
+#[test]
+fn a_broken_pin_session_with_a_referenced_pin_is_replaced() {
+    let fixture = fixture();
+    let mut pin_client = fixture._running.client();
+    pin_client.break_session_for_test();
+    let pins = Arc::new(OwnerPins::new(4, Some(pin_client)).expect("pin table"));
+    let referenced = (1, 2, 1, 0);
+    let _lease = pins.acquire_synthetic(
+        referenced,
+        PinLocation {
+            bytes: 8192,
+            block_size: 4096,
+            address: String::new(),
+            service: 0,
+            transport: NvmeofTransport::Tcp,
+            path: None,
+        },
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    pins.ensure_session(deadline)
+        .expect("the closed session is replaced");
+    assert_eq!(pins.lost_sessions(), 1, "the referenced pin is lost");
+    pins.ensure_session(deadline)
+        .expect("a healthy session is reused");
+    assert_eq!(pins.lost_sessions(), 1, "one loss is counted once");
+}

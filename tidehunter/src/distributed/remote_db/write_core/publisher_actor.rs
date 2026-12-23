@@ -50,6 +50,7 @@ use super::floor::PublishedFloor;
 use super::range::{Deferred, RangeGate, overflow_error};
 use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, SlotData, SlotPublication};
+use crate::distributed::native_publication;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
@@ -986,7 +987,7 @@ impl PublisherHandle {
         core: &WriteCore,
         sequence: u64,
         durable: DurableBatch,
-        SlotPublication { batch, routing, .. }: SlotPublication,
+        SlotPublication { batch, .. }: SlotPublication,
     ) -> Result<BatchVersion, LocalDbError> {
         let _timer = self
             .shared
@@ -1018,8 +1019,7 @@ impl PublisherHandle {
             }
         }
         // (5) Insert. `DurableBatch` is `Copy`, so `durable` stays usable.
-        routing
-            .publish(&batch, durable, &core.table)
+        native_publication::publish(&batch, durable, &core.table)
             .map_err(LocalDbError::component)?;
         #[cfg(test)]
         crate::failpoints::write_model::boundary("publication_after");

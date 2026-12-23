@@ -32,16 +32,17 @@
 use super::position::VersionPosition;
 use super::region::StreamFront;
 use crate::context::{KsContext, ReadType, WalEntryKind};
-use crate::db::WalEntry;
+use crate::crc::CrcFrame;
+use crate::db::{TaggedIndexEntry, WalEntry};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::index::index_format::IndexFormat;
 use crate::index::index_table::IndexTable;
-use crate::index_blob_cache::{IndexBlobCache, IndexBlobFill};
+use crate::index_blob_cache::IndexBlobCache;
 use crate::key_shape::KeyShape;
 use crate::key_shape::{KeySpace, KeySpaceDesc};
 use crate::large_table::Loader;
-use crate::lookup::{FileRange, RandomRead};
+use crate::lookup::RandomRead;
 use crate::wal::position::{IndexCut, IndexPosition, WalPosition};
 use crate::wal::tracker::SharedLastProcessed;
 use crate::wal::{PreparedWalWrite, Wal, WalError, WalRandomRead, WalWriter};
@@ -49,14 +50,14 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::io;
 use std::num::NonZeroUsize;
-use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// Fixed prefix tag on every hybrid index blob: magic, blob format version,
 /// position row length and reserved bytes. The tag sits after the WAL entry
-/// prefix and before the index-format body. A missing or wrong tag is refused
-/// fail-closed; a V5 binary never reinterprets a V4 (48-byte) blob.
+/// prefix and before the index-format body. [`Loader::load`] refuses a missing
+/// or wrong tag. A lookup does not read it: the control region version refuses
+/// every database that can name a blob of an older format.
 pub(crate) const BLOB_TAG_LEN: usize = 12;
 const BLOB_TAG_MAGIC: [u8; 4] = *b"THIX";
 const BLOB_FORMAT_VERSION: u32 = 5;
@@ -109,89 +110,6 @@ pub(crate) fn validate_blob_tag(tag: &[u8], position_len: usize) -> Result<(), L
         ));
     }
     Ok(())
-}
-
-/// A syscall-path index blob whose V5 tag is validated on first use, after the
-/// row lock is released. `read` panics if called on an invalid tag because
-/// [`RandomRead`] has no error type; every production caller validates through
-/// [`Loader::validate_index_reader`] first and gets the typed error.
-pub struct TaggedReader {
-    /// Full reader from the tag start, kept only to validate the 12-byte tag.
-    tag: FileRange,
-    /// Reader over the body after the tag.
-    inner: TaggedInner,
-    validated: OnceLock<Result<(), String>>,
-}
-
-enum TaggedInner {
-    File(FileRange),
-    CachedFill(IndexBlobFill),
-}
-
-impl TaggedReader {
-    fn new(tag: FileRange, inner: TaggedInner) -> Self {
-        Self {
-            tag,
-            inner,
-            validated: OnceLock::new(),
-        }
-    }
-
-    /// Validates the tag once; a failure is remembered and returned as the
-    /// same typed `InvalidData` error on every call.
-    pub(crate) fn validate(&self) -> Result<(), LocalDbError> {
-        let result = self.validated.get_or_init(|| {
-            let tag = self.tag.read(0..BLOB_TAG_LEN);
-            validate_blob_tag(&tag, <VersionPosition as IndexPosition>::LENGTH)
-                .map_err(|error| error.to_string())
-        });
-        match result {
-            Ok(()) => Ok(()),
-            Err(message) => Err(LocalDbError::with_kind(
-                io::ErrorKind::InvalidData,
-                message.clone(),
-            )),
-        }
-    }
-
-    pub(crate) fn read_type(&self) -> ReadType {
-        match &self.inner {
-            TaggedInner::File(_) => ReadType::Syscall,
-            TaggedInner::CachedFill(fill) => fill.read_type(),
-        }
-    }
-
-    pub(crate) fn read(&self, range: Range<usize>) -> minibytes::Bytes {
-        if let Err(error) = self.validate() {
-            panic!("read of an index blob with an invalid tag: {error:?}");
-        }
-        match &self.inner {
-            TaggedInner::File(file) => file.read(range),
-            TaggedInner::CachedFill(fill) => fill.read(range),
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        match &self.inner {
-            TaggedInner::File(file) => file.len(),
-            TaggedInner::CachedFill(fill) => fill.len(),
-        }
-    }
-
-    pub(crate) fn skip(self, offset: usize) -> WalRandomRead {
-        match self.inner {
-            TaggedInner::File(file) => WalRandomRead::Tagged(Self {
-                tag: self.tag,
-                inner: TaggedInner::File(file.skip(offset)),
-                validated: self.validated,
-            }),
-            // A skipped fill is plain bytes, so the tag is checked here.
-            inner @ TaggedInner::CachedFill(_) => {
-                let reader = Self { inner, ..self };
-                WalRandomRead::Mapped(reader.read(offset..reader.len()))
-            }
-        }
-    }
 }
 
 fn strip_blob_tag(blob: minibytes::Bytes) -> Result<minibytes::Bytes, LocalDbError> {
@@ -775,75 +693,31 @@ impl HybridLoader {
         &self.index_writer
     }
 
-    /// Resolves the reader over the index entry payload (after the 2-byte WAL
-    /// entry prefix) without reading the blob.
-    fn payload_reader(
+    /// The reader over the index blob body at `position`, after the WAL entry
+    /// prefix and the format tag. It reads no byte.
+    fn body_reader(
         &self,
         position: WalPosition,
         whole_frame: bool,
     ) -> Result<WalRandomRead, LocalDbError> {
-        let prefix = WalEntry::INDEX_PREFIX_SIZE;
-        let head = if whole_frame {
-            self.index_wal.whole_frame_reader_at(position, prefix)
-        } else {
-            self.index_wal.random_reader_at(position, prefix)
-        }
-        .map_err(|error| index_wal_error("random reader", error))?;
-        if head.len() < BLOB_TAG_LEN {
+        let offset = WalEntry::INDEX_PREFIX_SIZE + BLOB_TAG_LEN;
+        if position.frame_len() < CrcFrame::CRC_HEADER_LENGTH + offset {
             return Err(LocalDbError::with_kind(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "index blob at index WAL offset {} is {} bytes, shorter than the \
+                    "index blob at index WAL offset {} is a {}-byte frame, shorter than the \
                      {BLOB_TAG_LEN}-byte V5 tag",
                     position.offset(),
-                    head.len()
+                    position.frame_len()
                 ),
             ));
         }
-        Ok(head)
-    }
-
-    /// Validates the fixed V5 format tag of a mapped blob now (memory only) or
-    /// wraps a `File` reader so its tag is validated on first use outside the
-    /// row lock. A missing or wrong tag fails closed.
-    fn validate_or_wrap_tag(&self, full: WalRandomRead) -> Result<WalRandomRead, LocalDbError> {
-        match full {
-            WalRandomRead::Mapped(bytes) => {
-                validate_blob_tag(
-                    &bytes[..BLOB_TAG_LEN],
-                    <VersionPosition as IndexPosition>::LENGTH,
-                )?;
-                Ok(WalRandomRead::Mapped(bytes.slice(BLOB_TAG_LEN..)))
-            }
-            WalRandomRead::Cached(bytes) => {
-                validate_blob_tag(
-                    &bytes[..BLOB_TAG_LEN],
-                    <VersionPosition as IndexPosition>::LENGTH,
-                )?;
-                Ok(WalRandomRead::Cached(bytes.slice(BLOB_TAG_LEN..)))
-            }
-            WalRandomRead::File(file) => {
-                let tag = file.clone();
-                let body = file.skip(BLOB_TAG_LEN);
-                Ok(WalRandomRead::Tagged(TaggedReader::new(
-                    tag,
-                    TaggedInner::File(body),
-                )))
-            }
-            other => Ok(other),
+        if whole_frame {
+            self.index_wal.whole_frame_reader_at(position, offset)
+        } else {
+            self.index_wal.random_reader_at(position, offset)
         }
-    }
-
-    /// Opens the index blob at `position`, validating the fixed V5 format tag
-    /// without disk I/O under the row lock. A missing or wrong tag fails
-    /// closed; a `File` reader validates on first use after the lock drops.
-    fn tagged_reader(
-        &self,
-        position: WalPosition,
-        whole_frame: bool,
-    ) -> Result<WalRandomRead, LocalDbError> {
-        let full = self.payload_reader(position, whole_frame)?;
-        self.validate_or_wrap_tag(full)
+        .map_err(|error| index_wal_error("random reader", error))
     }
 }
 
@@ -930,7 +804,7 @@ impl Loader for HybridLoader {
 
     fn index_reader(&self, position: WalPosition) -> Result<WalRandomRead, LocalDbError> {
         let Some(cache) = &self.index_blob_cache else {
-            return self.tagged_reader(position, false);
+            return self.body_reader(position, false);
         };
         // Called under the row lock by every disk-walking read path, so the
         // probe is non-blocking: a resident blob is served as `Cached`, and a
@@ -940,19 +814,12 @@ impl Loader for HybridLoader {
         if let Some(blob) = cache.peek(position) {
             return Ok(WalRandomRead::Cached(blob));
         }
-        let reader = self.payload_reader(position, false)?;
-        match reader {
-            WalRandomRead::File(file) if cache.admit(file.len() - BLOB_TAG_LEN) => {
-                let tag = file.clone();
-                let body = file.skip(BLOB_TAG_LEN);
-                let fill = cache.lazy_reader(position, body);
-                Ok(WalRandomRead::Tagged(TaggedReader::new(
-                    tag,
-                    TaggedInner::CachedFill(fill),
-                )))
+        Ok(match self.body_reader(position, false)? {
+            WalRandomRead::File(file) if cache.admit(file.len()) => {
+                WalRandomRead::CachedFill(cache.lazy_reader(position, file))
             }
-            reader => self.validate_or_wrap_tag(reader),
-        }
+            reader => reader,
+        })
     }
 
     /// Opens the index blob at `position` for a scan that reads it whole, once:
@@ -964,11 +831,7 @@ impl Loader for HybridLoader {
         {
             return Ok(WalRandomRead::Cached(blob));
         }
-        self.tagged_reader(position, true)
-    }
-
-    fn validate_index_reader(&self, reader: &WalRandomRead) -> Result<(), LocalDbError> {
-        reader.validate_index_tag()
+        self.body_reader(position, true)
     }
 
     fn flush_supported(&self) -> bool {
@@ -993,16 +856,16 @@ impl Loader for HybridLoader {
             .index_format()
             .serialize_index(data, &context.ks_config);
         let tag = blob_tag(<VersionPosition as IndexPosition>::LENGTH);
-        let mut tagged = Vec::with_capacity(BLOB_TAG_LEN + index.len());
-        tagged.extend_from_slice(&tag);
-        tagged.extend_from_slice(&index);
-        let tagged = minibytes::Bytes::from(tagged);
         context
             .metrics
             .flushed_bytes
             .with_label_values(&[name])
-            .inc_by(tagged.len() as u64);
-        let write = PreparedWalWrite::new(&WalEntry::Index(ks, tagged));
+            .inc_by((tag.len() + index.len()) as u64);
+        let write = PreparedWalWrite::new(&TaggedIndexEntry {
+            keyspace: ks,
+            tag: &tag,
+            index: &index,
+        });
         context.inc_wal_written(WalEntryKind::Index, write.len() as u64);
         let guard = self
             .index_writer

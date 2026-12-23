@@ -25,51 +25,6 @@ fn get(db: &ConcurrentRemoteDatabase, key: u32) -> Option<Vec<u8>> {
         .map(|value| value.to_vec())
 }
 
-/// Native parity for read admission: load alone never fails an ordinary read
-/// (it passes no deadline), and only an explicit deadline can expire.
-#[test]
-fn ordinary_reads_never_fail_on_load_and_explicit_deadlines_expire() {
-    let mut fixture = Fixture::new();
-    fixture.config.read_cache_bytes = 0;
-    fixture.config.max_pending_reads = 1;
-    let original = fixture.open();
-    let db = Arc::new(ConcurrentRemoteDatabase::new(original).unwrap());
-    let held = db
-        .reads
-        .hold_admission_for_test(1, 0)
-        .expect("the test holds the only read credit");
-    let observed = db.read_admission_generation();
-    let (entered, resume) = db.reads.pause_admission_wait();
-    let waiter_db = Arc::clone(&db);
-    let (finished, result) = mpsc::sync_channel(1);
-    let waiter = thread::spawn(move || {
-        let _ = finished.send(waiter_db.wait_read_admission(observed, None));
-    });
-    let (credits, generation) = entered
-        .recv_timeout(WAIT)
-        .expect("the waiter must reach the admission wait");
-    assert_eq!(credits, 1, "the request holds the only read credit");
-    assert_eq!(
-        generation, observed,
-        "the waiter must observe no credit change"
-    );
-    resume.send(()).expect("the paused waiter resumes");
-    drop(held);
-    result
-        .recv_timeout(WAIT)
-        .expect("a retired credit must wake the waiter")
-        .expect("a wait with no deadline must not fail on load");
-    waiter.join().unwrap();
-    let error = db
-        .wait_read_admission(
-            db.read_admission_generation(),
-            Some(Instant::now() - Duration::from_millis(1)),
-        )
-        .unwrap_err();
-    assert!(error.to_string().contains("deadline"), "{error}");
-    Arc::try_unwrap(db).ok().unwrap().shutdown().unwrap();
-}
-
 /// A terminal read failure is one fail-stop state: it fences reads, cached-read
 /// validation, writes and shutdown. The poison is injected at the read
 /// authority, so this proves the sharing; the trigger is covered by

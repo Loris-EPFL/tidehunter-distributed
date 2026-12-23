@@ -28,6 +28,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+use tidehunter_sync_core::wake::WaitAt;
 
 /// Disjoint mutable references into the publication state. The actor builds one
 /// per update; nothing outside the actor thread ever holds it, so no lock
@@ -562,10 +563,10 @@ impl WriteCore {
 
     /// Wakes the owner's worker for a READY queue entry, without a channel
     /// message or a lock: the entry is the message, published with `SeqCst`
-    /// before `OwnerQueue::ready` reads the parked flag. The wake is an unpark
-    /// for the channel wait and an eventfd write for the I/O waits; both keep a
-    /// wake that arrives before the wait.
-    pub(super) fn wake_owner(&self, owner: usize) -> Result<(), LocalDbError> {
+    /// before `OwnerQueue::ready` claims the place the worker waits at. The
+    /// wake is an unpark for a thread park or an eventfd write for an I/O wait;
+    /// both keep a wake that arrives before the wait.
+    pub(super) fn wake_owner(&self, owner: usize, at: WaitAt) -> Result<(), LocalDbError> {
         let handle = &self
             .owner_controls
             .get(owner)
@@ -576,8 +577,13 @@ impl WriteCore {
             .upgrade()
             .filter(|sender| !sender.stopped())
             .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?;
-        sender.unpark_worker();
-        handle.wake_worker()
+        match at {
+            WaitAt::Thread => {
+                sender.unpark_worker();
+                Ok(())
+            }
+            WaitAt::Io => handle.wake_worker(),
+        }
     }
 
     /// The published receipt of `operation`, when it is still in the retry
@@ -760,6 +766,7 @@ impl WriteCore {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::distributed::remote_db) fn control_owner<T: Send + 'static>(
         &self,
         owner: usize,
@@ -769,11 +776,25 @@ impl WriteCore {
         + Send
         + 'static,
     ) -> Result<T, LocalDbError> {
+        super::super::receive(self.start_owner_control(owner, operation)?)
+    }
+
+    /// [`Self::control_owner`] without the wait: a caller that asks every
+    /// owner queues all requests before it receives the first reply.
+    pub(in crate::distributed::remote_db) fn start_owner_control<T: Send + 'static>(
+        &self,
+        owner: usize,
+        operation: impl FnOnce(
+            &mut crate::distributed::tcp::Client,
+        ) -> Result<T, crate::distributed::tcp::TcpError>
+        + Send
+        + 'static,
+    ) -> Result<super::super::Pending<T>, LocalDbError> {
         self.owner_controls
             .get(owner)
             .ok_or_else(|| LocalDbError::new("unknown checkpoint owner"))?
             .1
-            .control(operation)
+            .start_control(operation)
     }
 
     /// Called before dropping publisher and slot guards on a publication failure.

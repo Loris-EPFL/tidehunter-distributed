@@ -1,5 +1,4 @@
-//! Exactness of the owner's identity/version conflict lookup, which uses a
-//! hash index over pending entries and the WAL-replay history window.
+//! Exactness of the owner's version lookup over the WAL-replay window.
 use super::*;
 
 fn batch_with(config: &PartitionConfig, id_number: u64, sequence: u64, fill: u8) -> CompleteBatch {
@@ -31,8 +30,8 @@ fn group_of(config: &PartitionConfig, batch: CompleteBatch) -> CompleteGroup {
 }
 
 #[test]
-fn pending_conflicts_are_exact_and_cost_is_independent_of_pending_length() {
-    let temp = tempdir::TempDir::new("storage-conflict-pending").unwrap();
+fn version_conflicts_are_exact_after_persistence_and_cost_one_lookup() {
+    let temp = tempdir::TempDir::new("storage-conflict-version").unwrap();
     let config = config(vec![3], 3);
     let log = PartitionLog::create(
         &temp.path().join("stream"),
@@ -48,6 +47,7 @@ fn pending_conflicts_are_exact_and_cost_is_independent_of_pending_length() {
                 .unwrap(),
         );
     }
+    log.persist_through(receipts[39]).unwrap();
     // Exact retry returns the original receipt without a new append.
     let before = log.stats().appended_groups;
     let retry = log
@@ -58,18 +58,11 @@ fn pending_conflicts_are_exact_and_cost_is_independent_of_pending_length() {
         .unwrap();
     assert_eq!(retry, vec![receipts[7]]);
     assert_eq!(log.stats().appended_groups, before);
-    // Same identity, different payload or different version: identity conflict.
+    // The same version with another payload is an identity conflict.
     assert!(matches!(
         log.append_group(
             authority(&config),
             &group_of(&config, batch_with(&config, 7, 7, 99))
-        ),
-        Err(StorageError::IdentityConflict)
-    ));
-    assert!(matches!(
-        log.append_group(
-            authority(&config),
-            &group_of(&config, batch_with(&config, 7, 90, 7))
         ),
         Err(StorageError::IdentityConflict)
     ));
@@ -92,93 +85,27 @@ fn pending_conflicts_are_exact_and_cost_is_independent_of_pending_length() {
         .unwrap(),
         Some(receipts[3])
     );
-    // A fresh identity and version are admitted, and the lookup work for it
-    // does not grow with the 40 published entries.
+    // Only the version names a batch: an operation id under a new version is
+    // a new batch.
+    let again = log
+        .append_group(
+            authority(&config),
+            &group_of(&config, batch_with(&config, 7, 90, 7)),
+        )
+        .unwrap();
+    assert_ne!(again, vec![receipts[7]]);
+    assert_eq!(log.stats().appended_groups, before + 1);
+    // A fresh version costs exactly one window lookup.
     let mut profile = StorageWriteProfile::default();
     let fresh = group_of(&config, batch_with(&config, 200, 200, 2));
     log.append_group_profiled(authority(&config), &fresh, &mut profile)
         .unwrap();
     assert_eq!(profile.append_conflict_lookups, 1);
-    assert!(
-        profile.append_conflict_pending_probes <= 8,
-        "probes {} for 40 pending entries",
-        profile.append_conflict_pending_probes
-    );
-    // With a non-empty WAL-replay window, a fresh key costs exactly one
-    // bounded identity probe and one version probe (`lookup_conflict`;
-    // OnDisk's never-forgetting filter that skipped them was removed).
-    assert!(log.references.root().count > 0);
-    assert_eq!(profile.append_conflict_history_lookups, 2);
+    assert_eq!(profile.append_conflict_history_lookups, 1);
 }
 
 #[test]
-fn conflicts_stay_exact_after_pending_entries_move_to_history() {
-    let temp = tempdir::TempDir::new("storage-conflict-history").unwrap();
-    let mut config = config(vec![3], 3);
-    config.max_batches = 4;
-    let log = PartitionLog::create(
-        &temp.path().join("stream"),
-        config.clone(),
-        &shape(),
-        metrics(),
-    )
-    .unwrap();
-    let mut receipts = Vec::new();
-    for n in 0..12 {
-        let group = group_of(&config, batch_with(&config, n, n, n as u8));
-        let receipt = loop {
-            match log.try_append_group(authority(&config), &group, None) {
-                Ok(mut receipts) => break receipts.remove(0),
-                Err(StorageError::NeedsPersistence) => {
-                    log.persist_through(*receipts.last().unwrap()).unwrap();
-                }
-                Err(error) => panic!("append failed: {error}"),
-            }
-        };
-        log.persist_through(receipt).unwrap();
-        receipts.push(receipt);
-    }
-    assert!(log.references.root().count > 0, "history must hold entries");
-    // Entries now in the WAL-replay window are found, retried and conflict exactly.
-    for n in [0u64, 1, 5] {
-        let found = log.lookup(id_for(&config, n)).unwrap();
-        assert_eq!(found, Some(receipts[n as usize]));
-        let retry = log
-            .append_group(
-                authority(&config),
-                &group_of(&config, batch_with(&config, n, n, n as u8)),
-            )
-            .unwrap();
-        assert_eq!(retry, vec![receipts[n as usize]]);
-        assert!(matches!(
-            log.append_group(
-                authority(&config),
-                &group_of(&config, batch_with(&config, n, n, 250))
-            ),
-            Err(StorageError::IdentityConflict)
-        ));
-    }
-    assert!(matches!(
-        log.append_group(
-            authority(&config),
-            &group_of(&config, batch_with(&config, 300, 2, 1))
-        ),
-        Err(StorageError::VersionConflict)
-    ));
-    // A key never published is proven absent with exactly two bounded window
-    // probes (identity, then version), independent of the window length.
-    let mut profile = StorageWriteProfile::default();
-    log.append_group_profiled(
-        authority(&config),
-        &group_of(&config, batch_with(&config, 400, 400, 3)),
-        &mut profile,
-    )
-    .unwrap();
-    assert_eq!(profile.append_conflict_history_lookups, 2);
-}
-
-#[test]
-fn conflict_index_stays_exact_under_concurrent_appends_and_lookups() {
+fn version_lookups_stay_exact_under_concurrent_appends() {
     let temp = tempdir::TempDir::new("storage-conflict-concurrent").unwrap();
     let config = config(vec![3], 3);
     let log = Arc::new(

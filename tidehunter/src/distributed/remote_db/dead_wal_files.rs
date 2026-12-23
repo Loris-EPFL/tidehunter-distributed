@@ -38,6 +38,7 @@
 //! check (also on an idle database), its start at open, and close.
 
 use super::file_inventory::{FileInventoryReply, MAX_FILE_INVENTORY_PAGE, WalFileObservation};
+use super::owner_sessions::OwnerSessions;
 use super::write_core::core::WriteCore;
 use super::{Client, LocalDbError};
 use crate::distributed::storage::{RetireProof, RetirementWitness, WalInode};
@@ -100,7 +101,7 @@ impl WriteCore {
             return;
         }
         let _retirement = self.retirement.lock();
-        if let Err(error) = core_retire_dead_wal_files(self)
+        if let Err(error) = core_retire_dead_wal_files(self, &mut OwnerSessions::new(self))
             // Relaxed: it only limits the log.
             && !self.retirement_warned.swap(true, Ordering::Relaxed)
         {
@@ -119,6 +120,7 @@ impl WriteCore {
 /// and stores that count in `core.retirement_left`. A later call takes them.
 pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     core: &WriteCore,
+    sessions: &mut OwnerSessions<&WriteCore>,
 ) -> Result<u64, LocalDbError> {
     let snapshot = take_snapshot(core)?;
     if snapshot.callback_starts.values().all(|&from| from == 0) {
@@ -128,41 +130,12 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     }
     // A failure below leaves the count non-zero, so it is retried.
     core.retirement_left.store(1, Ordering::Relaxed);
-    let tls_config = core
-        .config
-        .tls
-        .client_config_with_identity()
-        .map_err(LocalDbError::component)?;
     let mut left = 0u64;
-    for node in 0..core.config.endpoints.len() {
-        let endpoint = &core.config.endpoints[node];
-        let mut tls = core.config.tls.clone();
-        tls.server_name = endpoint.server_name.clone();
-        let mut client = Client::connect_shared(
-            &endpoint.address,
-            &tls,
-            tls_config.clone(),
-            core.config.timeout,
-            core.config.partition_config(1, endpoint.partition),
-            &core.shape,
-        )
-        .map_err(|error| {
-            LocalDbError::new(format!(
-                "retirement session to partition {} failed: {error}",
-                endpoint.partition
-            ))
-        })?;
-        // The retirement request first disconnects the coordinator's own idle
-        // read controllers of the victim files (`evict_retirement_files`). A
-        // session without the pool skips that step and the owner then finds
-        // the lanes' cached connection pins on the victims.
-        if let Some(pool) = &core.live_pool {
-            client.set_live_pool(pool.clone());
-        }
-        let Some(generations) = snapshot.retained.get(node) else {
-            continue;
-        };
-        for &generation in generations {
+    // The streams of each owner that can lose files.
+    let mut streams = Vec::with_capacity(core.config.endpoints.len());
+    for (node, endpoint) in core.config.endpoints.iter().enumerate() {
+        let mut owned = Vec::new();
+        for &generation in snapshot.retained.get(node).into_iter().flatten() {
             let key = (endpoint.partition, generation);
             let (Some(&watermark), Some(&stream_end)) =
                 (snapshot.watermark.get(&key), snapshot.durable_end.get(&key))
@@ -179,28 +152,37 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
             if watermark.callback_from == 0 {
                 continue;
             }
-            if generation == core.epoch {
-                left += retire_serving_stream(
+            owned.push((generation, watermark, stream_end));
+        }
+        streams.push(owned);
+    }
+    // One thread per owner: the files of two owners are independent.
+    let (mut owners, unreachable) = sessions.get_each(|node| !streams[node].is_empty());
+    let kept = super::endpoint_map(&mut owners, |_, (node, client)| {
+        let node = *node;
+        let partition = core.config.endpoints[node].partition;
+        let mut left = 0u64;
+        for &(generation, watermark, stream_end) in &streams[node] {
+            left += if generation == core.epoch {
+                retire_serving_stream(
                     core,
-                    &mut client,
+                    client,
                     node,
-                    endpoint.partition,
+                    partition,
                     watermark,
                     snapshot.persisted_cut_next,
-                )?;
+                )?
             } else {
-                left += retire_sealed_stream(
-                    core,
-                    &mut client,
-                    node,
-                    endpoint.partition,
-                    generation,
-                    watermark,
-                    stream_end,
-                )?;
-            }
+                retire_sealed_stream(
+                    core, client, node, partition, generation, watermark, stream_end,
+                )?
+            };
         }
-    }
+        Ok(left)
+    })?;
+    // Reported only now: one unreachable owner does not stop the others.
+    unreachable?;
+    left += kept.iter().sum::<u64>();
     // Relaxed: a count under the retirement lock.
     core.retirement_left.store(left, Ordering::Relaxed);
     Ok(left)
