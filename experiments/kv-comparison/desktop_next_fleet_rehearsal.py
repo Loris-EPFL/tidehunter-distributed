@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import sys
 import time
@@ -53,6 +54,9 @@ REHEARSAL_ENTRIES = 1200
 REHEARSAL_SECONDS = 2
 REHEARSAL_WRITE_THREADS = 4
 REHEARSAL_MEMORY_MIB = 101 * 1024
+# The cloud units' `LimitNOFILE`. A container's soft limit of 2048 runs out once
+# the archive holds a few hundred sealed WAL files.
+UNIT_NOFILE = 524288
 PARAMETERS_NAME = "rehearsal-parameters.yaml"
 
 
@@ -595,6 +599,9 @@ def main(argv=None):
         raise SystemExit(f"evidence directory exists: {evidence}")
     if work.exists():
         raise SystemExit(f"work directory exists: {work}")
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (
+        UNIT_NOFILE if hard == resource.RLIM_INFINITY else min(UNIT_NOFILE, hard), hard))
     jobs = rehearsal_jobs(args.entries, args.measurement_seconds)
     restores = [selection for selection, case_id in RESTORE_CASE_IDS.items()
                 if args.only is None or args.only in case_id]
