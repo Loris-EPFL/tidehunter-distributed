@@ -74,6 +74,32 @@ copies. A crash between stripes keeps the completed stripes stored and retired.
 value-batch commit pool, while the hybrid's value-commit parallelism is one
 worker per owner, so the coordinator sets it to 0 in `to_native_config`.
 
+### One path per WAL subsystem
+
+Rule for every coordinator host:
+
+- Set `nvme_core.multipath=N`, or make sure that only the coordinator connects
+  to the WAL subsystems.
+- Do not connect to a WAL subsystem by hand (this includes autoconnect and
+  `nvme-stas`), and do not reset one of its controllers.
+
+The kernel can send an in-flight write again and report success. The
+coordinator then sees no error and does not fail-stop:
+
+- With multipath, a failed write moves to another controller of the same
+  subsystem, whatever its host NQN.
+- A controller reset sends the in-flight writes again on the new connection,
+  with or without multipath.
+
+The target can still execute the first copy later. The packed layout writes a
+page again as frames are added, and the extent tail marker can share that page,
+so a late copy can remove confirmed frames. A block frame is written once, so
+its late copy is identical.
+
+The coordinator does not make a second controller itself: one pool per database
+holds one controller per NQN, and before a connect it removes every controller
+it recorded for that NQN, also one still being deleted.
+
 ## 3. Acknowledgement contract
 
 Distributed Tidehunter has one acknowledgement contract: native Tidehunter
