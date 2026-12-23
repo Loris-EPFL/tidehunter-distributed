@@ -131,7 +131,8 @@ an older page write can remove confirmed frames.
 The only durability is native (`durability/mod.rs`): a write is confirmed in
 the owner's page cache. Each owner WAL has one syncer thread that syncs when a
 fragment is finished, as single-node, and when a region store or a flush asks
-(`durability/frontier.rs`, `tcp/control.rs`). An explicit flush
+(`durability/frontier.rs`, `tcp/control.rs`). A new WAL file and its name are
+synced by the first barrier that covers its bytes. An explicit flush
 (`flush_durable`) waits until every version allocated before it is published
 and synced on its owner. Details: [write durability](DURABILITY_TIERS.md).
 
@@ -271,7 +272,6 @@ total time divided by 256, NVMe/TCP over loopback on a CI runner (run
   control region version 9, the owner WAL root format 3, a stream SEAL format 6.
   Unknown config keys fail at parse.
 
-> Open: syncs of new WAL files.
 > Open: removal of the non-live append path.
 
 ### Stream bound

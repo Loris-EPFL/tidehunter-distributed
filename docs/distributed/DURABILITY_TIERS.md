@@ -96,7 +96,7 @@ A directory with a `commit-<partition>.log` ledger is refused at open.
 | Coordinator process crash | Confirmed writes are in the owners' page cache. Recovery replays them up to the first missing version |
 | Owner process crash, kernel up | Completed writes stay in that host's page cache; recovery keeps the prefix |
 | Owner kernel crash or power loss | Writes above its synced end can be lost, and every later version with them |
-| Connection break, same owner incarnation, lease valid | Resumed; a data-path break of the `pack` layout stops the database (`tcp/live_client/resume.rs`) |
+| Connection break, same owner incarnation, lease valid | Resumed; a data path lost with writes outstanding stops the database (`tcp/live_client/resume.rs`) |
 | New owner incarnation, lapsed lease, owner not recovery-clean | The database stops; reopen |
 | fsync error | Sticky; reopen |
 | Lost owner disk | The owner has the only copy of its WAL (runbook below) |

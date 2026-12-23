@@ -43,7 +43,7 @@ linkage is opt-in. See
 [distributed comparison protocol](docs/distributed/KV_COMPARISON_PROTOCOL.md)
 for capability, evidence, and benchmark-label requirements.
 
-The control protocol is number 52. A peer with another protocol number or
+The control protocol is number 53. A peer with another protocol number or
 transport mode is refused, so rebuild all participants together. See the
 [distributed architecture](docs/distributed/ARCHITECTURE.md).
 
