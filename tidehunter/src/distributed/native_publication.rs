@@ -26,12 +26,15 @@ use smallvec::SmallVec;
 use std::convert::Infallible;
 use std::fmt;
 
+/// One route per point member, inline for a single put.
+type Routes = SmallVec<[MemberRoute; 1]>;
+
 /// Version-free routing for an immutable validated input. Borrowing the exact
 /// mutation slice prevents caller changes between preflight and encoding.
 pub(crate) struct UnboundNativePublicationRouting<'a> {
     shape: &'a KeyShape,
     mutations: &'a [Mutation],
-    routes: Vec<MemberRoute>,
+    routes: Routes,
     drop_cells: bool,
 }
 
@@ -62,11 +65,11 @@ impl<'a> UnboundNativePublicationRouting<'a> {
             return Ok(Self {
                 shape,
                 mutations,
-                routes: Vec::new(),
+                routes: Routes::new(),
                 drop_cells: true,
             });
         }
-        let mut routes = Vec::with_capacity(mutations.len());
+        let mut routes = Routes::with_capacity(mutations.len());
         for mutation in mutations {
             routes.push(route_mutation(shape, mutation)?);
         }
@@ -148,7 +151,7 @@ pub(crate) struct NativePublicationRouting {
     id: BatchId,
     version: BatchVersion,
     digest: PayloadDigest,
-    routes: Vec<MemberRoute>,
+    routes: Routes,
     drop_cells: bool,
 }
 

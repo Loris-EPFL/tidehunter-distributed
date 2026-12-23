@@ -1,4 +1,6 @@
 use crate::distributed::storage::{DurableBatch, LocalDbError};
+use crate::distributed::tcp::Receipts;
+use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -29,7 +31,7 @@ impl CoreCompletion {
 }
 
 impl AppendCompletion for CoreCompletion {
-    fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>) -> Offered {
+    fn durable(&self, owner: u32, batches: Harvested) -> Offered {
         match self.core.get().and_then(Weak::upgrade) {
             Some(core) => core.on_durable(owner, batches),
             // The engine is gone: every caller's outcome is already installed.
@@ -118,11 +120,14 @@ impl WorkerAccounting {
     }
 }
 
+/// One frame's `(sequence, receipt)` pairs, inline for a lone put.
+pub(crate) type Harvested = SmallVec<[(u64, DurableBatch); 1]>;
+
 /// The sole owner-worker completion route. Production uses a Weak<WriteCore>;
 /// an owner never publishes after that core has gone away.
 pub(crate) trait AppendCompletion: Send + Sync {
     /// Hands one frame's receipts to publication.
-    fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>) -> Offered;
+    fn durable(&self, owner: u32, batches: Harvested) -> Offered;
     fn failed(&self, owner: u32, sequences: &[u64], error: LocalDbError);
 }
 
@@ -130,7 +135,8 @@ pub(crate) trait AppendCompletion: Send + Sync {
 /// This is worker-local work, never an input on the bounded control channel.
 pub(crate) struct GroupCompletion {
     owner: u32,
-    sequences: Vec<u64>,
+    /// Inline for a lone put.
+    sequences: SmallVec<[u64; 1]>,
     completion: Arc<dyn AppendCompletion>,
     charge: usize,
     accounting: Arc<WorkerAccounting>,
@@ -143,7 +149,7 @@ pub(crate) struct GroupCompletion {
 impl GroupCompletion {
     pub(crate) fn new(
         owner: u32,
-        sequences: Vec<u64>,
+        sequences: SmallVec<[u64; 1]>,
         completion: Arc<dyn AppendCompletion>,
         charge: usize,
         accounting: Arc<WorkerAccounting>,
@@ -156,7 +162,7 @@ impl GroupCompletion {
         accounting.formed.fetch_add(1, Ordering::Relaxed);
         accounting.peak_groups.fetch_max(groups, Ordering::Relaxed);
         #[cfg(test)]
-        accounting.formed_groups.lock().push(sequences.clone());
+        accounting.formed_groups.lock().push(sequences.to_vec());
         Self {
             owner,
             sequences,
@@ -174,7 +180,7 @@ impl GroupCompletion {
 
     pub(crate) fn send(
         mut self,
-        result: Result<Vec<DurableBatch>, LocalDbError>,
+        result: Result<Receipts, LocalDbError>,
     ) -> Result<Offered, LocalDbError> {
         match result {
             Ok(receipts)

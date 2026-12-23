@@ -793,7 +793,16 @@ impl TableInner {
         cut: BatchVersion,
     ) -> Result<Option<ResolvedValue>, LocalDbError> {
         let context = self.contexts.ks_context(ks);
-        match self.table.get_checkpoint_cached(context, reduced, cut, self.loader.as_ref())? {
+        // A live read takes native's order: the value cache first, then the
+        // index. Every applied entry is below `LIVE_CUT`, so the cut-checked
+        // lookup would name the same value and only probe the index first.
+        let found = if cut == LIVE_CUT {
+            self.table.get(context, reduced, self.loader.as_ref())?
+        } else {
+            self.table
+                .get_checkpoint_cached(context, reduced, cut, self.loader.as_ref())?
+        };
+        match found {
             GetResult::WalPosition(position) => Ok(position
                 .is_valid()
                 .then_some(ResolvedValue::Position(position))),
@@ -1101,19 +1110,16 @@ impl TableInner {
     /// when the key's as-of position is also its latest. `value_cache_size = 0`
     /// allocates no LRU, so a position is always returned.
     ///
-    /// A read never resolves like native `Db::get`, which consults the LRU
-    /// before the cell's index state: that path also serves a value whose batch
-    /// sparse publication installed above the published prefix, and so could
-    /// answer later than a key the caller already saw. Every read therefore goes
-    /// through the cut-checked lookup, at the watermark a live read samples.
-    ///
-    /// A live read in `native` visibility (the cut [`Self::live_cut`] returns)
-    /// resolves through the cell's pending table: a committed batch becomes
-    /// visible at one `Transaction::commit`, so the read sees the batch whole
-    /// or not at all, as native `Transaction::commit` makes it. A cut-read (a
-    /// held checkpoint, a snapshot walk, a relocation view) also promotes
-    /// committed pending entries and filters by its cut; the published floor
-    /// advances only after the insert.
+    /// A live read (the cut [`Self::live_cut`] returns) is native
+    /// `LargeTable::get`: it applies committed pending entries, then answers
+    /// from the LRU before it reads the index. The LRU holds only the value of
+    /// a key's newest applied write: publication skips a stale insert, a
+    /// remove, a relocation-filter drop and a range drop evict, and a refill
+    /// installs only the latest position. A committed batch becomes visible at
+    /// one `Transaction::commit`, so the read sees the batch whole or not at
+    /// all. A cut read (a held checkpoint, a snapshot walk, a relocation view)
+    /// also applies committed pending entries, filters by its cut and serves
+    /// the LRU only when the key is unchanged below it.
     pub(crate) fn get_value(
         &self,
         ks: KeySpace,
