@@ -719,10 +719,10 @@ fn durability_cannot_change_after_the_first_stream_frontier() {
 pub(super) mod live_fencing {
     use super::*;
     use crate::distributed::group::CompleteGroup;
-    use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
     use crate::distributed::nvmeof::live_storage::LiveWalSegment;
     use crate::distributed::nvmeof::live_target::{LiveFileIdentity, LiveTargetManager};
     use crate::distributed::nvmeof::{LiveTargetConfig, NvmeofTransport};
+    use crate::distributed::storage::live_append::LiveGroupDescriptor;
     use std::os::unix::fs::FileExt;
 
     /// The owner's key shape, which live groups are built against. The
