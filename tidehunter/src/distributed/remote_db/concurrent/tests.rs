@@ -3,8 +3,10 @@
 use super::super::pipeline_tests::Fixture;
 use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
+use crate::cell::CellId;
 use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
 use crate::distributed::tcp::HeldWrite;
+use crate::key_shape::{KeyShape, KeyType};
 use crate::metrics::get_histogram_sum_count;
 use std::time::{Duration, Instant};
 
@@ -27,6 +29,42 @@ fn get(db: &ConcurrentRemoteDatabase, key: u32) -> Option<Vec<u8>> {
     db.get(KeySpace(0), &key.to_be_bytes())
         .unwrap()
         .map(|value| value.to_vec())
+}
+
+/// Relocation keeps several copy batches in flight. With fewer admission slots
+/// than that, it finishes its oldest copy instead of waiting for a slot that it
+/// holds itself.
+#[test]
+fn relocation_copies_above_the_admission_window_all_publish() {
+    const WINDOW: u32 = 4;
+    let fixture = Fixture::new_with_config(
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.max_pending_batches = WINDOW as usize;
+            config.fixed_window = true;
+            config.storage.batch_limits.max_operations = 1;
+        },
+    );
+    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    let copies: Vec<_> = (0..4 * WINDOW)
+        .map(|key| {
+            (
+                Bytes::copy_from_slice(&key.to_be_bytes()),
+                Bytes::from(vec![7; 32]),
+                BatchVersion {
+                    epoch: 0,
+                    sequence: 0,
+                },
+            )
+        })
+        .collect();
+    let (members, _) = db
+        .write_relocated_batch(KeySpace(0), &CellId::Integer(0), &copies)
+        .unwrap();
+    assert_eq!(members.len(), copies.len());
+    db.shutdown().unwrap();
 }
 
 /// A terminal read failure is one fail-stop state: it fences reads, cached-read
