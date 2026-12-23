@@ -333,6 +333,7 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
             #[cfg(test)]
             test_binding_file: None,
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+            disks: Mutex::default(),
         }),
         instance: 0,
         deletion: DeletionState::NotStarted,
@@ -1035,7 +1036,7 @@ fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
 fn reconcile_teardown_locks_every_visible_disk_without_resolve_history() {
     let temp = tempdir::TempDir::new("teardown-disks").unwrap();
     let (block, dev, ctrl) = fake_controller_disks(temp.path());
-    let disks = owned_visible_disks(&block, &ctrl, "nvme9").unwrap();
+    let disks = owned_visible_disks(&block, &ctrl, "nvme9", |_| true).unwrap();
     let mut names: Vec<String> = disks.iter().map(|disk| disk.name.clone()).collect();
     names.sort();
     assert_eq!(
@@ -1506,7 +1507,8 @@ fn real_commissioning_disconnect_repeats_without_failed_block_io() {
                 let name = path.file_name().unwrap().to_str().unwrap();
                 let ctrl = std::fs::canonicalize(&path).unwrap();
                 let disks =
-                    owned_visible_disks(Path::new("/sys/class/block"), &ctrl, name).unwrap();
+                    owned_visible_disks(Path::new("/sys/class/block"), &ctrl, name, |_| true)
+                        .unwrap();
                 if !disks.iter().any(|disk| disk.head && disk.pathless) {
                     panic!(
                         "teardown must exercise a pathless multipath head for {name}, saw {:?}",
@@ -3116,6 +3118,7 @@ fn resolver_verify_types_a_vanished_or_replaced_controller_as_lost() {
         #[cfg(test)]
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        disks: Mutex::default(),
     };
     resolver.verify().expect("the matching controller verifies");
     // A live controller with another host identity is a real mismatch.
@@ -3202,6 +3205,7 @@ fn resolver_waits_for_a_connecting_controller_and_keeps_identity_fatal() {
         #[cfg(test)]
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        disks: Mutex::default(),
     };
     // The bounded wait ends at its own deadline and never reports a loss.
     let error = resolver
@@ -3514,8 +3518,45 @@ fn namespace_resolver_fixture(
         #[cfg(test)]
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        disks: Mutex::default(),
     };
     (resolver, controllers, block_root)
+}
+
+#[test]
+fn a_known_namespace_resolves_without_a_scan_until_its_disk_changes() {
+    let temp = tempdir::TempDir::new("namespace-index").unwrap();
+    let (resolver, controllers, block_root) = namespace_resolver_fixture(&temp, "nvme7", None);
+    let disk = block_root.join("nvme7n1");
+    std::fs::create_dir_all(&disk).unwrap();
+    let link = disk.join("device");
+    std::os::unix::fs::symlink(controllers.join("nvme7"), &link).unwrap();
+    let uuid = "01010101-0101-0101-0101-010101010101";
+    for (attribute, value) in [
+        ("hidden", "0\n".to_owned()),
+        ("nsid", "1\n".to_owned()),
+        ("uuid", format!("{uuid}\n")),
+        ("wwid", format!("uuid.{uuid}\n")),
+        ("dev", "259:7\n".to_owned()),
+    ] {
+        std::fs::write(disk.join(attribute), value).unwrap();
+    }
+    let resolve =
+        || resolver.wait_for_namespace_disk(1, [1; 16], Instant::now() + PROGRESS_CAP, None);
+    let found = (PathBuf::from("/dev/nvme7n1"), "259:7".to_owned());
+    assert_eq!(resolve().unwrap(), found);
+
+    // A scan skips a disk without its parent link, so this is an indexed hit.
+    std::fs::remove_file(&link).unwrap();
+    assert_eq!(resolve().unwrap(), found);
+
+    // The disk now names another namespace: the entry is dropped, and the
+    // scan reports the mismatch.
+    std::os::unix::fs::symlink(controllers.join("nvme7"), &link).unwrap();
+    let other = "02020202-0202-0202-0202-020202020202";
+    std::fs::write(disk.join("uuid"), format!("{other}\n")).unwrap();
+    let error = resolve().unwrap_err();
+    assert!(error.to_string().contains("UUID mismatch"), "{error}");
 }
 
 #[test]
@@ -3859,6 +3900,7 @@ fn live_controller_without_expected_namespace_times_out_before_connect_deadline(
         #[cfg(test)]
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        disks: Mutex::default(),
     };
     let deadline = Instant::now() + EXPECTED_TIMEOUT;
     let error = resolver
@@ -3924,6 +3966,7 @@ fn live_controller_without_expected_namespace_short_deadline_stays_timeout() {
         #[cfg(test)]
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        disks: Mutex::default(),
     };
     let deadline = Instant::now() + Duration::from_millis(100);
     let error = resolver
