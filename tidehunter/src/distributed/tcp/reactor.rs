@@ -47,8 +47,8 @@ pub(crate) use host_session::HostClient;
 pub(super) use host_session::serve_host_session;
 pub(super) use reply::Envelope;
 use reply::{
-    flush_responses, pop_retired, queue_response, request_kind_code, request_kind_name,
-    retire_responses,
+    flush_responses, pop_retired, queue_response, request_charge, request_kind_code,
+    request_kind_name, retire_responses,
 };
 use wait::IdleWait;
 
@@ -56,6 +56,8 @@ pub(super) const TLS_BUFFER_BYTES: usize = 256 * 1024;
 pub(super) const SESSION_REQUESTS: usize = 32;
 pub(super) const SESSION_BYTES: usize = 256 * 1024 * 1024;
 const PROGRESS_BYTES: usize = 64 * 1024;
+/// Largest output buffer a session keeps for its next reply.
+const SPARE_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Adoptions this owner session holds in its own lane, waiting behind a control
 /// request. One writer session issues one adoption at a time (its reply owns
 /// the control slot) and can retry one refused round, so four is a bound, not a
@@ -746,7 +748,7 @@ impl Session {
             }
             self.submitted -= 1;
             self.output_bytes -= output.retained_bytes;
-            if output.bytes.capacity() <= 1024 * 1024
+            if output.bytes.capacity() <= SPARE_OUTPUT_BYTES
                 && output.bytes.capacity() > self.spare_output.capacity()
             {
                 self.spare_output = output.bytes;
@@ -1886,7 +1888,7 @@ pub(super) fn serve_session(
                         rustls::pki_types::UnixTime::now(),
                     )?;
                 }
-                let charge = frame_bytes.max(limits.max_frame_bytes).saturating_add(512);
+                let charge = request_charge(&envelope.body, frame_bytes, limits.max_frame_bytes);
                 if charge > SESSION_BYTES {
                     return Err(TcpError::new("request exceeds session byte credits"));
                 }
