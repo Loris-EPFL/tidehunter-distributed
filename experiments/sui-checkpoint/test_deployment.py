@@ -87,6 +87,8 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
             self.assertGreaterEqual(
                 database['storage']['batch_limits']['max_encoded_bytes'],
                 128 * deployment.MIB + 12)
+            self.assertEqual(database['storage']['batch_limits']['max_operations'],
+                             deployment.MAX_BATCH_OPERATIONS)
             for node in (row for row in nodes if row['namespace'] == namespace):
                 launch = yaml.safe_load(Path(node['launch']).read_text())
                 self.assertEqual(set(launch), LAUNCH_FIELDS)
