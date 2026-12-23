@@ -321,11 +321,8 @@ fn wal_replay_reopens_with_a_pending_budget_below_one_group_per_owner() {
     let mut fixture = Fixture::new();
     let db = fixture.open();
     for id in 0..16u32 {
-        db.write_batch(
-            fixture.operation(0, u64::from(id)),
-            vec![checkpoint_put(id, id as u8)],
-        )
-        .expect("write");
+        db.write_batch(vec![checkpoint_put(id, id as u8)])
+            .expect("write");
     }
     db.shutdown().expect("shutdown");
     drop(db);
