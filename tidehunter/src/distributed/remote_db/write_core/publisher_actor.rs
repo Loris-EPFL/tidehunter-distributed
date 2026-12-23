@@ -48,7 +48,6 @@ use super::completion::Harvested;
 use super::core::{PendingExtent, PublisherState, WriteCore};
 use super::floor::PublishedFloor;
 use super::range::{Deferred, RangeGate, overflow_error};
-use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, SlotData, SlotPublication};
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::concurrent::WriteGrant;
@@ -216,21 +215,16 @@ pub(crate) enum Offered {
 /// thread.
 ///
 /// Lock order at the types: a harvester takes only leaf locks (the sequencer
-/// slot guard, one retry-window slot with its index
-/// shards, and the row shards). The tracker holds `state` and takes only leaf
-/// locks relative to it. No holder of `state` may take a `Client` mutex or an
-/// owner-queue/flight
-/// lock; the tracker wakes a worker through a channel `try_send` plus `unpark`,
-/// never through the worker's `Client`.
+/// slot guard and the row shards). The tracker holds `state` and takes only
+/// leaf locks relative to it. No holder of `state` may take a `Client` mutex or
+/// an owner-queue/flight lock; the tracker wakes a worker through a channel
+/// `try_send` plus `unpark`, never through the worker's `Client`.
 pub(in crate::distributed::remote_db) struct PublisherShared {
     pub(super) floor: Arc<PublishedFloor>,
     pub(super) range: Arc<RangeGate>,
     /// The tracker's publication state, under one lock so one tracker pass
     /// writes it at a time.
     state: Mutex<PublisherState>,
-    /// The retry window, the same one as `PublisherState.recent`: its slots
-    /// lock one by one, so a publisher pushes without the publication lock.
-    recent: ReceiptWindow,
     /// The cold fencing snapshot harvesters admit against. The tracker swaps
     /// it on fence/trim changes; harvesters load it lock-free.
     epochs: ArcSwap<FencingSnapshot>,
@@ -357,10 +351,6 @@ impl Drop for ColdWaiterGuard<'_> {
 }
 
 impl PublisherShared {
-    pub(in crate::distributed::remote_db) fn resident_bytes(&self) -> usize {
-        self.recent.resident_bytes()
-    }
-
     /// Wakes the tracker for a cold consumer outside `PublisherHandle`
     /// (durable-cut waits).
     pub(in crate::distributed::remote_db) fn wake_tracker(&self) {
@@ -589,8 +579,6 @@ impl PublisherHandle {
         // `max_pending_batches` published generations uncrossed, at least one.
         let wake_k = (config.max_pending_batches / 4).max(1);
         let (control, inbox) = mpsc::sync_channel(CONTROL_CAPACITY);
-        // The publishers push through this handle without the publication lock.
-        let recent = state.recent.clone();
         // The cold fencing snapshot starts from the recovered state; the
         // tracker swaps it on fence/trim changes.
         let epochs = ArcSwap::from(Arc::new(FencingSnapshot {
@@ -601,7 +589,6 @@ impl PublisherHandle {
             floor,
             range,
             state: Mutex::new(state),
-            recent,
             epochs,
             counters,
             shut: AtomicBool::new(false),
@@ -650,26 +637,19 @@ impl PublisherHandle {
         self.publish_sequence(core, sequence, false)
     }
 
-    /// The retry window's probe index.
-    pub(in crate::distributed::remote_db) fn receipt_probe(&self) -> Arc<ReceiptIndex> {
-        self.shared.recent.probe()
-    }
-
     /// Publishes one harvested frame on the calling thread (parallel mode):
     /// the design's harvester, steps 1-9 per sequence. Each receipt is
     /// validated (Ready->Durable), fencing admission runs against the cold
     /// ArcSwap snapshot, a bounded CAS claims the generation
     /// (Durable->Inserting), the row inserts, a second CAS releases it
-    /// (Inserting->Published), the outcome installs and wakes under the slot
-    /// guard, and the retry window pushes and the in-flight entry retires.
-    /// Each sequence publishes exactly once: the claim CAS has one winner and
-    /// the losers do nothing.
+    /// (Inserting->Published), and the outcome installs and wakes under the
+    /// slot guard. Each sequence publishes exactly once: the claim CAS has one
+    /// winner and the losers do nothing.
     ///
     /// Lock order: the caller may hold its `Client` mutex and the sealer
-    /// token; this takes only leaf locks — the sequencer slot guard, one
-    /// retry-window slot with its index shards and the row shards — and never
-    /// the publication lock or the owner `Client`. The off-path tracker
-    /// advances the global prefix, floor and cut on its own
+    /// token; this takes only leaf locks — the sequencer slot guard and the row
+    /// shards — and never the publication lock or the owner `Client`. The
+    /// off-path tracker advances the global prefix, floor and cut on its own
     /// thread.
     pub(in crate::distributed::remote_db) fn publish_one(
         &self,
@@ -788,9 +768,9 @@ impl PublisherHandle {
     }
 
     /// Publishes one durable sequence: `DropCells` barrier check, fencing
-    /// admission, claim, insert, release CAS, outcome install and wake,
-    /// retry-window push and in-flight retire. A waiting caller receives a
-    /// handoff and applies it itself. `Ok(false)` covers "handed off",
+    /// admission, claim, insert, release CAS, outcome install and wake. A
+    /// waiting caller receives a handoff and applies it itself. `Ok(false)`
+    /// covers "handed off",
     /// "deferred behind the barrier", "held back for the tracker's range
     /// re-arm" and "lost the claim" alike.
     ///
@@ -924,7 +904,7 @@ impl PublisherHandle {
     }
 
     /// Applies one generation whose claim this thread won. The armed guard is
-    /// released only after the outcome, retry window and cache warm finish;
+    /// released only after the outcome and cache warm finish;
     /// any error releases the slot guard first and fail-stops.
     fn apply_claimed(
         &self,
@@ -1140,12 +1120,6 @@ impl PublisherHandle {
         {
             self.wake();
         }
-        self.shared.recent.push(super::super::RecentReceipt {
-            id: batch.id(),
-            version,
-            digest: batch.digest(),
-        });
-        core.in_flight.retire(batch.id().operation, sequence);
         warm_published(core, Published { batch, address })?;
         core.write_timeline
             .batch_event(version, WriteTimelineStage::CallerReplyQueued, None, None);

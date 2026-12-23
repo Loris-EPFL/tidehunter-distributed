@@ -1272,10 +1272,6 @@ impl Db {
             let read_timing_available = u64::from(remote.db.read_profile_enabled());
             set("scalar_read_ns_available", read_timing_available);
             set("read_index_ns_available", read_timing_available);
-            set(
-                "coordinator_outcome_resident_bytes",
-                remote.db.metadata_history_bytes() as u64,
-            );
             visit_stages!(set, remote, scalar_read, bulk_read);
             set(
                 "write_commit_ns",
@@ -1494,10 +1490,6 @@ impl Db {
             let read_timing_available = u64::from(remote.db.read_profile_enabled());
             set("scalar_read_ns_available", read_timing_available);
             set("read_index_ns_available", read_timing_available);
-            set(
-                "coordinator_outcome_resident_bytes",
-                remote.db.try_metadata_history_bytes()? as u64,
-            );
             visit_stages!(set, remote, scalar_read, bulk_read);
             set(
                 "write_commit_ns",

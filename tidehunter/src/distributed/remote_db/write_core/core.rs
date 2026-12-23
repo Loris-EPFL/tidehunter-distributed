@@ -4,15 +4,13 @@
 
 use super::super::{
     AuthorityManifest, AuthorityWriteStats, ControlHandle, LocalDbError, LocalDbStats,
-    MutationVersion, ReadCache, ReadService, RecentReceipt, RecoveryStats, RemoteDatabaseConfig,
-    ShutdownStats, StaticInventory, StreamPosition, WriteProfileSnapshot, WriteTimeline,
-    concurrent, failure_context, record_first_failure,
+    MutationVersion, ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, ShutdownStats,
+    StreamPosition, WriteProfileSnapshot, WriteTimeline, concurrent, failure_context,
+    record_first_failure,
 };
 use super::floor::{FloorWait, PublishedFloor};
-use super::inflight::InFlight;
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
-use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, Sequencer};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::key_shape::KeyShape;
@@ -41,9 +39,6 @@ pub(in crate::distributed::remote_db) struct PublisherCheckpoint<'a> {
 }
 
 pub(in crate::distributed::remote_db) struct PublisherState {
-    /// The retry window: the last `WAL_REPLAY_WINDOW_BATCHES` published batches.
-    /// Empty at open, filled at publication.
-    pub recent: ReceiptWindow,
     pub positions: BTreeMap<(u32, u64), StreamPosition>,
     /// Adopted R1 callback starts; they only rise.
     pub callback_starts: BTreeMap<(u32, u64), u64>,
@@ -198,7 +193,6 @@ pub(in crate::distributed::remote_db) struct OpenState {
     /// loader. Publication inserts version-carrying positions here.
     pub table: Arc<HybridTable>,
     pub partition_indexes: HashMap<u32, usize>,
-    pub inventory: StaticInventory,
     pub reads: Arc<ReadService>,
     pub read_cache: Arc<ReadCache>,
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
@@ -334,7 +328,6 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// frontiers. No Exact index writer exists any more.
     pub table: Arc<HybridTable>,
     pub partition_indexes: HashMap<u32, usize>,
-    pub inventory: StaticInventory,
     pub reads: Arc<ReadService>,
     pub read_cache: Arc<ReadCache>,
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
@@ -409,21 +402,13 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub test_hooks: Mutex<TestHooks>,
     owner_controls: Vec<(u32, ControlHandle)>,
     pub(super) sequencer: Sequencer,
-    /// Operation id → the one generation that owns it between allocation and
-    /// publication. Sharded; taken before the key shards.
-    pub(super) in_flight: InFlight,
-    /// The retry window's probe index, shared with `publisher.recent`. Read on
-    /// the write hot path, so it never reaches the publication actor.
-    pub(super) receipts: Arc<ReceiptIndex>,
 }
 
 impl WriteCore {
     pub(in crate::distributed::remote_db) fn new(
         open: OpenState,
     ) -> Result<Arc<Self>, LocalDbError> {
-        let parallelism = crate::parallelism::available();
         let admission = concurrent::Admission::for_open(&open);
-        let in_flight = InFlight::new(parallelism);
         // The actor re-stores this on every advance; a reopen starts from the
         // recovered frontier (an empty epoch 0 before any publication).
         let published_next = open.publisher.published_next;
@@ -454,8 +439,6 @@ impl WriteCore {
             Arc::clone(&range),
             publisher_state,
         );
-        // The retry window's probe index: the window lives in the publisher.
-        let receipts = publisher.receipt_probe();
         // Fixed once: every caller deadline below reads this field.
         let outcome_timeout = open.config.effective_outcome_timeout();
         let core = Arc::new(Self {
@@ -466,7 +449,6 @@ impl WriteCore {
             epoch: open.epoch,
             table: open.table,
             partition_indexes: open.partition_indexes,
-            inventory: open.inventory,
             reads: open.reads,
             read_cache: open.read_cache,
             write_profile: open.write_profile,
@@ -497,8 +479,6 @@ impl WriteCore {
             #[cfg(test)]
             test_hooks: Mutex::new(TestHooks::default()),
             sequencer: Sequencer::new(capacity),
-            in_flight,
-            receipts,
             publisher,
         });
         // The actor exists before open returns, so the first admitted write
@@ -576,55 +556,6 @@ impl WriteCore {
             .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?;
         sender.unpark_worker();
         handle.wake_worker()
-    }
-
-    /// The published receipt of `operation`, when it is still in the retry
-    /// window. A hit returns the original version and spends no owner byte; a
-    /// miss allocates a fresh version and re-applies the write, which is the
-    /// owner-accepted behaviour outside the window. One index shard, never the
-    /// publication actor's control channel.
-    pub(super) fn lookup_receipt(
-        &self,
-        operation: [u8; 16],
-    ) -> Result<Option<RecentReceipt>, LocalDbError> {
-        self.ensure_healthy()?;
-        Ok(self.receipts.get(&operation))
-    }
-
-    /// Admitted-but-unpublished operation ids (test observation).
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn active_identities(&self) -> usize {
-        self.in_flight.len()
-    }
-
-    /// Resident completed/in-flight write bookkeeping, excluding allocator
-    /// overhead and the separately reported index. The retry window's size is
-    /// published by the actor; the in-flight shards are locked one at a time.
-    pub(in crate::distributed::remote_db) fn metadata_history_bytes(&self) -> usize {
-        self.publisher.shared.resident_bytes() + self.in_flight.resident_bytes()
-    }
-
-    /// Static upper bound of [`Self::metadata_history_bytes`] under the fixed
-    /// WAL-replay retry window (`WAL_REPLAY_WINDOW_BATCHES` receipts), from
-    /// configuration and entry sizes only. Live entries: the retry window is
-    /// bounded by its cap; one in-flight entry exists per unresolved admitted
-    /// generation, so at most `max_admitted_batches`. A std `HashMap` holding
-    /// at most `n` live entries never keeps more than `4 * (n + 1) + 8` slots
-    /// (it grows only when over half full), so the shard sums add at most 12
-    /// slots per shard. A `VecDeque` at most doubles past its peak length or
-    /// its initial capacity.
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn metadata_history_bound(&self) -> usize {
-        let admitted = self.config.max_admitted_batches;
-        let in_flight =
-            (4 * admitted + 12 * self.in_flight.shard_count()) * InFlight::entry_bytes();
-        ReceiptWindow::resident_bound() + in_flight
-    }
-
-    /// Metrics variant: contention on an in-flight shard makes the value
-    /// unavailable; sampling never blocks a writer.
-    pub(in crate::distributed::remote_db) fn try_metadata_history_bytes(&self) -> Option<usize> {
-        Some(self.publisher.shared.resident_bytes() + self.in_flight.try_resident_bytes()?)
     }
 
     /// How long a stop waits for harvesters, handoffs and the publication

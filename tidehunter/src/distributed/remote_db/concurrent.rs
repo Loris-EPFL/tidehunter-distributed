@@ -19,11 +19,10 @@ mod reads;
 /// The write bounds, fixed at open.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WriteBounds {
-    /// Unfinished batches of one owner: versions without a terminal state,
-    /// and retries waiting for one.
+    /// Unfinished batches of one owner: versions without a terminal state.
     pub(super) share: usize,
-    /// Pending requests of all owners: writes and their duplicates until their
-    /// terminal state. The unfinished batches never exceed them.
+    /// Pending requests of all owners: writes until their terminal state. The
+    /// unfinished batches never exceed them.
     pub(super) unfinished: usize,
     /// Allocated versions the published prefix has not crossed yet.
     pub(super) ring: usize,
@@ -118,12 +117,12 @@ pub(in crate::distributed::remote_db) struct WriteGrant {
     pub bytes: usize,
     /// Ring slots: one per new version.
     pub slots: usize,
-    /// `None` for retries answered from the retry window.
+    /// `None` before a version's charge is added and once every charge has moved
+    /// to its slot.
     pub owner: Option<OwnerCharge>,
 }
 
-/// Unfinished work of one owner: a version until its terminal state, or a
-/// retry waiting for one.
+/// Unfinished work of one owner: a version until its terminal state.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::distributed::remote_db) struct OwnerCharge {
     pub owner: usize,
@@ -216,8 +215,8 @@ pub(super) struct Admission {
     timeout: Duration,
     first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
 }
-/// What a caller still holds of its grant: everything before allocation, then
-/// only its retries. Each version's part returns at its terminal state.
+/// What a caller still holds of its grant: the parts not yet handed to a slot.
+/// Each version's part returns at its terminal state.
 pub(in crate::distributed::remote_db) struct WriteCredit {
     admission: Arc<Admission>,
     charge: WriteGrant,
@@ -339,7 +338,7 @@ impl Admission {
     }
 
     /// Peak pending requests and bytes. A request is pending from its grant
-    /// until its version's terminal state, or until the caller drops a retry.
+    /// until its version's terminal state.
     pub(in crate::distributed::remote_db) fn pipeline_peaks(&self) -> (usize, usize) {
         let budget = self.budget.lock();
         (budget.peak_requests, budget.peak_bytes)
@@ -1189,10 +1188,6 @@ impl ConcurrentRemoteDatabase {
         Ok(cut)
     }
 
-    pub fn metadata_history_bytes(&self) -> usize {
-        self.database.core.metadata_history_bytes()
-    }
-
     /// Submit one complete batch and wait for synced, ordered publication.
     ///
     /// Each call is a new write. A repeat after an unknown outcome is a second
@@ -1454,9 +1449,6 @@ impl ConcurrentRemoteDatabase {
         };
         visit(snapshot);
         Some(())
-    }
-    pub fn try_metadata_history_bytes(&self) -> Option<usize> {
-        self.database.core.try_metadata_history_bytes()
     }
     pub fn try_read_cache_stats(&self) -> Option<ReadCacheStats> {
         Some(self.cache.stats())
