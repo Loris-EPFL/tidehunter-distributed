@@ -145,12 +145,15 @@ fn leased_many_small_frames_respect_the_round_frame_budget() {
     let count = ADOPTION_ROUND_FRAMES + 8;
     let mut end = 0;
     let mut receipts = Vec::new();
+    let mut digest = 0;
     for sequence in 0..count {
         let (group, frame) = encoded(
             &config,
             vec![sized_batch(&config, sequence as u64, 64 * 1024)],
         );
-        receipts.extend(expected(&config, &group, end, frame.len()));
+        let appended = expected(&config, &group, end, frame.len());
+        digest = chain(digest, &group, &appended);
+        receipts.extend(appended);
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }
@@ -161,13 +164,7 @@ fn leased_many_small_frames_respect_the_round_frame_budget() {
         .0;
     assert_eq!(adoption.adopted_end, end);
     assert_eq!(adoption.receipt_count, count as u64);
-    assert_eq!(
-        adoption.receipt_digest,
-        receipts
-            .iter()
-            .copied()
-            .fold([0; 32], extend_live_receipt_digest)
-    );
+    assert_eq!(adoption.receipt_digest, digest);
     assert_eq!(log.receipt_page(0, count).unwrap(), receipts);
     let diagnostics = log.live_test_diagnostics().adoption;
     assert_eq!(diagnostics.frames, count as u64);

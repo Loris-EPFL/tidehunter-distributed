@@ -770,6 +770,145 @@ fn direct_control_resolve_errors_fail_only_that_read() {
 }
 
 #[test]
+fn a_failed_enter_fails_the_read_and_drops_the_ring() {
+    // One ring: the next read needs the slot of the failed one.
+    let case = Case::build(2, 1, WAIT);
+    case.reads.direct.arm_next_enter_result_for_test(libc::EIO);
+    let error = read_first(&case).expect_err("the refused enter fails the read");
+    assert!(
+        error.to_string().contains("live read ring enter"),
+        "the error names the enter: {error}"
+    );
+    // The kernel took no entry, so nothing waits and the slot is free at once.
+    assert_next_reads_serve(&case);
+    assert_eq!(
+        case.reads.direct_rings_created_for_test(),
+        2,
+        "the failed ring was dropped and a new one built"
+    );
+}
+
+#[test]
+fn a_deadline_with_nothing_sent_blames_no_owner() {
+    // One ring and one request credit: the next read needs both back.
+    let case = Case::build(2, 1, WAIT);
+    read_first(&case).expect("warm the grant");
+    case.reads
+        .direct
+        .arm_next_ring_for_test(|ring| ring.refuse_enters(libc::EAGAIN));
+    let timeouts = || {
+        case.reads
+            .state
+            .diagnostics
+            .read_timeouts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let timeouts_before = timeouts();
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let error = case
+        .reads
+        .read_member_before(0, &address, 0, deadline, None)
+        .expect_err("the refused submission misses the deadline");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(
+        error.late_owners().is_empty(),
+        "an owner that got nothing is not blamed: {:?}",
+        error.late_owners()
+    );
+    assert_eq!(timeouts(), timeouts_before, "no owner timeout is counted");
+    // The ring was dropped with its entry: the slot and the credit are free.
+    assert_next_reads_serve(&case);
+    assert_eq!(
+        case.reads.direct_rings_created_for_test(),
+        2,
+        "a new ring replaced the dropped one"
+    );
+}
+
+#[test]
+fn entries_taken_before_a_failed_enter_wait_in_the_reaper() {
+    // Two owners: one ring holds one entry for each.
+    let case = MultiOwnerCase::new(2, 1);
+    let read = || {
+        case.reads
+            .read_members_before(&case.positions, Instant::now() + WAIT, None)
+    };
+    read().expect("warm the grants");
+    let direct = &case.reads.direct;
+    direct.hold_reaper_for_test(true);
+    direct.arm_next_ring_for_test(|ring| ring.take_then_fail_enter(1, libc::EIO));
+    let error = read().expect_err("the failed enter fails the read");
+    assert!(
+        error.to_string().contains("live read ring enter"),
+        "the error names the enter: {error}"
+    );
+    assert!(
+        case.reads.state.retained_requests() > 0,
+        "the taken entry keeps the credits"
+    );
+    assert_eq!(
+        case.reads.direct_checked_out_rings_for_test(),
+        1,
+        "the taken entry keeps the ring slot"
+    );
+    direct.hold_reaper_for_test(false);
+    let deadline = Instant::now() + WAIT;
+    while case.reads.state.retained_requests() > 0
+        || case.reads.direct_checked_out_rings_for_test() > 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the reaper harvests the entry: {} requests retained",
+            case.reads.state.retained_requests()
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        read().expect("the next read serves"),
+        case.frames,
+        "both owners serve again"
+    );
+    case.reads.stop().expect("nothing is left in flight");
+}
+
+#[test]
+fn entries_never_sent_leave_the_reaper_with_the_sent_ones() {
+    // Two owners: one entry is taken, the other is refused for good.
+    let case = MultiOwnerCase::new(2, 1);
+    let read = || {
+        case.reads
+            .read_members_before(&case.positions, Instant::now() + WAIT, None)
+    };
+    read().expect("warm the grants");
+    case.reads.direct.arm_next_ring_for_test(|ring| {
+        ring.take_then_fail_enter(1, libc::EIO);
+        ring.refuse_enters(libc::EIO);
+    });
+    read().expect_err("the failed enter fails the read");
+    // Well before the 30 s drain bound, which would stop the process.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while case.reads.state.retained_requests() > 0
+        || case.reads.direct_checked_out_rings_for_test() > 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the reaper releases the ring: {} requests retained",
+            case.reads.state.retained_requests()
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        read().expect("the next read serves"),
+        case.frames,
+        "both owners serve again"
+    );
+    case.reads.stop().expect("nothing is left in flight");
+}
+
+#[test]
 fn direct_resolve_replaces_a_broken_control_session() {
     let case = Case::new(1);
     case.reads.direct.break_control_session_for_test(0);

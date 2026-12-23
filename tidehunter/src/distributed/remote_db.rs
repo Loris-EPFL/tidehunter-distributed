@@ -23,7 +23,6 @@ use super::hybrid::read::{ValueReader, is_empty_value_position};
 use super::hybrid::region::StreamFront;
 use super::hybrid::replay::{ReplayTransport, replay_into};
 use super::hybrid::table::{HybridTable, ResolvedValue};
-use super::native_publication::NativePublicationRouting;
 use super::reference_directory::ReferenceDirectory;
 use super::storage::{
     DurableBatch, PartitionConfig, PartitionStats, StaticInventory, WAL_REPLAY_WINDOW_BATCHES,
