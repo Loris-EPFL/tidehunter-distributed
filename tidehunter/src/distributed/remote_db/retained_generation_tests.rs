@@ -18,6 +18,7 @@
 
 use super::fencing_generations::generation_unused;
 use super::pipeline_tests::{Fixture, newest_cut};
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::Decision;
 use crate::distributed::codec::BatchLimits;
@@ -41,15 +42,6 @@ pub(super) const VALUE: usize = 8 * KIB as usize;
 /// About 2.4 MiB of 8 KiB values: more than two whole 1 MiB files, so a pass
 /// has a complete file to reclaim.
 pub(super) const WRITES: u64 = 300;
-/// Quiet but reactive: the owner pollers sample their nudge flag every quarter
-/// lag, so the lag must be short against the wait's production bound
-/// (`8 x lag + timeout`, capped at 120 s) for the wait's own request to be
-/// served. The timer nudge (a lag after the first unsynced receipt) is not what
-/// the tests rely on: they assert on the wait's `targeted_syncs`.
-const QUIET_LAG_MS: u64 = 10_000;
-/// The longest durable-cut lag the configuration accepts (one hour): the
-/// coordinator never asks the owner for a sync on its own while a test runs.
-const IDLE_LAG_MS: u64 = 3_600_000;
 /// Bound of every coordinator and owner operation of the fixture. It only
 /// turns a stuck operation into a failure; no test relies on it expiring.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -108,10 +100,6 @@ pub(super) fn fixture_eager() -> Fixture {
             // These fixtures expect budget-independent pass progress, as
             // before the production default moved to native's 5%.
             config.index.relocation_max_reclaim_pct = 100;
-            config.durable_cut = DurableCutConfig {
-                lag_ms: QUIET_LAG_MS,
-                ..DurableCutConfig::default()
-            };
             config.storage.batch_limits = BatchLimits {
                 max_operations: 32,
                 max_encoded_bytes: 64 * KIB as usize,
@@ -1321,7 +1309,6 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     use std::os::unix::fs::FileExt;
 
     let mut fixture = fixture_eager();
-    fixture.config.durable_cut.lag_ms = IDLE_LAG_MS;
     let db = fixture.open();
     let generation = db.epoch();
     let ks = KeySpace(0);
@@ -1336,14 +1323,10 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
         key: other.clone().into(),
         value: vec![55; 128].into(),
     };
-    let first = db
-        .write_batch(fixture.operation(0, 1), vec![put(0, 11)])
-        .unwrap();
+    let first = on_owner(0, || db.write_batch(vec![put(0, 11)])).unwrap();
     db.core.flush_durable().unwrap();
     let persisted = db.durable_cut_stats().persisted_next;
-    let second = db
-        .write_batch(fixture.operation(0, 2), vec![put(1, 22)])
-        .unwrap();
+    let second = on_owner(0, || db.write_batch(vec![put(1, 22)])).unwrap();
     // The second barrier puts key 1 below the durable cut, so key 1 is the last
     // kept prefix version and key 2 is the first suffix frame that no owner sync
     // covers.
@@ -1361,9 +1344,7 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     // persist can engage it.
     let (entered, resume) =
         log.pause_live(crate::distributed::storage::LivePausePoint::SyncerBeforePersist);
-    let third = db
-        .write_batch(fixture.operation(0, 3), vec![put(2, 33), put_other()])
-        .unwrap();
+    let third = on_owner(0, || db.write_batch(vec![put(2, 33), put_other()])).unwrap();
     // The frontier only learns of a page-cache frame when the live extent is
     // adopted, so adopt after the write: the owner sync below then has key 2 to
     // persist and reaches the armed hold. A sync requested before the adoption
@@ -1383,9 +1364,7 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     );
     // Appended while the syncer is parked: the failing persist covers it, so
     // key 3 stays a complete later frame in the same fragment that no sync holds.
-    let fourth = db
-        .write_batch(fixture.operation(0, 4), vec![put(3, 44)])
-        .unwrap();
+    let fourth = on_owner(0, || db.write_batch(vec![put(3, 44)])).unwrap();
     // The parked pass adopted at its top, before this frame existed: adopt it
     // now so the persist below has this frame to cover and cannot be an empty
     // no-op. Adoption never persists, so the armed failure still belongs to
@@ -1508,9 +1487,6 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     );
     file.sync_all().unwrap();
     drop(file);
-    // The hour-long lag only kept the suffix unsynced before the crash. The
-    // reopened coordinator needs a reactive durable cut for its relocation passes.
-    fixture.config.durable_cut.lag_ms = QUIET_LAG_MS;
     fixture.restart_owners().unwrap();
     // Checked before the coordinator opens: an owner scan that resumed behind
     // the invalid frame would also break the coordinator's replay, and the

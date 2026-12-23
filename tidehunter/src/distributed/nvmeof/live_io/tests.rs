@@ -206,6 +206,44 @@ fn fixture() -> (tempdir::TempDir, LiveIo) {
 }
 
 #[test]
+fn a_replaced_namespace_takes_the_next_writes() {
+    let wake = crate::distributed::sys::eventfd().expect("a wake eventfd");
+    let (dir, mut io) = fixture();
+    let second = dir.path().join("next");
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&second)
+        .unwrap()
+        .set_len(8192)
+        .unwrap();
+    let next = Arc::new(
+        LiveNamespace::open_local_file(&second, 8192, 4096, LiveNamespaceAccess::ReadWrite)
+            .unwrap(),
+    );
+    let first_data = write_pattern(&mut io, 0, 3);
+
+    // Not harvested yet, so the write is still in flight.
+    io.submit_write(7, 4096, &[1; 4096], Instant::now() + PROGRESS_CAP)
+        .unwrap();
+    assert!(
+        io.replace_namespace(Arc::clone(&next)).is_err(),
+        "a queue with a write in flight keeps its namespace"
+    );
+    completion(&mut io);
+
+    // Registering queues a wake poll that no enter has taken yet.
+    io.register_worker_wake(wake.as_raw_fd()).unwrap();
+    io.replace_namespace(next).unwrap();
+    let next_data = write_pattern(&mut io, 0, 5);
+    assert_eq!(
+        std::fs::read(dir.path().join("wal")).unwrap()[..4096],
+        first_data
+    );
+    assert_eq!(std::fs::read(second).unwrap()[..4096], next_data);
+}
+
+#[test]
 fn polled_ring_reads_or_reports_unsupported() {
     fn unsupported(error: LiveIoError) {
         let LiveIoError::Io(error) = error else {
@@ -1043,7 +1081,8 @@ fn wait_times_out_idle_and_submits_without_harvesting() {
         .plan_reads(io.namespace.as_ref().unwrap().bytes, &[(20, 4), (40, 4)])
         .unwrap();
     assert_eq!(
-        io.submit(0, reads, None, deadline, None).unwrap(),
+        io.submit(0, reads, None, deadline, Instant::now(), None)
+            .unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert_eq!(io.stats().submissions, 0);
@@ -2025,7 +2064,8 @@ fn direct_read_ring_reads_two_namespaces_in_one_submit_and_wait() {
     assert_eq!(plan.slots(), 2, "two namespaces need two SQEs");
     let deadline = Instant::now() + PROGRESS_CAP;
     assert_eq!(
-        ring.submit_planned_direct(7, plan, deadline, None).unwrap(),
+        ring.submit_planned_direct(7, plan, deadline, Instant::now(), None)
+            .unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert!(
@@ -2077,7 +2117,8 @@ fn direct_read_completion_names_the_failed_descriptor() {
         ])
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    ring.submit_planned_direct(9, plan, deadline, None).unwrap();
+    ring.submit_planned_direct(9, plan, deadline, Instant::now(), None)
+        .unwrap();
     let _ = ring.submit_and_wait_reads(2, PROGRESS_CAP);
     let completions = ring.progress().unwrap();
     let completion = completions.first().expect("the request completes");
@@ -2111,7 +2152,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
     let small = ring
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), bytes as u64, 64, 512)])
         .unwrap();
-    ring.submit_planned_direct(1, small, deadline, None)
+    ring.submit_planned_direct(1, small, deadline, Instant::now(), None)
         .unwrap();
     assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let completions = ring.progress().unwrap();
@@ -2129,7 +2170,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
     let large = ring
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), bytes as u64, 0, large_len)])
         .unwrap();
-    ring.submit_planned_direct(2, large, deadline, None)
+    ring.submit_planned_direct(2, large, deadline, Instant::now(), None)
         .unwrap();
     assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let completions = ring.progress().unwrap();
@@ -2169,7 +2210,8 @@ fn direct_read_ring_retries_an_eagain_submit() {
     let plan = ring
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), 8192, 0, 512)])
         .unwrap();
-    ring.submit_planned_direct(1, plan, deadline, None).unwrap();
+    ring.submit_planned_direct(1, plan, deadline, Instant::now(), None)
+        .unwrap();
     ring.override_enter_result(libc::EAGAIN);
     assert!(
         !ring
@@ -2220,7 +2262,8 @@ fn direct_read_ring_retries_a_merged_range_after_eio() {
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), 16384, 0, 16384)])
         .unwrap();
     ring.override_completion_result(3, -libc::EIO);
-    ring.submit_planned_direct(3, plan, deadline, None).unwrap();
+    ring.submit_planned_direct(3, plan, deadline, Instant::now(), None)
+        .unwrap();
     assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let mut done = None;
     let wait_until = Instant::now() + Duration::from_secs(10);

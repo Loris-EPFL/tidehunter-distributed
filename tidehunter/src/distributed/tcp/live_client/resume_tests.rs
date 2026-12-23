@@ -5,7 +5,7 @@
 //! test sleeps or assumes elapsed time, and every temp tree is unique.
 
 use super::super::leased_tests::{Fixture, owner_read};
-use super::super::{Client, HeldWrite, TcpError};
+use super::super::{Client, HeldWrite, LIFECYCLE_TIMEOUT, TcpError};
 use super::LeasedSubmit;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
@@ -457,7 +457,7 @@ fn data_break_settles_owner_adopted_flights_without_their_cqes() {
         .extent
         .token;
     let lost = client
-        .adopt_live_extent(1, token, cursor, false, false)
+        .adopt_live_extent(1, token, cursor, false)
         .expect("the owner adopts the written withheld window");
     assert_eq!(
         lost.adoption.adopted_end, cursor,
@@ -1440,7 +1440,7 @@ fn poisoned_owner_is_refused_without_retry() {
         .extent
         .token;
     let poisoned = client
-        .adopt_live_extent(1, token, cursor, false, false)
+        .adopt_live_extent(1, token, cursor, false)
         .expect_err("a torn frame in an explicit adoption poisons the owner");
     assert!(
         poisoned.to_string().contains("incomplete live frame"),
@@ -1643,7 +1643,7 @@ fn final_close_with_a_lost_reply_is_reconciled() {
     };
     client.write_leased_skip().expect("the close's tail marker");
     let closed = client
-        .adopt_live_extent(epoch, token, cursor, true, false)
+        .adopt_live_extent(epoch, token, cursor, true)
         .expect("the owner closes the whole written prefix");
     assert!(
         closed.adoption.closed,
@@ -1720,7 +1720,7 @@ fn closed_current_this_coordinator_did_not_close_stays_a_mismatch() {
     };
     client.write_leased_skip().expect("the close's tail marker");
     let closed = client
-        .adopt_live_extent(epoch, token, cursor, true, false)
+        .adopt_live_extent(epoch, token, cursor, true)
         .expect("a foreign session closes the extent");
     assert!(
         closed.adoption.closed,
@@ -1801,7 +1801,7 @@ fn current_close_in_progress_is_reissued_then_reconciled() {
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the resume reached its probe");
             let owner_close =
-                scope.spawn(move || closer.adopt_live_extent(epoch, token, cursor, true, false));
+                scope.spawn(move || closer.adopt_live_extent(epoch, token, cursor, true));
             owner_entered
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the owner is closing the extent");
@@ -2398,7 +2398,7 @@ fn closing_extent_with_a_lost_close_reply_is_resumed_then_current() {
     // The owner applies the close of the closing extent; the reply is received
     // here and dropped, as a session break drops the answer it produced.
     let lost = client
-        .adopt_live_extent(1, closing.token, closing.cursor, true, false)
+        .adopt_live_extent(1, closing.token, closing.cursor, true)
         .expect("the owner adopts and closes the closing extent");
     assert_eq!(
         lost.adoption.adopted_end, closing.cursor,
@@ -2512,7 +2512,7 @@ fn probe_of_a_preleased_extent_past_its_start_is_refused() {
     );
     // The preleased extent's real fresh state: nothing adopted, nothing closed.
     let fresh = client
-        .adopt_live_extent(1, current.token, current.start, false, false)
+        .adopt_live_extent(1, current.token, current.start, false)
         .expect("the preleased extent answers its own no-op probe");
     assert_eq!(
         fresh.adoption.adopted_end, current.start,
@@ -2522,7 +2522,7 @@ fn probe_of_a_preleased_extent_past_its_start_is_refused() {
     assert!(!fresh.adoption.closed, "the preleased extent is not closed");
     // One block past its start would claim adoption the owner never scanned.
     let refused = client
-        .adopt_live_extent(1, current.token, current.start + 4096, false, false)
+        .adopt_live_extent(1, current.token, current.start + 4096, false)
         .expect_err("only the open extent may adopt frames");
     assert!(
         refused.to_string().contains("foreign live extent"),
@@ -2544,7 +2544,7 @@ fn closed_reply_with_a_different_adopted_end_fail_stops() {
     let mut released = Vec::new();
     let (closing, _current) = rollover_with_current_frames(&fixture, &mut client, &mut released, 2);
     client
-        .adopt_live_extent(1, closing.token, closing.cursor, true, false)
+        .adopt_live_extent(1, closing.token, closing.cursor, true)
         .expect("the owner adopts and closes the closing extent");
     // The coordinator's recorded written end is now below the frontier the
     // owner closed, as a client that holds fewer frames than the owner adopted.
@@ -2732,7 +2732,7 @@ fn lost_adoption_reply_is_idempotent() {
         .extent
         .token;
     let lost = client
-        .adopt_live_extent(1, token, cursor, false, false)
+        .adopt_live_extent(1, token, cursor, false)
         .expect("the owner adopts the written window");
     assert_eq!(
         lost.adoption.adopted_end, cursor,
@@ -2845,9 +2845,8 @@ fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
             declaration
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the resume reached its declaration");
-            let close = scope.spawn(move || {
-                closer.adopt_live_extent(1, closing.token, closing.cursor, true, false)
-            });
+            let close = scope
+                .spawn(move || closer.adopt_live_extent(1, closing.token, closing.cursor, true));
             entered
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the owner is closing the extent");
@@ -2867,7 +2866,7 @@ fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
         // The owner answers a second close with the typed retry-later refusal
         // while it executes the first one.
         let refused = probe
-            .adopt_live_extent(1, closing.token, closing.cursor, true, false)
+            .adopt_live_extent(1, closing.token, closing.cursor, true)
             .expect("the finished close answers the retry");
         assert!(
             refused.adoption.closed,
@@ -3197,8 +3196,7 @@ fn a_sampled_group_resumes_a_lost_controller_on_submit() {
     timeline.arm(1, 1).expect("the timeline arms one sample");
     let batch = fixture.batch(1);
     let sample = timeline.begin(0).expect("the sampled operation begins");
-    timeline.operation(sample, batch.id().operation);
-    timeline.batch(batch.id().operation, batch.version());
+    timeline.batch(sample, batch.id().operation, batch.version());
     let receipts = client
         .submit_and_drain_leased_group(1, vec![batch], &timeline, 2)
         .expect("the sampled group resumes the lost controller");
@@ -3310,9 +3308,37 @@ fn a_lost_acquire_resumes_the_write() {
         .expect("the pooled lease is released");
 }
 
+/// A controller lost while a packed queue is bound, with every earlier write
+/// completed, carries no unknown write: the writer resumes without a rewrite.
+#[test]
+fn a_packed_queue_open_break_with_no_write_outstanding_resumes() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    client.set_frame_packing(crate::distributed::remote_db::FramePacking::Pack);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the first frame completes");
+    client.live_writer = None;
+    client.leased_test_fail_next_queue_open();
+    submit(&mut client, &fixture, 1);
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts both frames");
+    assert_eq!(released.len(), 2, "both frames are confirmed once");
+    assert_eq!(fixture.node.log_for_test(1).receipt_count(), 2);
+    assert!(
+        client.leased_test_rewrites().is_empty(),
+        "nothing is rewritten"
+    );
+    assert_eq!(counters(&fixture).resume_attempts, 1, "one resume episode");
+}
+
 /// A definitive target connect rejection with no controller present is a
 /// transient break: the write resumes through the pool and rewrites the
-/// unadopted suffix byte-identically in both frame layouts.
+/// unadopted suffix byte-identically in the block layout. The packed layout
+/// refuses a data break.
 #[test]
 fn a_definitive_acquire_rejection_resumes_the_write() {
     use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
@@ -3320,107 +3346,104 @@ fn a_definitive_acquire_rejection_resumes_the_write() {
     use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
     use crate::distributed::nvmeof::live_pool::LiveControllerPool;
     use crate::distributed::remote_db::FramePacking;
-    for packing in [FramePacking::Off, FramePacking::Pack] {
-        let fixture = Fixture::new(64 * 1024);
-        let mut client = resumed_writer(&fixture);
-        client.set_frame_packing(packing);
-        let mut released = Vec::new();
-        submit(&mut client, &fixture, 0);
-        client
-            .drain_leased_flights(&mut released, None)
-            .expect("the first frame completes");
-        client
-            .settle_leased_extent(&mut released, None)
-            .expect("the owner adopts the first frame");
-        let (binding, segment) = {
-            let extent = client.live_leased.current.as_ref().expect("an open extent");
-            (
-                extent.lease.binding.clone(),
-                extent.lease.extent.segment.clone(),
-            )
-        };
-        let dir = tempdir::TempDir::new("w1-acquire-reject").expect("a private pool directory");
-        let registry =
-            LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire)
-                .expect("a fresh connection registry");
-        let pool = Arc::new(LiveControllerPool::new(registry, 2, 1).expect("a controller pool"));
-        let target = LiveConnectTarget {
-            nqn: binding.nqn.clone(),
-            uuid: binding.uuid,
-            nsid: binding.nsid,
-            bytes: binding.bytes,
-            block_size: binding.block_size,
-            address: binding.address.clone(),
-            service: binding.service,
-            transport: binding.transport,
-            geometry: client
-                .live_config
-                .as_ref()
-                .expect("a configured writer")
-                .queue_geometry,
-        };
-        pool.register_local_target(
-            &target,
-            LiveNamespaceAccess::ReadWrite,
-            segment.path.clone(),
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    client.set_frame_packing(FramePacking::Off);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the first frame completes");
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the first frame");
+    let (binding, segment) = {
+        let extent = client.live_leased.current.as_ref().expect("an open extent");
+        (
+            extent.lease.binding.clone(),
+            extent.lease.extent.segment.clone(),
         )
-        .expect("the fixture member");
-        client.set_live_pool(pool.clone());
-        client.live_write_local_fixture = false;
-        submit(&mut client, &fixture, 1);
-        client
-            .drain_leased_flights(&mut released, None)
-            .expect("the second frame completes");
-        let (start, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
-        let clean = owned_bytes(&client, start, cursor);
-        let retained = client.leased_test_retained().1 as u64;
-        if retained <= cursor {
-            tear_retained_tail(&client, cursor);
-        } else {
-            // A packed page write retains its whole page even when the frame
-            // ends inside it; zero the page at the extent start instead.
-            let extent = client.live_leased.current.as_ref().expect("an open extent");
-            let segment = extent.lease.extent.segment.bytes;
-            let path = extent.lease.extent.segment.path.clone();
-            write_extent_bytes(
-                &path,
-                extent.lease.extent.start,
-                segment,
-                &vec![0u8; retained as usize],
-            );
-        }
-        client.live_writer = None;
-        pool.fail_next_connect_rejected_for_test();
-        submit(&mut client, &fixture, 2);
-        client
-            .drain_leased_flights(&mut released, None)
-            .expect("the definitive acquire rejection is resumed");
-        client
-            .settle_leased_extent(&mut released, None)
-            .expect("the owner adopts the rewritten suffix");
-        let counts = counters(&fixture);
-        assert_eq!(counts.resume_attempts, 1, "one resume episode");
-        assert_eq!(
-            counts.resume_rewrites, 1,
-            "the unadopted frame is rewritten"
+    };
+    let dir = tempdir::TempDir::new("w1-acquire-reject").expect("a private pool directory");
+    let registry = LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire)
+        .expect("a fresh connection registry");
+    let pool = Arc::new(LiveControllerPool::new(registry, 2, 1).expect("a controller pool"));
+    let target = LiveConnectTarget {
+        nqn: binding.nqn.clone(),
+        uuid: binding.uuid,
+        nsid: binding.nsid,
+        bytes: binding.bytes,
+        block_size: binding.block_size,
+        address: binding.address.clone(),
+        service: binding.service,
+        transport: binding.transport,
+        geometry: client
+            .live_config
+            .as_ref()
+            .expect("a configured writer")
+            .queue_geometry,
+    };
+    pool.register_local_target(
+        &target,
+        LiveNamespaceAccess::ReadWrite,
+        segment.path.clone(),
+    )
+    .expect("the fixture member");
+    client.set_live_pool(pool.clone());
+    client.live_write_local_fixture = false;
+    submit(&mut client, &fixture, 1);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the second frame completes");
+    let (start, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
+    let clean = owned_bytes(&client, start, cursor);
+    let retained = client.leased_test_retained().1 as u64;
+    if retained <= cursor {
+        tear_retained_tail(&client, cursor);
+    } else {
+        // A packed page write retains its whole page even when the frame
+        // ends inside it; zero the page at the extent start instead.
+        let extent = client.live_leased.current.as_ref().expect("an open extent");
+        let segment = extent.lease.extent.segment.bytes;
+        let path = extent.lease.extent.segment.path.clone();
+        write_extent_bytes(
+            &path,
+            extent.lease.extent.start,
+            segment,
+            &vec![0u8; retained as usize],
         );
-        assert_eq!(counts.resume_frames, 1, "exactly one frame was resent");
-        assert_eq!(counts.resume_refused, 0, "the resume was not refused");
-        assert!(
-            !client.live_write_failed,
-            "a resumed definitive acquire rejection never poisons the writer"
-        );
-        assert_eq!(
-            owned_bytes(&client, start, cursor),
-            clean,
-            "the rewritten suffix is byte-identical"
-        );
-        assert_released_read_back(&fixture, &released);
-        client.live_writer = None;
-        client.live_pool = None;
-        pool.shutdown(Instant::now() + PROGRESS_CAP)
-            .expect("the pooled lease is released");
     }
+    client.live_writer = None;
+    pool.fail_next_connect_rejected_for_test();
+    submit(&mut client, &fixture, 2);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the definitive acquire rejection is resumed");
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the rewritten suffix");
+    let counts = counters(&fixture);
+    assert_eq!(counts.resume_attempts, 1, "one resume episode");
+    assert_eq!(
+        counts.resume_rewrites, 1,
+        "the unadopted frame is rewritten"
+    );
+    assert_eq!(counts.resume_frames, 1, "exactly one frame was resent");
+    assert_eq!(counts.resume_refused, 0, "the resume was not refused");
+    assert!(
+        !client.live_write_failed,
+        "a resumed definitive acquire rejection never poisons the writer"
+    );
+    assert_eq!(
+        owned_bytes(&client, start, cursor),
+        clean,
+        "the rewritten suffix is byte-identical"
+    );
+    assert_released_read_back(&fixture, &released);
+    client.live_writer = None;
+    client.live_pool = None;
+    pool.shutdown(Instant::now() + PROGRESS_CAP)
+        .expect("the pooled lease is released");
 }
 
 /// The episode's ceiling is not the lease: a stamp renewed after the break
@@ -3759,6 +3782,169 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
         "the rewrite is byte-identical at identical offsets"
     );
     assert_released_read_back(&fixture, &released);
+}
+
+/// Parks every live-extent control of the owner that `parks` selects, until the
+/// returned sender is dropped. The receiver reports each parked kind.
+fn park_owner_controls(
+    fixture: &Fixture,
+    parks: fn(u8) -> bool,
+) -> (std::sync::mpsc::Receiver<u8>, std::sync::mpsc::Sender<()>) {
+    let (entered, parked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    fixture
+        .node
+        .set_adopt_pause_for_test(Some(Arc::new(move |kind: u8| {
+            if parks(kind) {
+                let _ = entered.send(kind);
+                if let Ok(released) = released.lock() {
+                    let _ = released.recv();
+                }
+            }
+        })));
+    (parked, release)
+}
+
+/// A `Status` handshake queued behind a parked owner control ends at its own
+/// deadline: no retry renews it and no nested connect runs. One that still has
+/// time when the owner returns succeeds.
+#[test]
+fn a_status_handshake_behind_a_parked_owner_control_ends_at_its_deadline() {
+    use std::time::Duration;
+
+    let fixture = Fixture::new(64 * 1024);
+    let mut writer = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut writer, &fixture, 0);
+    writer
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes");
+    writer
+        .wait_leased_adoption()
+        .expect("the preleased successor is harvested");
+    let (parked, release) = park_owner_controls(&fixture, |_| true);
+    writer
+        .submit_leased_adoption(true)
+        .expect("the adoption is queued");
+    writer.progress_session().expect("the adoption is sent");
+    parked
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the owner control parks");
+
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
+    let (endpoint, tls, partition) = (&fixture.endpoint, &fixture.tls, &fixture.config.partition);
+    let connect =
+        |timeout| Client::connect(endpoint, tls, timeout, partition.clone(), &shape).map(drop);
+    std::thread::scope(|scope| {
+        let (reply, bounded) = std::sync::mpsc::sync_channel(1);
+        scope.spawn(move || reply.send(connect(Duration::from_secs(1))));
+        let bounded = bounded.recv_timeout(PROGRESS_CAP);
+        let (reply, patient) = std::sync::mpsc::sync_channel(1);
+        scope.spawn(move || reply.send(connect(PROGRESS_CAP)));
+        // A floor that proves a negative: the Status waits behind the control.
+        let waiting = patient.recv_timeout(Duration::from_millis(200));
+        drop(release);
+        let error = bounded
+            .expect("the handshake outlived its deadline")
+            .expect_err("a parked owner control answers no Status");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        assert!(waiting.is_err(), "the Status did not wait: {waiting:?}");
+        patient
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the handshake completes once the owner returns")
+            .expect("the owner answers the Status");
+    });
+    fixture.node.set_adopt_pause_for_test(None);
+}
+
+/// Each resume against a parked owner control ends at its own bound, and the
+/// one after the owner returns heals with every confirmed frame kept.
+#[test]
+fn two_resumes_behind_a_parked_owner_control_end_at_their_bound_and_the_next_heals() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes");
+    client
+        .wait_leased_adoption()
+        .expect("the preleased successor is harvested");
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 500;
+    let (parked, release) = park_owner_controls(&fixture, |_| true);
+    for attempt in 0..2 {
+        let started = Instant::now();
+        client
+            .resume_after_break(super::resume::BreakKind::Session)
+            .expect_err("a parked owner answers no probe");
+        assert!(
+            started.elapsed() < LIFECYCLE_TIMEOUT / 2,
+            "resume {attempt} outlived its bound: {:?}",
+            started.elapsed()
+        );
+    }
+    parked.try_recv().expect("a probe parked");
+    fixture.node.set_adopt_pause_for_test(None);
+    drop(release);
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 60_000;
+    client
+        .resume_after_break(super::resume::BreakKind::Session)
+        .expect("the owner is back");
+    submit(&mut client, &fixture, 1);
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts both frames");
+    assert_eq!(released.len(), 2, "both frames are confirmed once");
+    assert_eq!(fixture.node.log_for_test(1).receipt_count(), 2);
+}
+
+/// A close resume recovers a dropped prelease within the resume's bound: the
+/// prelease's lifecycle budget does not outlive it.
+#[test]
+fn a_recovered_prelease_wait_ends_at_the_resume_bound() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    // Kind 36 is the prelease; the lease of the first extent passes.
+    let (parked, release) = park_owner_controls(&fixture, |kind| kind == 36);
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes");
+    client
+        .submit_leased_adoption(true)
+        .expect("the prelease is queued");
+    client.progress_session().expect("the prelease is sent");
+    parked
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the prelease parks");
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 500;
+    client.fail_connection_for_test();
+    let started = Instant::now();
+    client
+        .close_live_writer(&mut released, None)
+        .expect_err("the owner answers no prelease");
+    assert!(
+        started.elapsed() < LIFECYCLE_TIMEOUT / 2,
+        "the close outlived the resume bound: {:?}",
+        started.elapsed()
+    );
+    fixture.node.set_adopt_pause_for_test(None);
+    drop(release);
 }
 
 /// A dead owner never answers the adoption probe. The probe is capped by the

@@ -66,7 +66,7 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
     use crate::distributed::tcp::leased_tests::Fixture;
     for variant in 0..3 {
         let fixture = Fixture::new(128 * 1024);
-        let mut client = fixture.writer_without_ahead();
+        let mut client = fixture.writer();
         let mut other = fixture.client();
         client
             .submit_and_drain_leased_group(
@@ -76,6 +76,8 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
                 2,
             )
             .unwrap();
+        // Harvest the successor request, so that the control slot is free.
+        client.wait_leased_control(&mut Vec::new(), None).unwrap();
         let (entered, release) = fixture.node.control.pause_next_stream_request();
         let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
         let parked = Request::DurableProgress {
@@ -108,7 +110,6 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
                 token: [0; 16],
                 through: 0,
                 close: false,
-                lease_next: false,
             },
         };
         assert!(control::is_stream_request(&request));
@@ -177,7 +178,7 @@ fn lease_triggers_file_preparation_and_fence_joins_its_worker() {
     use crate::distributed::tcp::leased_tests::Fixture;
     for paused in [false, true] {
         let fixture = Fixture::new(16 * 1024);
-        let mut client = fixture.writer_without_ahead();
+        let mut client = fixture.writer();
         let log = fixture.node.log_for_test(1);
         let pause = paused.then(|| log.pause_live(LivePausePoint::PrepareBeforePublish));
         assert!(matches!(
@@ -265,7 +266,6 @@ fn adoption_lane_offers_controls_first_and_never_starves_an_adoption() {
                 token: [1; 16],
                 through: 4096,
                 close: false,
-                lease_next: false,
             },
         )
     };

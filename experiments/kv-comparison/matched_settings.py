@@ -75,14 +75,14 @@ HYBRID_INDEX_FIELDS = (
 REMOTE_CONFIG_FIELDS = (
     "storage", "endpoints", "tls", "timeout", "admission_timeout",
     "max_admitted_batches", "max_pending_batches", "max_pending_bytes",
-    "owner_append_occupancy", "pipelined_writes", "leased_submit_redrain",
+    "owner_append_occupancy", "leased_submit_redrain",
     "target_inflight", "max_wait_us", "leased_min_batches_per_frame",
     "leased_seal_mode", "inbox_spin_us", "ack_spin_us",
     "tracker_linger_us", "read_cache_bytes", "read_memory_allowance_bytes",
     "read_grants_per_owner", "cpu_dma_latency",
     "max_pending_reads", "max_pending_read_bytes", "write_profile_limit",
     "coordinator_lease_ms", "resume_transient_writes", "live_nvme",
-    "durable_cut", "frame_packing", "index",
+    "frame_packing", "index",
 )
 
 SHARED_INDEX_DESCRIPTIONS = {

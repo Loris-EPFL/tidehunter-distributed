@@ -28,7 +28,6 @@ pub(super) fn boundaries(_case: &Case) -> Vec<&'static str> {
 }
 
 pub(super) fn configure(config: &mut RemoteDatabaseConfig, profile: LeasedCase) {
-    config.pin_hash_owner = false;
     config.storage.batch_limits.max_encoded_bytes = 256 * 1024 - 4096;
     config.storage.group_limits.max_encoded_bytes = 256 * 1024 - 8;
     config.storage.group_limits.max_batches = 1;
@@ -49,7 +48,6 @@ pub(super) fn configure(config: &mut RemoteDatabaseConfig, profile: LeasedCase) 
         // is the module's progress cap as a hang guard, not a latency premise.
         connect_timeout_ms: PROGRESS_CAP.as_millis() as u64,
         io_timeout_ms: PROGRESS_CAP.as_millis() as u64,
-        lease_ahead: true,
         polled_writes: false,
         queue_geometry: Default::default(),
         archive_io_queues: None,

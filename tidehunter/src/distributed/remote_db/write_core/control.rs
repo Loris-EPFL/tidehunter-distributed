@@ -1,5 +1,5 @@
 use super::super::{
-    AuthorityWriteStats, LocalDbError, LocalDbStats, PipelineStats, WriteProfileSnapshot, elapsed,
+    AuthorityWriteStats, LocalDbError, LocalDbStats, PipelineStats, WriteProfileSnapshot,
     failure_context, receive,
 };
 use super::completion::DrainStop;
@@ -7,25 +7,10 @@ use super::core::WriteCore;
 use super::publisher_actor::{CaptureView, ColdWaiterGuard, ControlMsg};
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::region::OlderStream;
-use crate::distributed::tcp::DURABLE_PROGRESS_MAX_WAIT;
 use crate::distributed::types::BatchVersion;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-
-/// Stores of one relocation stripe that may each capture a new range drop
-/// before the pass defers; see [`WriteCore::relocation_store`].
-const RELOCATION_STORE_ATTEMPTS: u32 = 4;
-
-/// A `wait_through` timeout is retryable: it defers a cadence snapshot and is
-/// returned to an explicit `flush_index` caller without fail-stop. Terminal
-/// owner failures set `cut_failed` and are not matched here.
-fn wait_through_timeout(error: &LocalDbError) -> bool {
-    error.kind() == std::io::ErrorKind::TimedOut
-        || error
-            .message()
-            .contains("durable cut did not cover sequence")
-}
+use std::time::Instant;
 
 impl WriteCore {
     pub(in crate::distributed::remote_db) fn drain(&self) -> Result<(), LocalDbError> {
@@ -43,126 +28,127 @@ impl WriteCore {
     }
 
     /// Native `flush`: waits for the published prefix, then runs one native
-    /// snapshot pass. The pass stores at `min(durable, applied, held latch)`, so a
-    /// native-tier flush does not claim more than the owners made durable (A25).
-    /// A failed pass is fail-stop, as native's snapshot thread is.
+    /// snapshot pass, which stores only what the owners synced. A wait that
+    /// ends first is returned to the caller; any other failed pass is
+    /// fail-stop, as native's snapshot thread is.
     pub(in crate::distributed::remote_db) fn flush_index(
         self: &Arc<Self>,
     ) -> Result<StoredSnapshot, LocalDbError> {
         let next = self.sequencer.next();
         self.wait_published_before(next)?;
-        let result = self.snapshot_table_with_timeout(true);
-        if let Err(error) = &result
-            && !wait_through_timeout(error)
-        {
-            self.fail(LocalDbError::new(error.message()));
+        let never = AtomicBool::new(false);
+        let mut deferral = None;
+        let result = self.snapshot_with_gate(&never, &mut deferral);
+        match (result, deferral) {
+            (_, Some(deferral)) => Err(deferral),
+            (Err(error), None) => {
+                self.fail(LocalDbError::new(error.message()));
+                Err(error)
+            }
+            (result, None) => result,
         }
-        result
     }
 
     /// One cadence snapshot pass over the index, with the retained older
-    /// generations named so the stored region keeps a row for each.
+    /// generations named so the stored region keeps a row for each. A wait for
+    /// the owners that ends first leaves the previous region and files in place,
+    /// and the next cadence check retries; a failed owner or store is an error.
     pub(in crate::distributed::remote_db) fn snapshot_table(
         &self,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_table_with_timeout(false)
+        self.snapshot_with_gate(&AtomicBool::new(false), &mut None)
     }
 
-    /// One bounded sync attempt and one retry per snapshot pass. A slow owner
-    /// leaves the previous region and files in place as a deferred pass (the
-    /// next cadence check retries); a terminal owner or store failure is
-    /// returned as an error. An explicit `flush_index` asks for the timeout as
-    /// its caller's error instead.
-    fn snapshot_table_with_timeout(
+    fn snapshot_with_gate(
         &self,
-        timeout_is_error: bool,
+        cancel: &AtomicBool,
+        deferral: &mut Option<LocalDbError>,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        let mut synced = false;
-        loop {
-            let (older, durable_ends) = self.region_streams()?;
-            let snapshot = self.table.snapshot_with(&older, &durable_ends)?;
-            let Some(target) = snapshot.deferred_sync else {
-                return Ok(snapshot);
+        let (older, durable_ends) = self.region_streams()?;
+        self.table.snapshot_with(&older, &durable_ends, |named| {
+            // An older epoch's streams were synced when they were sealed.
+            let next = if named.epoch < self.epoch {
+                0
+            } else {
+                named.sequence
             };
-            if synced {
-                // The floor moved again while this pass waited. Defer to the
-                // next cadence check rather than looping without a bound.
-                return Ok(snapshot);
-            }
-            // A DropCells clear captured by this pass is not yet proven on the
-            // owners. Sync through its version and retry the pass once; no
-            // snapshot lock is held while waiting. A Synchronous race can see
-            // the floor before advance_applied sets its durable front; return
-            // the pass as deferred so the next check stores it.
-            let Some(cut) = self.durable_cut.get() else {
-                return Ok(snapshot);
-            };
-            if target.epoch != self.epoch {
-                return Err(LocalDbError::new(format!(
-                    "snapshot target {target:?} is outside epoch {}",
-                    self.epoch
-                )));
-            }
-            let lag = Duration::from_millis(self.config.durable_cut.lag_ms);
-            let renudge = lag.min(DURABLE_PROGRESS_MAX_WAIT);
-            match cut.wait_through(target.sequence, self.config.timeout, renudge) {
-                Ok(()) => synced = true,
-                Err(error) if !timeout_is_error && !error.is_durable_cut_failed() => {
-                    return Ok(snapshot);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+            self.await_store_durable(next, cancel, deferral)
+        })
     }
 
-    /// The store that covers one relocation stripe: the ordinary store, or the
-    /// forced one when that does not cover `q`. A store that captured a range
-    /// drop which is not yet durable waits for it without a time bound, as
-    /// native's value WAL sync does, and runs again. After
-    /// [`RELOCATION_STORE_ATTEMPTS`] stores that each captured a new drop it
-    /// returns the unstored result, and the pass defers. Setting `cancel` ends
-    /// the wait.
-    pub(in crate::distributed::remote_db) fn relocation_store(
+    /// A snapshot that covers a relocation scan cut; see
+    /// `HybridTable::snapshot_for_relocation_with`. It flushes every dirty cell.
+    ///
+    /// It is the store that covers each relocation stripe. A re-point is in no
+    /// WAL, so this store must write it before the old file goes, and a periodic
+    /// store leaves a cell it flushed recently. It waits until every version
+    /// allocated when it runs is synced: the stripe's copies and the newer
+    /// writes that hide its old values, whose files the adopted starts retire;
+    /// native syncs the value WAL before it deletes files. Setting `cancel`
+    /// ends the wait.
+    pub(in crate::distributed::remote_db) fn snapshot_table_for_relocation(
         &self,
         q: BatchVersion,
         cancel: &AtomicBool,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        let mut attempts = 0;
-        loop {
-            attempts += 1;
-            let (older, durable_ends) = self.region_streams()?;
-            let first = self.table.snapshot_with(&older, &durable_ends)?;
-            let store = if first.deferred_sync.is_none() && !(first.stored && first.cut >= q) {
-                self.snapshot_table_for_relocation(q)?
-            } else {
-                first
-            };
-            // Without a durable cut every applied write is durable already.
-            let Some(floor) = store.deferred_sync.filter(|_| {
-                self.durable_cut.get().is_some() && attempts < RELOCATION_STORE_ATTEMPTS
-            }) else {
-                return Ok(store);
-            };
-            if floor.epoch != self.epoch {
-                return Err(LocalDbError::new(format!(
-                    "snapshot target {floor:?} is outside epoch {}",
-                    self.epoch
-                )));
-            }
-            // The floor is an exclusive cut.
-            self.await_durable_below(floor.sequence, cancel)?;
-        }
-    }
-
-    /// A snapshot that covers a relocation scan cut; see
-    /// `HybridTable::snapshot_for_relocation_with`.
-    pub(in crate::distributed::remote_db) fn snapshot_table_for_relocation(
-        &self,
-        q: BatchVersion,
-    ) -> Result<StoredSnapshot, LocalDbError> {
         let (older, durable_ends) = self.region_streams()?;
         self.table
-            .snapshot_for_relocation_with(q, &older, &durable_ends)
+            .snapshot_for_relocation_with(q, &older, &durable_ends, |_| {
+                self.await_store_durable(self.sequencer.next(), cancel, &mut None)
+            })
+    }
+
+    /// The durability gate of a control-region store, native's value WAL sync
+    /// before the region: every batch below `next` is published and synced on
+    /// its owner. The store runs it after its passes captured the cells.
+    ///
+    /// `Ok(false)`: the wait ended first (a slow owner, or `cancel`); the pass
+    /// stores nothing, the previous region stays and `deferral` names why.
+    ///
+    /// # Errors
+    /// A failed owner or database: the prefix cannot become durable.
+    fn await_store_durable(
+        &self,
+        next: u64,
+        cancel: &AtomicBool,
+        deferral: &mut Option<LocalDbError>,
+    ) -> Result<bool, LocalDbError> {
+        let Some(cut) = self.durable_cut.get() else {
+            return Ok(true);
+        };
+        let published = self.wait_published_before(next);
+        // The log bit of the step that did not finish.
+        let reason = if published.is_err() { 1 } else { 2 };
+        let waited = published.and_then(|()| {
+            cut.wait_through(next, self.config.timeout, || {
+                // Relaxed: the canceller sets the flag and then takes the wait
+                // lock, held by this reader until it parks, to notify.
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(LocalDbError::new("durable cut wait cancelled"));
+                }
+                self.ensure_healthy()
+            })
+        });
+        match waited {
+            Ok(()) => Ok(true),
+            Err(error) if error.is_durable_cut_failed() || self.ensure_healthy().is_err() => {
+                Err(error)
+            }
+            Err(error) => {
+                // Relaxed: a diagnostic count and its log limit order nothing.
+                self.store_deferrals.fetch_add(1, Ordering::Relaxed);
+                if self
+                    .store_deferrals_logged
+                    .fetch_or(reason, Ordering::Relaxed)
+                    & reason
+                    == 0
+                {
+                    eprintln!("warning: region store deferred, the previous one stays: {error}");
+                }
+                *deferral = Some(error);
+                Ok(false)
+            }
+        }
     }
 
     /// What one store needs to know about the owner streams.
@@ -192,11 +178,10 @@ impl WriteCore {
         // A failed capture must fail the store, never shorten it: a region that
         // does not name a retained generation loses that stream's replay floor.
         let state = self.capture_publisher()?;
-        let retained =
-            super::super::fencing_generations::retained_below(&state.manifest, self.epoch);
+        let retained = super::super::fencing_generations::served_below(&state.manifest, self.epoch);
         let mut streams = Vec::with_capacity(self.config.endpoints.len() * retained.len());
         for endpoint in &self.config.endpoints {
-            for &(generation, _aborted) in &retained {
+            for &generation in &retained {
                 streams.push(OlderStream {
                     partition: endpoint.partition,
                     generation,
@@ -264,86 +249,9 @@ impl WriteCore {
         let next = self.sequencer.next();
         self.wait_published_before(next)?;
         if let Some(cut) = self.durable_cut.get() {
-            let renudge = Duration::from_millis(self.config.durable_cut.lag_ms)
-                .min(DURABLE_PROGRESS_MAX_WAIT);
-            cut.wait_through(next, self.config.timeout, renudge)?;
+            cut.wait_through(next, self.config.timeout, || Ok(()))?;
         }
         self.ensure_healthy()
-    }
-
-    /// [`Self::await_copies_durable`] through the last version allocated so
-    /// far.
-    pub(in crate::distributed::remote_db) fn await_allocated_durable(
-        &self,
-        cancel: &AtomicBool,
-    ) -> Result<(), LocalDbError> {
-        match self.sequencer.next().checked_sub(1) {
-            Some(sequence) => self.await_copies_durable(
-                BatchVersion {
-                    epoch: self.epoch,
-                    sequence,
-                },
-                cancel,
-            ),
-            None => Ok(()),
-        }
-    }
-
-    /// Blocks until the owners made every relocation copy up to `last` durable
-    /// and the durable cut says so; the relocation pass calls it before it
-    /// re-points the index at those copies.
-    ///
-    /// A re-point keeps the entry's original version, so no cut check on the
-    /// index ever looks at the copy's version: the invariant "an index entry
-    /// never names a position that is not durable-proven" has to be enforced
-    /// here. On the native tier an owner acknowledges at its page cache, so the
-    /// copy can be lost by a crash that the old bytes survive; re-pointing first
-    /// and retiring the old file would then lose the value. A synchronous owner
-    /// (no durable cut) acknowledged at fsync: nothing to wait for.
-    ///
-    /// The wait is active, not passive: it asks every owner to sync now
-    /// ([`DurableCut::wait_through_unless`]), because an idle native tier would
-    /// otherwise sync only when the cut lag reached `lag_ms`/`lag_bytes`. It
-    /// targets the copy's own version, so later writes cannot extend it. It
-    /// has no time bound: as native's value WAL sync, a slow owner delays the
-    /// run and a failed one fails it.
-    ///
-    /// # Errors
-    /// [`LocalDbError::durable_cut_failed`] when an owner failed, or the
-    /// database's failure once it failed by another path. Setting `cancel` and
-    /// calling [`DurableCut::wake_waiters`] ends the wait at once with an
-    /// error.
-    pub(in crate::distributed::remote_db) fn await_copies_durable(
-        &self,
-        last: BatchVersion,
-        cancel: &AtomicBool,
-    ) -> Result<(), LocalDbError> {
-        let next = (last.epoch == self.epoch)
-            .then(|| last.sequence.checked_add(1))
-            .flatten()
-            .ok_or_else(|| LocalDbError::new("relocation copy version is outside this epoch"))?;
-        self.await_durable_below(next, cancel)
-    }
-
-    /// [`Self::await_copies_durable`] for every version of this epoch below
-    /// sequence `next`.
-    fn await_durable_below(&self, next: u64, cancel: &AtomicBool) -> Result<(), LocalDbError> {
-        let Some(cut) = self.durable_cut.get() else {
-            return Ok(());
-        };
-        let lag = Duration::from_millis(self.config.durable_cut.lag_ms);
-        // A nudge whose poll raced the first request is retried within the
-        // progress maximum, never a whole lag: the wait only raises a flag, so
-        // the retry is free of owner traffic.
-        let renudge = lag.min(DURABLE_PROGRESS_MAX_WAIT);
-        cut.wait_through_unless(next, renudge, || {
-            // Relaxed: the canceller sets the flag and then takes the wait
-            // lock, held by the reader until it parks, to notify.
-            if cancel.load(Ordering::Relaxed) {
-                return Err(LocalDbError::new("durable cut wait cancelled"));
-            }
-            self.ensure_healthy()
-        })
     }
 
     /// Test hook: how many times the poller of `owner` has entered its idle
@@ -541,7 +449,6 @@ impl WriteCore {
             )?;
             return self.shutdown_result();
         };
-        let started = Instant::now();
         let deadline = Instant::now() + self.stop_timeout();
         let mut result;
         // Retirement advances only on tracker passes (the cursor crossings
@@ -570,14 +477,11 @@ impl WriteCore {
                 break;
             }
         }
-        self.stats
-            .shutdown_drain_ns
-            .store(elapsed(started), Ordering::Relaxed);
-        let started = Instant::now();
         #[cfg(test)]
         let skip_checkpoint = std::mem::take(&mut self.test_hooks.lock().skip_shutdown_checkpoint);
         #[cfg(not(test))]
         let skip_checkpoint = false;
+        let mut deferred_store = None;
         if result.is_ok() && !skip_checkpoint {
             // Test hooks at the shutdown snapshot: park here (so a test can
             // observe the closed allocation state), or fail before it stores
@@ -602,12 +506,14 @@ impl WriteCore {
             result = if interrupted {
                 Err(LocalDbError::new("injected shutdown snapshot interruption"))
             } else {
-                self.snapshot_table().map(|_| self.retire_left_files())
+                self.snapshot_with_gate(&AtomicBool::new(false), &mut deferred_store)
+                    .map(|_| {
+                        if deferred_store.is_none() {
+                            self.retire_left_files();
+                        }
+                    })
             };
         }
-        self.stats
-            .shutdown_checkpoint_ns
-            .store(elapsed(started), Ordering::Relaxed);
         // Stop the publication actor after the checkpoint captured its
         // frontier: its drain publishes anything the shutdown drain left
         // durable, fails every leftover floor waiter and joins the thread. The
@@ -618,15 +524,11 @@ impl WriteCore {
         if let Some(cut) = self.durable_cut.get() {
             cut.stop();
         }
-        let started = Instant::now();
         if let Err(error) = self.reads.stop()
             && result.is_ok()
         {
             result = Err(error);
         }
-        self.stats
-            .shutdown_join_ns
-            .store(elapsed(started), Ordering::Relaxed);
         if self.reads.failed() && result.is_ok() {
             result = Err(LocalDbError::new(
                 "asynchronous read failed before shutdown",
@@ -634,58 +536,50 @@ impl WriteCore {
         }
         let mut drain_failed = false;
         let shutdown_deadline = Instant::now() + self.config.timeout;
-        if self.live_pool.is_some() {
-            for worker in &self.clients {
-                let (closed, failed_writer) = {
-                    let mut client = worker.client.lock();
-                    if self.concurrent_failure.load(Ordering::Acquire) {
-                        client.record_live_write_error();
+        // One thread per owner: a writer close waits for that owner's last
+        // adoption and syncs. Every accepted asynchronous control request must
+        // receive its reply before a session closes; otherwise the owner sees a
+        // peer close with accepted requests outstanding and must fail-stop into
+        // sealed recovery. So each thread drains its session after its writer,
+        // before the pool teardown.
+        let close_writers = self.live_pool.is_some();
+        let mut workers: Vec<_> = self.clients.iter().collect();
+        let closed = super::super::endpoint_map(&mut workers, |_, worker| {
+            let writer = if close_writers {
+                self.close_owner_writer(worker, shutdown_deadline)
+            } else {
+                Ok(())
+            };
+            let control = worker
+                .client
+                .lock()
+                .drain_pending_control(shutdown_deadline)
+                .map_err(LocalDbError::component);
+            Ok((writer, control))
+        });
+        // An error here is a close thread that did not run or panicked.
+        let closed = closed.unwrap_or_else(|error| {
+            drain_failed = true;
+            self.begin_failure(&error);
+            vec![(Err(error), Ok(()))]
+        });
+        let mut drained = Vec::with_capacity(closed.len());
+        for (writer, control) in closed {
+            if let Err(error) = writer {
+                drain_failed = true;
+                let previous = std::mem::replace(&mut result, Ok(()));
+                result = Err(match previous {
+                    Ok(()) => error,
+                    Err(primary) => {
+                        LocalDbError::new(format!("{primary}; live writer drain failed: {error}"))
                     }
-                    let closed =
-                        client.close_live_writer_until(&mut Vec::new(), None, shutdown_deadline);
-                    let failed_writer = if closed.is_err() {
-                        client.take_failed_live_writer()
-                    } else {
-                        None
-                    };
-                    (closed.map_err(LocalDbError::component), failed_writer)
-                };
-                // Publish poison before the potentially slow DMA retirement.
-                if let Err(error) = &closed {
-                    self.begin_failure(error);
-                }
-                // Ownership is detached under the client mutex; DMA retirement
-                // runs outside it, exactly as in the existing fail-stop path.
-                let closed = match failed_writer.map(|mut writer| writer.drain_failed()) {
-                    Some(Err(error)) => Err(match closed {
-                        Ok(()) => LocalDbError::component(error),
-                        Err(primary) => LocalDbError::new(format!(
-                            "{primary}; detached live writer drain failed: {error}"
-                        )),
-                    }),
-                    _ => closed,
-                };
-                if let Err(error) = closed {
-                    drain_failed = true;
-                    self.begin_failure(&error);
-                    let previous = std::mem::replace(&mut result, Ok(()));
-                    result = Err(match previous {
-                        Ok(()) => error,
-                        Err(primary) => LocalDbError::new(format!(
-                            "{primary}; live writer drain failed: {error}"
-                        )),
-                    });
-                }
+                });
             }
+            drained.push(control);
         }
-        // Every accepted asynchronous control request must receive its reply
-        // before a session closes; otherwise the owner sees a peer close with
-        // accepted requests outstanding and must fail-stop into sealed
-        // recovery. Drain after closing writers and before pool teardown.
-        for worker in &self.clients {
-            let mut client = worker.client.lock();
-            if let Err(error) = client.drain_pending_control(shutdown_deadline) {
-                combine_error(&mut result, LocalDbError::component(error));
+        for control in drained {
+            if let Err(error) = control {
+                combine_error(&mut result, error);
             }
         }
         // A failed close or drain retains the poisoned clients' controllers in
@@ -701,7 +595,6 @@ impl WriteCore {
                 combine_error(&mut result, LocalDbError::component(error));
             }
         }
-        let started = Instant::now();
         // A fail-stopped database never seals: its exports stay for recovery
         // and a sealed marker from a file of unknown content would launder the
         // truncation that recovery must report. `shutdown_result` reports the
@@ -718,28 +611,67 @@ impl WriteCore {
                 }
             }
         }
-        self.stats
-            .shutdown_seal_ns
-            .store(elapsed(started), Ordering::Relaxed);
         if result.is_ok() {
             result = after_seal(self);
+        }
+        // Reported only now: the owners still seal, but the region on disk is
+        // the previous one.
+        if let Some(deferral) = deferred_store {
+            combine_error(&mut result, deferral);
         }
         if let Err(error) = &result {
             self.fail(LocalDbError::new(error.message()));
         }
-        let started = Instant::now();
         for worker in &self.clients {
             if let Err(error) = worker.stop() {
                 combine_error(&mut result, error);
             }
         }
-        self.stats
-            .shutdown_join_ns
-            .fetch_add(elapsed(started), Ordering::Relaxed);
         // Release publishes completed joins before another shutdown returns.
         self.stopped.store(true, Ordering::Release);
         self.admission.notify_lifecycle();
         result
+    }
+
+    /// Closes the live writer of one owner at shutdown, failing the database
+    /// if that fails.
+    fn close_owner_writer(
+        &self,
+        worker: &super::super::ClientWorker,
+        deadline: Instant,
+    ) -> Result<(), LocalDbError> {
+        let (closed, failed_writer) = {
+            let mut client = worker.client.lock();
+            if self.concurrent_failure.load(Ordering::Acquire) {
+                client.record_live_write_error();
+            }
+            let closed = client.close_live_writer_until(&mut Vec::new(), None, deadline);
+            let failed_writer = if closed.is_err() {
+                client.take_failed_live_writer()
+            } else {
+                None
+            };
+            (closed.map_err(LocalDbError::component), failed_writer)
+        };
+        // Publish poison before the potentially slow DMA retirement.
+        if let Err(error) = &closed {
+            self.begin_failure(error);
+        }
+        // Ownership is detached under the client mutex; DMA retirement runs
+        // outside it, exactly as in the existing fail-stop path.
+        let closed = match failed_writer.map(|mut writer| writer.drain_failed()) {
+            Some(Err(error)) => Err(match closed {
+                Ok(()) => LocalDbError::component(error),
+                Err(primary) => LocalDbError::new(format!(
+                    "{primary}; detached live writer drain failed: {error}"
+                )),
+            }),
+            _ => closed,
+        };
+        if let Err(error) = &closed {
+            self.begin_failure(error);
+        }
+        closed
     }
 }
 

@@ -2762,7 +2762,7 @@ def admit_prepared_live_client(live_client, prep):
                     queue_geometry=prep["queue_geometry"])
     if "export_mode" in prep:
         expected["export_mode"] = "per_owner"
-    for key, default in (("lease_ahead", True), ("polled_writes", False), ("leased_write_window", None)):
+    for key, default in (("polled_writes", False), ("leased_write_window", None)):
         if key in live_client or key in prep:
             expected[key] = prep.get(key, default)
     if "write_mode" in prep:  # Only an admitted archive binary requests this key.
@@ -2831,8 +2831,7 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
     if job.get("nvmeof_route") == "live":
         live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
         prep["live_nvmeof"] = live_nvme_preparation(config, case, live_transport)
-        prep["live_nvmeof"].update(lease_ahead=job.get("live_lease_ahead", True),
-                                   polled_writes=job.get("live_polled_writes", False),
+        prep["live_nvmeof"].update(polled_writes=job.get("live_polled_writes", False),
                                    leased_write_window=job.get("live_leased_write_window"),
                                    queue_geometry={"io_queues": job.get("live_io_queues", 4),
                                                    "queue_size": job.get("live_io_queue_size", 128),

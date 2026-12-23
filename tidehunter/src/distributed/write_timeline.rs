@@ -360,7 +360,6 @@ struct Session {
     generation: u64,
     origin: Instant,
     export: WriteTimelineExport,
-    operations: HashMap<[u8; 16], usize>,
     versions: HashMap<BatchVersion, usize>,
     live_memberships: usize,
 }
@@ -488,7 +487,6 @@ impl WriteTimeline {
                     blocking_spans: Vec::new(),
                     owner_diagnostics: Vec::new(),
                 },
-                operations: HashMap::new(),
                 versions: HashMap::new(),
                 live_memberships: 0,
             });
@@ -690,16 +688,6 @@ impl WriteTimeline {
             index,
         })
     }
-    pub fn operation(&self, sample: WriteTimelineSample, operation: [u8; 16]) {
-        let mut guard = self.session.lock();
-        if let Some(s) = guard.as_mut()
-            && s.generation == sample.generation
-            && let Some(record) = s.export.records.get_mut(sample.index)
-        {
-            record.operation = Some(operation);
-            s.operations.insert(operation, sample.index);
-        }
-    }
     pub(crate) fn control_event(
         &self,
         stage: &'static str,
@@ -729,16 +717,20 @@ impl WriteTimeline {
         }
     }
 
-    pub fn batch(&self, operation: [u8; 16], version: BatchVersion) {
+    /// Links `sample` to the batch that carries its write: its header id and
+    /// version.
+    pub fn batch(&self, sample: WriteTimelineSample, operation: [u8; 16], version: BatchVersion) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self.session.lock();
         if let Some(s) = guard.as_mut()
-            && let Some(&index) = s.operations.get(&operation)
+            && s.generation == sample.generation
+            && let Some(record) = s.export.records.get_mut(sample.index)
         {
-            s.export.records[index].batch = Some(version);
-            s.versions.insert(version, index);
+            record.operation = Some(operation);
+            record.batch = Some(version);
+            s.versions.insert(version, sample.index);
         }
     }
     pub fn event(&self, sample: WriteTimelineSample, stage: WriteTimelineStage) {

@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// 19-bit location ID bound: 524,288 distinct `(partition, generation)` streams.
+/// IDs are never reused and every open that stores a region takes one per
+/// owner, so a database has `524,288 / owners` such opens: 16,384 at 32 owners.
 pub(crate) const MAX_LOCATIONS: usize = 1 << 19;
 /// Largest valid location ID.
 pub(crate) const MAX_LOCATION_ID: u32 = (MAX_LOCATIONS - 1) as u32;

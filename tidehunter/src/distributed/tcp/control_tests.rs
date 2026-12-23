@@ -142,6 +142,34 @@ fn every_burst_of_mixed_requests_completes_without_a_further_submit() {
     live_fencing::shutdown(&node, 1);
 }
 
+/// A published active stream is read while another thread holds the inventory;
+/// a stale epoch and a sealed one still get the locked lookup's refusal.
+#[test]
+fn active_stream_lookup_takes_no_inventory_lock() {
+    let temp = tempdir::TempDir::new("control-active-lookup").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config, metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    let held = node.inventory.lock();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let reader = node.clone();
+    let thread = std::thread::spawn(move || {
+        sender
+            .send(reader.control_context.active_log(1).is_ok())
+            .unwrap();
+    });
+    assert!(receiver.recv_timeout(PROGRESS_CAP).unwrap());
+    drop(held);
+    thread.join().unwrap();
+
+    assert!(node.control_context.active_log(2).is_err());
+    node.inventory.lock().seal(1).unwrap();
+    assert!(
+        node.control_context.active_log(1).is_err(),
+        "a sealed epoch stayed published"
+    );
+}
+
 /// The retired CheckpointPosition tag reaches the owner as a clear refusal,
 /// not as a position proof or a flush barrier.
 #[test]
@@ -874,7 +902,6 @@ pub(super) mod live_fencing {
                     token: extent.token,
                     through: extent.start,
                     close: true,
-                    lease_next: false,
                 },
             );
         }
@@ -1202,7 +1229,6 @@ pub(super) mod live_fencing {
                 token: leased.extent.token,
                 through: leased.extent.start + frame.len() as u64,
                 close: true,
-                lease_next: false,
             },
         );
         let receipt = log.receipt_page(0, 1).unwrap()[0];
@@ -1270,19 +1296,23 @@ pub(super) mod live_fencing {
                         .unwrap()
                         .write_all_at(&skip, current.extent.start % current.extent.segment.bytes)
                         .unwrap();
-                    let Response::LiveAdopted(adopted) = extent_exchange(
+                    let Response::LiveAdopted(_) = extent_exchange(
                         &node,
                         Request::AdoptLiveExtent {
                             epoch: 1,
                             token: current.extent.token,
                             through: current.extent.start,
                             close: true,
-                            lease_next: true,
                         },
                     ) else {
+                        panic!("expected close")
+                    };
+                    let Response::LiveLeased(next) =
+                        extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+                    else {
                         panic!("expected next lease")
                     };
-                    current = adopted.next.unwrap();
+                    current = next;
                 }
                 assert_eq!(current.extent.segment.file_index, 1);
             }
@@ -1449,7 +1479,6 @@ pub(super) mod live_fencing {
                             token,
                             through,
                             close: false,
-                            lease_next: false,
                         },
                     );
                     adopted.send(response).expect("test receiver dropped");
@@ -1785,7 +1814,6 @@ pub(super) mod live_fencing {
                 token: leased.extent.token,
                 through: offset + frame.len() as u64,
                 close: false,
-                lease_next: false,
             },
         ) else {
             panic!("expected adoption")
@@ -1864,19 +1892,23 @@ pub(super) mod live_fencing {
             skip[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
             file.write_all_at(&skip, offset + frame.len() as u64)
                 .unwrap();
-            let Response::LiveAdopted(adopted) = extent_exchange(
+            let Response::LiveAdopted(_) = extent_exchange(
                 node,
                 Request::AdoptLiveExtent {
                     epoch: 1,
                     token: leased.extent.token,
                     through: leased.extent.start + frame.len() as u64,
                     close: true,
-                    lease_next: sequence + 1 < extents,
                 },
             ) else {
                 panic!("expected adopted history")
             };
-            if let Some(next) = adopted.next {
+            if sequence + 1 < extents {
+                let Response::LiveLeased(next) =
+                    extent_exchange(node, Request::LeaseLiveExtent { epoch: 1 })
+                else {
+                    panic!("expected next lease")
+                };
                 leased = next;
             }
         }
@@ -2146,19 +2178,23 @@ pub(super) mod live_fencing {
                     .unwrap();
             }
             let token = extent.token;
-            let Response::LiveAdopted(adopted) = extent_exchange(
+            let Response::LiveAdopted(_) = extent_exchange(
                 &node,
                 Request::AdoptLiveExtent {
                     epoch: 1,
                     token,
                     through: end,
                     close: true,
-                    lease_next: extent_index == 0,
                 },
             ) else {
                 panic!("expected adopted history")
             };
-            if let Some(next) = adopted.next {
+            if extent_index == 0 {
+                let Response::LiveLeased(next) =
+                    extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+                else {
+                    panic!("expected next lease")
+                };
                 leased = next;
             }
         }
@@ -2372,7 +2408,6 @@ pub(super) mod live_fencing {
                     token: leased.extent.token,
                     through: leased.extent.start + 2 * 4096,
                     close: true,
-                    lease_next: false,
                 },
                 4096,
                 &completed,
@@ -2478,7 +2513,6 @@ pub(super) mod live_fencing {
                 token: leased.extent.token,
                 through: leased.extent.start + frame.len() as u64,
                 close: false,
-                lease_next: false,
             };
             assert!(is_stream_request(&request));
             let encoded = wire_codec(HARD_FRAME_LIMIT).serialize(&request).unwrap();
@@ -2494,7 +2528,6 @@ pub(super) mod live_fencing {
             };
             assert_eq!(reply.adoption.receipt_count, 1);
             assert_eq!(reply.adoption.token, leased.extent.token);
-            assert!(reply.next.is_none());
             // Neither tier requests a sync per adoption: synchronous frames are
             // FUA- or flush-covered before acknowledgement.
             assert_eq!(log.frontier().unwrap().stats().flush_requests, 0);
@@ -2512,16 +2545,13 @@ pub(super) mod live_fencing {
                 token: leased.extent.token,
                 through: frame.len() as u64,
                 close: true,
-                lease_next: true,
             };
             assert!(command(&node, 3, request, 4096, &completed).is_ok());
             let Response::LiveAdopted(closed) = receive(&completions, 3).response.unwrap() else {
-                panic!("expected close and next extent")
+                panic!("expected close")
             };
             assert!(closed.adoption.closed);
             assert_eq!(closed.adoption.adopted_end, frame.len() as u64);
-            let next = closed.next.unwrap();
-            assert_eq!(next.extent.start, leased.extent.end);
             // Extent close requests the fragment-boundary sync.
             entered.recv_timeout(PROGRESS_CAP).unwrap();
             assert_eq!(log.frontier().unwrap().stats().flush_requests, 1);
@@ -2563,7 +2593,6 @@ pub(super) mod live_fencing {
                     token: leased.extent.token,
                     through: (sequence + 1) * 4096,
                     close: false,
-                    lease_next: false,
                 },
             ) else {
                 panic!("expected native adoption")
@@ -2585,7 +2614,6 @@ pub(super) mod live_fencing {
                 token: leased.extent.token,
                 through: 3 * 4096,
                 close: true,
-                lease_next: false,
             },
         ) else {
             panic!("expected native close")
@@ -2676,7 +2704,6 @@ pub(super) mod live_fencing {
                         token: leased.extent.token,
                         through: frame.len() as u64,
                         close: false,
-                        lease_next: false,
                     },
                     4096,
                     &completed
@@ -2727,7 +2754,6 @@ pub(super) mod live_fencing {
                         token: leased.extent.token,
                         through: frame.len() as u64,
                         close: false,
-                        lease_next: false,
                     },
                     4096,
                     &completed
@@ -2903,19 +2929,22 @@ pub(super) mod live_fencing {
             (first.extent.start + 4096) % first.extent.segment.bytes,
         )
         .unwrap();
-        let Response::LiveAdopted(closed) = extent_exchange(
+        let Response::LiveAdopted(_) = extent_exchange(
             &node,
             Request::AdoptLiveExtent {
                 epoch: 1,
                 token: first.extent.token,
                 through: first.extent.start + 4096,
                 close: true,
-                lease_next: true,
             },
         ) else {
+            panic!("expected close")
+        };
+        let Response::LiveLeased(next) =
+            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        else {
             panic!("expected current writer's next extent")
         };
-        let next = closed.next.unwrap();
         assert_eq!(next.extent.start, first.extent.end);
         // Acquire observes any terminal failure published by either worker.
         assert!(!node.control_context.poison_pending.load(Ordering::Acquire));
@@ -2941,7 +2970,6 @@ pub(super) mod live_fencing {
                 token: next.extent.token,
                 through: next.extent.start + 4096,
                 close: false,
-                lease_next: false,
             },
         ) else {
             panic!("current writer must remain valid")
@@ -2951,6 +2979,180 @@ pub(super) mod live_fencing {
         drop(log);
         shutdown(&node, 1);
     }
+    #[test]
+    fn a_write_held_at_the_target_lands_before_the_old_epoch_is_scanned() {
+        // A command the target admitted before the fence still executes after
+        // write protection; only disabling the namespace waits for it. Run
+        // late, it lands behind the SEAL record and the owner cannot open the
+        // stream again. The fixture models the kernel: the held command runs
+        // when its namespace is disabled.
+        for seal in [false, true] {
+            let temp = tempdir::TempDir::new("live-held-write").unwrap();
+            let configfs = temp.path().join("configfs");
+            let state_dir = temp.path().join("target");
+            fs::create_dir(&configfs).unwrap();
+            fs::create_dir(&state_dir).unwrap();
+            for directory in ["hosts", "ports", "subsystems"] {
+                fs::create_dir(configfs.join(directory)).unwrap();
+            }
+            let mut config = config(&temp.path().join("node"));
+            config.partition.fragment_bytes = 16 * 1024;
+            config.partition.wal_file_bytes = 32 * 1024;
+            config.live_target = Some(LiveTargetConfig {
+                address: "127.0.0.1".into(),
+                service: 4420,
+                transport: NvmeofTransport::Tcp,
+                host_nqn: crate::distributed::tcp::host_identity::effective_host_nqn(
+                    &config.partition.inventory.database,
+                    config.partition.partition,
+                ),
+                port_id: 42,
+                state_dir,
+                commissioning_port_id: 43,
+                commissioning_service: 4421,
+            });
+            let open = || {
+                StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs.clone())
+                    .unwrap()
+            };
+            let node = open();
+            node.set_durability(DurabilityConfig::default()).unwrap();
+            fence(&node, 1).unwrap();
+            let Response::LiveLeased(leased) =
+                extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+            else {
+                panic!("expected the first extent")
+            };
+            let group = CompleteGroup::new_live(
+                &append_shape(&node),
+                vec![batch(&config, 1, 0)],
+                config.partition.batch_limits,
+                config.partition.group_limits,
+            )
+            .unwrap();
+            let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(&leased.extent.segment.path)
+                .unwrap();
+            let offset = leased.extent.start % leased.extent.segment.bytes;
+            let held = Mutex::new(Some(frame));
+            // The admitted command: it runs once, whoever gets to it first.
+            let execute = Arc::new(move || {
+                let command = held.lock().take();
+                if let Some(frame) = command {
+                    file.write_all_at(&frame, offset).unwrap();
+                }
+            });
+            let enable = configfs
+                .join("subsystems")
+                .join(&leased.binding.nqn)
+                .join(format!("namespaces/{}/enable", leased.binding.nsid));
+            let drain = execute.clone();
+            node.with_live_target(|target| {
+                target.set_configfs_hook(Box::new(move |_| {
+                    // A disabled namespace: the kernel call that disabled it
+                    // returned only after the admitted command ran.
+                    if fs::read_to_string(&enable).is_ok_and(|state| state.trim() == "0") {
+                        drain();
+                    }
+                    Ok(())
+                }));
+            });
+            if seal {
+                assert!(matches!(
+                    extent_exchange(&node, Request::Seal { epoch: 1 }),
+                    Response::Sealed
+                ));
+            } else {
+                fence(&node, 2).unwrap();
+            }
+            // A target that did not drain the command runs it now.
+            execute();
+            drop(node);
+            let node = open();
+            assert_eq!(
+                node.sealed_log_for_test(1).receipt_count(),
+                1,
+                "seal={seal}: the held write belongs to the sealed stream"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_stale_shutdown_releases_no_pin() {
+        let temp = tempdir::TempDir::new("live-stale-shutdown").unwrap();
+        let (_config, node) = open_live(temp.path());
+        let Response::LiveLeased(_) = extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        else {
+            panic!("expected the first extent")
+        };
+        fence(&node, 2).unwrap();
+        assert!(node.inventory.lock().pin_file_for_test([7; 16], 1, 1, 0));
+        node.with_lifecycle(|inventory, slot| {
+            let target = slot.as_mut().expect("live target installed");
+            assert!(NodeInventory::shutdown_live_target(inventory, target, 1).is_err());
+        });
+        assert!(
+            node.inventory.lock().live_pins.contains_key(&[7; 16]),
+            "a fenced authority released the pins of the current one"
+        );
+        shutdown(&node, 2);
+    }
+
+    #[test]
+    fn a_fence_drains_only_the_files_still_in_use() {
+        // Files the allocator passed hold no unfinished write: the drain must
+        // not grow with them, also after a lease lapse protected every file
+        // without draining one.
+        const POSITION_FILE: u64 = 40;
+        for lapsed in [false, true] {
+            let temp = tempdir::TempDir::new("live-drain-bound").unwrap();
+            let (config, node) = open_live(temp.path());
+            let Response::LiveLeased(_) =
+                extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+            else {
+                panic!("expected the first extent")
+            };
+            node.stop_file_preparers_for_test();
+            let log = node.inventory.lock().active(1).unwrap();
+            let file_bytes = config.partition.wal_file_bytes;
+            let epoch_dir = config.root.join("epoch_0000000000000001");
+            node.with_lifecycle(|inventory, slot| {
+                let target = slot.as_mut().expect("live target installed");
+                for file in 1..=POSITION_FILE {
+                    fs::write(
+                        epoch_dir.join(format!("wal_{file:016x}")),
+                        vec![0u8; file_bytes as usize],
+                    )
+                    .unwrap();
+                    NodeInventory::publish_permanent_segment(
+                        inventory,
+                        target,
+                        &log.live_segment(file).unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                }
+                if lapsed {
+                    super::super::super::inventory::lease::protect_lapsed_epoch(inventory, slot, 1)
+                        .unwrap();
+                }
+            });
+            // Files 1..POSITION_FILE are passed; file 0 holds the open extent
+            // and the allocator stands in file POSITION_FILE.
+            log.set_live_position_for_test(POSITION_FILE * file_bytes, POSITION_FILE);
+            drop(log);
+            fence(&node, 2).unwrap();
+            assert_eq!(
+                node.with_live_target(|target| target.drains),
+                2,
+                "lapsed={lapsed}"
+            );
+            shutdown(&node, 2);
+        }
+    }
+
     #[test]
     fn leased_lost_reply_recovery_fences_an_unreported_written_prefix() {
         let temp = tempdir::TempDir::new("live-lost-lease-reply").unwrap();
@@ -3024,7 +3226,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 47);
+    assert_eq!(PROTOCOL, 48);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -3096,8 +3298,6 @@ fn max_reads_and_live_resolution_follow_the_negotiated_limit() {
     }
 }
 
-#[path = "control_tests/current_file_cap_tests.rs"]
-mod current_file_cap_tests;
 #[path = "control_tests/lifetime_export_tests.rs"]
 mod lifetime_export_tests;
 
@@ -4263,6 +4463,11 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected live lease");
         };
+        // The test rewrites WAL files: the preparer of the lease must not
+        // export one of them meanwhile. Waiting first makes its publication
+        // part of every run, so all runs take the same configfs steps.
+        live_fencing::wait_prepared(&node.log_for_test(1), 1);
+        node.stop_file_preparers_for_test();
         let epoch_dir = config.root.join("epoch_0000000000000001");
         let file_bytes = config.partition.wal_file_bytes as usize;
         fs::write(
@@ -4278,6 +4483,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected fence status");
         };
+        live_fencing::wait_prepared(&node.log_for_test(2), 1);
         node.stop_file_preparers_for_test();
         let count = Arc::new(AtomicUsize::new(0));
         let counter = count.clone();
@@ -4329,6 +4535,11 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected live lease");
         };
+        // The test rewrites WAL files: the preparer of the lease must not
+        // export one of them meanwhile. Waiting first makes its publication
+        // part of every run, so all runs take the same configfs steps.
+        live_fencing::wait_prepared(&node.log_for_test(1), 1);
+        node.stop_file_preparers_for_test();
         let epoch_dir = config.root.join("epoch_0000000000000001");
         let file_bytes = config.partition.wal_file_bytes as usize;
         fs::write(
@@ -4344,6 +4555,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected fence status");
         };
+        live_fencing::wait_prepared(&node.log_for_test(2), 1);
         node.stop_file_preparers_for_test();
         let mut seen = 0usize;
         let mut crashed = false;
@@ -4433,6 +4645,9 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
     else {
         panic!("expected live lease");
     };
+    // The test rewrites WAL files: the preparer of the lease must not export
+    // one of them meanwhile.
+    node.stop_file_preparers_for_test();
     let epoch_dir = config.root.join("epoch_0000000000000001");
     let file_bytes = config.partition.wal_file_bytes as usize;
     for index in 0..1025u64 {
@@ -5329,6 +5544,9 @@ fn archive_retirement_tears_down_multiple_shards() {
     else {
         panic!("expected live lease");
     };
+    // The test rewrites WAL files: the preparer of the lease must not export
+    // one of them meanwhile.
+    node.stop_file_preparers_for_test();
     let epoch_dir = config.root.join("epoch_0000000000000001");
     let file_bytes = config.partition.wal_file_bytes as usize;
     for index in 0..1025u64 {
@@ -5464,6 +5682,9 @@ fn archive_retirement_ack_deduplicates_identities() {
     else {
         panic!("expected live lease");
     };
+    // The test rewrites WAL files: the preparer of the lease must not export
+    // one of them meanwhile.
+    node.stop_file_preparers_for_test();
     let epoch_dir = config.root.join("epoch_0000000000000001");
     let file_bytes = config.partition.wal_file_bytes as usize;
     fs::write(

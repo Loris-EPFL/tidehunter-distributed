@@ -305,7 +305,7 @@ def _postcheck_result(job, receipt, result):
         if job["backend"] != "native":
             if not isinstance(phase.get("read_counters"), dict):
                 raise RuntimeError(f"{job['case_id']}/{name}: read bracket missing")
-            for field in ("grant_hits", "submit_samples"):
+            for field in ("grant_misses", "submit_samples"):
                 if phase.get(field) is None:
                     raise RuntimeError(f"{job['case_id']}/{name}: {field} missing")
     rows = paper_campaign._paper_phase_rows(result, _row_context(job), job)

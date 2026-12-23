@@ -108,6 +108,8 @@ pub(super) struct ControlContext {
     /// `inventory`, held across lifecycle and live target syncs.
     pub(super) lifecycle: inventory::LifecycleGate,
     pub(super) readers: Arc<parking_lot::RwLock<inventory::ReaderAuthority>>,
+    /// The active stream as the inventory publishes it; see [`Self::active_log`].
+    pub(super) active: inventory::ActiveStream,
     /// A lifecycle drop sets this under the live-control and lifecycle gates.
     /// Session sweeps acquire it; a queued fence rechecks under those gates.
     pub(super) closed: AtomicBool,
@@ -210,9 +212,9 @@ pub(super) struct ControlWork {
     pub(super) submitted: Option<Instant>,
     pub(super) charge: usize,
     pub(super) completed: mpsc::SyncSender<reactor::WorkCompletion>,
-    /// Durable-progress requests only: wakes the session once the reply is
-    /// published. Drops after `complete`/`deliver` on every path of `run`, or
-    /// moves into the parked hub waiter.
+    /// Wakes the session once the reply is published. Drops after
+    /// `complete`/`deliver` on every path of `run`, or moves into the parked
+    /// hub waiter. `None` for a submission that has no session.
     pub(super) progress: Option<super::progress_wait::CompletionNotify>,
 }
 
@@ -402,12 +404,11 @@ impl Shared {
         {
             return;
         }
-        // `active` also rejects a stale or sealed authority and an unhealthy
+        // `active_log` rejects a stale or sealed authority and an unhealthy
         // inventory, so a poisoned or closing owner is skipped cleanly. The
         // log handle is taken first: `trigger_file_preparation` takes the
         // preparer registry (a leaf lock) and must not run under the inventory.
-        let log = self.context.inventory.lock().active(epoch);
-        if let Ok(log) = log {
+        if let Ok(log) = self.context.active_log(epoch) {
             self.trigger_file_preparation(&log);
         }
     }
@@ -1476,19 +1477,19 @@ fn run(shared: &Shared) {
                     shared.context.coordinator_lease.check_writable(epoch)?;
                     #[cfg(test)]
                     let prelog_started = Instant::now();
-                    let log = shared.context.inventory.lock().active(epoch)?;
+                    let log = shared.context.active_log(epoch)?;
                     #[cfg(test)]
-                    let prelog_inventory_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let prelog_inventory_ns =
+                        prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     #[cfg(test)]
                     let prelog_started = Instant::now();
                     let frontier = shared.frontier_for(&log)?;
                     #[cfg(test)]
-                    let prelog_frontier_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let adoption = matches!(&request, Request::AdoptLiveExtent { ..
-});
+                    let prelog_frontier_ns =
+                        prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let adoption = matches!(&request, Request::AdoptLiveExtent { .. });
                     let closes_extent =
-                        matches!(&request, Request::AdoptLiveExtent { close: true, ..
-});
+                        matches!(&request, Request::AdoptLiveExtent { close: true, .. });
                     // frontier_for freezes this authoritative policy before
                     // any extent can be returned to the coordinator.
                     let reply = shared.context.handle_live_extent(request)?;
@@ -1496,7 +1497,6 @@ fn run(shared: &Shared) {
                     {
                         let lease = match &reply {
                             Response::LiveLeased(leased) => Some(leased),
-                            Response::LiveAdopted(adopted) => adopted.next.as_ref(),
                             _ => None,
                         };
                         if let Some(leased) = lease {
@@ -1504,7 +1504,10 @@ fn run(shared: &Shared) {
                             let mut profiles = shared.grant_profiles.lock();
                             if profiles.0.len() < 64 {
                                 let file_index = leased.extent.segment.file_index;
-                                let new_file = profiles.0.last().is_none_or(|last| last.file_index != file_index);
+                                let new_file = profiles
+                                    .0
+                                    .last()
+                                    .is_none_or(|last| last.file_index != file_index);
                                 profiles.0.push(TestGrantProfile {
                                     envelope_id: id,
                                     file_index,
@@ -1521,9 +1524,7 @@ fn run(shared: &Shared) {
                             }
                         }
                     }
-                    if matches!(&reply, Response::LiveLeased(_))
-                        || matches!(&reply, Response::LiveAdopted(adopted) if adopted.next.is_some())
-                    {
+                    if matches!(&reply, Response::LiveLeased(_)) {
                         shared.trigger_file_preparation(&log);
                     }
                     // Adoption itself requests no per-frame sync. Extent close
@@ -1902,6 +1903,20 @@ pub(super) fn deliver(
 }
 
 impl ControlContext {
+    /// The active log of `epoch`. A published stream is read without the
+    /// inventory lock; every other case takes it and gets its error.
+    pub(super) fn active_log(
+        &self,
+        epoch: u64,
+    ) -> Result<Arc<super::super::storage::PartitionLog>, TcpError> {
+        if !self.terminal.load(Ordering::Acquire)
+            && let Some(active) = self.active.load().as_deref()
+            && active.0 == epoch
+        {
+            return Ok(Arc::clone(&active.1));
+        }
+        self.inventory.lock().active(epoch)
+    }
     /// Queue the deferred teardown of superseded archive shards. Does not
     /// join earlier workers, so ArchiveReady is never delayed by a previous
     /// teardown. A spawn failure keeps the NQNs for the next retirement retry.
@@ -2361,7 +2376,6 @@ impl ControlContext {
             match result {
                 Ok((_, true)) => log.live_file_published(),
                 Ok((_, false)) => {}
-                Err(error) if error.is_current_file_cap_exhausted() => {}
                 Err(_) => {
                     log.poison_writer();
                     self.poison_readers();
@@ -2392,7 +2406,7 @@ impl ControlContext {
     ) -> Result<LiveLeased, TcpError> {
         #[cfg(test)]
         let lookup_started = Instant::now();
-        let log = self.inventory.lock().active(epoch)?;
+        let log = self.active_log(epoch)?;
         #[cfg(test)]
         let lookup_inventory_wait_ns =
             lookup_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -2547,30 +2561,8 @@ impl ControlContext {
                 token,
                 through,
                 close,
-                lease_next,
             } => {
-                if lease_next && !close {
-                    return Err(TcpError::new("next live extent requires close"));
-                }
-                let log = self.inventory.lock().active(epoch)?;
-                // A rollover that would start past the cap is refused before
-                // the adoption is applied, so the request is all or nothing.
-                if lease_next {
-                    let next_file = log
-                        .next_live_grant_file_index()
-                        .map_err(TcpError::component)?;
-                    if next_file >= super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
-                        let config = log.config();
-                        return Err(TcpError::current_file_cap(
-                            super::super::nvmeof::CurrentFileCapExhausted {
-                                database: config.inventory.database,
-                                partition: config.partition,
-                                current_files: next_file,
-                                cap: super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
-                            },
-                        ));
-                    }
-                }
+                let log = self.active_log(epoch)?;
                 let (adoption, profile) = log
                     .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
                     .map_err(|error| {
@@ -2592,27 +2584,7 @@ impl ControlContext {
                         }
                         TcpError::component(error)
                     })?;
-                // A close-and-successor pair whose owner reply was lost is not
-                // replayed by resume; if the owner applied the close, probing
-                // Current as closed is refused as a mismatch before any second
-                // grant. If the owner had not applied it, the retried pair can
-                // overlap the old session and lose at live extent already open,
-                // which is a fail-stop, not a double grant. This pair is used
-                // only when lease_ahead is false; the campaign default is true.
-                let next = if lease_next {
-                    Some(self.lease_live_published(
-                        epoch,
-                        None,
-                        super::inventory::InlineExport::Rollover,
-                    )?)
-                } else {
-                    None
-                };
-                Ok(Response::LiveAdopted(LiveAdopted {
-                    adoption,
-                    next,
-                    profile,
-                }))
+                Ok(Response::LiveAdopted(LiveAdopted { adoption, profile }))
             }
             _ => Err(TcpError::new("not a live extent control request")),
         }
@@ -2651,7 +2623,7 @@ impl ControlContext {
                         "unknown live epoch pin; outcome may be unknown",
                     ))
                 };
-                (result, !inventory.healthy)
+                (result, !inventory.healthy())
             };
             if failed {
                 self.poison_readers();
@@ -2848,7 +2820,12 @@ impl ControlContext {
                 // place, once per file: no list is materialized.
                 let file_bytes = log.config().wal_file_bytes;
                 for file in 0..count {
-                    if log.is_pending_file_retirement(file * file_bytes) {
+                    // An exported file needs no new export and no file stat.
+                    if inventory
+                        .live_bindings
+                        .contains_key(&(authority_epoch, file))
+                        || log.is_pending_file_retirement(file * file_bytes)
+                    {
                         continue;
                     }
                     let segment = match log.live_segment(file) {
@@ -2866,9 +2843,6 @@ impl ControlContext {
                     ) {
                         drop(inventory);
                         drop(lifecycle);
-                        if error.is_current_file_cap_exhausted() {
-                            return Err(error);
-                        }
                         log.poison_writer();
                         self.poison_readers();
                         return Err(TcpError::new(format!(
@@ -2987,7 +2961,7 @@ impl ControlContext {
                     for decoded in page.groups {
                         for receipt in decoded.receipts {
                             plans.push(
-                                log.resolve_live_batch(receipt)
+                                log.lease_replayed_batch(receipt, decoded.frame_end)
                                     .map_err(TcpError::component)?,
                             );
                             receipts.push(Receipt {

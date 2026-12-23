@@ -582,7 +582,6 @@ struct Remote {
     relocator: relocation::RemoteRelocator,
     /// Shared only with the relocation worker, which `relocator` joins.
     db: Arc<ConcurrentRemoteDatabase>,
-    epoch: u64,
     scalar_read: Stage,
     bulk_read: Stage,
     write_commit: Stage,
@@ -786,21 +785,6 @@ impl Db {
         }
     }
 
-    /// Owner persistence counters of each owner as `(partition, counters)`,
-    /// in endpoint order. `None` for the native backend.
-    pub fn owner_storage_stats_by_partition(
-        &self,
-    ) -> Result<Option<Vec<(u32, super::storage::PartitionStats)>>> {
-        match &self.backend {
-            Backend::Remote(remote) => remote
-                .db
-                .storage_stats_by_partition()
-                .map(Some)
-                .map_err(remote_error),
-            Backend::Native(_) => Ok(None),
-        }
-    }
-
     /// Upper mutation version of the remote published cut (the logical
     /// frontier); `None` before the first publication and for the native
     /// backend. Benchmark observation only.
@@ -950,7 +934,6 @@ impl Db {
         let capture_id =
             kv_capture::open(path, &shape, Some(&db.database_id())).map_err(DbError::from)?;
         db.configure_sui_read_cache();
-        let epoch = db.epoch();
         let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(remote_error)?);
         let profile = db.read_profile_monitor();
         let relocator =
@@ -973,7 +956,6 @@ impl Db {
             Backend::Remote(Remote {
                 relocator,
                 db,
-                epoch,
                 scalar_read: Stage::default(),
                 bulk_read: Stage::default(),
                 write_commit: Stage::default(),
@@ -1302,10 +1284,6 @@ impl Db {
             set("scalar_read_ns_available", read_timing_available);
             set("bulk_read_ns_available", read_timing_available);
             set("read_index_ns_available", read_timing_available);
-            set(
-                "coordinator_outcome_resident_bytes",
-                remote.db.metadata_history_bytes() as u64,
-            );
             visit_stages!(set, remote, scalar_read, bulk_read);
             set(
                 "write_commit_ns",
@@ -1526,10 +1504,6 @@ impl Db {
             set("scalar_read_ns_available", read_timing_available);
             set("bulk_read_ns_available", read_timing_available);
             set("read_index_ns_available", read_timing_available);
-            set(
-                "coordinator_outcome_resident_bytes",
-                remote.db.try_metadata_history_bytes()? as u64,
-            );
             visit_stages!(set, remote, scalar_read, bulk_read);
             set(
                 "write_commit_ns",
@@ -2043,17 +2017,11 @@ impl Db {
             .engine_ops
             .as_ref()
             .map(EngineOpMetrics::write_batch_times_timer);
-        let sequence = self.operations.fetch_add(1, Ordering::Relaxed);
-        let mut operation = [0u8; 16];
-        operation[..8].copy_from_slice(&remote.epoch.to_le_bytes());
-        operation[8..].copy_from_slice(&sequence.to_le_bytes());
-        if let Some(sample) = sample {
-            remote.db.write_timeline.operation(sample, operation);
-        }
+        self.operations.fetch_add(1, Ordering::Relaxed);
         self.run_commit(&remote.write_commit, || {
             remote
                 .db
-                .write_batch_traced(operation, mutations, sample)
+                .write_batch_traced(mutations, sample)
                 .map(|_| ())
                 .map_err(remote_error)
         })
@@ -2191,16 +2159,6 @@ impl Db {
                     db.live_read_submission_count(),
                 ))
             }
-            _ => None,
-        }
-    }
-    pub fn remote_keyspace_cache_counters(
-        &self,
-    ) -> Option<
-        [super::remote_db::PerKeyspaceReadCacheStats; super::remote_db::KEYSPACE_COUNTER_COUNT],
-    > {
-        match &self.backend {
-            Backend::Remote(remote) => Some(remote.db.per_keyspace_read_cache_stats()),
             _ => None,
         }
     }

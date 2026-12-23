@@ -184,12 +184,10 @@ impl Fixture {
             max_admitted_batches: 8192,
             max_pending_batches: 64,
             fixed_window: false,
-            pin_hash_owner: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
             inbox_spin_us: 0,
             ack_spin_us: 0,
             owner_append_occupancy: 16,
-            pipelined_writes: true,
             leased_submit_redrain: true,
             target_inflight: None,
             max_wait_us: 0,
@@ -206,7 +204,6 @@ impl Fixture {
             coordinator_lease_ms: 5_000,
             resume_transient_writes: true,
             live_nvme: LiveClientConfig {
-                lease_ahead: true,
                 polled_writes: false,
                 host_nqn: "nqn.2026-01.test:r1-relocation".into(),
                 host_id: [5; 16],
@@ -221,7 +218,6 @@ impl Fixture {
                 archive_queue_size: None,
                 archive_read_io_cap: None,
             },
-            durable_cut: Default::default(),
             frame_packing: Default::default(),
             // These fixtures exercise full-budget relocation against
             // native_config's 100%; the production default of 5% is pinned
@@ -424,6 +420,11 @@ fn a_filter_read_error_defers_or_stops_the_pass_by_kind() {
     db.flush().unwrap();
     let remote = db.remote_for_test();
     let cancel = AtomicBool::new(false);
+    // The filter values come from a page read; when it fails, the pass reads
+    // each record alone and classifies that read's error.
+    remote
+        .value_reader()
+        .set_read_many_fault_for_test(Some(std::io::ErrorKind::TimedOut));
     for kind in [
         std::io::ErrorKind::TimedOut,
         std::io::ErrorKind::NotConnected,

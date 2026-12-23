@@ -68,6 +68,27 @@ fn insertion_bypasses_after_bounded_clock_work() {
 }
 
 #[test]
+fn a_batch_fill_admits_every_member_across_shards() {
+    let cache = ReadCache::new(64 * 1024 * 1024);
+    assert!(cache.shards.len() > 1, "the batch must cross shards");
+    // 40 KiB members share a shard often enough that one hold ends at the
+    // copy bound; the last member takes the path that copies outside the lock.
+    let records: Vec<_> = (0..128)
+        .map(|version| record(version, &[version as u8; 40 * 1024]))
+        .chain([record(128, &[7; COPY_UNDER_LOCK_BYTES + 1])])
+        .collect();
+    cache.insert_batch(
+        records
+            .iter()
+            .map(|(key, value)| cache.prepare_post_publish(key.identity, key.keyspace, value))
+            .collect(),
+    );
+    for (key, value) in &records {
+        assert_eq!(cache.get(key.identity, key.keyspace).as_ref(), Some(value));
+    }
+}
+
+#[test]
 fn large_budget_metadata_is_predictable_without_allocating() {
     let budget = 4usize * 1024 * 1024 * 1024;
     let metadata = ReadCache::metadata_bytes(budget);
@@ -720,9 +741,9 @@ fn disabled_cache_takes_no_lock_and_records_no_counter() {
     drop(guards);
     for shard in cache.shards.iter() {
         assert_eq!(
-            shard.table.stats().acquisitions,
-            1,
-            "only the test itself locked the shard"
+            shard.locks.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the disabled cache locked a shard"
         );
     }
     let stats = cache.stats();
@@ -739,10 +760,9 @@ fn disabled_cache_takes_no_lock_and_records_no_counter() {
     );
     assert!(
         cache
-            .shard_stats()
             .shards
             .iter()
-            .all(|shard| shard.misses == 0),
+            .all(|shard| load(&shard.counters.misses) == 0),
         "a disabled cache touches no shard counter"
     );
 }
@@ -783,13 +803,19 @@ fn shards_are_independent_and_statistics_sum_across_them() {
         assert!(cache.get(key.identity, key.keyspace).is_none());
         assert!(cache.insert_verified(*key, value));
     }
-    let load = cache.shard_stats();
-    assert_eq!(load.shards.len(), 4);
-    assert_eq!(load.shards[0].entries, 10);
-    assert_eq!(
-        load.shards.iter().map(|shard| shard.entries).sum::<usize>(),
-        40
-    );
+    let entries: Vec<usize> = cache
+        .shards
+        .iter()
+        .map(|shard| {
+            shard
+                .counters
+                .entries
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .collect();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0], 10);
+    assert_eq!(entries.iter().sum::<usize>(), 40);
     let stats = cache.stats();
     assert_eq!(stats.entries, 40);
     assert_eq!(stats.inserts, 40);
@@ -889,7 +915,11 @@ fn a_small_value_takes_its_shard_lock_once_and_a_large_one_twice() {
         1,
         "premise: one shard counts every lock"
     );
-    let locks = |cache: &ReadCache| cache.shards[0].table.stats().acquisitions;
+    let locks = |cache: &ReadCache| {
+        cache.shards[0]
+            .locks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
     for (version, len, expected) in [(1, 1024, 1), (2, COPY_UNDER_LOCK_BYTES + 1, 2)] {
         let (reference, _) = record(version, b"value");
         let value = Bytes::from(vec![7; len]);

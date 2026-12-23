@@ -104,7 +104,6 @@ fn try_open_fixture(
         metrics(),
         events,
         Some(configfs),
-        None,
     )
 }
 

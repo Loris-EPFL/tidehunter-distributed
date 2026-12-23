@@ -1,9 +1,6 @@
 use super::*;
 
 const DB: [u8; 16] = [7; 16];
-/// Owner fragment size of the tracker tests. With two owners the default byte
-/// trigger is `2 * FRAGMENT` = 64 MiB.
-const FRAGMENT: u64 = 32 << 20;
 
 fn record(truncations: Vec<EpochCut>) -> CutRecord {
     CutRecord {
@@ -401,195 +398,45 @@ fn recovered_state_cut_is_never_below_the_region_cut() {
     assert!(!older_served.changed);
 }
 
-fn evaluate(
-    tracker: &mut Tracker,
-    at: Instant,
-    published: u64,
-    receipted: &[u64],
-) -> (u64, Vec<usize>) {
-    let mut nudge = Vec::new();
-    let cut = tracker.evaluate(at, published, receipted, &mut nudge);
-    (cut, nudge)
-}
-
 #[test]
 fn cut_is_the_minimum_over_pinning_owners_and_the_floor() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
-    let now = Instant::now();
+    let mut tracker = Tracker::new(2);
     // {x=1,y=1} is v0 on owner 0 (synced); {x=2} is v1 on owner 1 (unsynced).
-    tracker.report(0, 1, 100);
-    assert_eq!(evaluate(&mut tracker, now, 2, &[1, 2]).0, 0);
-    tracker.report(1, 0, 100);
+    tracker.report(0, 1);
+    assert_eq!(tracker.evaluate(2, &[1, 2]), 0);
+    tracker.report(1, 0);
     // Owner 1 pins the cut at its synced end; v1 stays above the cut.
-    assert_eq!(evaluate(&mut tracker, now, 2, &[1, 2]).0, 0);
-    tracker.report(1, 2, 120);
-    assert_eq!(evaluate(&mut tracker, now, 2, &[1, 2]).0, 2);
+    assert_eq!(tracker.evaluate(2, &[1, 2]), 0);
+    tracker.report(1, 2);
+    assert_eq!(tracker.evaluate(2, &[1, 2]), 2);
     // The published floor bounds the cut even when every owner is synced.
-    tracker.report(0, 9, 140);
-    assert_eq!(evaluate(&mut tracker, now, 3, &[9, 2]).0, 3);
+    tracker.report(0, 9);
+    assert_eq!(tracker.evaluate(3, &[9, 2]), 3);
 }
 
 #[test]
 fn idle_owner_does_not_pin_the_cut() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
-    let now = Instant::now();
+    let mut tracker = Tracker::new(2);
     // Owner 1 never received a batch: its synced end stays 0 but it is idle.
-    tracker.report(0, 6, 300);
-    assert_eq!(evaluate(&mut tracker, now, 6, &[6, 0]).0, 6);
+    tracker.report(0, 6);
+    assert_eq!(tracker.evaluate(6, &[6, 0]), 6);
     // A receipt makes owner 1 non-idle until a report covers it.
-    assert_eq!(evaluate(&mut tracker, now, 8, &[6, 8]).0, 6);
-    tracker.report(1, 8, 50);
-    assert_eq!(evaluate(&mut tracker, now, 8, &[6, 8]).0, 8);
+    assert_eq!(tracker.evaluate(8, &[6, 8]), 6);
+    tracker.report(1, 8);
+    assert_eq!(tracker.evaluate(8, &[6, 8]), 8);
 }
 
 #[test]
 fn cut_never_moves_back_and_stale_reports_do_not_lower_it() {
-    let mut tracker = Tracker::new(1, &DurableCutConfig::default(), FRAGMENT);
-    let now = Instant::now();
-    tracker.report(0, 4, 10);
-    assert_eq!(evaluate(&mut tracker, now, 4, &[4]).0, 4);
+    let mut tracker = Tracker::new(1);
+    tracker.report(0, 4);
+    assert_eq!(tracker.evaluate(4, &[4]), 4);
     // The cut advances only to an owner-reported synced end and the floor.
-    tracker.report(0, 9, 10);
-    assert_eq!(evaluate(&mut tracker, now, 7, &[9]).0, 7);
+    tracker.report(0, 9);
+    assert_eq!(tracker.evaluate(7, &[9]), 7);
     // A stale report cannot lower the owner's synced end or the cut.
-    tracker.report(0, 2, 5);
-    assert_eq!(evaluate(&mut tracker, now, 7, &[9]).0, 7);
-}
-
-#[test]
-fn lagging_owners_are_nudged_after_the_age_bound() {
-    let mut tracker = Tracker::new(3, &DurableCutConfig::default(), FRAGMENT);
-    let start = Instant::now();
-    tracker.report(0, 2, 10);
-    tracker.report(1, 1, 10);
-    tracker.report(2, 5, 10);
-    // Owners 0 and 1 hold receipted batches above their synced ends; owner 2 is idle.
-    let receipted = [4, 3, 5];
-    assert_eq!(
-        evaluate(&mut tracker, start, 5, &receipted),
-        (1, Vec::new())
-    );
-    let later = start + Duration::from_millis(999);
-    assert_eq!(
-        evaluate(&mut tracker, later, 5, &receipted).1,
-        Vec::<usize>::new()
-    );
-    let late = start + Duration::from_millis(1000);
-    assert_eq!(evaluate(&mut tracker, late, 5, &receipted).1, [0, 1]);
-    // Once the cut covers the oldest floor, the age restarts.
-    tracker.report(0, 5, 10);
-    tracker.report(1, 5, 10);
-    assert_eq!(evaluate(&mut tracker, late, 5, &receipted), (5, Vec::new()));
-}
-
-/// The default byte trigger is one owner fragment per owner: two owners with
-/// 32 MiB fragments nudge once more than 64 MiB were appended above the cut.
-#[test]
-fn lagging_owners_are_nudged_after_the_byte_bound() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
-    let now = Instant::now();
-    assert_eq!(evaluate(&mut tracker, now, 0, &[0, 0]).0, 0);
-    tracker.report(0, 0, 32 << 20);
-    tracker.report(1, 2, 31 << 20);
-    assert_eq!(
-        evaluate(&mut tracker, now, 2, &[2, 2]).1,
-        Vec::<usize>::new()
-    );
-    tracker.report(1, 2, (32 << 20) + 1);
-    assert_eq!(evaluate(&mut tracker, now, 2, &[2, 2]), (0, vec![0]));
-}
-
-#[test]
-fn full_sample_queue_keeps_the_oldest_age() {
-    let mut tracker = Tracker::new(1, &DurableCutConfig::default(), FRAGMENT);
-    let start = Instant::now();
-    tracker.report(0, 0, 0);
-    for floor in 1..=(MAX_SAMPLES as u64 * 2) {
-        let at = start + Duration::from_micros(floor);
-        assert!(evaluate(&mut tracker, at, floor, &[floor]).1.is_empty());
-    }
-    assert_eq!(tracker.samples.len(), MAX_SAMPLES);
-    let late = start + Duration::from_millis(1001);
-    assert_eq!(
-        evaluate(
-            &mut tracker,
-            late,
-            MAX_SAMPLES as u64 * 2,
-            &[MAX_SAMPLES as u64 * 2]
-        )
-        .1,
-        [0]
-    );
-}
-
-/// A lagging peer pins the cut while owner 0 keeps appending and reporting.
-/// The lag triggers stay true, yet owner 0 gets at most one nudge (one live
-/// root install) per `lag_ms`: the first fires at once when the byte trigger
-/// first holds, and its advancing reports do not re-arm it.
-#[test]
-fn nudges_to_a_pinned_owner_are_bounded_by_the_lag() {
-    let config = DurableCutConfig::default();
-    let lag = Duration::from_millis(config.lag_ms);
-    let mut tracker = Tracker::new(2, &config, FRAGMENT);
-    let start = Instant::now();
-    let step = Duration::from_millis(10);
-    let total = Duration::from_secs(10);
-    // Owner 1 never syncs past its first receipt: it pins the cut at 0.
-    tracker.report(1, 0, 0);
-    let mut nudges = Vec::new();
-    for k in 0..=(total.as_millis() / step.as_millis()) as u64 {
-        let at = start + step * u32::try_from(k).unwrap();
-        let published = k + 2;
-        // Owner 0 reports one version behind its receipts, 1 MiB more each step.
-        tracker.report(0, published - 1, (k + 1) << 20);
-        let (cut, nudged) = evaluate(&mut tracker, at, published, &[published, 1]);
-        assert_eq!(cut, 0);
-        if nudged.contains(&0) {
-            nudges.push(at - start);
-        }
-    }
-    // 64 MiB above the cut first holds at step 63.
-    assert_eq!(nudges.first(), Some(&Duration::from_millis(630)));
-    assert!(nudges.windows(2).all(|pair| pair[1] - pair[0] >= lag));
-    let bound = total.as_millis().div_ceil(lag.as_millis());
-    assert!(nudges.len() as u128 <= bound, "{nudges:?}");
-    assert_eq!(nudges.len(), 10);
-}
-
-/// The rate bound does not hold a catching-up peer back: it is re-nudged
-/// exactly `lag_ms` after its previous nudge, and the evaluation after its
-/// covering report advances the cut to the floor.
-#[test]
-fn cut_advances_within_the_lag_after_the_lagging_peer_catches_up() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
-    let start = Instant::now();
-    let at = |ms| start + Duration::from_millis(ms);
-    tracker.report(0, 5, 0);
-    tracker.report(1, 1, 0);
-    let receipted = [5, 4];
-    assert_eq!(
-        evaluate(&mut tracker, at(0), 5, &receipted),
-        (1, Vec::new())
-    );
-    assert_eq!(
-        evaluate(&mut tracker, at(1000), 5, &receipted),
-        (1, vec![1])
-    );
-    // The reply covers part of the peer's receipts; it stays pinned.
-    tracker.report(1, 3, 0);
-    assert_eq!(
-        evaluate(&mut tracker, at(1500), 5, &receipted),
-        (3, Vec::new())
-    );
-    assert_eq!(
-        evaluate(&mut tracker, at(2000), 5, &receipted),
-        (3, vec![1])
-    );
-    tracker.report(1, 4, 0);
-    assert_eq!(
-        evaluate(&mut tracker, at(2001), 5, &receipted),
-        (5, Vec::new())
-    );
+    tracker.report(0, 2);
+    assert_eq!(tracker.evaluate(7, &[9]), 7);
 }
 
 /// The inbox is pre-filled past several drain passes (owners + 8 messages
@@ -614,7 +461,6 @@ fn saturated_inbox_handles_every_report() {
         advanced_cv: Condvar::new(),
         counters: Counters::default(),
         publisher: None,
-        persisted_events: Mutex::new(None),
         park_samples: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
         park_entries: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
         owner_nudges: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
@@ -627,11 +473,7 @@ fn saturated_inbox_handles_every_report() {
     let (messages, inbox) = mpsc::sync_channel(64);
     let report = |messages: &mpsc::SyncSender<Message>, owner, synced_next| {
         messages
-            .send(Message::Report {
-                owner,
-                synced_next,
-                appended_end: 100,
-            })
+            .send(Message::Report { owner, synced_next })
             .unwrap();
     };
     // Positions 1..=drain: filler reports keep owners 1 and 2 synced and pin
@@ -653,13 +495,7 @@ fn saturated_inbox_handles_every_report() {
     messages.send(Message::Stop).unwrap();
     // A lost Stop then ends the actor by disconnect instead of a hang.
     drop(messages);
-    run_actor(
-        &inbox,
-        &shared,
-        Tracker::new(OWNERS, &DurableCutConfig::default(), FRAGMENT),
-        Duration::from_millis(1),
-        &CutSources::new(1),
-    );
+    run_actor(&inbox, &shared, Tracker::new(OWNERS));
     assert_eq!(
         shared.counters.persisted_next.load(Ordering::Relaxed),
         FLOOR
@@ -717,19 +553,16 @@ fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
             }
         }),
     };
-    let cut = DurableCut::start(
-        1,
-        DurableCutConfig::default(),
-        FRAGMENT,
-        vec![target],
-        CutSources::new(1),
-        None,
-    )
-    .unwrap();
+    let cut = DurableCut::start(1, vec![target], None).unwrap();
     assert_eq!(attempts.recv_timeout(WATCHDOG), Ok(0));
     fixture.stop_owners();
-    // A receipt above the synced end makes the poller poll the closed session.
+    // A waiter on a receipt above the synced end makes the poller poll the
+    // closed session.
     cut.receipted(0, 1);
+    assert!(
+        cut.wait_through(1, Duration::from_millis(50), || Ok(()))
+            .is_err()
+    );
     assert_eq!(attempts.recv_timeout(WATCHDOG), Ok(1));
     assert_eq!(
         attempts.recv_timeout(WATCHDOG),

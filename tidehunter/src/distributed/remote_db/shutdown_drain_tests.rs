@@ -3,6 +3,7 @@
 //! outstanding request and the owner sees a peer close with accepted work.
 
 use super::pipeline_tests::Fixture;
+use super::write_core::write::owner_pin::on_owner;
 use crate::distributed::codec::{CompleteBatch, Mutation};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::types::{BatchId, BatchVersion};
@@ -12,18 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn partition_batch(fixture: &Fixture, sequence: u64) -> CompleteBatch {
-    let config = fixture.config.partition_config(1, 0);
-    let id = (sequence * 1024..sequence * 1024 + 1024)
-        .map(|number| {
-            let mut operation = [0u8; 16];
-            operation[..8].copy_from_slice(&number.to_be_bytes());
-            BatchId {
-                database: fixture.config.storage.database,
-                operation,
-            }
-        })
-        .find(|id| config.inventory.partition_for(*id).unwrap() == 0)
-        .unwrap();
+    let id = BatchId::of_version(
+        fixture.config.storage.database,
+        BatchVersion { epoch: 1, sequence },
+    );
     CompleteBatch::new(
         &fixture.shape,
         id,
@@ -33,7 +26,7 @@ fn partition_batch(fixture: &Fixture, sequence: u64) -> CompleteBatch {
             key: 1u32.to_be_bytes().to_vec().into(),
             value: vec![sequence as u8; 32].into(),
         }],
-        config.batch_limits,
+        fixture.config.storage.batch_limits,
     )
     .unwrap()
 }
@@ -81,17 +74,14 @@ fn shutdown_drains_an_accepted_adoption_reply_before_sealing() {
         .client
         .lock()
         .leased_test_coalesce_every_frame();
-    let operation = fixture.operation(0, 0);
-    database
-        .write_batch(
-            operation,
-            vec![Mutation::Put {
-                keyspace: KeySpace(0),
-                key: 0u32.to_be_bytes().to_vec().into(),
-                value: vec![0; 32].into(),
-            }],
-        )
-        .unwrap();
+    on_owner(0, || {
+        database.write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: 0u32.to_be_bytes().to_vec().into(),
+            value: vec![0; 32].into(),
+        }])
+    })
+    .unwrap();
     let client = database.core.clients[0].client.clone();
     let metrics = database.core.live_metrics.as_ref().unwrap().clone();
     let deadline = Instant::now() + PROGRESS_CAP;

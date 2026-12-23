@@ -5,8 +5,8 @@
 use super::FramePacking;
 use super::RemoteDatabase;
 use super::pipeline_tests::Fixture;
+use super::write_core::write::owner_pin::on_owner;
 use crate::distributed::codec::Mutation;
-use crate::distributed::durability::DurableCutConfig;
 use crate::distributed::tcp::HeldWrite;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use minibytes::Bytes;
@@ -31,11 +31,6 @@ fn two_owners() -> Fixture {
             // One write command per frame, so a test can withhold one frame's
             // completion.
             config.frame_packing = Some(FramePacking::Off);
-            // No lag poll during a test: only the flush makes the cut advance.
-            config.durable_cut = DurableCutConfig {
-                lag_ms: 60_000,
-                ..DurableCutConfig::default()
-            };
         },
         |_| {},
     )
@@ -55,12 +50,8 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<u8> {
         .map(|value| value[0])
 }
 
-fn write(db: &mut RemoteDatabase, fixture: &Fixture, owner: u32, key: u8) {
-    db.write_batch(
-        fixture.operation(owner, u64::from(key)),
-        vec![put(u32::from(key), key)],
-    )
-    .expect("write");
+fn write(db: &mut RemoteDatabase, owner: u32, key: u8) {
+    on_owner(owner, || db.write_batch(vec![put(u32::from(key), key)])).expect("write");
 }
 
 /// The replay start the next region store would record for `partition`.
@@ -86,8 +77,8 @@ fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
 fn a_save_does_not_wait_for_a_frame_in_flight_and_still_replays_it() {
     let fixture = two_owners();
     let mut db = fixture.open();
-    write(&mut db, &fixture, 0, 1);
-    write(&mut db, &fixture, 1, 2);
+    write(&mut db, 0, 1);
+    write(&mut db, 1, 2);
     db.core.flush_durable().expect("durable");
 
     // Owner 0's next frame reaches its WAL but its completion is withheld.
@@ -96,8 +87,7 @@ fn a_save_does_not_wait_for_a_frame_in_flight_and_still_replays_it() {
         let hold = client.leased_test_hold(HeldWrite::Frame(0));
         (hold, client.leased_test_reaped_writes())
     };
-    db.submit(fixture.operation(0, 3), vec![put(3, 3)])
-        .expect("submit");
+    on_owner(0, || db.submit(vec![put(3, 3)])).expect("submit");
     wait_until("the held frame reaches owner 0", || {
         db.core.clients[0].client.lock().leased_test_reaped_writes() > reaped
     });
@@ -145,8 +135,8 @@ fn a_save_does_not_wait_for_a_frame_in_flight_and_still_replays_it() {
 fn a_save_asks_every_owner_at_once_and_waits_for_the_slow_one() {
     let fixture = two_owners();
     let mut db = fixture.open();
-    write(&mut db, &fixture, 0, 1);
-    write(&mut db, &fixture, 1, 2);
+    write(&mut db, 0, 1);
+    write(&mut db, 1, 2);
     db.core.flush_durable().expect("durable");
     let before = replay_from(&db, 1);
 
@@ -165,7 +155,7 @@ fn a_save_asks_every_owner_at_once_and_waits_for_the_slow_one() {
     let drained = replay_from(&db, 1) != before;
     let waiting = matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
     if drained {
-        write(&mut db, &fixture, 1, 3);
+        write(&mut db, 1, 3);
     }
     drop(slow);
     assert!(drained, "owner 1 drains while owner 0 has not answered");

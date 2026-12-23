@@ -27,22 +27,8 @@ use super::*;
 #[derive(Clone)]
 pub(crate) struct RecordReadPlan {
     pub(crate) member: crate::wal::WalMemberReadPlan,
-    // Descriptor authority survives cache eviction through completion retirement.
-    // `None` when the plan was built from a hybrid member address: the index
-    // carries the position and the payload CRC, so there is no descriptor
-    // authority to keep alive.
-    pub(super) _authority: Option<Arc<RegisteredBatch>>,
-    // Holds both immutable segment ownership and the directory authority lock.
+    // Holds the log: its WAL files and database lock.
     pub(crate) _log: Arc<PartitionLog>,
-}
-
-impl RecordReadPlan {
-    #[cfg(test)]
-    pub(crate) fn authority_bytes(&self) -> usize {
-        self._authority
-            .as_ref()
-            .map_or(0, |authority| authority.authority_bytes())
-    }
 }
 
 impl StorageError {
@@ -176,7 +162,6 @@ impl PartitionLog {
             )))?;
         Ok(RecordReadPlan {
             member,
-            _authority: None,
             _log: self.clone(),
         })
     }
@@ -189,6 +174,7 @@ impl PartitionLog {
 /// `descriptor.offset`/`len` are relative to that payload and include the
 /// member's own 8-byte header. The result is therefore the exact bytes a hybrid
 /// position names, so both read paths transfer the same range.
+#[cfg(test)]
 pub(crate) fn member_address_of_reference(
     reference: &ValueRecordReference,
 ) -> Result<PhysicalValueAddress, StorageError> {
