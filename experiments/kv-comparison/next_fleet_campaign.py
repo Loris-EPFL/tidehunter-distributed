@@ -283,6 +283,8 @@ def fleet_cells(selection):
     if selection not in _CACHE:
         jobs = (_sui_jobs(fleet) if fleet["key"] in ("w2", "w2n")
                 else _device_jobs(fleet))
+        if selection in (W1A, W1B):
+            jobs.insert(0, _probe_job(jobs[0]))
         ids = [job["case_id"] for job in jobs]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate next-fleet case ID")
@@ -306,6 +308,28 @@ def restrict(job, names):
     return reduced
 
 
+# Each distributed paper window first writes, reopens and reads a tiny dataset
+# on its own fleet: RDMA owners that cannot attach stop the window in minutes,
+# before the long fill. It is not a measurement.
+PROBE_ENTRIES = 1_200_000
+PROBE_ROWS = ("read-c1", "write-c1")
+PLAN_PROBE_SECONDS = 300
+
+
+def _probe_job(cell):
+    job = restrict(cell, PROBE_ROWS)
+    job["paper"].update(entries=PROBE_ENTRIES,
+                        writes_per_thread=PROBE_ENTRIES // job["paper"]["write_threads"],
+                        measurement_seconds=5, gap_seconds=0)
+    job.update(keys=PROBE_ENTRIES, probe=True, fair_label="paper-probe",
+               profile=f"{job['group']}-paper-probe-r0")
+    del job["case_id"]
+    identity = hashlib.sha256(json.dumps(
+        job, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:20]
+    job["case_id"] = f"{job['profile']}-{identity}"
+    return job
+
+
 def cells_for(selection, drops=()):
     """The cells of one window without the dropped `value_size:workload` rows.
 
@@ -321,13 +345,16 @@ def cells_for(selection, drops=()):
         raise ValueError(f"{selection}: drops are not sorted reviewed rows: {list(drops)}")
     reduced = []
     for cell in cells:
+        if cell.get("probe"):
+            reduced.append(cell)
+            continue
         names = [row["name"] for row in cell["paper"]["workloads"]
                  if f"{cell['value_size']}:{row['name']}" not in drops]
         if len(names) == len(cell["paper"]["workloads"]):
             reduced.append(cell)
         elif names:
             reduced.append(restrict(cell, names))
-    if not reduced:
+    if all(cell.get("probe") for cell in reduced):
         raise ValueError(f"{selection}: the drops leave no cell")
     return reduced
 
@@ -405,7 +432,8 @@ def modeled_case_seconds(selection, value_size, workloads=None):
 def _modeled_seconds(fleet, cells):
     if fleet["key"] in ("w2", "w2n"):
         return W2_MODELED_SECONDS
-    return sum(modeled_case_seconds(fleet["selection"], cell["value_size"],
+    return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
+               modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])
                for cell in cells)
 
@@ -429,7 +457,7 @@ def _case_deadline_seconds(selection, cells):
         return W2_DEADLINE_SECONDS
     modeled = max(modeled_case_seconds(selection, cell["value_size"],
                                        cell["paper"]["workloads"])
-                  for cell in cells)
+                  for cell in cells if not cell.get("probe"))
     return max(7200, math.ceil(modeled * 1.05))
 
 

@@ -62,7 +62,7 @@ PARAMETERS_NAME = "rehearsal-parameters.yaml"
 
 def _small_job(selection, value_size, entries, measurement_seconds):
     source = next(job for job in campaign.fleet_cells(selection)
-                  if job["value_size"] == value_size)
+                  if job["value_size"] == value_size and not job.get("probe"))
     job = copy.deepcopy(source)
     if entries % REHEARSAL_WRITE_THREADS:
         raise RuntimeError("rehearsal entries must divide by write threads")

@@ -11,6 +11,11 @@ import gcp_qualify_bootstrap
 import manual_campaign
 import matched_settings
 import next_fleet_campaign as campaign
+
+
+def _measured(selection):
+    """The cells of one window without its probe case."""
+    return [job for job in campaign.fleet_cells(selection) if not job.get("probe")]
 import paper_campaign
 
 
@@ -56,7 +61,9 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(cloud_campaign.selection_owner_hosts(campaign.W1B), 5)
         self.assertEqual(cloud_campaign.selection_owner_hosts(campaign.W3A), 0)
         self.assertEqual(cloud_campaign.selection_owner_hosts(campaign.W3B), 0)
-        self.assertEqual([job["value_size"] for job in campaign.fleet_cells(campaign.W1A)],
+        # A distributed paper window starts with its probe case.
+        self.assertTrue(campaign.fleet_cells(campaign.W1A)[0]["probe"])
+        self.assertEqual([job["value_size"] for job in _measured(campaign.W1A)],
                          [4096, 16384])
         self.assertEqual([job["value_size"] for job in campaign.fleet_cells(campaign.W3A)],
                          [4096, 16384])
@@ -75,7 +82,7 @@ class NextFleetCampaignTest(unittest.TestCase):
         for dist, native, size in ((campaign.W1A, campaign.W3A, 4096),
                                    (campaign.W1A, campaign.W3A, 16384),
                                    (campaign.W1B, campaign.W3B, 1024)):
-            jobs = {selection: next(job for job in campaign.fleet_cells(selection)
+            jobs = {selection: next(job for job in _measured(selection)
                                     if job["value_size"] == size)
                     for selection in (dist, native)}
             names = {selection: [row["name"] for row in job["paper"]["workloads"]]
@@ -91,22 +98,23 @@ class NextFleetCampaignTest(unittest.TestCase):
             matched_settings.compare_arm_jobs(jobs[campaign.W3B], jobs[campaign.W1B])
 
     def test_a_repeat_window_runs_only_the_listed_rows(self):
-        full = campaign.fleet_cells(campaign.W1A)
+        full = _measured(campaign.W1A)
         keep = {4096: ["write-c1", "write-c8"]}
         drops = sorted(f"{cell['value_size']}:{row['name']}" for cell in full
                        for row in cell["paper"]["workloads"]
                        if row["name"] not in keep.get(cell["value_size"], ()))
         spec = campaign.cloud_spec(campaign.W1A, drops)
         cells = fair_campaign.admit_guest_spec(spec)
+        self.assertTrue(cells[0]["probe"])
         self.assertEqual([(cell["value_size"], [row["name"] for row in cell["paper"]["workloads"]])
-                          for cell in cells], [(4096, keep[4096])])
-        self.assertNotEqual(cells[0]["case_id"], full[0]["case_id"])
+                          for cell in cells[1:]], [(4096, keep[4096])])
+        self.assertNotEqual(cells[1]["case_id"], full[0]["case_id"])
         self.assertEqual(campaign.admit_spec(spec), cells)
         budget = {**fair_campaign.fair_budget_document(selection=campaign.W1A)["campaign"],
                   "spent_usd": 1975.31}
-        fair_campaign.admit_window_budget(spec, (), {"campaign": budget}, 2500.0)
+        fair_campaign.admit_window_budget(spec, (), {"campaign": budget}, 2400.0)
         # The guest refuses a cell that is not the reviewed one with fewer rows.
-        other = copy.deepcopy(cells[0])
+        other = copy.deepcopy(cells[1])
         other["paper"]["measurement_seconds"] = 1
         with self.assertRaisesRegex(ValueError, "differs from the reviewed"):
             fair_campaign.admit_reviewed_case(other)
@@ -181,8 +189,8 @@ class NextFleetCampaignTest(unittest.TestCase):
                              101 * 1024 if selection in (campaign.W2N, campaign.W3A, campaign.W3B)
                              else 108 * 1024)
         self.assertEqual(prices[campaign.W2], (4, 9668, 3616))
-        self.assertEqual(prices[campaign.W1A], (4, 9668, 5694))
-        self.assertEqual(prices[campaign.W1B], (4, 9668, 5025))
+        self.assertEqual(prices[campaign.W1A], (4, 9668, 5858))
+        self.assertEqual(prices[campaign.W1B], (4, 9668, 5189))
         self.assertEqual(prices[campaign.W3A], (4, 1612, 984))
         self.assertEqual(prices[campaign.W3B], (3, 1210, 672))
         self.assertEqual(prices[campaign.W2N], (4, 1612, 603))
@@ -208,9 +216,9 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual([row["launchable"] for row in plan["windows"]],
                          [True] * 6)
         self.assertEqual([row["budget"]["spent_cents"] for row in plan["windows"]],
-                         [80542, 84158, 84761, 90455, 95480, 96464])
+                         [80542, 84158, 84761, 90619, 95808, 96792])
         self.assertEqual([row["budget"]["estimated_cents"] for row in plan["windows"]],
-                         [3616, 603, 5694, 5025, 984, 672])
+                         [3616, 603, 5858, 5189, 984, 672])
         self.assertEqual([row["budget"]["ceiling_cents"] for row in plan["windows"]],
                          [9668, 1612, 9668, 9668, 1612, 1210])
         self.assertEqual(plan["image_receipt"], {
@@ -219,9 +227,9 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(plan["restore_image_receipt"], {
             "minted_by": campaign.W2, "pinned_by": [campaign.W2N]})
         self.assertEqual((plan["budget"]["cap_usd"], plan["budget"]["stop_usd"]),
-                         (2500.0, 2500.0))
+                         (2500.0, 2400.0))
         self.assertEqual((plan["estimated_cents"], plan["admitted_ceiling_cents"]),
-                         (16594, 33438))
+                         (16922, 33438))
         self.assertEqual(plan["launchable_windows"], 6)
         text = campaign.format_plan(plan)
         self.assertNotIn("NOT LAUNCHABLE", text)
@@ -237,7 +245,7 @@ class NextFleetCampaignTest(unittest.TestCase):
             budget = fair_campaign.fair_budget_document(
                 selection=selection)["campaign"]
             self.assertEqual((budget["cap_usd"], budget["watch_stop_usd"]),
-                             (2500.0, 2500.0))
+                             (2500.0, 2400.0))
         for row in campaign.plan(spent_cents=0)["windows"]:
             selection = row["fleet"]
             spec = campaign.cloud_spec(selection)
@@ -245,16 +253,16 @@ class NextFleetCampaignTest(unittest.TestCase):
                 selection=selection)["campaign"],
                 "spent_usd": row["budget"]["spent_cents"] / 100}
             admitted = fair_campaign.admit_window_budget(
-                spec, (), {"campaign": budget}, 2500.0)
+                spec, (), {"campaign": budget}, 2400.0)
             self.assertEqual((admitted["cap_usd"], admitted["watch_stop_usd"]),
-                             (2500.0, 2500.0))
+                             (2500.0, 2400.0))
         fresh_budget = {**fair_campaign.fair_budget_document(
             selection=campaign.W2)["campaign"], "spent_usd": 0.0}
         admitted = fair_campaign.admit_window_budget(
             campaign.cloud_spec(campaign.W2), (),
-            {"campaign": fresh_budget}, 2500.0)
+            {"campaign": fresh_budget}, 2400.0)
         self.assertEqual((admitted["cap_usd"], admitted["watch_stop_usd"]),
-                         (2500.0, 2500.0))
+                         (2500.0, 2400.0))
         with self.assertRaisesRegex(ValueError, "watch stop"):
             fair_campaign.admit_window_budget(
                 campaign.cloud_spec(campaign.W2), (),
@@ -263,7 +271,7 @@ class NextFleetCampaignTest(unittest.TestCase):
     def test_duration_model_matches_measured_next_window(self):
         # out-next-w1w3-cec86c89 measured wall time: completed phase elapsed
         # plus the 30 s gap before each row.
-        w1 = campaign.fleet_cells(campaign.W1A)[0]["paper"]["workloads"] * 2
+        w1 = _measured(campaign.W1A)[0]["paper"]["workloads"] * 2
         measured_w1_32 = 986.98 + 24.916 + 4948.2 + 32 * 30
         modeled_w1_32 = campaign.modeled_case_seconds(campaign.W1A, 4096, w1[:32])
         self.assertLess(abs(modeled_w1_32 - measured_w1_32) / measured_w1_32, 0.01)
@@ -324,11 +332,11 @@ class NextFleetCampaignTest(unittest.TestCase):
             for path, (stem, pinned) in zip(paths, expected):
                 go = json.loads(Path(path).read_text())
                 self.assertEqual(go["execution_status"], "DRAFT")
-                self.assertEqual(go["watch_stop_usd"], 2500.0)
+                self.assertEqual(go["watch_stop_usd"], 2400.0)
                 budget = json.loads(Path(go["budget_document"]).read_text())
                 self.assertEqual((budget["campaign"]["cap_usd"],
                                   budget["campaign"]["watch_stop_usd"]),
-                                 (2500.0, 2500.0))
+                                 (2500.0, 2400.0))
                 self.assertEqual(go["arguments"]["config"]["max_distance"], 1)
                 config = go["arguments"]["config"]
                 if pinned:
@@ -349,7 +357,7 @@ class NextFleetCampaignTest(unittest.TestCase):
                 "minted_by": campaign.W2, "pinned_by": [campaign.W2N]})
             self.assertEqual((document["budget"]["cap_usd"],
                               document["budget"]["stop_usd"]),
-                             (2500.0, 2500.0))
+                             (2500.0, 2400.0))
 
     def test_each_restore_window_pins_its_own_sui_tool(self):
         self.assertNotEqual(campaign.W2_SUI_TOOL_SHA256, campaign.W2N_SUI_TOOL_SHA256)

@@ -2330,7 +2330,7 @@ def _repeat_of_reviewed(job):
     import next_fleet_campaign
     names = [row["name"] for row in job.get("paper", {}).get("workloads", ())]
     for cell in next_fleet_campaign.fleet_cells(job["selection"]):
-        if cell["value_size"] == job.get("value_size"):
+        if cell["value_size"] == job.get("value_size") and not cell.get("probe"):
             try:
                 return _canonical(next_fleet_campaign.restrict(cell, names))
             except ValueError:

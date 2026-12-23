@@ -135,7 +135,7 @@ def definitions(rehearsal):
             for name, case_id in desktop.RESTORE_CASE_IDS.items()]
     else:
         jobs = [job for selection in campaign.SELECTIONS
-                for job in campaign.fleet_cells(selection)]
+                for job in campaign.fleet_cells(selection) if not job.get("probe")]
     return {(job["selection"], None if job["selection"] in RESTORE
              else job["value_size"]): job for job in jobs}
 
@@ -162,6 +162,8 @@ def load_round(directories, expected, scratch, plan=None):
         for directory in _case_directories(root, scratch):
             receipt = _json(directory / "receipt.json")
             job = receipt["job"]
+            if job.get("probe"):
+                continue
             selection = job["selection"]
             key = (selection, None if selection in RESTORE else job["value_size"])
             _require(key in expected, f"unexpected cell {key} in {directory}")
