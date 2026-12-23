@@ -57,8 +57,6 @@
         "leased_ack_spin_hits",
         "leased_ack_spin_skips",
         "leased_bytes",
-        "leased_copy_inline",
-        "leased_copy_lane_jobs",
         "leased_deferred_submits",
         "leased_eventfd_unavailable",
         "leased_failed_writes",

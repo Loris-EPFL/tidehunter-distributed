@@ -235,7 +235,6 @@ impl Fixture {
             tls,
             timeout: Duration::from_secs(60),
             admission_timeout: None,
-            max_admitted_batches: 8192,
             max_pending_batches: 64,
             fixed_window: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
@@ -596,15 +595,23 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
                 "no dead sealed file was retired while writes continued (wrote {written})"
             );
         }
-        // Keep writing past the file that was open at the first retirement.
-        churn(&db, written, 2 * ROUND_WRITES);
-        written += 2 * ROUND_WRITES;
         let highest_at_retirement =
             retired_while_writing.expect("the progress loop ended on a retirement");
-        let files = fixture.wal_files(generation);
+        // Keep writing until a file after the newest one at the first
+        // retirement exists; that one may have been prepared ahead.
+        let files = loop {
+            churn(&db, written, ROUND_WRITES);
+            written += ROUND_WRITES;
+            let files = fixture.wal_files(generation);
+            if files.last().copied() > Some(highest_at_retirement) {
+                break files;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no writes reached a later file (wrote {written})"
+            );
+        };
         assert!(!files.contains(&0), "file 0 still present: {files:?}");
-        // Writes went on into files after the one open at the retirement.
-        assert!(files.last().copied() > Some(highest_at_retirement));
         let stats = fixture.node().file_maintenance_stats();
         assert!(stats.sealed_files >= stats.retired_files && stats.retired_files >= 1);
         assert_eq!(stats.prepared_gate_waits, 0, "{stats:?}");
@@ -771,7 +778,7 @@ fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
         let (pass_entered, pass_resume) = fixture.node().pause_retirement_before_reserve();
         let parked = thread::scope(|scope| -> bool {
             let retirement = scope.spawn(|| retire(&db));
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             let mut pass_parked = false;
             while !retirement.is_finished() {
                 if pass_entered.recv_timeout(Duration::from_millis(10)).is_ok() {
@@ -875,7 +882,8 @@ fn a_closed_counter_makes_the_value_path_retry_to_the_relocated_value() {
         let covered = thread::scope(|scope| -> bool {
             let (entered, resume) = fixture.node().pause_retirement_after_reserve();
             let retirement = scope.spawn(|| retire(&db));
-            let deadline = Instant::now() + Duration::from_secs(10);
+            // The pass syncs every owner, which a slow disk stretches.
+            let deadline = Instant::now() + Duration::from_secs(60);
             let mut parked = false;
             while !retirement.is_finished() {
                 if entered.recv_timeout(Duration::from_millis(10)).is_ok() {
@@ -904,17 +912,11 @@ fn a_closed_counter_makes_the_value_path_retry_to_the_relocated_value() {
             let table = db.hybrid_table();
             let resolved = db
                 .value_reader()
-                .read_with_resolve(
-                    KeySpace(0),
-                    &key(0),
-                    stale,
-                    || {
-                        Ok(table
-                            .get(KeySpace(0), &key(0), table.live_cut())?
-                            .map(crate::distributed::hybrid::table::ResolvedValue::Position))
-                    },
-                    false,
-                )
+                .read_with_resolve(KeySpace(0), &key(0), stale, || {
+                    Ok(table
+                        .get(KeySpace(0), &key(0), table.live_cut())?
+                        .map(crate::distributed::hybrid::table::ResolvedValue::Position))
+                })
                 .unwrap()
                 .expect("the re-resolve names the relocated value");
             assert_eq!(

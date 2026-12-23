@@ -159,6 +159,67 @@ fn a_reopen_refills_the_cache_from_the_owner() {
     );
 }
 
+/// As native, a read of a key that only the on-disk index holds fills the
+/// cache: the next read asks no owner, scalar and batched alike.
+#[test]
+fn a_read_of_a_disk_only_key_fills_the_cache() {
+    let fixture = fixture("remote-cache-refill-disk", cached_shape(1));
+    let ks = KeySpace(0);
+    // Two keys of one cell: the one-entry cache holds only one of them.
+    let (a, b) = (key(1), {
+        let mut b = key(1);
+        b[3] = 1;
+        b
+    });
+    let mut db = fixture.open();
+    db.write_batch(vec![put(&a, 1)]).expect("write");
+    db.write_batch(vec![put(&b, 2)]).expect("write");
+    db.drain().expect("drain");
+    db.core.wait_settled().expect("settled");
+    let published = db.stats().published_batches;
+    super::pipeline_tests::wait_publication_tails(&db.core, published);
+    // The forced rebuild: every dirty cell is flushed and unloaded.
+    db.core
+        .snapshot_table_for_relocation(db.core.table.last_processed(), &AtomicBool::new(false))
+        .expect("forced flush");
+    db.clear_read_cache();
+    let table = &db.core.table;
+    assert_eq!(
+        table.large_table().entry_state_for_test(
+            table.contexts().ks_context(ks),
+            &table.shape().ks(ks).cell_id(&a),
+        ),
+        "Unloaded",
+        "premise: only the on-disk index holds the keys",
+    );
+
+    let value_a = Some(Bytes::from(vec![1u8; 8]));
+    let before = owner_fetches(&db);
+    assert_eq!(db.get(ks, &a).unwrap(), value_a);
+    assert_eq!(owner_fetches(&db), before + 1, "premise: a is not cached");
+    db.clear_read_cache();
+    assert_eq!(db.get(ks, &a).unwrap(), value_a);
+    assert_eq!(
+        owner_fetches(&db),
+        before + 1,
+        "the read cached the disk-only key"
+    );
+
+    let keys = vec![b];
+    let values_b = vec![Some(Bytes::from(vec![2u8; 8]))];
+    let before = db.core.reads.live_read_submissions_for_test();
+    assert_eq!(db.get_many(ks, &keys).unwrap(), values_b);
+    let fetched = db.core.reads.live_read_submissions_for_test();
+    assert!(fetched > before, "premise: b is not cached");
+    db.clear_read_cache();
+    assert_eq!(db.get_many(ks, &keys).unwrap(), values_b);
+    assert_eq!(
+        db.core.reads.live_read_submissions_for_test(),
+        fetched,
+        "the batch read cached the disk-only key"
+    );
+}
+
 /// A batch read fills the per-cell cache under the index key and the full key it
 /// borrowed from the caller, so that a hashed or reducing keyspace answers the
 /// next batch from it.

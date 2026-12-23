@@ -20,16 +20,14 @@ POOL_PREP = {"addresses": ["10.1.0.1", "10.1.0.2"], "service": 4420, "port_id": 
 
 def host_launch():
     return {"ready_file": "/run/ready", "launch_nonce": "nonce", "listen": "10.0.0.1:9400",
-            "durability": {"max_unsynced_age_ms": None,
-                           "max_pending_completions": 8},
+            "durability": {"max_pending_completions": 8},
             "partition": 1, "host": {"root": "/data/storage"}}
 
 
 def host_receipt(**changes):
     return {"partition": 1, "address": "10.0.0.1:9400", "launch_nonce": "nonce", "pid": 7,
             "boot_id": "boot", "started_unix_ns": 5,
-            "durability": {"max_unsynced_age_ms": None,
-                           "max_pending_completions": 8}} | changes
+            "durability": {"max_pending_completions": 8}} | changes
 
 
 class OwnerHostReceiptTests(unittest.TestCase):

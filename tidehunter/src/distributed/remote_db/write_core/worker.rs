@@ -92,14 +92,6 @@ impl ClientWorker {
             before_submit,
         } = diagnostics;
         client.trace_controls(Arc::clone(&write_timeline), partition);
-        // Start this owner's bounded copy lanes before the first frame, so the
-        // worker's shutdown joins them by name. They only copy member blocks:
-        // every ordering decision stays on this worker. A database without the
-        // live writer starts no thread, and a direct client starts them on its
-        // first frame.
-        if client.live_nvme_configured() {
-            client.spawn_leased_copy_lanes();
-        }
         let worker_wake = Arc::new(crate::distributed::sys::eventfd()?);
         client.set_worker_wake(std::os::fd::AsRawFd::as_raw_fd(&*worker_wake));
         // The hybrid index needs every owner allocation (position and replay
@@ -349,7 +341,7 @@ impl ClientWorker {
                         // as unknown and its frame is replayed after a restart.
                         let mut submitted_frame = false;
                         if deferred.is_none()
-                            && client.leased_frames_in_flight() < client.leased_write_window()
+                            && client.leased_flights_in_flight() < client.leased_write_window()
                             // A sampled profile stops dispatch at its limit until
                             // the capture below has closed it.
                             && (!profile_enabled || profile_requests < write_profile_limit)
@@ -916,7 +908,7 @@ impl ClientWorker {
                     // append" park is dropped while the window has room.
                     if client.leased_flights_in_flight() != 0
                         && (deferred.is_some()
-                            || client.leased_frames_in_flight() >= client.leased_write_window()
+                            || client.leased_flights_in_flight() >= client.leased_write_window()
                             || !matches!(queued.front(), Some(WorkerItem::Control(_))))
                     {
                         if !worker_queue.park(WaitAt::Io) && !queue_credit_blocked {
@@ -1160,11 +1152,6 @@ impl ClientWorker {
                     );
                     completion.failed(partition, &[], LocalDbError::new(message));
                 }
-                // Close the copy lanes after the last frame and join them. A
-                // lane owns at most one member block when its channel closes,
-                // so the join is bounded; a lane parked on the ready channel is
-                // released by the closed receiver.
-                worker_client.lock().shutdown_leased_copy_lanes();
                 // Acquire keeps profile control off a failed authority.
                 if profile_enabled && !failure.load(std::sync::atomic::Ordering::Acquire) {
                     let mut client = worker_client.lock();

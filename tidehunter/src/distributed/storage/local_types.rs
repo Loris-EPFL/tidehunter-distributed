@@ -28,6 +28,7 @@ pub struct LocalInventoryConfig {
 pub struct LocalDbStats {
     pub admitted_batches: u64,
     pub published_batches: u64,
+    /// Counted while a profile is armed.
     pub validation_ns: u64,
     pub dispatch_ns: u64,
     /// Caller wait, not a device-service or fsync measurement.
@@ -107,9 +108,8 @@ impl LocalDbError {
         Self::new(error.to_string())
     }
 
-    /// A value read failed twice: the member's file was retired between the
-    /// index lookup and the fetch, and the one re-resolve did not find a live
-    /// address either. Both causes stay in the message; the kind is fixed so a
+    /// A value read failed for good: the member's file was retired between the
+    /// index lookup and the fetch, and no further lookup found a live address. Both causes stay in the message; the kind is fixed so a
     /// caller can tell this apart from corruption without matching prose.
     pub(crate) fn evicted_during_read(
         version: BatchVersion,

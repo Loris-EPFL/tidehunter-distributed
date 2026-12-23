@@ -10,7 +10,9 @@
 //!    retained stream `(partition, fencing generation)`, the scan interval
 //!    `[callback start, durable end)`.
 //! 2. Page each stream's original batches from its owner (`RelocationPage`,
-//!    metadata only) and merge them in global
+//!    metadata only). Without a relocation filter no callback runs, and each
+//!    owner is asked only where its stream reaches `Q`. With a filter, merge
+//!    the batches in global
 //!    `(generation, batch sequence, member)` order with one page and one head
 //!    per stream. Every authenticated put of a filtered keyspace is read
 //!    through the ordinary position read and passed to the filter once,
@@ -73,7 +75,7 @@
 use super::dead_wal_files::core_retire_dead_wal_files;
 use super::file_inventory::{OwnerSpan, span_budget_end};
 use super::owner_sessions::OwnerSessions;
-use super::pending_read::PositionHashBuilder;
+use super::pending_read::{PositionHashBuilder, member_read_is_retired};
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::hybrid::RelocationApply;
@@ -90,8 +92,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Batches requested per owner page; one page per stream is the merge state.
 const PAGE_BATCHES: u16 = 256;
-/// Pause between polls of an owner whose adoption is behind the required end.
-const BEHIND_POLL: Duration = Duration::from_millis(2);
 
 /// Held by the one relocation pass that runs. It keeps the snapshot thread's
 /// byte trigger off, as native `PeriodicSnapshotPause`
@@ -391,7 +391,7 @@ impl ConcurrentRemoteDatabase {
         let _running = RelocationRunning::new(&core.relocation_running)?;
         // Relaxed: it only limits the log.
         core.retirement_warned.store(false, Ordering::Relaxed);
-        let (cut, streams, any_adopted_start) = self.freeze_relocation_scan()?;
+        let (cut, streams, any_adopted_start) = self.freeze_relocation_scan(cancel)?;
         let file = core.config.storage.wal_file_bytes;
         let pct = core.config.index.relocation_max_reclaim_pct;
         // Native reports the callbacks its filters produced even when the
@@ -435,11 +435,19 @@ impl ConcurrentRemoteDatabase {
         // Relocation pages and the pass's retirements share one session per
         // owner; neither uses the owner worker's control lane.
         let mut sessions = OwnerSessions::new(core.as_ref());
+        // Without a filter no callback runs: each owner only tells where its
+        // stream reaches `q`, and names no batch below it.
+        let filtered = self
+            .shape
+            .iter_ks()
+            .any(|ks| !ks.destroyed() && ks.relocation_filter().is_some());
+        let probe = (!filtered).then_some(q);
         // One page per stream first: the per-owner budget needs the stream's
         // current oldest unretired offset, and a kept survivor must never fall
         // outside a budget the pass later reclaims against.
         for cursor in &mut cursors {
-            self.fill_cursor(sessions.get(cursor.scan.node)?, cursor, q, cancel)?;
+            let client = sessions.get(cursor.scan.node)?;
+            self.fill_cursor(client, cursor, q, probe, cancel)?;
         }
         let mut callbacks = Vec::new();
         let mut stop: Option<(usize, BatchVersion, u64)> = None;
@@ -449,7 +457,8 @@ impl ConcurrentRemoteDatabase {
                 return Err(cancelled());
             }
             for cursor in &mut cursors {
-                self.fill_cursor(sessions.get(cursor.scan.node)?, cursor, q, cancel)?;
+                let client = sessions.get(cursor.scan.node)?;
+                self.fill_cursor(client, cursor, q, probe, cancel)?;
             }
             let Some(index) = (0..cursors.len())
                 .filter(|&index| !cursors[index].buffer.is_empty())
@@ -925,6 +934,14 @@ impl ConcurrentRemoteDatabase {
                 // its stream's start will not advance this pass.
                 let (member, source_crc) = match member {
                     Ok(member) => member,
+                    // An entry whose record an earlier pass reclaimed is stale:
+                    // there is nothing to copy, as in native.
+                    Err(error)
+                        if member_read_is_retired(&error)
+                            && self.value_reader().may_be_reclaimed(position) =>
+                    {
+                        continue;
+                    }
                     Err(_) => {
                         *rejected += 1;
                         let entry = locations.resolve(position.location_id()).ok_or_else(|| {
@@ -1099,9 +1116,12 @@ impl ConcurrentRemoteDatabase {
     }
 
     /// `Q` and the retained streams' scan intervals, frozen together in one
-    /// publication-actor capture.
+    /// publication-actor capture. It returns after every batch published at
+    /// that capture is synced, so each owner serves its pages up to the frozen
+    /// end: an owner adopts written bytes when it syncs them.
     fn freeze_relocation_scan(
         &self,
+        cancel: &AtomicBool,
     ) -> Result<(Option<BatchVersion>, Vec<StreamScan>, bool), LocalDbError> {
         let core = self.write_core();
         let q = core.table.last_processed();
@@ -1156,20 +1176,31 @@ impl ConcurrentRemoteDatabase {
             }
         }
         streams.sort_by_key(|stream| (stream.partition, stream.generation));
+        if let Some(durable) = core.durable_cut.get()
+            && q.is_some()
+        {
+            durable.wait_through(published_next, self.config.timeout, || {
+                // Relaxed: the canceller sets the flag, then wakes this wait.
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled());
+                }
+                core.ensure_healthy()
+            })?;
+        }
         Ok((q, streams, any_adopted_start))
     }
 
     /// Give `cursor` a head batch or mark it ended. Batches above `Q` end
-    /// the stream at their offset. Waits, bounded by the configured timeout,
-    /// while the owner has not adopted the required end.
+    /// the stream at their offset. The owner adopted the required end before
+    /// the scan started (see [`Self::freeze_relocation_scan`]).
     fn fill_cursor(
         &self,
         client: &mut Client,
         cursor: &mut Cursor,
         q: BatchVersion,
+        probe: Option<BatchVersion>,
         cancel: &AtomicBool,
     ) -> Result<(), LocalDbError> {
-        let deadline = Instant::now() + self.config.timeout;
         while cursor.buffer.is_empty() && cursor.upper.is_none() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancelled());
@@ -1184,6 +1215,7 @@ impl ConcurrentRemoteDatabase {
                     cursor.scan.generation,
                     from,
                     cursor.scan.required_end,
+                    probe,
                     PAGE_BATCHES,
                 )
                 .map_err(|error| {
@@ -1194,13 +1226,10 @@ impl ConcurrentRemoteDatabase {
                 })?;
             cursor.start.get_or_insert(page.start);
             if page.available_end < cursor.scan.required_end {
-                if Instant::now() >= deadline {
-                    return Err(LocalDbError::new(
-                        "relocation scan: owner adoption stays below the published cut",
-                    ));
-                }
-                std::thread::sleep(BEHIND_POLL);
-                continue;
+                return Err(LocalDbError::new(format!(
+                    "relocation scan: partition {} generation {} ends below its synced end",
+                    cursor.scan.partition, cursor.scan.generation
+                )));
             }
             for batch in page.batches {
                 if at_or_above_cut(batch.version, q) {

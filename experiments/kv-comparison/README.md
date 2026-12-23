@@ -1608,7 +1608,7 @@ S3 resources, inspect IAM's concrete `ResourceSpecificResults`, not the grouped
 Exercise a real five-owner local TCP client using the generated cloud options
 before sealing a release. `--validate-config` admits the outer typed schema;
 it does not open the distributed authority. In particular, the authority's
-`max_admitted_batches` limit is **1,000,000**, not 1,048,576. External preparation
+`max_batches_per_partition` limit is **1,000,000**, not 1,048,576. External preparation
 rejects values above that engine bound before emitting launch files. Host
 startup and stop use bounded five-worker barriers outside measurement; the
 client starts only after all five startup proofs, and teardown joins all five
@@ -2275,8 +2275,8 @@ The controller writes a fresh `launch_nonce` into each owner launch file. The
 owner publishes a receipt to `<ready_file>.durability.json` (temporary file,
 fsync, rename, directory fsync) before the ready file. The receipt names the
 owner (partition, address), its process (pid, boot id, start time), the nonce
-and the two-field `durability` object (`max_unsynced_age_ms`,
-`max_pending_completions`). `tide_start` returns it; the controller requires
+and the `durability` object (`max_pending_completions`). `tide_start` returns
+it; the controller requires
 partition, nonce and the receipt shape to match, copies the owner receipts to
 `<case>/owner-durability/node-<i>.durability.json`, and passes them to the
 runner as `external_owner_durability_receipts`. After `nvme_owner_restart`

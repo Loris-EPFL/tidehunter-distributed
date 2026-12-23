@@ -28,13 +28,17 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::configured(|_| {})
+    }
+
+    fn configured(configure: impl FnOnce(&mut RemoteDatabaseConfig)) -> Self {
         let fixture = Fixture::new_with_root(
             tempdir::TempDir::new("remote-fencing-generations").unwrap(),
             2,
             128,
             KeyShape::new_single(4, 1, KeyType::uniform(1)),
             2,
-            |_| {},
+            configure,
             |_| {},
         );
         let root = fixture.temp.path().join("authority");
@@ -200,10 +204,6 @@ fn reservation_folds_the_previous_reservation_and_never_reuses_a_generation() {
                 state: GenerationState::Served,
             },
             AuthorityGeneration {
-                generation: 2,
-                state: GenerationState::Aborted,
-            },
-            AuthorityGeneration {
                 generation: 3,
                 state: GenerationState::Reserved,
             },
@@ -213,16 +213,15 @@ fn reservation_folds_the_previous_reservation_and_never_reuses_a_generation() {
     validate(&manifest).unwrap();
     assert!(mark_served(&mut manifest, 2).is_err());
     mark_served(&mut manifest, 3).unwrap();
-    assert_eq!(
-        retained_below(&manifest, 4),
-        vec![(1, false), (2, true), (3, false)]
-    );
+    assert_eq!(served_below(&manifest, 4), vec![1, 3]);
 
     let mut two_reserved = manifest.clone();
-    two_reserved.generations[1].state = GenerationState::Reserved;
+    for entry in &mut two_reserved.generations {
+        entry.state = GenerationState::Reserved;
+    }
     assert!(validate(&two_reserved).is_err());
     let mut pending_retained = manifest.clone();
-    pending_retained.trim_pending = Some(2);
+    pending_retained.trim_pending = Some(1);
     assert!(validate(&pending_retained).is_err());
     let mut unsorted = manifest.clone();
     unsorted.generations.swap(0, 1);
@@ -424,20 +423,21 @@ fn coordinator_crash_cuts_before_and_during_reservation_and_fencing() {
     assert_eq!(harness.high_waters(), vec![2, 2]);
     assert_recovered(&harness);
 
-    // Two consecutive partial fences: the first reservation is folded into
-    // Aborted by the second, so no durable manifest holds two reservations
-    // and no owner receives the same generation twice.
+    // Two consecutive partial fences: the second drops the first reservation,
+    // so no durable manifest holds two of them and no owner receives the same
+    // generation twice. A failed open trims nothing on an owner.
     let harness = Harness::seeded();
     harness.fail_after_one_fence();
     assert_eq!(harness.high_waters(), vec![3, 2]);
     harness.fail_after_one_fence();
     let manifest = harness.manifest();
     assert_eq!(reserved(&manifest), vec![4]);
-    assert!(manifest.generations.contains(&AuthorityGeneration {
-        generation: 3,
-        state: GenerationState::Aborted,
-    }));
+    assert_eq!(ids(&manifest), vec![1, 2, 4]);
     assert_eq!(harness.high_waters(), vec![4, 2]);
+    assert_eq!(
+        harness.owner_generations(),
+        vec![vec![1, 2, 3, 4], vec![1, 2]]
+    );
     assert_recovered(&harness);
 
     // After the open-time cut record, before Served(g).
@@ -604,13 +604,169 @@ fn aborted_generation_with_accepted_data_fails_closed() {
     assert!(
         error
             .to_string()
-            .starts_with("aborted fencing generation 1 contains accepted WAL data (owner "),
+            .contains("unknown generation 1 holds accepted WAL data"),
         "{error}"
     );
 }
 
+/// Two authority directories of one database that both pass the status check.
+/// The one that lacks the other's served generation fails on the owner that
+/// holds its data and must leave the owner that holds none unchanged.
 #[test]
-fn repeated_failed_opens_leave_aborted_reservations_that_the_next_open_trims() {
+fn a_failed_open_of_a_diverged_authority_trims_nothing() {
+    let harness = Harness::new();
+    // Data on both owners and no checkpoint keep generation 1 retained.
+    let db = harness.open().unwrap();
+    harness.put(&db, 0, 5);
+    harness.put(&db, 1, 5);
+    fail_stop_without_checkpoint(db);
+    let diverged = harness.fixture.temp.path().join("diverged");
+    copy_tree(&harness.root, &diverged);
+    let open_diverged = |interruption| {
+        RemoteDatabase::open_inner_local_fixture(
+            &diverged,
+            &harness.fixture.shape,
+            harness.fixture.config.clone(),
+            interruption,
+        )
+    };
+    // The copy's counter reaches generation 2, which the authority then
+    // serves with data on one owner only.
+    assert!(open_diverged(Some(OpenInterruption::AfterReservation)).is_err());
+    let db = harness.open().unwrap();
+    assert_eq!(db.epoch(), 2);
+    harness.put(&db, 1, 7);
+    fail_stop_without_checkpoint(db);
+    // One reservation no owner saw keeps the authority's counter ahead of the
+    // generation the copy fences next.
+    assert!(
+        harness
+            .open_with(OpenInterruption::AfterReservation)
+            .is_err()
+    );
+    let error = open_diverged(None).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("unknown generation 2 holds accepted WAL data"),
+        "{error}"
+    );
+    let mut db = harness.open().unwrap();
+    assert_eq!(value(&mut db, 1), Some(vec![7; 32]));
+}
+
+/// The generation of an open that failed late leaves preallocated files, which
+/// the next open's archive exports when a fragment is a whole file. That open's
+/// trim revokes those archive namespaces with the generation's other bindings
+/// and every owner stays healthy.
+#[test]
+fn the_next_open_trims_the_generation_of_an_open_that_failed_late() {
+    let harness = Harness::configured(|config| {
+        config.storage.fragment_bytes = config.storage.wal_file_bytes;
+    });
+    let db = harness.open().unwrap();
+    harness.put(&db, 1, 7);
+    harness.put(&db, 2, 9);
+    fail_stop_without_checkpoint(db);
+    assert_injected(
+        harness.open_with(OpenInterruption::AfterReadSetup),
+        "injected interruption after read setup",
+    );
+    let db = harness.open().unwrap();
+    assert_eq!(db.epoch(), 3);
+    // The premise: this open's archive did export the generation's files.
+    for worker in &db.core.clients {
+        let client = worker.client.lock();
+        let archive = client.live_archive(3).unwrap();
+        assert!(
+            archive
+                .entries()
+                .any(|((generation, _), _)| *generation == 2)
+        );
+    }
+    harness.put(&db, 1, 3);
+    harness.put(&db, 2, 4);
+    for node in &harness.fixture.nodes {
+        assert!(node.status().unwrap().healthy);
+    }
+    for generations in harness.owner_generations() {
+        assert!(!generations.contains(&2), "{generations:?}");
+    }
+}
+
+/// Data on both owners keeps generation 1 retained, so the open-time
+/// maintenance trims nothing; owner 0 then holds an unused generation 2.
+fn with_unused_generation_on_owner_zero() -> Harness {
+    let harness = Harness::new();
+    let db = harness.open().unwrap();
+    harness.put(&db, 0, 5);
+    harness.put(&db, 1, 5);
+    fail_stop_without_checkpoint(db);
+    harness.fail_after_one_fence();
+    harness
+}
+
+/// An owner that refuses the trim stays healthy: the open succeeds, the owner
+/// takes writes and the next open trims the generation.
+#[test]
+fn a_refused_unused_trim_does_not_fail_the_open_and_the_next_one_retries() {
+    let harness = with_unused_generation_on_owner_zero();
+    // A second partial fence seals generation 2. A handle on its log held
+    // elsewhere then makes the owner refuse the trim.
+    harness.fail_after_one_fence();
+    let held = harness.fixture.nodes[0].sealed_log_for_test(2);
+    let db = harness.open().unwrap();
+    assert!(harness.owner_generations()[0].contains(&2));
+    harness.put(&db, 0, 6);
+    drop(held);
+    fail_stop_without_checkpoint(db);
+    let mut db = harness.open().unwrap();
+    assert!(!harness.owner_generations()[0].contains(&2));
+    assert_eq!(value(&mut db, 0), Some(vec![6; 32]));
+}
+
+/// A trim that fails past its ledger step leaves the owner unhealthy, as at
+/// every other trim. The open still succeeds, but that owner takes no write
+/// until it restarts, which finishes the deletion.
+#[test]
+fn an_unused_trim_that_fails_after_its_ledger_step_needs_an_owner_restart() {
+    let mut harness = with_unused_generation_on_owner_zero();
+    harness.fixture.nodes[0].fail_next_generation_trim(OwnerTrimCrash::AfterLedger);
+    let db = harness.open().unwrap();
+    assert!(harness.fixture.nodes[0].status().is_err());
+    let write = on_owner(0, || {
+        db.write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: 0u32.to_be_bytes().to_vec().into(),
+            value: vec![6; 32].into(),
+        }])
+    });
+    assert!(write.is_err());
+    drop(db);
+    harness.fixture.stop_owners();
+    harness.fixture.restart_owners().unwrap();
+    assert!(!harness.owner_generations()[0].contains(&2));
+    let mut db = harness.open().unwrap();
+    assert_eq!(value(&mut db, 0), Some(vec![5; 32]));
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    // The connection registry must stay private.
+    fs::set_permissions(to, fs::metadata(from).unwrap().permissions()).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn failed_opens_leave_one_reservation_and_the_next_open_trims_the_fenced_one() {
     let harness = Harness::seeded();
     // Two reservations that no owner saw, then one partial fence: owner 0
     // activated generation 5, owner 1 never heard of 3, 4 or 5.
@@ -635,14 +791,6 @@ fn repeated_failed_opens_leave_aborted_reservations_that_the_next_open_trims() {
                 state: GenerationState::Served,
             },
             AuthorityGeneration {
-                generation: 3,
-                state: GenerationState::Aborted,
-            },
-            AuthorityGeneration {
-                generation: 4,
-                state: GenerationState::Aborted,
-            },
-            AuthorityGeneration {
                 generation: 5,
                 state: GenerationState::Reserved,
             },
@@ -651,9 +799,8 @@ fn repeated_failed_opens_leave_aborted_reservations_that_the_next_open_trims() {
     assert_eq!(manifest.next_generation, 6);
     assert_eq!(harness.high_waters(), vec![5, 2]);
     assert_eq!(harness.owner_generations(), vec![vec![1, 2, 5], vec![1, 2]]);
-    // The next open folds 5 into Aborted, serves 6 and trims 2 to 5: the
-    // never-fenced reservations are absent on both owners, and the
-    // partially fenced one is an empty sealed stream on owner 0.
+    // The next open drops 5, serves 6 and trims it from owner 0, where it is
+    // an empty sealed stream, and 2, which needs no replay.
     assert_eq!(harness.cycle(), 6);
     let manifest = harness.manifest();
     assert_eq!(ids(&manifest), vec![1, 6]);

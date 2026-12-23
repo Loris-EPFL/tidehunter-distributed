@@ -42,8 +42,9 @@ mod storage_node;
 #[path = "control_tests.rs"]
 mod tests;
 
-/// Namespaces the deferred teardown removes per hold of the lifecycle gate.
-const ARCHIVE_TEARDOWN_STEP: usize = 64;
+/// Namespaces the deferred teardown removes per hold of the lifecycle gate;
+/// one takes about 10 ms on the CI kernel.
+const ARCHIVE_TEARDOWN_STEP: usize = 16;
 const MAX_COMMANDS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 256 * 1024 * 1024;
 // See `Shared::flush` for the capacity bound.
@@ -2943,78 +2944,35 @@ impl ControlContext {
                 if limit == 0 || limit > limits.recovery_page_batches || limit > 256 {
                     return Err(TcpError::new("live recovery page count exceeds bound"));
                 }
-                let (receipts, plans, next) = if let Some(log) = log {
+                let reply = if let Some(log) = log {
                     // The coordinator replays from a stored stream front (a
                     // member offset or a batch end) that can lie inside a
                     // group frame: start at the group boundary at or below it
                     // instead of flooring the whole fragment.
                     let page = log
                         .replay_page_from_front(
-                            from,
+                            from.offset,
                             limit,
                             limits.max_frame_bytes.saturating_sub(32),
                             require_end,
                         )
                         .map_err(TcpError::component)?;
-                    let mut receipts = Vec::new();
-                    let mut plans = Vec::new();
-                    for decoded in page.groups {
-                        for (batch, receipt) in decoded.group.batches().iter().zip(decoded.receipts)
-                        {
-                            plans.push(
-                                log.lease_replayed_batch(receipt, decoded.frame_end)
-                                    .map_err(TcpError::component)?,
-                            );
-                            let receipt = Receipt {
-                                id: receipt.id(),
-                                version: receipt.version(),
-                                address: receipt.address(),
-                            };
-                            receipts.push((receipt, batch.kind_count()));
-                        }
-                    }
-                    let next = page
-                        .next
-                        .map(usize::try_from)
-                        .transpose()
-                        .map_err(|_| TcpError::new("replay offset exceeds address space"))?;
-                    (receipts, plans, next)
+                    live_wire::LiveRecoveryWire::fill(
+                        page.groups,
+                        from,
+                        page.next,
+                        limits.max_frame_bytes,
+                    )?
                 } else {
-                    if from != 0 {
+                    if from != live_wire::ReplayCursor::at(0) {
                         return Err(TcpError::new("invalid abandoned epoch cursor"));
                     }
-                    (Vec::new(), Vec::new(), None)
+                    live_wire::LiveRecoveryWire {
+                        batches: Vec::new(),
+                        next: None,
+                    }
                 };
-                let (token, locations) = self.publish_live_leases(
-                    authority_epoch,
-                    session,
-                    plans,
-                    super::inventory::InlineExport::Replay,
-                )?;
-                let entries = receipts
-                    .into_iter()
-                    .zip(locations)
-                    .map(|((receipt, kind_count), (segment, binding, offset, len))| {
-                        live_wire::LiveRecoveryEntryWire {
-                            receipt,
-                            kind_count,
-                            segment,
-                            binding,
-                            offset,
-                            len,
-                        }
-                    })
-                    .collect();
-                self.bounded_live_response(
-                    authority_epoch,
-                    token,
-                    Response::LiveRecovery(live_wire::LiveRecoveryWire {
-                        entries,
-                        next,
-                        epoch_pin_token: token,
-                    }),
-                    limits.max_frame_bytes,
-                )
+                Ok(Response::LiveRecovery(reply))
             }
             Request::LiveTargetStats => {
                 // Stats verify configfs objects: file I/O, gate only.
@@ -3059,6 +3017,7 @@ impl ControlContext {
                 source_generation,
                 from,
                 end,
+                cut,
                 limit,
             } => NodeInventory::relocation_page(
                 &self.inventory,
@@ -3066,6 +3025,7 @@ impl ControlContext {
                 source_generation,
                 from,
                 end,
+                cut,
                 limit,
                 limits,
             )

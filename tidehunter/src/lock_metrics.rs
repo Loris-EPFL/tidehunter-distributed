@@ -134,6 +134,12 @@ pub(crate) enum EvidenceSource {
 /// acquisition reads it, and only arming writes it.
 static ARMED: CacheLine<AtomicU8> = CacheLine(AtomicU8::new(0));
 
+/// Whether any source is armed. Statistics that need a clock read one only then.
+pub(crate) fn armed() -> bool {
+    // Relaxed: the flag publishes no data; see [`arm`].
+    ARMED.0.load(Ordering::Relaxed) != 0
+}
+
 /// Starts or stops the evidence of `source`. Arm at a quiescent boundary: an
 /// acquisition that runs concurrently with the change may be counted or not. An
 /// operation issued after `arm` returns sees it, because whatever hands the
@@ -284,8 +290,7 @@ impl Drop for LockHold {
 /// While armed, counts one acquisition of `class` and returns its hold-sample
 /// index. `None` while disarmed: the caller records nothing for it.
 fn acquisition(class: LockClass) -> Option<u64> {
-    // Relaxed: the flag publishes no data; see [`arm`].
-    if ARMED.0.load(Ordering::Relaxed) == 0 {
+    if !armed() {
         return None;
     }
     // Relaxed: independent statistics, not a handoff. The shard is this

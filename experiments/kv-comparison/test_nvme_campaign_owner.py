@@ -22,7 +22,7 @@ class OwnerLifecycleTests(unittest.TestCase):
         self.launch = {
             'listen': '10.0.0.1:9400', 'ready_file': str(self.node / 'ready'),
             'launch_nonce': 'nonce-0',
-            'durability': {'max_unsynced_age_ms': None, 'max_pending_completions': 8},
+            'durability': {'max_pending_completions': 8},
             'node': {'partition': {'partition': 0, 'inventory': {'database': [7] * 16}}}}
         (self.node / 'launch.yaml').write_text(yaml.safe_dump(self.launch))
         (self.node / 'launch.yaml').chmod(0o600)
@@ -57,8 +57,7 @@ class OwnerLifecycleTests(unittest.TestCase):
     def publish_receipt(self, **changes):
         receipt = {'partition': 0, 'database': [7] * 16, 'address': '10.0.0.1:9400',
                    'launch_nonce': 'nonce-0', 'pid': 456, 'boot_id': 'boot', 'started_unix_ns': 2,
-                   'durability': {'max_unsynced_age_ms': None,
-                                  'max_pending_completions': 8}} | changes
+                   'durability': {'max_pending_completions': 8}} | changes
         (self.node / 'ready.durability.json').write_text(json.dumps(receipt))
 
     def command(self, argv, *, timeout):

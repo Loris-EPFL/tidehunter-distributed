@@ -90,7 +90,6 @@ pub(super) fn coordinator_config(
         tls,
         timeout: PROGRESS_CAP,
         admission_timeout: None,
-        max_admitted_batches: max_batches,
         max_pending_batches: 64,
         fixed_window: false,
         max_pending_bytes: 1024 * 1024,
@@ -547,13 +546,9 @@ pub(super) fn live_rows(db: &RemoteDatabase, ks: KeySpace) -> Vec<(Bytes, Bytes)
             }
             ResolvedValue::Position(position) => db
                 .reader
-                .read_entry_with_resolve(
-                    ks,
-                    &key,
-                    position,
-                    || Ok(table.get(ks, &key, cut)?.map(ResolvedValue::Position)),
-                    true,
-                )
+                .read_entry_with_resolve(ks, &key, position, || {
+                    Ok(table.get(ks, &key, cut)?.map(ResolvedValue::Position))
+                })
                 .unwrap(),
         };
         rows.extend(row);
@@ -607,7 +602,7 @@ pub(super) fn read_at_cut(
     };
     let reader = db.value_reader();
     let resolve = || Ok(table.get(ks, key, cut)?.map(ResolvedValue::Position));
-    let row = reader.read_entry_with_resolve(ks, key, position, resolve, true)?;
+    let row = reader.read_entry_with_resolve(ks, key, position, resolve)?;
     Ok(row.map(|(_, value)| value))
 }
 
@@ -1782,11 +1777,12 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
 /// flight; groups beyond it stay staged in the owner queue.
 #[test]
 fn tail_flush_respects_bounded_leased_frame_window() {
+    /// Frames behind the held page write, which counts against the window too.
     const WINDOW: usize = 4;
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let mut fixture = Fixture::new_with_config(128, shape, 1, frame_room);
-    fixture.config.owner_append_occupancy = WINDOW;
-    fixture.config.live_nvme.leased_write_window = Some(WINDOW);
+    fixture.config.owner_append_occupancy = WINDOW + 1;
+    fixture.config.live_nvme.leased_write_window = Some(WINDOW + 1);
     let db = fixture.open();
     let (_hold, reaped) = hold_first_frame(&db, 0);
     let count = WINDOW + 4;

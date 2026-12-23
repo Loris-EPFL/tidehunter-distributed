@@ -578,7 +578,7 @@ fn a_corrupted_durable_value_is_refused_and_counted() {
         .get(KeySpace(0), &7u32.to_be_bytes())
         .expect_err("a corrupted durable value must be refused");
     assert!(
-        error.to_string().contains("member payload CRC mismatch"),
+        error.to_string().contains("member record CRC mismatch"),
         "unexpected error: {error}"
     );
     assert_eq!(

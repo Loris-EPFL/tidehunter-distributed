@@ -10,9 +10,13 @@
 //! (`RelocationReport` gate); a crash before this write repeats the pass and
 //! never retires a file the start does not cover.
 
+use super::fencing_generations::GenerationState;
 use super::write_core::core::WriteCore;
 use super::write_core::publisher_actor::ControlMsg;
-use super::{CallbackStart, CoordinatorIoCategory, LocalDbError, persist_manifest};
+use super::{
+    AuthorityManifest, CallbackStart, CoordinatorIoCategory, LocalDbError, persist_manifest,
+};
+use crate::distributed::hybrid::location::LocationTable;
 use std::collections::BTreeMap;
 
 impl WriteCore {
@@ -53,7 +57,39 @@ impl WriteCore {
                 merged,
                 manifest: Box::new(manifest),
                 reply,
-            })?
+            })??;
+        // Stored: a read may now take a missing record below these for a
+        // reclaimed one. Retirement starts only after this returns.
+        for (&(partition, generation), &from) in proposed {
+            self.table
+                .locations()
+                .raise_retired_start(partition, generation, from);
+        }
+        Ok(())
+    }
+}
+
+/// Seeds the retired starts at open from the stored authority, after it marked
+/// the serving generation served: the adopted start of a retained stream, and
+/// the whole of a trimmed one, whose trim committed only after its start
+/// reached its end. An open refuses accepted data in any other generation the
+/// manifest does not name.
+pub(super) fn publish_retired_starts(
+    locations: &LocationTable,
+    starts: &BTreeMap<(u32, u64), u64>,
+    manifest: &AuthorityManifest,
+) {
+    for stream in locations.stored() {
+        let retained = manifest.generations.iter().any(|named| {
+            named.generation == stream.generation && named.state == GenerationState::Served
+        });
+        let start = if retained {
+            let key = (stream.partition, stream.generation);
+            starts.get(&key).copied().unwrap_or(0)
+        } else {
+            u64::MAX
+        };
+        locations.raise_retired_start(stream.partition, stream.generation, start);
     }
 }
 

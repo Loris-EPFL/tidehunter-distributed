@@ -226,6 +226,11 @@ struct Row<P: IndexPosition = WalPosition> {
 
 type RowGuard<'a, P> = <<P as IndexPosition>::Rows<Row<P>> as RowMutex<Row<P>>>::Guard<'a>;
 
+/// The index positions of the on-disk level blobs that hold a key. A flush
+/// writes its blobs at new positions, so equal stamps mean that no flush
+/// changed the key's disk entry between the two.
+pub(crate) type LevelStamp = SmallVec<[WalPosition; INLINE_LEVELS]>;
+
 /// Captured under the row mutex by `LargeTable::prepare_walk` so the
 /// merge loop in `execute_walk` can run without holding the lock. The
 /// `Arc<IndexTable>` snapshot of the in-memory overlay is stable for
@@ -1072,7 +1077,9 @@ impl<P: IndexPosition> LargeTable<P> {
     }
 
     /// Install a value the read path fetched from its owner, but only while
-    /// `position` is still the key's latest index position.
+    /// `position` is still the key's latest index position. `resolved` is that
+    /// position and what [`Self::get_stamped`] put into its stamp when it
+    /// answered it, or an empty stamp.
     ///
     /// [`Self::update_lru`] installs unconditionally, which the native
     /// in-process read path gets away with: its resolve and its fill are two
@@ -1084,12 +1091,20 @@ impl<P: IndexPosition> LargeTable<P> {
     /// because [`Self::get_checkpoint`] trusts that a resident entry holds the
     /// key's latest value. This keeps that invariant: a superseded position
     /// fills nothing.
+    ///
+    /// The position is still the latest when memory holds the key at it, or
+    /// when memory holds nothing for the key and its level blobs are the ones
+    /// the resolve saw: a write applied after the resolve stays in memory until
+    /// a flush, and a flush writes new blobs at new index positions. So the
+    /// order resolve, newer write, flush, unload, refill changes the stamp and
+    /// fills nothing; without the flush, memory still holds the newer write or
+    /// its tombstone.
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn refill_lru<L: Loader<Position = P>>(
         &self,
         context: &KsContext,
         reduced_key: Bytes,
-        position: P,
+        resolved: (P, &LevelStamp),
         full_key: Bytes,
         value: Bytes,
         loader: &L,
@@ -1105,9 +1120,18 @@ impl<P: IndexPosition> LargeTable<P> {
         // Apply a committed batch that is still pending, exactly as the lookup
         // that produced `position` does (see `get_checkpoint`).
         entry.promote_pending(loader);
-        if entry.state == LargeTableEntryState::Unloaded
-            || entry.get(reduced_key.as_ref()) != Some(position)
-        {
+        let (position, stamp) = resolved;
+        let in_memory = match entry.state {
+            // Unloaded holds no data, and `get` refuses it.
+            LargeTableEntryState::Unloaded => None,
+            _ => entry.get(reduced_key.as_ref()),
+        };
+        let latest = match in_memory {
+            // A tombstone reads as an invalid position.
+            Some(found) => found == position,
+            None => !stamp.is_empty() && *stamp == entry.level_stamp(reduced_key.as_ref()),
+        };
+        if !latest {
             return;
         }
         let reduced_key = reduced_key.into_owned();
@@ -1128,6 +1152,19 @@ impl<P: IndexPosition> LargeTable<P> {
         context: &KsContext,
         k: &[u8],
         loader: &L,
+    ) -> Result<GetResult<P>, L::Error> {
+        self.get_stamped(context, k, loader, None)
+    }
+
+    /// [`Self::get`] that, when it walks the on-disk levels, puts the stamp of
+    /// those levels into `stamp`, taken under the same row lock hold as the
+    /// walk's level list. A refill of a key that memory does not hold needs it.
+    pub(crate) fn get_stamped<L: Loader<Position = P>>(
+        &self,
+        context: &KsContext,
+        k: &[u8],
+        loader: &L,
+        stamp: Option<&mut LevelStamp>,
     ) -> Result<GetResult<P>, L::Error> {
         let (mut row, cell) = self.row(context, k);
         let entry = row.try_entry_mut(&cell);
@@ -1167,6 +1204,9 @@ impl<P: IndexPosition> LargeTable<P> {
         // relocation could delete the backing blob before we open it. The
         // key-aware form keeps a sharded cell to a single shard reader.
         let level_positions = entry.disk_levels_to_walk_for_key(k);
+        if let Some(stamp) = stamp {
+            *stamp = entry.level_stamp(k);
+        }
         if level_positions.is_empty() {
             // No on-disk levels left to consult (e.g., Loaded cell with just
             // `[L0]` — entry.data is authoritative and already missed).
@@ -3209,6 +3249,14 @@ pub trait Loader {
     /// Returns the control-region frontier (the relocation floor).
     fn min_position(&self) -> <Self::Position as IndexPosition>::Cut;
 
+    /// Whether a relocation pass reclaimed the record at `position` of a key
+    /// space with a relocation filter, so that an L1 promotion drops the entry.
+    /// Native needs only [`Self::min_position`], its one floor; an engine with
+    /// one floor per value stream answers here.
+    fn reclaimed(&self, _position: Self::Position) -> bool {
+        false
+    }
+
     /// A valid position at the current tail, used as the sharded-promote
     /// tombstone placeholder. Native: `WalPosition::new(position.max(1), 1)`.
     fn current_position(&self) -> Self::Position;
@@ -4061,6 +4109,19 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             }
             _ => self.levels.iter().collect(),
         }
+    }
+
+    /// The stamp of the blobs that hold `key`'s entry on disk, whatever the
+    /// state of the cell: every level, or L0 and the shard of `key`.
+    fn level_stamp(&self, key: &[u8]) -> LevelStamp {
+        if !self.levels.is_sharded() {
+            return self.levels.iter().collect();
+        }
+        self.levels
+            .l0()
+            .into_iter()
+            .chain(self.levels.shard_for(key).map(|shard| shard.position))
+            .collect()
     }
 
     /// Point-lookup specialization of [`disk_levels_to_walk`]: for a sharded

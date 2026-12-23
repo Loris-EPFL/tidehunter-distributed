@@ -1,8 +1,8 @@
 //! Bounded controller sharing. Connection setup and shutdown are blocking and
 //! must run outside the reactor. A cached lease needs no pool lock to open I/O.
 use super::live_connect::{
-    ControllerAdoption, DELETE_MAX_DEADLINE_SECS, LateConnect, LateReturn, LiveConnectTarget,
-    LiveConnectionRegistry, LiveController, LiveNamespaceResolver,
+    DELETE_MAX_DEADLINE_SECS, LateConnect, LateReturn, LiveConnectTarget, LiveConnectionRegistry,
+    LiveController, LiveNamespaceResolver,
 };
 use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
@@ -478,10 +478,6 @@ pub struct LiveControllerPool {
     /// fixture losses were armed.
     #[cfg(test)]
     connect_attempts: std::sync::atomic::AtomicU32,
-    /// Test only: connects the fixture answered with a lost controller. A
-    /// budget test reads it to prove every expected attempt saw its loss.
-    #[cfg(test)]
-    lost_connect_injections: std::sync::atomic::AtomicU32,
     /// Test only: the next connect returns a definitive target rejection
     /// (`ConnectionReset`) before any fixture or kernel connect runs.
     #[cfg(test)]
@@ -630,8 +626,6 @@ impl LiveControllerPool {
             fail_next_connect_lost: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             connect_attempts: std::sync::atomic::AtomicU32::new(0),
-            #[cfg(test)]
-            lost_connect_injections: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             inject_connect_rejected: std::sync::atomic::AtomicU32::new(0),
         })
@@ -811,25 +805,10 @@ impl LiveControllerPool {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Test only: how many armed lost-connects remain unconsumed. A retry
-    /// budget test reads it to prove every attempt reached its connect.
-    #[cfg(test)]
-    pub(crate) fn connect_losses_remaining(&self) -> u32 {
-        self.fail_next_connect_lost
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Test only: how many connects this pool attempted.
     #[cfg(test)]
     pub(crate) fn connect_attempts(&self) -> u32 {
         self.connect_attempts
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Test only: how many connects the fixture answered as a lost controller.
-    #[cfg(test)]
-    pub(crate) fn lost_connect_injections(&self) -> u32 {
-        self.lost_connect_injections
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -950,7 +929,7 @@ impl LiveControllerPool {
         host_nqn: &str,
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
-        adoption: ControllerAdoption,
+        owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<(LiveController, LiveNamespaceBinding)> {
         #[cfg(test)]
@@ -980,8 +959,6 @@ impl LiveControllerPool {
             )
             .is_ok()
         {
-            self.lost_connect_injections
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(crate::distributed::nvmeof::live_namespace::controller_lost_error());
         }
         #[cfg(any(test, feature = "test-utils"))]
@@ -1008,8 +985,14 @@ impl LiveControllerPool {
                 },
             ));
         }
-        self.registry
-            .connect(target, host_nqn, host_id, access, adoption, deadline)
+        self.registry.connect(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            owner_incarnation,
+            deadline,
+        )
     }
 
     /// Must run on a bounded setup worker, never the reactor. Existing in-flight
@@ -1023,18 +1006,8 @@ impl LiveControllerPool {
         access: LiveNamespaceAccess,
         deadline: Instant,
     ) -> io::Result<(Arc<LiveControllerLease>, LivePoolAcquisition)> {
-        self.acquire_inner(
-            target,
-            host_nqn,
-            host_id,
-            access,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
-            deadline,
-            None,
-        )
-        .map(|(lease, acquisition, _)| (lease, acquisition))
+        self.acquire_inner(target, host_nqn, host_id, access, None, deadline, None)
+            .map(|(lease, acquisition, _)| (lease, acquisition))
     }
     /// `get_or_connect` that also reports the blocking connect and eviction
     /// durations. The pool lock is held only for map operations: a controller
@@ -1046,14 +1019,22 @@ impl LiveControllerPool {
         host_nqn: &str,
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
-        adoption: ControllerAdoption,
+        owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<(
         Arc<LiveControllerLease>,
         LivePoolAcquisition,
         LivePoolTimings,
     )> {
-        self.acquire_inner(target, host_nqn, host_id, access, adoption, deadline, None)
+        self.acquire_inner(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            owner_incarnation,
+            deadline,
+            None,
+        )
     }
 
     /// File grant: tag the subsystem controller with the WAL subsystem it
@@ -1067,7 +1048,7 @@ impl LiveControllerPool {
         host_nqn: &str,
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
-        adoption: ControllerAdoption,
+        owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
         file: (u32, u64, u64),
     ) -> io::Result<(
@@ -1080,7 +1061,7 @@ impl LiveControllerPool {
             host_nqn,
             host_id,
             access,
-            adoption,
+            owner_incarnation,
             deadline,
             Some(file),
         )
@@ -1092,14 +1073,22 @@ impl LiveControllerPool {
         host_nqn: &str,
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
-        adoption: ControllerAdoption,
+        owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<(
         Arc<LiveControllerLease>,
         LivePoolAcquisition,
         LivePoolTimings,
     )> {
-        self.acquire_inner(target, host_nqn, host_id, access, adoption, deadline, None)
+        self.acquire_inner(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            owner_incarnation,
+            deadline,
+            None,
+        )
     }
 
     /// The initiator device budget for `transport`, or `None` when the
@@ -1159,7 +1148,7 @@ impl LiveControllerPool {
         host_nqn: &str,
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
-        adoption: ControllerAdoption,
+        owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
         file: Option<(u32, u64, u64)>,
     ) -> io::Result<(
@@ -1367,7 +1356,14 @@ impl LiveControllerPool {
         }
         drop(state);
         let started = Instant::now();
-        let result = self.connect(target, host_nqn, host_id, access, adoption, deadline);
+        let result = self.connect(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            owner_incarnation,
+            deadline,
+        );
         let connect_time = started.elapsed();
         let mut state = self
             .state

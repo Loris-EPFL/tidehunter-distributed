@@ -854,6 +854,12 @@ impl LiveTargetManager {
         file: LiveFileIdentity,
         readonly: bool,
     ) -> io::Result<LiveTargetBinding> {
+        // The pending teardown of an unpublished subsystem would remove the
+        // new export with it.
+        assert!(
+            !self.unpublished.contains(nqn),
+            "export into the unpublished subsystem {nqn}"
+        );
         let pin = self.file(&file)?;
         let sub = PathBuf::from("subsystems").join(nqn);
         let sub_full = self.full(&sub)?;
@@ -1378,6 +1384,8 @@ impl LiveTargetManager {
             .join(self.config.port_id.to_string())
             .join("subsystems")
             .join(nqn);
+        // A staged shard was unpublished: its exports are live from here on.
+        self.unpublished.remove(nqn);
         let result = (|| {
             self.link_if_absent(&host_link, &host)?;
             self.link_if_absent(&public_link, &sub)
@@ -1489,6 +1497,15 @@ impl LiveTargetManager {
     /// subsystems are gone.
     pub fn teardown_step(&mut self, nqns: &[String], limit: usize) -> io::Result<bool> {
         self.check_owned(nqns)?;
+        let result = self.teardown_listed(nqns, limit);
+        // The caller retries; the count shows the failure in the metrics.
+        if result.is_err() {
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
+    }
+
+    fn teardown_listed(&mut self, nqns: &[String], limit: usize) -> io::Result<bool> {
         let mut budget = limit;
         for nqn in nqns {
             let sub = PathBuf::from("subsystems").join(nqn);
@@ -1532,27 +1549,24 @@ impl LiveTargetManager {
         let ns_root = sub.join("namespaces");
         let entries = configfs_entries(&self.full(&ns_root)?)?;
         let complete = entries.len() <= *budget;
-        let mut enabled = Vec::new();
-        let mut removed = Vec::new();
+        let mut sealed = false;
+        // One at a time: nvmet holds a global lock over every enable and
+        // disable, so threads would not overlap them.
         for entry in entries.into_iter().take(*budget) {
             let ns_name = entry.file_name();
             let ns = ns_root.join(&ns_name);
             let nsid = ns_name.to_str().and_then(|name| name.parse::<u32>().ok());
             if self.seal_enabled_namespace(nqn, &ns, nsid)? {
-                self.configfs_step()?;
-                enabled.push(self.full(&ns.join("enable"))?);
+                self.put(&ns.join("enable"), "0")?;
+                sealed = true;
             }
-            removed.push((ns, nsid));
-        }
-        *budget -= removed.len();
-        in_parallel(&enabled, |enable| write_attribute(enable, "0"))?;
-        for (ns, nsid) in removed {
             self.remove_dir(&ns)?;
             if let Some(nsid) = nsid {
                 self.forget_export(nqn, nsid);
             }
+            *budget -= 1;
         }
-        if !enabled.is_empty() {
+        if sealed {
             self.sealed_directory.sync_all()?;
         }
         if !complete {
@@ -2258,9 +2272,7 @@ fn write_attribute(path: &Path, value: &str) -> io::Result<()> {
 }
 
 /// Runs `work` on every item with up to [`TARGET_WORKERS`] threads, for
-/// operations that mostly wait: a namespace disable waits an RCU grace period,
-/// which concurrent disables share (nvmet releases the subsystem lock first),
-/// and concurrent file syncs share journal commits.
+/// operations that mostly wait, as file syncs that share journal commits.
 fn in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) -> io::Result<()> + Sync) -> io::Result<()> {
     if items.len() <= 1 {
         return items.iter().try_for_each(work);
