@@ -2075,6 +2075,9 @@ fn index_based_relocation_with_key_indexing(indexing: KeyIndexing) {
                 first_half_end = db.wal_writer.position();
             }
         }
+        // The pass reaches only up to the tracker's frontier, which trails the
+        // writes: without this barrier it could leave out the last keys.
+        db.wal_writer.wal_tracker_barrier();
         db.rebuild_control_region().unwrap();
         start_index_based_relocation(&db);
         // The reads below must come from the copies.
