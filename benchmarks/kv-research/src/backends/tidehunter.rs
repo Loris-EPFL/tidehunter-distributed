@@ -264,10 +264,6 @@ struct ExternalPreparationInput {
     cpu_dma_latency: bool,
 }
 
-fn default_resident_first() -> bool {
-    true
-}
-
 /// Engine direct-read constants: one private ring per pending read, one
 /// owner-wide grant table and one owner-wide pin table.
 const LIVE_READ_GRANT_METADATA_BYTES: usize = 8192 + 256;
@@ -1139,7 +1135,6 @@ async fn open_with_shape_and_index(
             "max_pending_batches": remote_config.max_pending_batches,
             "max_pending_bytes": remote_config.max_pending_bytes,
             "owner_append_occupancy": remote_config.owner_append_occupancy,
-            "pipelined_writes": remote_config.pipelined_writes,
             "leased_submit_redrain": remote_config.leased_submit_redrain,
             "target_inflight": remote_config.target_inflight,
             "max_wait_us": remote_config.max_wait_us,

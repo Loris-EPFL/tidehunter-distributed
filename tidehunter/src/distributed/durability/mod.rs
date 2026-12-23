@@ -1,32 +1,21 @@
 //! Durability of the distributed engine: one contract, the contract of native
-//! Tidehunter. [`frontier`] holds the only frontier tracker and the only
-//! syncer; [`native`] holds the acknowledgement condition, the failure rules
-//! and the explicit flush.
+//! Tidehunter (paper §3.1/§5). [`frontier`] holds the only frontier tracker and
+//! the only syncer.
 //!
-//! No wire or disk format depends on this module. [`ReceiptDurability`] is an
-//! in-memory label with one value.
+//! An acknowledgement needs only the owner's *appended* frontier: the batch and
+//! every earlier position are in the owner's page cache, so it survives an owner
+//! process crash. It is not kernel crash durable; the coordinator checkpoint
+//! references only synced batches, and an explicit flush waits for the synced
+//! frontier.
+//!
+//! No wire or disk format depends on this module.
 
 pub mod frontier;
-pub mod native;
 
 #[cfg(test)]
 mod tests;
 
 use frontier::{FrontierConfig, SyncPolicy};
-
-/// What a receipt says about the acknowledged batch. In-memory label only.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ReceiptDurability {
-    /// In the owner page cache, with every earlier batch. Survives an owner process crash.
-    Appended,
-}
-
-impl ReceiptDurability {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        "appended"
-    }
-}
 
 fn reject_removed_durability_tier<'de, D>(deserializer: D) -> Result<(), D::Error>
 where

@@ -482,6 +482,7 @@ impl WriteCore {
                 first_allocated,
                 preparation_ns.take().unwrap_or(0),
                 drop_cells,
+                kind != WindowKind::Point,
                 caller_applies,
                 sampled,
             );
@@ -627,6 +628,7 @@ impl WriteCore {
         first_allocated: &Cell<Option<BatchVersion>>,
         preparation_ns: u64,
         drop_cells: bool,
+        cold: bool,
         caller_applies: bool,
         sampled: bool,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
@@ -701,6 +703,18 @@ impl WriteCore {
                         LocalDbError::new("write allocation test pause disconnected")
                     })?;
                 }
+            }
+            // The owner was chosen before the wait for this grant, and the
+            // writers granted since may have filled its stream. Look again
+            // before a version names it: a refused extent fails the database.
+            let owner = plans[0].owner;
+            let open = self.owner_with_room(owner, cold)?;
+            if open != owner {
+                drop(queued);
+                for plan in plans.iter_mut() {
+                    plan.owner = open;
+                }
+                continue;
             }
             let owners: SmallVec<[(usize, &OwnerQueue); 2]> = plans
                 .iter()

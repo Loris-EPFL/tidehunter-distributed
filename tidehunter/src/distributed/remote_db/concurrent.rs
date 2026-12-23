@@ -494,8 +494,12 @@ impl Admission {
         block: bool,
         healthy: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<WriteCredit, LocalDbError> {
-        if grant.bytes > self.limits.bytes {
-            return Err(LocalDbError::new("write exceeds admission byte budget"));
+        // A grant above the byte budget runs alone; this bound only keeps the
+        // ledger's packed word far from overflow.
+        if grant.bytes >= u32::MAX as usize {
+            return Err(LocalDbError::new(
+                "write exceeds the largest admission charge",
+            ));
         }
         if grant.requests == 0
             || grant.requests > self.bounds.unfinished
@@ -722,13 +726,6 @@ impl ConcurrentRemoteDatabase {
     /// The provisioned database identity of the wrapped authority.
     pub fn database_id(&self) -> [u8; 16] {
         self.database.database_id()
-    }
-
-    /// Owner persistence counters of each owner, in endpoint order.
-    pub fn storage_stats_by_partition(
-        &self,
-    ) -> Result<Vec<(u32, crate::distributed::storage::PartitionStats)>, LocalDbError> {
-        self.database.storage_stats_by_partition()
     }
 
     /// Upper mutation version of the published cut (the logical frontier);
@@ -1257,14 +1254,6 @@ impl ConcurrentRemoteDatabase {
 
     pub fn read_cache_stats(&self) -> ReadCacheStats {
         self.cache.stats()
-    }
-    pub fn read_cache_shard_stats(&self) -> super::ReadCacheShardStats {
-        self.cache.shard_stats()
-    }
-    pub fn per_keyspace_read_cache_stats(
-        &self,
-    ) -> [PerKeyspaceReadCacheStats; KEYSPACE_COUNTER_COUNT] {
-        self.cache.per_keyspace_stats()
     }
     pub fn stats(&self) -> LocalDbStats {
         let mut stats = self.database.core.database_stats();

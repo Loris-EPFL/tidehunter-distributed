@@ -53,8 +53,7 @@ LIVE_NVMEOF_FIELDS = (
 LIVE_NVMEOF_STAGES = (
     "queue", "submit", "cq", "control", "validation", "publication", "namespace_setup", "read_io")
 LIVE_NVMEOF_EXTRA_FIELDS = (
-    "lane_inflight_samples", "lane_inflight_request_sum", "lane_inflight_op_sum",
-    "grant_hits", "grant_misses", "grant_evictions", "copy_bytes_avoided",
+    "grant_misses", "grant_evictions", "copy_bytes_avoided",
     "lease_exchanges", "leased_frames",
     "leased_bytes", "leased_skip_markers", "extents_leased", "adoption_async_exchanges",
     # Frame shape: exact encoded bytes before block rounding and the user
@@ -106,19 +105,10 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "control_adoption_waits", "control_adoption_wait_ns",
     # Read controller loss: the verified-lost read resumes (monotonic event count).
     "read_controller_resumes",
-    # Always-on lock evidence (kv-research `lock_metrics.rs` delta block):
+    # Lock evidence of the armed profiles (kv-research `lock_metrics.rs` delta block):
     # acquisitions, contended acquisitions, their blocking wait and the sampled
     # hold of every instrumented lock class. Extra, not required: an artifact
     # recorded before the classes existed stays readable.
-    "lock_lane_driver_acquisitions", "lock_lane_driver_contended", "lock_lane_driver_wait_ns", "lock_lane_driver_hold_ns", "lock_lane_driver_hold_samples",
-    "lock_lane_ring_acquisitions", "lock_lane_ring_contended", "lock_lane_ring_wait_ns", "lock_lane_ring_hold_ns", "lock_lane_ring_hold_samples",
-    "lock_flight_registry_acquisitions", "lock_flight_registry_contended", "lock_flight_registry_wait_ns", "lock_flight_registry_hold_ns", "lock_flight_registry_hold_samples",
-    "lock_lane_client_acquisitions", "lock_lane_client_contended", "lock_lane_client_wait_ns", "lock_lane_client_hold_ns", "lock_lane_client_hold_samples",
-    "lock_lanes_acquisitions", "lock_lanes_contended", "lock_lanes_wait_ns", "lock_lanes_hold_ns", "lock_lanes_hold_samples",
-    "lock_inline_waker_acquisitions", "lock_inline_waker_contended", "lock_inline_waker_wait_ns", "lock_inline_waker_hold_ns", "lock_inline_waker_hold_samples",
-    "lock_batch_signal_acquisitions", "lock_batch_signal_contended", "lock_batch_signal_wait_ns", "lock_batch_signal_hold_ns", "lock_batch_signal_hold_samples",
-    "lock_flight_signal_acquisitions", "lock_flight_signal_contended", "lock_flight_signal_wait_ns", "lock_flight_signal_hold_ns", "lock_flight_signal_hold_samples",
-    "lock_inline_signal_acquisitions", "lock_inline_signal_contended", "lock_inline_signal_wait_ns", "lock_inline_signal_hold_ns", "lock_inline_signal_hold_samples",
     "lock_index_row_acquisitions", "lock_index_row_contended", "lock_index_row_wait_ns", "lock_index_row_hold_ns", "lock_index_row_hold_samples",
     "lock_sui_write_gate_acquisitions", "lock_sui_write_gate_contended", "lock_sui_write_gate_wait_ns", "lock_sui_write_gate_hold_ns", "lock_sui_write_gate_hold_samples",
     "lock_admission_acquisitions", "lock_admission_contended", "lock_admission_wait_ns", "lock_admission_hold_ns", "lock_admission_hold_samples",
@@ -158,7 +148,7 @@ LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline", "grant_resolve",
                             *LEASED_PUT_STAGES,
                             "extent_switch", "adoption_async", "adoption_settle")
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
-LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
+LIVE_NVMEOF_PEAKS = ("max_leased_in_flight",
                     "max_leased_seal_members",
                     "max_leased_slots_in_flight")
 
@@ -188,8 +178,18 @@ ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
                             "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace",
                             "leased_put_readable_own", "leased_put_readable_prefix")
 ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth", "max_leased_flush_covered_frames",
-                           "max_native_commits_in_flight")
-ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | {
+                           "max_native_commits_in_flight", "lane_inflight_request_max",
+                           "lane_inflight_op_max")
+# Lane occupancy, grant cache hits and the lock classes of the removed read
+# actors: nothing recorded them any more.
+ARCHIVE_LIVE_NVME_REMOVED_FIELDS = ("grant_hits", "lane_inflight_samples",
+                                    "lane_inflight_request_sum",
+                                    "lane_inflight_op_sum") + tuple(
+    f"lock_{name}_{part}"
+    for name in ("lane_driver", "lane_ring", "flight_registry", "lane_client", "lanes",
+                 "inline_waker", "batch_signal", "flight_signal", "inline_signal")
+    for part in ("acquisitions", "contended", "wait_ns", "hold_ns", "hold_samples"))
+ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | set(ARCHIVE_LIVE_NVME_REMOVED_FIELDS) | {
     stage + suffix for stage in ARCHIVE_LIVE_NVME_STAGES for suffix in ("_ns", "_samples")}
 
 
@@ -817,13 +817,20 @@ def live_nvmeof_metrics(evidence, labels):
         return result
     counters = evidence.get("counters")
     fields, stages = LIVE_NVMEOF_FIELDS, LIVE_NVMEOF_STAGES
-    extra_fields = LIVE_NVMEOF_EXTRA_FIELDS + ARCHIVE_LIVE_NVME_FIELDS
+    extra_fields = (LIVE_NVMEOF_EXTRA_FIELDS + ARCHIVE_LIVE_NVME_FIELDS
+                    + ARCHIVE_LIVE_NVME_REMOVED_FIELDS)
     extra_stages = LIVE_NVMEOF_EXTRA_STAGES + ARCHIVE_LIVE_NVME_STAGES
     expected = live_nvmeof_expected_counters()
     allowed = live_nvmeof_allowed_counters() | ARCHIVE_LIVE_NVME_COUNTERS
     if not isinstance(counters, dict) or not expected <= counters.keys() or counters.keys() - allowed:
         raise ValueError("incomplete live NVMe-oF measurement counters")
+    # The locks count only while a write or read profile is armed. Without one
+    # every class reads zero, which means not measured, not no contention.
+    locks_counted = any(counters[field] for field in counters
+                        if field.startswith("lock_") and field.endswith("_acquisitions"))
     for field in fields + tuple(field for field in extra_fields if field in counters):
+        if field.startswith("lock_") and not locks_counted:
+            continue
         metric = "kv_live_nvmeof_bytes" if field.endswith("_bytes") or field == "copy_bytes_avoided" else "kv_live_nvmeof_events"
         result += sample(metric, count(counters[field]), labels | {"counter": field})
     for stage in stages + tuple(stage for stage in extra_stages if stage + "_ns" in counters or stage + "_samples" in counters):
@@ -1159,8 +1166,7 @@ LIVE_NVME_WRITE_COUNTERS = {
     "completed_read_ops", "completed_read_bytes", "completed_write_ops", "completed_write_bytes",
     "recovery_read_ops", "recovery_read_bytes", "metadata_requests", "namespace_connects",
     "unknown_writes", "errors",
-    "lane_inflight_samples", "lane_inflight_request_sum", "lane_inflight_op_sum",
-    "grant_hits", "grant_misses", "grant_evictions", "copy_bytes_avoided",
+    "grant_misses", "grant_evictions", "copy_bytes_avoided",
     "lease_exchanges", "leased_frames", "leased_bytes",
     "leased_skip_markers", "extents_leased", "adoption_async_exchanges", "adoption_sync_exchanges",
     "leased_failed_writes", "leased_short_writes", "leased_timed_out_writes",
@@ -1288,6 +1294,8 @@ def write_diagnostic_metrics(evidence, labels):
             elif field in LIVE_NVME_WRITE_SHARED_CLOCKS:
                 if any(clock not in counters for clock in LIVE_NVME_WRITE_SHARED_CLOCKS[field]):
                     raise ValueError("live NVMe profile sample count lacks its clocks")
+            # Artifacts recorded before its removal carry lane_inflight_samples,
+            # which never had a clock.
             elif field.endswith("_samples") and field != "lane_inflight_samples":
                 if field[:-8] + "_ns" not in counters:
                     raise ValueError("live NVMe sample count lacks its clock")

@@ -4,6 +4,9 @@
 //! A grant adds its charge and takes it back when it does not fit. A release
 //! subtracts it. Neither takes a lock while no caller waits.
 //!
+//! One grant larger than a byte limit is taken while no byte of that limit is
+//! held, and then nothing else is taken until it returns.
+//!
 //! # Protocol
 //!
 //! The gate counts the queued waiters and the threads that watch for a
@@ -96,6 +99,10 @@ impl Charge {
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub requests: usize,
+    /// Bytes of all owners; while none are held, one grant of any size fits.
+    /// Such a grant waits for an empty budget and later callers queue behind
+    /// it, so an owner that stalls while it holds bytes stops the new writes of
+    /// every owner until the waiting grant's admission deadline.
     pub bytes: usize,
     pub slots: usize,
     /// Batches of one owner.
@@ -213,7 +220,7 @@ impl Ledger {
         );
         let slots = self.total.slots.fetch_add(charge.slots, Ordering::SeqCst);
         if !(within(requests, charge.requests, limits.requests)
-            && within(bytes, charge.bytes, limits.bytes)
+            && (bytes == 0 || within(bytes, charge.bytes, limits.bytes))
             && within(slots, charge.slots, limits.slots))
         {
             self.subtract(charge);
@@ -327,7 +334,7 @@ impl Ledger {
     pub fn fits_total(&self, charge: &Charge, limits: &Limits) -> bool {
         let (requests, bytes, slots) = self.held();
         within(requests, charge.requests, limits.requests)
-            && within(bytes, charge.bytes, limits.bytes)
+            && (bytes == 0 || within(bytes, charge.bytes, limits.bytes))
             && within(slots, charge.slots, limits.slots)
     }
 

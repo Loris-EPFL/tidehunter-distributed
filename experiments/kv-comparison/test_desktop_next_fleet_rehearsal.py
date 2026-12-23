@@ -164,7 +164,7 @@ class PostcheckTest(unittest.TestCase):
         settings = {"phase_end_index_save": True,
                     "effective_settings": "effective-settings.json"}
         phases = [dict(settings, workload=workload, read_counters={},
-                       grant_hits=0, submit_samples=0)
+                       grant_misses=0, submit_samples=0)
                   for workload in job["paper"]["workloads"]]
         result = {"case_id": job["case_id"], "fill": settings,
                   "reopen": dict(settings, workload={"kind": "reopen"}),
@@ -174,7 +174,7 @@ class PostcheckTest(unittest.TestCase):
                                return_value=[{"workload": p["workload"]["name"]}
                                              for p in phases]):
             rehearsal._postcheck_result(job, receipt, result)
-            del phases[0]["grant_hits"]
+            del phases[0]["grant_misses"]
             with self.assertRaises(RuntimeError):
                 rehearsal._postcheck_result(job, receipt, result)
 

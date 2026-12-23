@@ -181,27 +181,6 @@ impl Ring {
         self.ring.submitter().register_files_update(offset, files)
     }
 
-    /// Register `bufs` for fixed-buffer submissions.
-    ///
-    /// # Safety
-    /// Every region must stay mapped and must not be released or handed to
-    /// another owner until it is unregistered; the kernel pins and DMAs into
-    /// it by address.
-    #[expect(
-        dead_code,
-        reason = "fixed-buffer submissions await the Main decision on the fixed-buffer contract"
-    )]
-    pub(crate) unsafe fn register_buffers(&self, bufs: &[libc::iovec]) -> io::Result<()> {
-        // SAFETY: the caller upholds the lifetime and ownership contract of
-        // the registered regions; this wrapper adds no aliasing.
-        unsafe { self.ring.submitter().register_buffers(bufs) }
-    }
-
-    #[expect(dead_code, reason = "pairs with `register_buffers`")]
-    pub(crate) fn unregister_buffers(&self) -> io::Result<()> {
-        self.ring.submitter().unregister_buffers()
-    }
-
     pub(crate) fn register_eventfd(&self, fd: RawFd) -> io::Result<()> {
         self.ring.submitter().register_eventfd(fd)
     }

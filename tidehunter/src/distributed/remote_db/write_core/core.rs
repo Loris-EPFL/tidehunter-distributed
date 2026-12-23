@@ -4,15 +4,15 @@
 
 use super::super::{
     AuthorityManifest, AuthorityWriteStats, ControlHandle, LocalDbError, LocalDbStats,
-    MutationVersion, ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, ShutdownStats,
-    StreamPosition, WriteProfileSnapshot, WriteTimeline, concurrent, failure_context,
-    record_first_failure,
+    MutationVersion, ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, StreamPosition,
+    WriteProfileSnapshot, WriteTimeline, concurrent, failure_context, record_first_failure,
 };
 use super::floor::{FloorWait, PublishedFloor};
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
 use super::sequencer::{Resolution, Sequencer};
 use crate::distributed::hybrid::table::HybridTable;
+use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use crate::key_shape::KeyShape;
 use crate::lock_metrics::ShardedCounter;
 use parking_lot::Mutex;
@@ -102,11 +102,6 @@ pub(in crate::distributed::remote_db) struct CoreCounters {
     /// Encode time of the segments: `prepare_wall_ns` and `prepare_task_ns`.
     pub prepare_ns: ShardedCounter,
     pub concurrent_admitted: ShardedCounter,
-    // ShutdownStats
-    pub shutdown_drain_ns: AtomicU64,
-    pub shutdown_checkpoint_ns: AtomicU64,
-    pub shutdown_join_ns: AtomicU64,
-    pub shutdown_seal_ns: AtomicU64,
     /// The open's recovery outcome; immutable after construction.
     recovery: RecoveryStats,
 }
@@ -125,10 +120,6 @@ impl CoreCounters {
             prepare_calls: ShardedCounter::new(),
             prepare_ns: ShardedCounter::new(),
             concurrent_admitted: ShardedCounter::new(),
-            shutdown_drain_ns: AtomicU64::new(0),
-            shutdown_checkpoint_ns: AtomicU64::new(0),
-            shutdown_join_ns: AtomicU64::new(0),
-            shutdown_seal_ns: AtomicU64::new(0),
             recovery,
         }
     }
@@ -173,15 +164,6 @@ impl CoreCounters {
             ..super::super::PipelineStats::default()
         }
     }
-
-    pub(in crate::distributed::remote_db) fn shutdown(&self) -> ShutdownStats {
-        ShutdownStats {
-            drain_ns: self.shutdown_drain_ns.load(Ordering::Relaxed),
-            checkpoint_ns: self.shutdown_checkpoint_ns.load(Ordering::Relaxed),
-            join_ns: self.shutdown_join_ns.load(Ordering::Relaxed),
-            seal_ns: self.shutdown_seal_ns.load(Ordering::Relaxed),
-        }
-    }
 }
 
 /// Recovered, validated ownership transferred once at the end of open.
@@ -193,7 +175,7 @@ pub(in crate::distributed::remote_db) struct OpenState {
     /// The native index stack (LargeTable + IndexFlusher + index WAL) and its
     /// loader. Publication inserts version-carrying positions here.
     pub table: Arc<HybridTable>,
-    pub partition_indexes: HashMap<u32, usize>,
+    pub partition_indexes: HashMap<u32, usize, PositionHashBuilder>,
     pub reads: Arc<ReadService>,
     pub read_cache: Arc<ReadCache>,
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
@@ -325,7 +307,7 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// Native index stack; publication inserts into it and the loader reads its
     /// frontiers. No Exact index writer exists any more.
     pub table: Arc<HybridTable>,
-    pub partition_indexes: HashMap<u32, usize>,
+    pub partition_indexes: HashMap<u32, usize, PositionHashBuilder>,
     pub reads: Arc<ReadService>,
     pub read_cache: Arc<ReadCache>,
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
@@ -414,10 +396,9 @@ impl WriteCore {
         open: OpenState,
     ) -> Result<Arc<Self>, LocalDbError> {
         let admission = concurrent::Admission::for_open(&open);
-        // Admitted batches and the granted extents, with their padding. The
-        // owner is chosen before the admission wait, so writers blocked there
-        // add to it too: the reserve of four budgets covers about three
-        // budgets of such writers on one owner.
+        // Admitted batches and the granted extents, with their padding. What
+        // is admitted is one budget, or one write larger than it, which fits a
+        // fragment; writers look for room again after their grant.
         let room = super::stream_room::StreamRoom::new(
             open.clients.len(),
             open.config.storage.wal_file_bytes,

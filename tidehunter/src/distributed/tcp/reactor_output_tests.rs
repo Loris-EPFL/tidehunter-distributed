@@ -1005,3 +1005,19 @@ fn owner_timeline_maximal_record_fits_minimum_wire_frame() {
     };
     assert!(wire_codec(1024).serialized_size(&minimum_frame).unwrap() <= 1024);
 }
+
+/// A lease or an adoption must not reserve a whole frame of session credit, or
+/// a few of them fill the session.
+#[test]
+fn a_request_with_a_small_reply_reserves_less_than_a_frame() {
+    let max = super::super::HARD_FRAME_LIMIT;
+    let lease = Request::LeaseLiveExtent { epoch: 1 };
+    assert_eq!(request_charge(&lease, 64, max), SPARE_OUTPUT_BYTES + 512);
+    // A reply that can fill a frame reserves one.
+    assert_eq!(request_charge(&Request::Stats, 64, max), max + 512);
+    // A request larger than its reply is charged its own frame.
+    let large = 2 * SPARE_OUTPUT_BYTES;
+    assert_eq!(request_charge(&lease, large, max), large + 512);
+    // A small frame limit bounds the reply too.
+    assert_eq!(request_charge(&lease, 64, 4096), 4096 + 512);
+}

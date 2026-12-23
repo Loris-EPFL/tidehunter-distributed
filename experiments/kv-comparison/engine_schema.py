@@ -46,7 +46,7 @@ BATCH_LIMIT_FIELDS = _fields(DISTRIBUTED + "/codec.rs", "BatchLimits")
 GROUP_LIMIT_FIELDS = _fields(DISTRIBUTED + "/group.rs", "GroupLimits")
 OPTIONS_FIELDS = _fields(_TIDEHUNTER + "/options.rs", "Options")
 
-REMOTE_CONFIG_FIELDS = _fields(_REMOTE_DB, "RemoteDatabaseConfigDef")
+REMOTE_CONFIG_FIELDS = _fields(_REMOTE_DB, "RemoteDatabaseConfig")
 REMOTE_STORAGE_FIELDS = _fields(DISTRIBUTED + "/storage/local_types.rs",
                                 "LocalInventoryConfig")
 REMOTE_ENDPOINT_FIELDS = _fields(_REMOTE_DB, "RemoteEndpoint")
