@@ -94,18 +94,6 @@ impl Ring {
         match *self {}
     }
 
-    /// # Safety
-    /// Same contract as the Linux ring; this method cannot run.
-    #[expect(dead_code, reason = "fixed-buffer submissions await the Main decision")]
-    pub(crate) unsafe fn register_buffers(&self, _bufs: &[libc::iovec]) -> io::Result<()> {
-        match *self {}
-    }
-
-    #[expect(dead_code, reason = "pairs with `register_buffers`")]
-    pub(crate) fn unregister_buffers(&self) -> io::Result<()> {
-        match *self {}
-    }
-
     pub(crate) fn register_eventfd(&self, _fd: RawFd) -> io::Result<()> {
         match *self {}
     }

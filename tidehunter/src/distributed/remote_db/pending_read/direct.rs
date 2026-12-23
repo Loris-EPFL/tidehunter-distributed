@@ -801,6 +801,8 @@ impl Drop for ActiveCall<'_, '_> {
 pub(super) struct DirectReads {
     state: Arc<State>,
     owners: Arc<Box<[OwnerControl]>>,
+    /// Each owner's control client, shared with its control thread.
+    #[cfg(test)]
     clients: Box<[Arc<Mutex<Client>>]>,
     io_timeouts: Box<[Option<Duration>]>,
     slab: Arc<RingSlab>,
@@ -866,7 +868,8 @@ impl DirectReads {
         let mut owners = Vec::with_capacity(owners_count);
         let mut actors = StartingActors::default();
         let mut io_timeouts = Vec::with_capacity(owners_count);
-        let mut profile_clients = Vec::with_capacity(owners_count);
+        #[cfg(test)]
+        let mut test_clients = Vec::with_capacity(owners_count);
         let mut prepared: Vec<_> = startup
             .into_iter()
             .map(|OwnerStartup { client, owner_pins }| {
@@ -924,7 +927,8 @@ impl DirectReads {
             actors.mailboxes.push(Arc::clone(&mailbox));
             owners.push(owner_control);
             io_timeouts.push(io_timeout);
-            profile_clients.push(Arc::clone(&client));
+            #[cfg(test)]
+            test_clients.push(Arc::clone(&client));
             let authority = Arc::clone(&state.serving_generation);
             let mailbox_for_thread = Arc::clone(&mailbox);
             let wait_for_thread = Arc::clone(&wait);
@@ -981,7 +985,8 @@ impl DirectReads {
         Ok(Self {
             state,
             owners,
-            clients: profile_clients.into_boxed_slice(),
+            #[cfg(test)]
+            clients: test_clients.into_boxed_slice(),
             io_timeouts: io_timeouts.into_boxed_slice(),
             slab,
             reaper,
@@ -1831,22 +1836,6 @@ impl DirectReads {
         }
     }
 
-    pub(super) fn profiles(
-        &self,
-        enabled: bool,
-        reset: bool,
-    ) -> Result<Vec<crate::distributed::tcp::ConnectionProfile>, LocalDbError> {
-        self.clients
-            .iter()
-            .map(|client| {
-                let mut client = client.lock();
-                client
-                    .connection_profile(enabled, reset)
-                    .map_err(LocalDbError::component)
-            })
-            .collect()
-    }
-
     #[cfg(test)]
     pub(super) fn live_archive_for_test(
         &self,
@@ -1979,6 +1968,7 @@ impl DirectReads {
     }
 
     /// Whether no read call is in progress.
+    #[cfg(all(target_os = "linux", feature = "test-utils"))]
     pub(super) fn idle(&self) -> bool {
         self.active_reads.idle()
     }
