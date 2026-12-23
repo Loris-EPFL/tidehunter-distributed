@@ -23,12 +23,15 @@ for _path in (HERE, GCP_DIR):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+# W1-a launches first: its probe case proves the RDMA path on a campaign fleet.
 PAIRS = (
-    ("sui-restore", ("next-w2", "next-w2n")),
     ("w1w3-4k16k", ("next-w1a", "next-w3a")),
+    ("sui-restore", ("next-w2", "next-w2n")),
     ("w1w3-1k", ("next-w1b", "next-w3b")),
 )
 CAP_USD = 2500.0
+# The budget guard of this campaign: no launch or extension may cross it.
+STOP_USD = 2400.0
 WHEELS = [
     {"path": "/home/hybr1d/th/seal/seal-9a577802/preparation-assets/PyYAML-6.0.2-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
      "sha256": "ec031d5d2feb36d1d1a24380e4db6d43695f3748343d99434e6f5f9156aaa2ed"},
@@ -211,15 +214,15 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
     for pair in pairs:
         ceiling = sum(windows[sel]["budget"]["ceiling_cents"]
                       for sel in pair["selections"])
-        if spent_usd + ceiling / 100 > CAP_USD + 1e-9:
+        if spent_usd + ceiling / 100 > STOP_USD + 1e-9:
             raise ValueError(
                 f"pair {pair['key']} ceiling ${ceiling / 100:.2f} + spent "
-                f"${spent_usd:.3f} exceeds USD {CAP_USD:.2f}")
+                f"${spent_usd:.3f} exceeds USD {STOP_USD:.2f}")
         pair_rows.append({**pair, "ceiling_cents": ceiling,
                           "spent_plus_ceiling_usd": round(spent_usd + ceiling / 100, 6)})
     total_estimate = sum(row["budget"]["estimated_cents"] for row in windows.values())
-    if spent_usd + total_estimate / 100 > CAP_USD + 1e-9:
-        raise ValueError(f"sequentially estimated spend exceeds the USD {CAP_USD:.0f} stop")
+    if spent_usd + total_estimate / 100 > STOP_USD + 1e-9:
+        raise ValueError(f"sequentially estimated spend exceeds the USD {STOP_USD:.0f} stop")
 
     template_config = {
         "bucket": "mysten-research-bench-artifacts",
@@ -254,8 +257,8 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
                 budget_base = fair_campaign.fair_budget_document(
                     selection=selection)["campaign"]
                 if (float(budget_base["cap_usd"]) != CAP_USD
-                        or float(budget_base["watch_stop_usd"]) != CAP_USD):
-                    raise ValueError(f"{selection} budget is not gated at USD {CAP_USD:.0f}")
+                        or float(budget_base["watch_stop_usd"]) != STOP_USD):
+                    raise ValueError(f"{selection} budget is not gated at USD {STOP_USD:.0f}")
                 budget = {**budget_base, "spent_usd": spent_usd}
                 budget_path = launch / (stem + "-budget.json")
                 budget_path.write_text(
@@ -264,9 +267,9 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
                     spec, window["skip_case_ids"], {"campaign": budget},
                     budget["watch_stop_usd"])
                 if (float(admitted["cap_usd"]) != CAP_USD
-                        or float(admitted["watch_stop_usd"]) != CAP_USD):
+                        or float(admitted["watch_stop_usd"]) != STOP_USD):
                     raise ValueError(
-                        f"{selection} admitted budget is not gated at USD {CAP_USD:.0f}")
+                        f"{selection} admitted budget is not gated at USD {STOP_USD:.0f}")
                 manual_campaign.admit_campaign_cap(
                     window["budget"]["ceiling_cents"],
                     watch_stop_usd=budget["watch_stop_usd"],
@@ -337,7 +340,7 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
                     "spent_usd": spent_usd,
                     "estimated_cents": window["budget"]["estimated_cents"],
                     "ceiling_cents": window["budget"]["ceiling_cents"],
-                    "cap_usd": CAP_USD, "stop_usd": CAP_USD,
+                    "cap_usd": CAP_USD, "stop_usd": STOP_USD,
                     "spent_plus_estimate_usd": round(
                         spent_usd + window["budget"]["estimated_cents"] / 100, 6),
                     "spent_plus_ceiling_usd": round(
@@ -424,7 +427,7 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
             "restore_image_receipt": restore_image_receipt,
             "windows": plan_rows,
             "budget": {
-                "cap_usd": CAP_USD, "stop_usd": CAP_USD,
+                "cap_usd": CAP_USD, "stop_usd": STOP_USD,
                 "spent_before_usd": spent_usd,
                 "spent_usd_document": spent_usd_document,
                 "fits": True,
@@ -443,7 +446,7 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
             "engine_revision": engine_revision,
             "harness_revision": harness_revision,
             "spent_usd": spent_usd,
-            "cap_usd": CAP_USD, "stop_usd": CAP_USD,
+            "cap_usd": CAP_USD, "stop_usd": STOP_USD,
             "pairs": pair_details,
             "spend_rule": (
                 "All six GOs start at the same pre-campaign measured spent_usd; "
