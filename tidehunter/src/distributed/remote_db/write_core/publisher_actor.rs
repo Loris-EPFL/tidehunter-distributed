@@ -1513,7 +1513,9 @@ impl PublisherActor {
             let mut stop = None;
             let mut failed = None;
             let mut capture_replies = Vec::new();
-            for message in drained {
+            // `drain` leaves the inline array where it is; iterating by value
+            // would move all of it.
+            for message in drained.drain(..) {
                 match message {
                     ControlMsg::Wake => {}
                     ControlMsg::Capture { reply } => {
