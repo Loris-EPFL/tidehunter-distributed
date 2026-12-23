@@ -985,6 +985,7 @@ impl LiveConnectionRegistry {
                 #[cfg(test)]
                 test_binding_file: None,
                 keep_alive_tmo: self.inner.keep_alive_tmo,
+                disks: Mutex::default(),
             }),
             instance: m.instance,
             deletion,

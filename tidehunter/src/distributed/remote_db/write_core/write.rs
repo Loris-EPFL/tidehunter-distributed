@@ -926,11 +926,11 @@ impl WriteCore {
                         batch,
                         sampled,
                     );
-                    if woke {
-                        self.wake_owner(plan.owner)?;
+                    if let Some(at) = woke {
+                        self.wake_owner(plan.owner, at)?;
                     }
                     self.write_timeline
-                        .wait_wake(WriteWait::OwnerEnqueueToDequeue, !woke);
+                        .wait_wake(WriteWait::OwnerEnqueueToDequeue, woke.is_none());
                 }
                 Ok::<(), LocalDbError>(())
             })();

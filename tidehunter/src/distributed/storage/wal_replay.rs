@@ -284,6 +284,45 @@ impl WalRoot {
     }
 }
 
+/// One batch decoded from its member frame, for a read by receipt or record
+/// reference.
+pub(super) struct MemberBatch {
+    pub(super) batch: CompleteBatch,
+    pub(super) receipt: AppendedBatch,
+    /// End of the group frame that holds the member.
+    pub(super) group_end: u64,
+}
+
+impl MemberBatch {
+    pub(super) fn validate_reference(
+        &self,
+        reference: &ValueRecordReference,
+    ) -> Result<(), StorageError> {
+        if self.reference(reference.descriptor.operation_index)? != *reference {
+            return Err(StorageError::Invalid("foreign record reference"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn reference(
+        &self,
+        operation_index: u32,
+    ) -> Result<ValueRecordReference, StorageError> {
+        let descriptor = *self
+            .batch
+            .record_descriptors()
+            .get(operation_index as usize)
+            .ok_or(StorageError::Invalid("unknown operation reference"))?;
+        Ok(ValueRecordReference {
+            batch_id: self.receipt.id(),
+            batch_version: self.receipt.version(),
+            batch_digest: self.receipt.digest(),
+            batch_address: self.receipt.address(),
+            descriptor,
+        })
+    }
+}
+
 /// A whole checked outer frame. Member offsets and lengths are in `receipts`.
 #[derive(Clone, Debug)]
 pub struct DecodedGroup {
@@ -702,23 +741,23 @@ impl PartitionLog {
         false
     }
 
-    pub(super) fn member_authority(
+    pub(super) fn member_batch(
         &self,
         address: PhysicalValueAddress,
-    ) -> Result<Arc<RegisteredBatch>, StorageError> {
+    ) -> Result<MemberBatch, StorageError> {
         let file = self
             .open_replay_file(address.offset)
             .map_err(|_| StorageError::Invalid(MEMBER_MISMATCH))?;
-        self.member_authority_from_file(address, &file)
+        self.member_batch_from_file(address, &file)
     }
 
     /// Validate against a captured final inode, not a pathname reopened after
-    /// the extent snapshot. This builds charged membership, never a WAL prefix.
-    pub(super) fn member_authority_from_file(
+    /// the extent snapshot. This names one member, never a WAL prefix.
+    pub(super) fn member_batch_from_file(
         &self,
         address: PhysicalValueAddress,
         file: &File,
-    ) -> Result<Arc<RegisteredBatch>, StorageError> {
+    ) -> Result<MemberBatch, StorageError> {
         let invalid = || StorageError::Invalid(MEMBER_MISMATCH);
         let end = address
             .offset
@@ -745,14 +784,14 @@ impl PartitionLog {
             &batch,
             WalPosition::new(address.offset, address.len),
         );
-        self.references.cache_registered(RegisteredBatch::new(
-            batch.id(),
-            batch.version(),
-            batch.digest(),
-            receipt.address(),
-            batch.record_descriptors().into(),
-            end,
-        ))
+        // A group that left the window is older than every reader frontier;
+        // its member end then bounds the read.
+        let group_end = self.references.group_end(receipt).unwrap_or(end);
+        Ok(MemberBatch {
+            batch,
+            receipt,
+            group_end,
+        })
     }
 
     /// Replay whole groups. The cursor is a WAL offset, never a receipt ordinal.
@@ -1590,12 +1629,11 @@ impl PartitionLog {
             }
             // Only the version names a batch; a late retry repeats an
             // operation id under a new one.
-            let duplicate = decoded.group.batches().iter().try_fold(
-                false,
-                |found, batch| -> Result<bool, StorageError> {
-                    Ok(found || log.references.lookup_version(batch.version())?.is_some())
-                },
-            )?;
+            let duplicate = decoded
+                .group
+                .batches()
+                .iter()
+                .any(|batch| log.references.lookup_version(batch.version()).is_some());
             if duplicate {
                 if cursor >= strict_end && live {
                     gap = true;
@@ -1612,26 +1650,13 @@ impl PartitionLog {
                     digest: batch.digest(),
                 });
             }
-            let metadata = decoded
-                .group
-                .batches()
-                .iter()
-                .zip(&decoded.receipts)
-                .map(|(batch, receipt)| {
-                    RegisteredBatch::new(
-                        batch.id(),
-                        batch.version(),
-                        batch.digest(),
-                        receipt.address(),
-                        batch.record_descriptors().into(),
-                        decoded.frame_end,
-                    )
-                })
-                .collect();
             // Owner-RPC streams scan fragments independently: a group adopted after an
             // early fragment end lies above a hole.
             recovery_hole |= gap;
-            log.state.lock().references.publish_group(metadata)?;
+            log.state
+                .lock()
+                .references
+                .publish_group(&decoded.receipts, decoded.frame_end)?;
             if cursor >= strict_end
                 && let Some(rewrite) = rewrite.as_mut()
             {

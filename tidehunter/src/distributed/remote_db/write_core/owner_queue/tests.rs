@@ -53,7 +53,10 @@ fn owner_queue_wake_never_lost() {
                     let (owner_sequence, sequence) =
                         queue.reserve(|| next.fetch_add(1, Ordering::AcqRel));
                     assert_eq!(owner_sequence, sequence);
-                    if queue.ready(owner_sequence, sequence, template.clone(), false) {
+                    if queue
+                        .ready(owner_sequence, sequence, template.clone(), false)
+                        .is_some()
+                    {
                         match wake.try_send(()) {
                             Ok(()) | Err(mpsc::TrySendError::Full(())) => {}
                             Err(mpsc::TrySendError::Disconnected(())) => {
@@ -72,7 +75,7 @@ fn owner_queue_wake_never_lost() {
                     break;
                 }
                 assert!(attempt + 1 < ENTRIES * 2, "queue drain exceeded its bound");
-                if queue.park() {
+                if queue.park(WaitAt::Thread) {
                     pending.recv_timeout(PROGRESS_CAP).unwrap();
                     queue.unpark();
                 }
@@ -89,7 +92,11 @@ fn allocated_head_and_group_budget_block_later_entries() {
     let (second, _) = queue.reserve(|| 2);
     queue.ready(second, 2, batch(), false);
     assert!(queue.take_ready(|_| true).is_none());
-    assert!(queue.park());
+    assert!(queue.park(WaitAt::Io));
+    // The head entry wakes the place the worker published, once.
+    assert_eq!(queue.ready(1, 1, batch(), false), Some(WaitAt::Io));
+    assert_eq!(queue.ready(1, 1, batch(), false), None);
+    assert!(!queue.park(WaitAt::Thread));
 }
 
 #[test]
