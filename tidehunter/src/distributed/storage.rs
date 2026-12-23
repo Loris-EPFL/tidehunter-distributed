@@ -78,7 +78,7 @@ pub use file_retirement::{
     RetireProof, RetirementOutcome, RetirementWitness, UnlinkOutcome, WalInode,
 };
 mod relocation_scan;
-pub use relocation_scan::{RelocationBatch, RelocationPage, RelocationPut};
+pub use relocation_scan::{RelocationBatch, RelocationCursor, RelocationPage, RelocationPut};
 mod file_seal;
 mod leased_member;
 mod lifecycle;

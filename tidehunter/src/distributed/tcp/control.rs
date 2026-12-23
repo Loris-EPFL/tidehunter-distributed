@@ -1079,13 +1079,15 @@ pub(super) fn is_maintenance_request(request: &Request) -> bool {
     is_retirement_request(request)
         || matches!(
             request,
-            Request::FileInventoryPage { .. } | Request::RelocationPage { .. }
+            Request::FileInventoryPage { .. }
+                | Request::RelocationPage { .. }
+                | Request::RetirementFiles { .. }
         )
 }
 
 /// Maintenance that revokes and unlinks files of the serving stream. Only this
-/// maintenance excludes live export creation; the read-only inventory and
-/// relocation pages overlap exports like any stream work.
+/// maintenance excludes live export creation; the read-only inventory,
+/// relocation and retirement file pages overlap exports like any stream work.
 fn is_retirement_request(request: &Request) -> bool {
     matches!(
         request,
@@ -3041,11 +3043,17 @@ impl ControlContext {
                 epoch,
                 after,
                 limit,
-            } => self
-                .inventory
-                .lock()
-                .retirement_files(authority_epoch, epoch, after, limit)
-                .map(Response::RetirementFiles),
+            } => {
+                // List the sealed stream outside the inventory lock: stream
+                // requests overlap this page.
+                let log = self
+                    .inventory
+                    .lock()
+                    .retirement_log(authority_epoch, epoch)?;
+                log.wal_file_page(after, limit)
+                    .map(Response::RetirementFiles)
+                    .map_err(TcpError::component)
+            }
             Request::RetireWalFiles {
                 authority_epoch,
                 epoch,
