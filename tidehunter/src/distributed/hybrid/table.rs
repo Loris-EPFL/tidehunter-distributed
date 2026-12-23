@@ -647,6 +647,42 @@ impl HybridTable {
     }
 }
 
+/// The byte targets of a relocation chunk as `(location ID, exclusive end)`,
+/// sorted, so each index entry is judged against its own stream by a binary
+/// search: offsets of different owner WALs have no shared order.
+pub(crate) struct RelocationTargets(Vec<(u32, u64)>);
+
+impl RelocationTargets {
+    /// Resolves `(partition, generation, exclusive byte end)` targets. A target
+    /// stream with no location row cannot hold any indexed position, so it
+    /// matches nothing and is skipped.
+    pub(crate) fn resolve(locations: &LocationTable, targets: &[(u32, u64, u64)]) -> Self {
+        Self::new(
+            targets
+                .iter()
+                .filter_map(|&(partition, generation, end)| {
+                    locations
+                        .location_id(partition, generation)
+                        .map(|id| (id, end))
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn new(mut targets: Vec<(u32, u64)>) -> Self {
+        targets.sort_unstable();
+        Self(targets)
+    }
+
+    /// Whether `position` lies below the exclusive target of its own stream.
+    pub(crate) fn below(&self, position: &VersionPosition) -> bool {
+        let entry = (position.location_id(), position.offset());
+        // The first target past the entry: of its stream, the entry is below.
+        let at = self.0.partition_point(|&target| target <= entry);
+        self.0.get(at).is_some_and(|&(id, _)| id == entry.0)
+    }
+}
+
 /// One relocation operation on a cell: native's two filter-driven flush kinds
 /// (`RelocationFlush::Updates` for a copied survivor, `RelocationFlush::Cutoff`
 /// for a filtered keyspace).
@@ -1337,25 +1373,10 @@ impl TableInner {
             RelocationApply::Repoint(updates) => (updates, false),
             RelocationApply::Drop => (&[][..], true),
         };
-        // Resolve each target stream to its location ID once per chunk; the
-        // per-entry comparison is then ID + offset with no table lookup.
-        // A target stream with no location row cannot hold any indexed
-        // position, so it matches nothing and is skipped.
-        let resolved_targets: Vec<(u32, u64)> = targets
-            .iter()
-            .filter_map(|&(partition, generation, end)| {
-                self.locations
-                    .location_id(partition, generation)
-                    .map(|id| (id, end))
-            })
-            .collect();
-        let below_target = |position: VersionPosition| {
-            let location_id = position.location_id();
-            let offset = position.offset();
-            resolved_targets
-                .iter()
-                .any(|&(target_id, end)| location_id == target_id && offset < end)
-        };
+        // Resolved once per chunk: the per-entry comparison needs no table
+        // lookup.
+        let resolved_targets = RelocationTargets::resolve(&self.locations, targets);
+        let below_target = |position: VersionPosition| resolved_targets.below(&position);
         let context = self.contexts.ks_context(ks);
         let loader = self.loader.as_ref();
         // `moved` is the highest version re-pointed or dropped.

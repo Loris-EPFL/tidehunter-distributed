@@ -83,7 +83,7 @@ pub struct LiveClientConfig {
     pub connect_timeout_ms: u64,
     pub io_timeout_ms: u64,
     /// Use IOPOLL for leased writes; requires a controller poll queue.
-    /// IOPOLL rings cannot submit Fsync, so polled writes keep per-frame FUA.
+    /// No write sets FUA or DSYNC, polled or not; the owner's sync makes it durable.
     #[serde(default)]
     pub polled_writes: bool,
     #[serde(default)]

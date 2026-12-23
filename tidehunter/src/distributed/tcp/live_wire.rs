@@ -57,8 +57,8 @@ pub struct LiveArchiveEntry {
 }
 
 /// Fence prepare report: the owner's retained archive files, current
-/// controller count and write geometry, NIC limits, and residual old attached
-/// controllers. Returned on a Fence reply before any archive decision.
+/// controller count, write geometry and NIC limits. Returned on a Fence reply
+/// before any archive decision.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FencePrepareReport {
     pub archive_owner_files: u64,
