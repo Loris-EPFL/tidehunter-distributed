@@ -169,7 +169,6 @@ impl Fixture {
                 value_offset: 14,
                 value_len: 2,
             },
-            crc32fast::hash(b"value"),
         )
         .expect("valid snapshot position");
         let key = [key_seed; 4];

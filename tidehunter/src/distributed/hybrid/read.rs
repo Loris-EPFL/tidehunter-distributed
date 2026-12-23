@@ -86,7 +86,7 @@ fn retryable_read_error(error: &LocalDbError) -> bool {
 ///
 /// Three outcomes are returned unchanged, never wrapped:
 ///
-/// * a local member rejection (`InvalidData`: length, payload CRC, key binding,
+/// * a local member rejection (`InvalidData`: length, record CRC, key binding,
 ///   the invalid sentinel) — corruption is never retried;
 /// * `guard`'s error — a poisoned or closed engine carries its own cause, and
 ///   the fail-stop contract forbids masking it, so the guard runs *before* the
@@ -439,11 +439,24 @@ impl ValueReader {
         indexed_key: &[u8],
         position: VersionPosition,
     ) -> Result<Option<(Bytes, Bytes)>, LocalDbError> {
+        Ok(self.read_source_record(desc, indexed_key, position)?.0)
+    }
+
+    /// [`Self::read_indexed`] with the record's verified CRC, which a
+    /// relocation copy of it must keep.
+    pub(crate) fn read_source_record(
+        &self,
+        desc: &KeySpaceDesc,
+        indexed_key: &[u8],
+        position: VersionPosition,
+    ) -> Result<SourceRecord, LocalDbError> {
         Self::check_position(position)?;
         let frame = self.fetch(position)?;
-        decode_entry_at(desc, MemberKey::Indexed(indexed_key), position, &frame).inspect_err(|_| {
-            self.decode_failures.fetch_add(1, Ordering::Relaxed);
-        })
+        let entry = decode_entry_at(desc, MemberKey::Indexed(indexed_key), position, &frame)
+            .inspect_err(|_| {
+                self.decode_failures.fetch_add(1, Ordering::Relaxed);
+            })?;
+        Ok((entry, record_crc(&frame)))
     }
 
     /// Fetch one member frame on the calling thread's private ring.
@@ -556,6 +569,28 @@ impl ValueReader {
         ks: KeySpace,
         rows: &[(K, VersionPosition)],
     ) -> Result<Vec<Option<(Bytes, Bytes)>>, LocalDbError> {
+        self.read_entry_page(ks, rows, |_| {})
+    }
+
+    /// [`Self::read_many_entries`] with each record's verified CRC, which a
+    /// relocation copy of it must keep.
+    pub(crate) fn read_source_records<K: RowKey>(
+        &self,
+        ks: KeySpace,
+        rows: &[(K, VersionPosition)],
+    ) -> Result<Vec<SourceRecord>, LocalDbError> {
+        let mut crcs = Vec::with_capacity(rows.len());
+        let entries = self.read_entry_page(ks, rows, |frame| crcs.push(record_crc(frame)))?;
+        Ok(entries.into_iter().zip(crcs).collect())
+    }
+
+    /// One batched read; `observe` sees each record frame before it is decoded.
+    fn read_entry_page<K: RowKey>(
+        &self,
+        ks: KeySpace,
+        rows: &[(K, VersionPosition)],
+        mut observe: impl FnMut(&Bytes),
+    ) -> Result<Vec<Option<(Bytes, Bytes)>>, LocalDbError> {
         Self::check_page_len(rows.len())?;
         #[cfg(test)]
         self.injected_read_many_fault()?;
@@ -585,6 +620,7 @@ impl ValueReader {
             let frame = batch.values[slot]
                 .take()
                 .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
+            observe(&frame);
             members.push((MemberKey::Indexed(indexed_key), *position, frame));
         }
         let outcomes = self.decode_page(desc, members);
@@ -806,7 +842,7 @@ pub(super) enum MemberKey<K> {
     Full(K),
     /// The index key, for a read that holds no full key (scan, relocation):
     /// the member's key must reduce to it. A hashed keyspace is not checked, as
-    /// it would hash every row: the CRC from the index names the member.
+    /// it would hash every row: as native, the address names the record.
     Indexed(K),
 }
 
@@ -828,15 +864,21 @@ impl MemberKey<Bytes> {
     }
 }
 
+/// A record's decoded entry (`None` for a tombstone) and its verified CRC.
+pub(crate) type SourceRecord = (Option<(Bytes, Bytes)>, u32);
+
+/// The CRC in a record header. Only meaningful for a frame `decode_entry_at`
+/// accepted, which refuses one shorter than the header.
+fn record_crc(frame: &Bytes) -> u32 {
+    frame
+        .get(4..MEMBER_HEADER_LEN)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u32::from_be_bytes)
+}
+
 /// Verify and decode one member frame for a read of `key`.
 ///
-/// The frame is `[entry length u32][entry CRC u32][native entry]`. The
-/// coordinator's CRC over the entry is the integrity check (I5). Any different
-/// bytes at the address — corruption or a substituted member — change that CRC,
-/// so the check is what makes a position trustworthy.
-///
-/// The decoded entry must still carry the key. A position whose CRC was itself
-/// corrupted must not serve another key's value.
+/// See [`decode_entry_at`] for the checks.
 fn decode_member(
     shape: &KeyShape,
     ks: KeySpace,
@@ -858,6 +900,11 @@ fn decode_member(
 ///
 /// Where the frame comes from, and what keeping a slice of it costs, is
 /// documented once on [`ValueReader::fetch`].
+///
+/// The frame is the record `[entry length u32][CRC-32 of the entry][native
+/// entry]`. As native, it is trusted when the length the position names, the
+/// header length and the CRC agree and the entry carries the key: an address
+/// names one record, never reused. A late zeroed page fails the first two.
 pub(super) fn decode_entry_at(
     desc: &KeySpaceDesc,
     expected: MemberKey<&[u8]>,
@@ -868,15 +915,16 @@ pub(super) fn decode_entry_at(
         .get(..MEMBER_HEADER_LEN)
         .ok_or_else(|| member_error(position, "member frame shorter than its header"))?;
     let declared = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let crc = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
     let payload = frame.slice(MEMBER_HEADER_LEN..);
-    if declared != payload.len() {
+    if frame.len() != position.len() as usize || declared != payload.len() {
         return Err(member_error(
             position,
-            "member frame length disagrees with its header",
+            "member frame length disagrees with its position or header",
         ));
     }
-    if crc32fast::hash(&payload) != position.payload_crc() {
-        return Err(member_error(position, "member payload CRC mismatch"));
+    if crc32fast::hash(&payload) != crc {
+        return Err(member_error(position, "member record CRC mismatch"));
     }
     // A decode failure is a content failure, whatever the native decoder's own
     // error kind: mark it `InvalidData` so the value path never retries it.
@@ -908,7 +956,7 @@ pub(super) fn decode_entry_at(
 
 /// Error for a member frame that does not match the position that names it.
 ///
-/// The suffix names the check, because a length disagreement, a payload CRC
+/// The suffix names the check, because a length disagreement, a record CRC
 /// mismatch and a key mismatch are different findings.
 fn member_error(position: VersionPosition, what: &str) -> LocalDbError {
     // `InvalidData` is the value path's marker for "the local member check

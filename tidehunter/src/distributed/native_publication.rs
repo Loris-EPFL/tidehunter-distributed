@@ -26,8 +26,7 @@ use std::fmt;
 /// Publish one complete batch into the coordinator's native index: insert
 /// every member at its version-carrying position, or apply a `DropCells`
 /// range at this version. One call per batch, so no reader observes a
-/// partially inserted batch. The per-member payload CRCs were computed at
-/// encode time, so this path does no O(value) work under the lock.
+/// partially inserted batch. This path does no O(value) work under the lock.
 ///
 /// The batch is one this process validated and encoded; untrusted bytes must
 /// pass `CompleteBatch::decode` first.
@@ -110,9 +109,6 @@ fn published_members<'a, E>(
             .record_reference(address, index)
             .map_err(NativePublicationError::Codec)?;
         let descriptor = reference.descriptor;
-        let payload_crc = batch
-            .member_payload_crc(&descriptor)
-            .ok_or(NativePublicationError::InvalidRouting)?;
         let key = mutation
             .point_key()
             .ok_or(NativePublicationError::InvalidRouting)?;
@@ -126,7 +122,6 @@ fn published_members<'a, E>(
                 address,
                 descriptor.operation_index,
                 descriptor,
-                payload_crc,
             )
             .map_err(NativePublicationError::Position)?,
             value: match mutation {

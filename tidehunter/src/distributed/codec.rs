@@ -371,7 +371,7 @@ impl CompleteBatch {
         for (operation_index, mutation) in mutations.iter().enumerate() {
             let offset = encoded.len();
             // Each entry is hashed here once. The record header, the frame CRC
-            // and the index payload CRC reuse that value.
+            // and the relocation copy check reuse that value.
             headers.push(frame::push_record_with(
                 &mut encoded,
                 mutation.native_len(),
@@ -410,7 +410,8 @@ impl CompleteBatch {
     }
 
     /// CRC-32 of the native entry of the member `descriptor` names, which a
-    /// read checks the entry against. `None` if the batch has no such member.
+    /// relocation compares with its source record. `None` if the batch has no
+    /// such member.
     pub(crate) fn member_payload_crc(&self, descriptor: &RecordDescriptor) -> Option<u32> {
         self.headers
             .get(descriptor.operation_index as usize)

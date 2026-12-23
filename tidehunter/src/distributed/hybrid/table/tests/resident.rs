@@ -82,7 +82,6 @@ fn position_for(sequence: u64, slot: u32) -> VersionPosition {
             value_offset: 12,
             value_len: 2,
         },
-        crc32fast::hash(b"value"),
     )
     .expect("valid test position")
 }
