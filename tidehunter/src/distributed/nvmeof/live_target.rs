@@ -1067,6 +1067,15 @@ impl LiveTargetManager {
             ));
         }
         let mut bindings = Vec::with_capacity(items.len());
+        // One pass over the exports: a search of all of them for every item
+        // made the reuse of a large archive quadratic.
+        let exports: HashMap<u32, &Export> = self
+            .exports
+            .iter()
+            .filter(|export| export.binding.nqn == nqn)
+            .map(|export| (export.binding.nsid, export))
+            .collect();
+        let mut pin = (nqn.to_owned(), 0);
         for (name, file) in items {
             if name.nqn != nqn {
                 return Err(invalid("archive namespace NQN differs from shard"));
@@ -1092,23 +1101,17 @@ impl LiveTargetManager {
                     "archive shard namespace identity differs",
                 ));
             }
-            let export = self
-                .exports
-                .iter()
-                .find(|export| export.binding.nqn == nqn && export.binding.nsid == name.nsid)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "archive shard export is missing",
-                    )
-                })?;
+            let export = exports.get(&name.nsid).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "archive shard export is missing",
+                )
+            })?;
+            pin.1 = name.nsid;
             if !export.readonly
                 || export.binding.uuid != name.uuid
                 || export.file != *file
-                || !self
-                    .pins
-                    .keys()
-                    .any(|(pin_nqn, pin_nsid)| pin_nqn == nqn && *pin_nsid == name.nsid)
+                || !self.pins.contains_key(&pin)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1790,19 +1793,16 @@ impl LiveTargetManager {
         Ok(())
     }
 
-    /// Current process counters and extant owned namespaces. Fixture counters
-    /// never claim actual kernel disable/drain or RO commissioning.
+    /// Current process counters and owned namespaces. Fixture counters never
+    /// claim actual kernel disable/drain or RO commissioning.
+    ///
+    /// The export entries are counted: an entry is added after its namespace
+    /// exists and dropped when its teardown completes, so a failed teardown
+    /// keeps counting until its retry. The coordinator asks after every fence,
+    /// and an `lstat` per namespace grows with the database.
     pub fn stats(&self) -> io::Result<LiveTargetStats> {
         let mut stats = self.stats.clone();
-        stats.owned_namespace_count = 0;
-        for export in &self.exports {
-            let ns = PathBuf::from("subsystems")
-                .join(&export.binding.nqn)
-                .join(format!("namespaces/{}", export.binding.nsid));
-            if fs::symlink_metadata(self.full(&ns)?).is_ok() {
-                stats.owned_namespace_count = stats.owned_namespace_count.saturating_add(1);
-            }
-        }
+        stats.owned_namespace_count = self.exports.len() as u64;
         Ok(stats)
     }
 

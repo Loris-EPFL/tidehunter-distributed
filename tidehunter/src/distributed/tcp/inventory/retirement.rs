@@ -32,6 +32,7 @@ impl NodeInventory {
                 "older sealed stream files carry no file seal",
             ));
         }
+        inventory.fenced_archive_files = None;
         let log = inventory.retirement_log(authority_epoch, epoch)?;
         let Some(reservation) = inventory
             .released(|| log.reserve_sealed_retirement(proofs))

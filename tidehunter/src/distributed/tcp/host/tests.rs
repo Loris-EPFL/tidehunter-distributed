@@ -639,6 +639,7 @@ fn ready_owner_refuses_missing_inventory_or_target_marker() {
                     Request::Fence {
                         epoch: 1,
                         starts: Vec::new(),
+                        unsynced_bytes: 0,
                     },
                     TcpLimits::default(),
                 )
@@ -743,7 +744,8 @@ fn queued_fence_cannot_pass_drop_and_unrouted_retry_checks_the_durable_high_wate
                 session: 0,
                 request: Request::Fence {
                     epoch,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 limits: TcpLimits::default(),
                 measured: false,

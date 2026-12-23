@@ -5,6 +5,8 @@
 use super::RemoteDatabase;
 use super::pipeline_tests::Fixture;
 use crate::config::Config;
+use crate::crc::CrcFrame;
+use crate::db::WalEntry;
 use crate::distributed::codec::Mutation;
 use crate::distributed::sui::Db;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
@@ -152,7 +154,10 @@ fn the_sui_adapter_takes_a_16_mib_value() {
 #[test]
 #[ignore = "large values; run in the crash sweep workflow"]
 fn the_sui_adapter_takes_the_largest_native_default_value() {
-    sui_takes_what_native_takes(128 * MIB - 64);
+    // The entry and its CRC header fill one default fragment exactly.
+    let entry = WalEntry::record_len(&1u32.to_be_bytes(), &[]);
+    let largest = Config::default().frag_size as usize - CrcFrame::CRC_HEADER_LENGTH - entry;
+    sui_takes_what_native_takes(largest);
 }
 
 #[test]

@@ -1329,13 +1329,9 @@ fn leased_frame_bytes_equal_the_descriptor_path() {
         &group, &stream, offset,
     )
     .unwrap();
-    let frame = crate::distributed::group::LiveFrame::new(
-        &client.shape,
-        batches,
-        fixture.config.partition.batch_limits,
-        fixture.config.partition.group_limits,
-    )
-    .unwrap();
+    let frame =
+        crate::distributed::group::LiveFrame::new(batches, fixture.config.partition.group_limits)
+            .unwrap();
     let mut bytes = vec![0xa5; frame.len()];
     frame.encode_into(&stream, offset, &mut bytes).unwrap();
     assert_eq!(bytes, expected);

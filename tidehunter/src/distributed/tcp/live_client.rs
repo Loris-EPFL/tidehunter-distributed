@@ -4652,13 +4652,8 @@ impl super::Client {
         // only, never a data-path decision.
         let build_started = (timeline.enabled() || sampled).then(Instant::now);
         // Keep ownership of immutable members, but encode only in the queue buffer.
-        let group = LiveFrame::new(
-            &self.shape,
-            batches,
-            self.expected.batch_limits,
-            self.expected.group_limits,
-        )
-        .map_err(super::TcpError::component)?;
+        let group = LiveFrame::new(batches, self.expected.group_limits)
+            .map_err(super::TcpError::component)?;
         let frame_len = group.len();
         let build_ns = build_started.map(super::elapsed_ns);
         let build_completed = build_started.map(|_| Instant::now());
