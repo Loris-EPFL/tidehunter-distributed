@@ -136,18 +136,63 @@ def check_engine(pair, args):
     return f"engine {args.engine[:8]} in 4 Sui tools, kv-research and paper-benchmark"
 
 
+def _rust_tree(repo, revision):
+    """Digest of every Rust source, manifest and lock file of one revision."""
+    listing = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", "-r", "--full-tree", revision],
+        capture_output=True, text=True, check=True, timeout=60).stdout.splitlines()
+    rust = [line for line in listing
+            if line.endswith((".rs", ".toml")) or line.endswith("/Cargo.lock")
+            or line.endswith("\tCargo.lock")]
+    _require(rust, f"revision {revision[:8]} lists no Rust files")
+    return hashlib.sha256("\n".join(rust).encode()).hexdigest()
+
+
+def _ran_these_binaries(report, pair):
+    return (report["owner_binary_sha256"] == pair.binary_sha("kv-research")
+            and report["paper_binary_sha256"] == pair.binary_sha("paper-benchmark"))
+
+
+def _bound_by_rust_tree(report, pair, args):
+    """A complete rehearsal of other binaries counts only for the same Rust tree and
+    toolchain, together with a run of the check case and both 4 KiB cells on this package."""
+    earlier = Path(report["package"]).parent
+    builds = [json.loads((root / "build.json").read_text())
+              for root in (earlier, pair.root / "package")]
+    for key in ("builder_image", "rustc", "cargo", "codegen", "features", "target"):
+        _require(builds[0][key] == builds[1][key], f"the rehearsed package has another {key}")
+    repo = pair.gos[0]["repo"]
+    rehearsed = json.loads((earlier / "manifest.json").read_text())["revision"]
+    packaged = pair.manifest()["revision"]
+    tree = _rust_tree(repo, packaged)
+    _require(_rust_tree(repo, rehearsed) == tree,
+             f"rehearsed revision {rehearsed[:8]} has another Rust tree than {packaged[:8]}")
+    completed = set()
+    for path in args.package_rehearsal or ():
+        run = json.loads(path.read_text())
+        _require(not run["errors"] and run["leak_check"]["work_state"] == "clean",
+                 f"package run {path} is not clean")
+        _require(_ran_these_binaries(run, pair), f"package run {path} ran other binaries")
+        completed.update(case["case_id"] for case in run["cases"] if case["status"] == "completed")
+    for part in ("-paper-probe-", "-next-w1-4096-", "-next-w3-4096-"):
+        _require(any(part in case_id for case_id in completed),
+                 f"no completed {part.strip('-')} case ran on these binaries")
+    return (f"full rehearsal of {rehearsed[:8]} bound by Rust tree {tree[:12]} and toolchain; "
+            f"{len(completed)} cases ran on these binaries")
+
+
 def check_settings(pair, args):
-    """The rehearsal of these binaries compared every pair and all matched."""
+    """A complete rehearsal compared every pair and all matched, on these binaries
+    or, bound by the Rust tree, on an earlier package of the same engine code."""
     report = json.loads(args.rehearsal.read_text())
     _require(report["complete"] is True and not report["errors"],
              "the rehearsal is not complete and clean")
     rows = report["settings_check"] or []
     _require(rows and all(row["matched"] for row in rows),
              "the settings comparison is missing or has a mismatch")
-    _require(report["owner_binary_sha256"] == pair.binary_sha("kv-research")
-             and report["paper_binary_sha256"] == pair.binary_sha("paper-benchmark"),
-             "the rehearsal ran other binaries than this package")
-    return f"{len(rows)} file pairs matched"
+    if _ran_these_binaries(report, pair):
+        return f"{len(rows)} file pairs matched"
+    return f"{len(rows)} file pairs matched; " + _bound_by_rust_tree(report, pair, args)
 
 
 def check_budget(pair, args):
@@ -225,6 +270,8 @@ def main(argv=None):
     parser.add_argument("--go", nargs=2, type=Path, required=True, help="the two GOs of the pair")
     parser.add_argument("--sui-receipt", nargs=4, type=Path, required=True)
     parser.add_argument("--rehearsal", type=Path, required=True)
+    parser.add_argument("--package-rehearsal", type=Path, nargs="+",
+                        help="subset runs on this package when --rehearsal ran other binaries")
     args = parser.parse_args(argv)
     # Never a miss: no run has shown that these count RDMA payload on GCP.
     print("WARN network counters: unproven on GCP; check the first cloud cell's report",
