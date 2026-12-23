@@ -42,7 +42,7 @@ fn id_for(config: &PartitionConfig, number: u64) -> BatchId {
 fn batch(config: &PartitionConfig, n: u64) -> CompleteBatch {
     CompleteBatch::new(
         &shape(),
-        id_for(config, n),
+        id_for(config, n).database,
         BatchVersion {
             epoch: config.inventory.epoch,
             sequence: n,
@@ -1112,7 +1112,7 @@ fn scalar_read_checks_membership_and_refuses_a_damaged_batch() {
     let value = b"tiny".to_vec();
     let batch = CompleteBatch::new(
         &shape(),
-        id_for(&config, 0),
+        id_for(&config, 0).database,
         BatchVersion {
             epoch: config.inventory.epoch,
             sequence: 0,
@@ -1497,7 +1497,7 @@ fn foreign_schema_identity_and_address_do_not_cross_partition_boundaries() {
     let wrong_shape = KeyShape::new_single(2, 1, KeyType::uniform(1));
     let wrong_batch = CompleteBatch::new(
         &wrong_shape,
-        id_for(&c0, 1),
+        id_for(&c0, 1).database,
         BatchVersion {
             epoch: 5,
             sequence: 1,

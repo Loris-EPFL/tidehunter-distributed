@@ -193,6 +193,47 @@ pub(crate) fn encode(
     Ok(len)
 }
 
+/// Write bytes `from..from + out.len()` of the frame [`encode`] writes for
+/// these batches, so a frame larger than one write buffer goes out in pieces.
+/// The range ends inside the frame. Nothing is written on an error.
+pub(crate) fn encode_range(
+    stream: &Stream,
+    offset: u64,
+    batches: &[BatchSource<'_>],
+    from: usize,
+    out: &mut [u8],
+) -> Result<(), FrameError> {
+    let len = check_frame(offset, batches, MAX_FRAME_BYTES)?;
+    let to = from
+        .checked_add(out.len())
+        .filter(|&to| to <= len)
+        .ok_or(FrameError::TooLarge)?;
+    // Copy the part of the frame's `bytes` at `at` that lies in the range.
+    let mut put = |at: usize, bytes: &[u8]| {
+        let (start, end) = (at.max(from), (at + bytes.len()).min(to));
+        if start < end {
+            out[start - from..end - from].copy_from_slice(&bytes[start - at..end - at]);
+        }
+    };
+    // At most `MAX_BODY_BYTES`, so it fits.
+    let body = (len - FRAME_HEADER_LEN) as u32;
+    put(0, &body.to_be_bytes());
+    put(4, &frame_crc(stream, offset, body, batches).to_be_bytes());
+    let mut at = FRAME_HEADER_LEN;
+    for batch in batches {
+        // At most `COUNT_MASK`, checked by `check_frame`.
+        let header = batch_header(batch.sequence, batch.kind, batch.headers.len() as u32);
+        put(at, &header);
+        at += BATCH_HEADER_LEN;
+        put(at, batch.records);
+        at += batch.records.len();
+        let end = at.next_multiple_of(ALIGN);
+        put(at, &[0; ALIGN][..end - at]);
+        at = end;
+    }
+    Ok(())
+}
+
 /// [`encode`] for an `out` that already holds every batch's records at
 /// [`records_offsets`]: writes the headers, the padding and the CRC. It fails
 /// if the record headers in `out` are not the ones in memory, as after a

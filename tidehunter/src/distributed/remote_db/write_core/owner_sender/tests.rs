@@ -1,7 +1,7 @@
 use super::*;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::types::{BatchId, BatchVersion};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use minibytes::Bytes;
 use std::thread;
@@ -9,13 +9,7 @@ use std::thread;
 fn batch() -> CompleteBatch {
     CompleteBatch::new(
         &KeyShape::new_single(8, 1, KeyType::uniform(1)),
-        BatchId::of_version(
-            [1; 16],
-            BatchVersion {
-                epoch: 1,
-                sequence: 1,
-            },
-        ),
+        [1; 16],
         BatchVersion {
             epoch: 1,
             sequence: 1,

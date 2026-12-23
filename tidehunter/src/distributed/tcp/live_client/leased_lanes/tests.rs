@@ -15,7 +15,7 @@ use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::frame::Stream;
 use crate::distributed::group::{GroupLimits, LiveFrame};
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::types::{BatchId, BatchVersion};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeyType};
 use minibytes::Bytes;
 use std::time::{Duration, Instant};
@@ -59,7 +59,7 @@ fn batches(sizes: &[usize]) -> Vec<CompleteBatch> {
             };
             CompleteBatch::new(
                 &shape,
-                BatchId::of_version([1; 16], version),
+                [1; 16],
                 version,
                 vec![Mutation::Put {
                     keyspace,

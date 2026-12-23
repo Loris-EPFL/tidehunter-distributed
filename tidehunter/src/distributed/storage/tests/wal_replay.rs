@@ -312,7 +312,7 @@ fn replay_page_byte_budget_keeps_large_batch_paging_linear() {
     for n in 0..12 {
         let batch = CompleteBatch::new(
             &shape(),
-            id_for(&config, n),
+            id_for(&config, n).database,
             BatchVersion {
                 epoch: config.inventory.epoch,
                 sequence: n,

@@ -47,14 +47,14 @@ impl CompleteBatch {
     #[cfg(test)]
     pub(crate) fn new_relocated(
         shape: &KeyShape,
-        id: BatchId,
+        database: [u8; 16],
         version: BatchVersion,
         mutations: Vec<Mutation>,
         limits: BatchLimits,
     ) -> Result<Self, CodecError> {
         check_members(Kind::Relocated, &mutations)?;
         let size = Self::encoded_len_for_mutations(shape, &mutations, limits)?;
-        Self::encode_validated(id, version, &mutations, size, Kind::Relocated)
+        Self::encode_validated(database, version, &mutations, size, Kind::Relocated)
     }
 
     /// Validates `mutations` (all `Put`) for a relocated-copy batch without

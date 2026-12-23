@@ -148,6 +148,23 @@ fn golden_frame_keeps_its_bytes() {
 }
 
 #[test]
+fn a_frame_encoded_in_pieces_has_the_same_bytes() {
+    let sources = sources();
+    let batches: Vec<_> = sources.iter().map(Source::borrowed).collect();
+    let whole = encoded(&sources, &stream(), OFFSET);
+    for piece in [1, 7, 8, 13, whole.len() - 1, whole.len()] {
+        // A stale buffer: every byte of a range is written.
+        let mut pieced = vec![0xaa; whole.len()];
+        for (index, out) in pieced.chunks_mut(piece).enumerate() {
+            encode_range(&stream(), OFFSET, &batches, index * piece, out).expect("range");
+        }
+        assert_eq!(pieced, whole, "pieces of {piece}");
+    }
+    let past_end = encode_range(&stream(), OFFSET, &batches, whole.len(), &mut [0]);
+    assert!(past_end.is_err());
+}
+
+#[test]
 fn an_accepted_frame_returns_what_was_encoded() {
     let sources = sources();
     let mut bytes = encoded(&sources, &stream(), OFFSET);

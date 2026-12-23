@@ -51,7 +51,7 @@ fn batch(config: &PartitionConfig, sequence: u64) -> CompleteBatch {
     };
     CompleteBatch::new(
         &shape(),
-        BatchId::of_version(config.inventory.database, version),
+        config.inventory.database,
         version,
         vec![
             Mutation::Put {

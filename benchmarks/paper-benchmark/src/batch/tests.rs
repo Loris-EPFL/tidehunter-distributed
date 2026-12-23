@@ -396,13 +396,13 @@ fn frame_cap_and_max_batch_sizes_match_owner_geometry() {
     );
     assert_eq!(
         batch_encoded_bytes(64, 32, 16 * 1024),
-        96 + 64 * (12 + 32 + 16 * 1024),
+        12 + 64 * (12 + 32 + 16 * 1024),
         "batch byte formula matches codec header and member lengths"
     );
     assert_eq!(
-        group_encoded_bytes(1_051_488),
-        1_051_512,
-        "group byte formula aligns the batch frame to 8 bytes"
+        group_encoded_bytes(1_051_485),
+        1_051_488,
+        "group byte formula pads the batch to 8 bytes"
     );
 
     for (value_size, frame_max_k, effective_max_k) in
