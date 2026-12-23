@@ -91,6 +91,10 @@ fn park_job(fixture: &Order) -> (Arc<AtomicUsize>, mpsc::Sender<()>) {
 #[test]
 fn the_flat_promotion_thread_compacts_the_overlay() {
     let fixture = fixture("hybrid-flat-thread");
+    fixture
+        .table
+        .start_flat_promotion()
+        .expect("start the thread");
     fixture.put(1, 0);
     fixture.put(2, 1);
     fixture.applied(3);

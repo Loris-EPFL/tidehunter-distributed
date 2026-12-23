@@ -546,12 +546,18 @@ impl HybridTable {
                 .set(handle.thread().clone())
                 .map_err(|_| LocalDbError::new("pending-promotion thread registered twice"))?;
         }
-        let handle = start_flat_promotion_job(Arc::downgrade(&inner))?;
-        inner
+        Ok(Self { inner })
+    }
+
+    /// Starts the flat-promotion thread. The opener calls it after recovery, as
+    /// native `Db::open` does: a pass can request an async flush of a cell, and
+    /// the replay spill flushes that cell itself and asserts that none runs.
+    pub(crate) fn start_flat_promotion(&self) -> Result<(), LocalDbError> {
+        let handle = start_flat_promotion_job(Arc::downgrade(&self.inner))?;
+        self.inner
             .flat_promotion_thread
             .set(handle.thread().clone())
-            .map_err(|_| LocalDbError::new("flat-promotion thread registered twice"))?;
-        Ok(Self { inner })
+            .map_err(|_| LocalDbError::new("flat-promotion thread registered twice"))
     }
 
     /// Opens an index-only table (no owner streams), for unit tests.
@@ -965,6 +971,11 @@ impl TableInner {
     /// A promotion error is fatal: the worker calls `BackgroundHealth::record_error`,
     /// so `check_background_health` refuses every later mutation and snapshot. The
     /// database has stopped and a requeue is not needed.
+    /// Whether [`HybridTable::start_flat_promotion`] ran.
+    pub(super) fn flat_promotion_started(&self) -> bool {
+        self.flat_promotion_thread.get().is_some()
+    }
+
     fn promote_dirty_queue(&self, shard_idx: usize, num_shards: usize) -> Result<(), LocalDbError> {
         self.table.fp.fp_promote_dirty_pending();
         debug_assert_eq!(num_shards, self.pending_queues.len());
