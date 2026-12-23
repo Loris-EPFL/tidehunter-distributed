@@ -512,7 +512,7 @@ fn a_corrupt_member_frame_fails_only_its_own_slot_of_a_reduced_batch() {
         .err()
         .map(|cause| format!("{cause:?}"))
         .unwrap_or_default();
-    let named = message.contains("member payload CRC mismatch") || names_poisoned_log(&recorded);
+    let named = message.contains("member record CRC mismatch") || names_poisoned_log(&recorded);
     assert!(
         named,
         "the failure names the damaged member, got {message} and {recorded}",
