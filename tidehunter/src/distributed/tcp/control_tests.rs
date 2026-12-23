@@ -4319,6 +4319,7 @@ fn status_reports_the_unsynced_bytes_of_the_active_stream() {
     ));
     live_fencing::shutdown(&node, 2);
 }
+
 /// The teardown of old subsystems runs after ArchiveReady: a failure there does
 /// not fail the open, is retried, and shows in the target's error count.
 #[test]
