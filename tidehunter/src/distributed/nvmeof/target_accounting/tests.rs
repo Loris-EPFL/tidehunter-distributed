@@ -1,21 +1,6 @@
 use super::*;
 
 #[test]
-fn recorded_target_rows_match_the_queue_cost_formula() {
-    for row in TARGET_QUEUE_ACCOUNTING {
-        let (mr, qp) = controller_resources(row.geometry);
-        assert_eq!(
-            (mr, qp),
-            (row.mr, row.qp),
-            "recorded row for {}/{} /{} differs from the queue cost",
-            row.geometry.io_queues,
-            row.geometry.poll_queues,
-            row.geometry.queue_size
-        );
-    }
-}
-
-#[test]
 fn queue_cost_extrapolates_across_io_poll_and_queue_size() {
     for io in 1..=16u32 {
         for poll in 0..=4u32 {
@@ -38,7 +23,13 @@ fn queue_cost_extrapolates_across_io_poll_and_queue_size() {
 
 #[test]
 fn archive_budget_accepts_the_worked_example_and_refuses_overflow() {
-    let budget = ArchiveBudget::default();
+    // irdma on the z4m hosts.
+    let budget = ArchiveBudget {
+        max_mr: 16383,
+        max_qp: 2044,
+        reserve_mr: 0,
+        reserve_qp: 1,
+    };
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 128,

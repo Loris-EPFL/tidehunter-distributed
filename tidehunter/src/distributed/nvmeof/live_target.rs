@@ -578,8 +578,9 @@ impl LiveTargetManager {
         &self.config
     }
 
-    pub(crate) fn transport(&self) -> NvmeofTransport {
-        self.config.transport
+    /// The transport and address the target exports over.
+    pub(crate) fn export(&self) -> (NvmeofTransport, &str) {
+        (self.config.transport, &self.config.address)
     }
 
     pub fn identity(&self) -> io::Result<LiveTargetIdentity> {

@@ -3,19 +3,20 @@
 //! Every NVMe/RDMA queue owns one MR pool of `queue_size` entries, and every
 //! controller has one admin queue plus its I/O and poll queues. The driver's
 //! device-wide `max_mr` and `max_qp` limits are therefore the binding resource
-//! limits for a host's live controllers. We read them lazily on the first RDMA
-//! acquire (TCP pools never probe), cache the result, and reserve one QP for
-//! the device's base state.
+//! limits for a host's live controllers. The coordinator reads them on its
+//! first RDMA acquire (TCP pools never probe) and an owner at its start; both
+//! reserve one QP for the device's base state.
 
 use crate::distributed::nvmeof::LiveQueueGeometry;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::path::Path;
 use std::process::Command;
 
-/// irdma0 reports max_mr=16383 on the target hosts. The capability is the MR
-/// limit used by the controller queues; no extra MR reserve is subtracted.
+/// The capability is the MR limit used by the controller queues; no extra MR
+/// reserve is subtracted.
 pub(crate) const RDMA_MR_RESERVE: u64 = 0;
-/// One QP is left outside the pool for the device/port base state; irdma0
-/// reports max_qp=2044, so 2043 QPs are available to controller queues.
+/// One QP is left outside the pool for the device/port base state.
 pub(crate) const RDMA_QP_RESERVE: u64 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,12 +64,15 @@ fn parse_number(value: &str) -> Option<u64> {
     }
 }
 
-/// Parse the `hca_id`/`max_mr`/`max_qp` fields of `ibv_devinfo -v`, taking the
-/// minimum device capacity so a multi-device host is bounded by its weakest
-/// HCA. Unknown devices without either capability are an error rather than
-/// silently disabling the bound.
-pub(crate) fn parse_ibv_devinfo_limits(raw: &str) -> io::Result<Option<(u64, u64)>> {
-    let mut devices: Vec<(Option<u64>, Option<u64>)> = Vec::new();
+/// Parse the `hca_id`/`max_mr`/`max_qp` fields of `ibv_devinfo -v` and take the
+/// smallest capacity of the devices named in `serving`, or of every device when
+/// `serving` names none of them. Unknown devices without either capability are
+/// an error rather than silently disabling the bound.
+pub(crate) fn parse_ibv_devinfo_limits(
+    raw: &str,
+    serving: &[String],
+) -> io::Result<Option<(u64, u64)>> {
+    let mut devices: Vec<(&str, Option<u64>, Option<u64>)> = Vec::new();
     for line in raw.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("hca_id:") {
@@ -79,7 +83,7 @@ pub(crate) fn parse_ibv_devinfo_limits(raw: &str) -> io::Result<Option<(u64, u64
                     "ibv_devinfo reported an empty hca_id",
                 ));
             }
-            devices.push((None, None));
+            devices.push((name, None, None));
             continue;
         }
         let Some((key, value)) = line.split_once(':') else {
@@ -93,29 +97,32 @@ pub(crate) fn parse_ibv_devinfo_limits(raw: &str) -> io::Result<Option<(u64, u64
         })?;
         match key.trim() {
             "max_mr" => {
-                slot.0 = Some(parse_number(value).ok_or_else(|| {
+                slot.1 = Some(parse_number(value).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid ibv_devinfo max_mr")
                 })?)
             }
             "max_qp" => {
-                slot.1 = Some(parse_number(value).ok_or_else(|| {
+                slot.2 = Some(parse_number(value).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid ibv_devinfo max_qp")
                 })?)
             }
             _ => {}
         }
     }
-    if devices.is_empty() {
-        return Ok(None);
-    }
+    let named = devices
+        .iter()
+        .any(|(name, ..)| serving.iter().any(|known| known == name));
     let mut limits: Option<(u64, u64)> = None;
-    for (index, (mr, qp)) in devices.into_iter().enumerate() {
+    for (name, mr, qp) in devices {
+        if named && !serving.iter().any(|known| known == name) {
+            continue;
+        }
         let (mr, qp) = match (mr, qp) {
             (Some(mr), Some(qp)) => (mr, qp),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("ibv_devinfo device {index} lacks max_mr/max_qp"),
+                    format!("ibv_devinfo device {name} lacks max_mr/max_qp"),
                 ));
             }
         };
@@ -127,12 +134,57 @@ pub(crate) fn parse_ibv_devinfo_limits(raw: &str) -> io::Result<Option<(u64, u64
     Ok(limits)
 }
 
-/// Read the local RDMA device capabilities at open. Hosts without an RDMA
-/// device (NVMe/TCP, fixture tests) have no MR/QP budget. When a device exists
-/// but `ibv_devinfo` cannot be read we fail the open instead of silently
-/// returning to the unbounded pool.
-pub(crate) fn probe_rdma_budget() -> io::Result<Option<ControllerResourceBudget>> {
-    match std::fs::read_dir("/sys/class/infiniband") {
+/// The local address a connection to `peer` leaves from, whose device serves
+/// it. Sends nothing.
+pub(crate) fn local_address_to(peer: (&str, u16)) -> Option<IpAddr> {
+    let peer = peer.to_socket_addrs().ok()?.next()?;
+    let any: SocketAddr = if peer.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = UdpSocket::bind(any).ok()?;
+    socket.connect(peer).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+const DEVICE_ROOT: &str = "/sys/class/infiniband";
+
+/// The devices under `root` with a GID of `address`. RoCE and InfiniBand list
+/// the addresses of their interfaces as GIDs; iWARP does not, and then none is
+/// named. An unreadable entry names nothing.
+pub(crate) fn devices_serving(root: &Path, address: IpAddr) -> Vec<String> {
+    let wanted = match address {
+        IpAddr::V4(address) => address.to_ipv6_mapped(),
+        IpAddr::V6(address) => address,
+    };
+    let entries = |path: &Path| {
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+    };
+    entries(root)
+        .filter(|device| {
+            entries(&device.path().join("ports")).any(|port| {
+                entries(&port.path().join("gids")).any(|gid| {
+                    std::fs::read_to_string(gid.path())
+                        .is_ok_and(|gid| gid.trim().parse::<Ipv6Addr>() == Ok(wanted))
+                })
+            })
+        })
+        .filter_map(|device| device.file_name().into_string().ok())
+        .collect()
+}
+
+/// Read the capabilities of the local RDMA device that serves `local`, or of
+/// the weakest device when none is named for it. Hosts without an RDMA device
+/// have no budget. When a device exists but `ibv_devinfo` cannot be read this
+/// fails instead of silently returning to the unbounded pool.
+pub(crate) fn probe_rdma_budget(
+    local: Option<IpAddr>,
+) -> io::Result<Option<ControllerResourceBudget>> {
+    match std::fs::read_dir(DEVICE_ROOT) {
         Ok(entries) => {
             let mut any = false;
             for entry in entries {
@@ -149,10 +201,13 @@ pub(crate) fn probe_rdma_budget() -> io::Result<Option<ControllerResourceBudget>
         Err(error) => {
             return Err(io::Error::new(
                 error.kind(),
-                format!("read /sys/class/infiniband: {error}"),
+                format!("read {DEVICE_ROOT}: {error}"),
             ));
         }
     }
+    let serving = local.map_or_else(Vec::new, |local| {
+        devices_serving(Path::new(DEVICE_ROOT), local)
+    });
     let output = Command::new("ibv_devinfo")
         .arg("-v")
         .output()
@@ -175,7 +230,7 @@ pub(crate) fn probe_rdma_budget() -> io::Result<Option<ControllerResourceBudget>
             format!("ibv_devinfo output is not UTF-8: {error}"),
         )
     })?;
-    let Some((max_mr, max_qp)) = parse_ibv_devinfo_limits(&raw)? else {
+    let Some((max_mr, max_qp)) = parse_ibv_devinfo_limits(&raw, &serving)? else {
         return Ok(None);
     };
     Ok(Some(ControllerResourceBudget::from_device(max_mr, max_qp)))

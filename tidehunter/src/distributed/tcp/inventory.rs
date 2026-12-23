@@ -781,9 +781,10 @@ impl NodeInventory {
             r1_events: None,
             live_target_configured: live_target.is_some(),
             archive_budget:
-                crate::distributed::nvmeof::target_accounting::ArchiveBudget::for_transport(
-                    live_target.as_ref().map(|target| target.transport()),
-                ),
+                crate::distributed::nvmeof::target_accounting::ArchiveBudget::of_export(
+                    live_target.as_ref().map(|target| target.export()),
+                )
+                .map_err(TcpError::component)?,
             lifecycle: Arc::new(Mutex::new(live_target)),
             live_shutdown: false,
             retired_prewrite_bytes: 0,

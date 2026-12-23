@@ -103,10 +103,13 @@ impl Client {
             .as_ref()
             .filter(|archive| archive.epoch == epoch)
     }
-    pub(crate) fn live_transport(&self) -> Option<crate::distributed::nvmeof::NvmeofTransport> {
+    /// The transport, address and port of the owner's live exports.
+    pub(crate) fn live_fabric(
+        &self,
+    ) -> Option<(crate::distributed::nvmeof::NvmeofTransport, String, u16)> {
         self.live_exports
             .as_ref()
-            .map(|(_, info, _)| info.transport)
+            .map(|(_, info, _)| (info.transport, info.address.clone(), info.service))
     }
     pub(crate) fn retire_archive_files(
         &mut self,
