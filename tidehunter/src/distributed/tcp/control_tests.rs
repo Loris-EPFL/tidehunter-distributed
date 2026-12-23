@@ -4209,9 +4209,21 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
         node.stop_file_preparers_for_test();
         node
     };
-    // A successful open on a twin node, to compare the retry with.
+    // Count the configfs steps a successful open takes before its reply, on a
+    // twin node; the deferred teardown runs after it.
     let twin_temp = tempdir::TempDir::new("archive-retry-twin").unwrap();
     let twin = setup(&twin_temp);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_hook = {
+        let count = count.clone();
+        Box::new(move |_| {
+            if thread::current().name() != Some("archive-revoker") {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+    };
+    twin.with_live_target(|target| target.set_configfs_hook(count_hook));
     let Response::LiveArchiveReady(twin_ready) = live_fencing::extent_exchange(
         &twin,
         Request::OpenLiveArchive {
@@ -4223,22 +4235,28 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     ) else {
         panic!("expected archive ready on twin");
     };
+    let total_steps = count.load(Ordering::Relaxed);
+    assert!(total_steps > 0);
     live_fencing::shutdown(&twin, 2);
 
-    // Fail the first configfs step after the new archive shard is linked, the
-    // removal of an old port link, which the reply waits for: the open is
-    // refused. Then retry the same epoch.
+    // Fail the last of them, the removal of an old port link, which the reply
+    // waits for: the open is refused. Then retry the same epoch.
     let temp = tempdir::TempDir::new("archive-retry").unwrap();
     let node = setup(&temp);
-    let ports = temp.path().join("configfs/ports");
+    let fail_step = total_steps - 1;
     let fail_hook = {
-        let mut failed = false;
+        let mut seen = 0usize;
         Box::new(move |_| {
-            if !failed && archive_shard_linked(&ports) {
-                failed = true;
-                return Err(std::io::Error::other("injected sweep failure"));
+            if thread::current().name() == Some("archive-revoker") {
+                return Ok(());
             }
-            Ok(())
+            let current = seen;
+            seen += 1;
+            if current == fail_step {
+                Err(std::io::Error::other("injected sweep failure"))
+            } else {
+                Ok(())
+            }
         })
     };
     node.with_live_target(|target| target.set_configfs_hook(fail_hook));
@@ -4301,18 +4319,6 @@ fn status_reports_the_unsynced_bytes_of_the_active_stream() {
     ));
     live_fencing::shutdown(&node, 2);
 }
-
-fn archive_shard_linked(ports: &std::path::Path) -> bool {
-    std::fs::read_dir(ports).unwrap().any(|port| {
-        std::fs::read_dir(port.unwrap().path().join("subsystems"))
-            .unwrap()
-            .any(|link| {
-                let name = link.unwrap().file_name();
-                name.to_string_lossy().contains("-sub-arch-")
-            })
-    })
-}
-
 /// The teardown of old subsystems runs after ArchiveReady: a failure there does
 /// not fail the open, is retried, and shows in the target's error count.
 #[test]
