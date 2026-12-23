@@ -278,6 +278,13 @@ impl PartitionLog {
                 }
             }
         }
+        // A reply cut inside this read resumes at a frame before its end, which
+        // `replay_groups` cached: keep the boundary proof at the resume frame,
+        // or the next request walks its fragment again.
+        if let Some(next) = next {
+            // Relaxed, as in `replay_groups`: a proof about immutable bytes.
+            self.replay_next.store(next.offset, Ordering::Relaxed);
+        }
         Ok(RelocationPage {
             start,
             available_end,
