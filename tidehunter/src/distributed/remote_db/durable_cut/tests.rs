@@ -1,5 +1,4 @@
 use super::*;
-use crate::distributed::test_bounds::PROGRESS_CAP;
 
 const DB: [u8; 16] = [7; 16];
 
@@ -441,11 +440,10 @@ fn cut_never_moves_back_and_stale_reports_do_not_lower_it() {
 }
 
 /// The actor has no timer: while a waiter waits, a floor advance alone must
-/// wake it, or the wait ends only at its timeout.
+/// wake it, or the wait certifies only at the waiter's next renudge.
 #[test]
-fn a_floor_advance_during_a_wait_certifies_without_a_report() {
-    // With no owner the cut is the published floor, so nothing but the
-    // publisher can wake the actor after the waiter's own wake.
+fn a_floor_advance_with_a_waiter_wakes_the_actor() {
+    // No actor and no waiter thread: only the publisher can set `pending`.
     let shared = Arc::new(Shared {
         epoch: 1,
         published: AtomicU64::new(0),
@@ -465,28 +463,18 @@ fn a_floor_advance_during_a_wait_certifies_without_a_report() {
         owner_nudges: Box::default(),
         failure: Mutex::new(None),
     });
-    let actor_shared = Arc::clone(&shared);
-    let actor = thread::spawn(move || run_actor(&actor_shared, Tracker::new(0)));
     let cut = DurableCut {
         shared: Arc::clone(&shared),
-        running: Mutex::new(Some(Running {
-            pollers: Vec::new(),
-            actor,
-        })),
+        running: Mutex::new(None),
     };
-    thread::scope(|scope| {
-        let waiter = scope.spawn(|| cut.wait_through(5, PROGRESS_CAP, || Ok(())));
-        // The actor consumed the waiter's own wake before the floor moves.
-        while shared.waiters.load(Ordering::SeqCst) == 0 || shared.events.lock().pending {
-            thread::yield_now();
-        }
-        cut.published(5);
-        waiter
-            .join()
-            .unwrap()
-            .expect("the floor advance woke the actor");
-    });
-    cut.stop();
+    cut.published(4);
+    assert!(!shared.events.lock().pending, "no waiter, no wake");
+    shared.waiters.store(1, Ordering::SeqCst);
+    cut.published(5);
+    assert!(
+        shared.events.lock().pending,
+        "the floor advance woke nobody"
+    );
 }
 
 /// A route whose progress lane cannot wait without spinning fails closed: the
