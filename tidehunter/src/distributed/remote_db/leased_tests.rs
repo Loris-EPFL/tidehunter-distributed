@@ -1671,7 +1671,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
         let mut client = fixture.writer();
         // Four frames in flight: each held frame holds its page write too, and
         // both count against the frame window.
-        client.leased_test_set_window(8);
+        client.leased_test_no_window(8);
         client.set_packed_page_inflight(4);
         client.leased_test_single_batch_groups();
         let _holds = [0, 1, 2, 3].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));

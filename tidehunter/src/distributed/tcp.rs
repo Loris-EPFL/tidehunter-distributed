@@ -179,10 +179,10 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// (payload change in place).
 /// 48 removes `lease_next` from AdoptLiveExtent and the successor lease from
 /// its reply (payloads change in place).
-/// 49 replaces persistence groups with log frames: batch bytes, receipts and
+/// 51 replaces persistence groups with log frames: batch bytes, receipts and
 /// the adoption proof, a running CRC-32 over frame CRCs (payloads change in
 /// place).
-const PROTOCOL: u32 = 49;
+const PROTOCOL: u32 = 51;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
