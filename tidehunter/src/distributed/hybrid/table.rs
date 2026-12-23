@@ -141,6 +141,19 @@ pub(crate) struct PublishedMutation<'a> {
     pub(crate) value: Option<&'a Bytes>,
 }
 
+/// The `Bytes` the index keeps for `member`: the writer's own key when its
+/// mutation is at hand, as native keeps its caller's, and otherwise a copy, so
+/// that the index does not hold the batch encoding.
+fn index_key(member: &PublishedMutation<'_>, source: Option<&Mutation>) -> Bytes {
+    match source.and_then(Mutation::point_key) {
+        Some(key) => {
+            debug_assert_eq!(key.as_ref(), member.key, "source out of member order");
+            key.clone()
+        }
+        None => Bytes::copy_from_slice(member.key),
+    }
+}
+
 /// What the index answers for a key: a member position to fetch, or a value the
 /// native per-cell LRU already holds.
 #[derive(Clone, Debug)]
@@ -1578,6 +1591,17 @@ impl TableInner {
         mutations: &[PublishedMutation<'_>],
         value_bytes: u64,
     ) -> Result<(), LocalDbError> {
+        self.insert_published_from(mutations, &[], value_bytes)
+    }
+
+    /// [`Self::insert_published`] with the writer's own mutation list, in the
+    /// order of `mutations`, or empty. See [`index_key`].
+    pub(crate) fn insert_published_from(
+        &self,
+        mutations: &[PublishedMutation<'_>],
+        source: &[Mutation],
+        value_bytes: u64,
+    ) -> Result<(), LocalDbError> {
         self.check_background_health()?;
         // Refuse a construction bug before the first member lands: a half
         // inserted batch would be visible at the applied cut.
@@ -1595,13 +1619,13 @@ impl TableInner {
             return Ok(());
         }
         if mutations.len() == 1 {
-            return self.insert_one(&mutations[0]);
+            return self.insert_one(&mutations[0], source.first());
         }
 
         let mut staged = Vec::with_capacity(mutations.len());
-        for mutation in mutations {
+        for (index, mutation) in mutations.iter().enumerate() {
             let context = self.contexts.ks_context(mutation.keyspace);
-            let key = Bytes::copy_from_slice(mutation.key);
+            let key = index_key(mutation, source.get(index));
             let reduced = context.ks_config.reduced_key_bytes(key.clone());
             let cell = context.ks_config.cell_id(&reduced);
             let mutex = context.ks_config.mutex_for_cell(&cell);
@@ -1734,9 +1758,13 @@ impl TableInner {
         Ok(())
     }
 
-    fn insert_one(&self, mutation: &PublishedMutation<'_>) -> Result<(), LocalDbError> {
+    fn insert_one(
+        &self,
+        mutation: &PublishedMutation<'_>,
+        source: Option<&Mutation>,
+    ) -> Result<(), LocalDbError> {
         let context = self.contexts.ks_context(mutation.keyspace);
-        let key = Bytes::copy_from_slice(mutation.key);
+        let key = index_key(mutation, source);
         let reduced = context.ks_config.reduced_key_bytes(key.clone());
         match (mutation.kind, mutation.value) {
             (RecordKind::Put, Some(value)) => {
