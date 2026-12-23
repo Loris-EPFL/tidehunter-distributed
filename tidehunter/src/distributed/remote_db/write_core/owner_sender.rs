@@ -243,7 +243,8 @@ impl OwnerReceiver {
         if self.capacity.pending.load(Ordering::Relaxed) == 0
             && !self.capacity.stopped.load(Ordering::Acquire)
         {
-            return (below, false);
+            // A full local queue takes nothing more, as the empty loop below.
+            return (if budget == 0 { queue.head() } else { below }, false);
         }
         let mut received = 0;
         let mut disconnected = false;
