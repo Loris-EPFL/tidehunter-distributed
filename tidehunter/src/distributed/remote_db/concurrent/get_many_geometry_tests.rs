@@ -6,9 +6,9 @@
 //! of `batch_limits.max_encoded_bytes` (`storage.rs` `PartitionConfig::validate`,
 //! `group.rs` `encoded_member_len`), and the harness fixes the group bound at
 //! `RESEARCH_FRAGMENT_BYTES - 8`. The read path never consults the write batch
-//! limits: a batch read pages at 256 rows and splits each owner wave by the
-//! pending-read byte credit (`remote_db.rs` `get_many_with`,
-//! `hybrid/read.rs` `read_many`, `pending_read.rs` `dispatch_traced`).
+//! limits: a batch read pages at 256 rows and splits a wave above the read
+//! byte gate (`remote_db.rs` `get_many_with`, `hybrid/read.rs` `read_many`,
+//! `pending_read.rs` `read_members_before`).
 //!
 //! This fixture proves the intended geometry: stock 3 MiB batch limits with a
 //! 4 MiB fragment, 64 x 64 KiB values written and read back through one
@@ -16,6 +16,7 @@
 //! cell that raises the write limit is rejected before measurement, and this
 //! test is the guard that keeps the read path independent of that limit.
 use super::super::pipeline_tests::Fixture;
+use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
 
 /// Stock research write limits: 3 MiB per complete batch, one 4 MiB fragment.
@@ -68,11 +69,9 @@ fn get_many_64_of_64kib_reads_with_stock_batch_limits() {
     // One owner serves every partition the fixture maps to; write 64 keys as
     // two 32-member batches (each under the stock 3 MiB bound: 32 * 64 KiB
     // plus framing stays below it).
-    for (index, chunk) in [0..32u32, 32..64].into_iter().enumerate() {
+    for chunk in [0..32u32, 32..64] {
         let mutations: Vec<Mutation> = chunk.map(large_put).collect();
-        original
-            .write_batch(fixture.operation(0, index as u64), mutations)
-            .unwrap();
+        on_owner(0, || original.write_batch(mutations)).unwrap();
     }
     original.drain().unwrap();
     drop(original);

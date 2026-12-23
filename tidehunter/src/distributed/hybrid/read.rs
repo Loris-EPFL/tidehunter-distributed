@@ -406,7 +406,7 @@ impl ValueReader {
             return Ok(Some(value));
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let frame = self.fetch(position, key.len())?;
+        let frame = self.fetch(position)?;
         let value = self.decode(ks, key, position, &frame)?;
         if let Some(value) = &value {
             let prepared = self.cache.prepare(identity, ks.0, value);
@@ -440,14 +440,14 @@ impl ValueReader {
         position: VersionPosition,
     ) -> Result<Option<(Bytes, Bytes)>, LocalDbError> {
         Self::check_position(position)?;
-        let frame = self.fetch(position, indexed_key.len())?;
+        let frame = self.fetch(position)?;
         decode_entry_at(desc, MemberKey::Indexed(indexed_key), position, &frame).inspect_err(|_| {
             self.decode_failures.fetch_add(1, Ordering::Relaxed);
         })
     }
 
     /// Fetch one member frame on the calling thread's private ring.
-    fn fetch(&self, position: VersionPosition, extra_bytes: usize) -> Result<Bytes, LocalDbError> {
+    fn fetch(&self, position: VersionPosition) -> Result<Bytes, LocalDbError> {
         #[cfg(test)]
         if let Some(kind) = *self.read_fault.lock().expect("read fault lock") {
             return Err(LocalDbError::with_kind(kind, "test: injected read failure"));
@@ -456,9 +456,9 @@ impl ValueReader {
         self.fetched_members.fetch_add(1, Ordering::Relaxed);
         let (node, address) = self.resolve(position)?;
         let deadline = Instant::now() + self.read_timeout;
-        let mut frames =
-            self.lanes
-                .read_member_before(node, &address, extra_bytes, deadline, None)?;
+        let mut frames = self
+            .lanes
+            .read_member_before(node, &address, deadline, None)?;
         frames
             .pop()
             .ok_or_else(|| LocalDbError::new("direct member read returned no value"))
@@ -549,8 +549,8 @@ impl ValueReader {
     ///
     /// Owner grouping, the page bound, the call deadline and a test fault are the
     /// same as [`Self::read_many`], so a page costs one owner read per owner while
-    /// one concurrent wave of members fits the pending-read byte credit; a wave
-    /// above it is split into several owner reads per owner.
+    /// one wave of members fits the read byte gate; a wave above it is split
+    /// into several owner reads per owner.
     pub(crate) fn read_many_entries<K: RowKey>(
         &self,
         ks: KeySpace,
