@@ -246,8 +246,9 @@ struct Cursor {
     next: Option<u64>,
     buffer: VecDeque<RelocationBatch>,
     /// Members read ahead for the next filtered puts of the stream, each with
-    /// its put's position.
-    members: VecDeque<(OwnerPosition, (Bytes, Bytes))>,
+    /// its put's position; `None` when the page read failed or the record is
+    /// not a put.
+    members: VecDeque<(OwnerPosition, Option<(Bytes, Bytes)>)>,
     /// First unretired offset at or after `from`, from the first page.
     start: Option<u64>,
     /// Set once nothing more will be fetched.
@@ -473,12 +474,12 @@ impl ConcurrentRemoteDatabase {
                     cursor.members = self.read_members(keyspace, &batch.puts[at..], &cursor.buffer);
                 }
                 let (key, value) = match cursor.members.pop_front() {
-                    Some((_, member)) => member,
+                    Some((_, Some(member))) => member,
                     // The page read failed: read this record alone, so only
                     // its own error ends the pass. As in single-node, a device
                     // or checksum error stops the database. A deadline or a
                     // refused request only defers the pass.
-                    None => self
+                    _ => self
                         .relocation_member(descriptor, &put.reduced_key, put.position)
                         .map_err(|error| {
                             let device = io::Error::from_raw_os_error(libc::EIO).kind();
@@ -934,13 +935,22 @@ impl ConcurrentRemoteDatabase {
             // row by row, so only a failing row is rejected.
             let members: Vec<_> = match self.value_reader().read_many_entries(keyspace, &page) {
                 Ok(members) => members.into_iter().map(Ok).collect(),
-                Err(_) => page
-                    .iter()
-                    .map(|(reduced_key, position)| {
-                        self.value_reader()
-                            .read_indexed(descriptor, reduced_key, *position)
-                    })
-                    .collect(),
+                Err(_) => {
+                    let mut members = Vec::with_capacity(page.len());
+                    for (reduced_key, position) in &page {
+                        // Each read of a hung owner can take a whole deadline,
+                        // and close joins the pass.
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(cancelled());
+                        }
+                        members.push(self.value_reader().read_indexed(
+                            descriptor,
+                            reduced_key,
+                            *position,
+                        ));
+                    }
+                    members
+                }
             };
             for ((reduced_key, position), member) in page.drain(..).zip(members) {
                 // A survivor whose bytes do not verify against the indexed CRC
@@ -1272,15 +1282,15 @@ impl ConcurrentRemoteDatabase {
 
     /// The members of the next filtered puts of `keyspace` in scan order,
     /// `first` and then the batches of `later`, with one page read per owner,
-    /// bounded by the page length and the copy batch bytes. Empty, or short,
-    /// when a read failed or a record is not a put: the caller then reads that
-    /// record alone and reports its error.
+    /// bounded by the page length and the copy batch bytes. A failed page
+    /// keeps its rows without members, so the caller reads each of them alone
+    /// and does not read the page again.
     fn read_members(
         &self,
         keyspace: KeySpace,
         first: &[RelocationPut],
         later: &VecDeque<RelocationBatch>,
-    ) -> VecDeque<(OwnerPosition, (Bytes, Bytes))> {
+    ) -> VecDeque<(OwnerPosition, Option<(Bytes, Bytes)>)> {
         let limit = self.relocation_batch_max_bytes();
         let locations = self.write_core().table.locations();
         let mut positions = Vec::new();
@@ -1307,14 +1317,11 @@ impl ConcurrentRemoteDatabase {
             positions.push(put.position);
             rows.push((put.reduced_key.clone(), position));
         }
-        let Ok(members) = self.value_reader().read_many_entries(keyspace, &rows) else {
-            return VecDeque::new();
-        };
-        positions
-            .into_iter()
-            .zip(members)
-            .map_while(|(position, member)| Some((position, member?)))
-            .collect()
+        let members = self
+            .value_reader()
+            .read_many_entries(keyspace, &rows)
+            .unwrap_or_else(|_| vec![None; rows.len()]);
+        positions.into_iter().zip(members).collect()
     }
 
     /// The member value of one exact position through the native decode
