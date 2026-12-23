@@ -12,16 +12,18 @@
 //!
 //! Every `next_entry` takes its entry from the index at that moment, as native
 //! does, so a live iterator sees what is committed then. Values are fetched
-//! ahead: a refill walks up to a window of entries and reads their positions as
-//! one owner-grouped page ([`ValueReader::read_many_entries`]), so a scan waits
-//! for one owner round trip per page instead of one per record. A buffered
-//! value is served only for the same key at the same version; any other entry
-//! is read by itself. The window starts at one entry and doubles per refill up
-//! to the iterator's `prefetch`, so a caller that takes one row (a seek for the
-//! newest version of a key) fetches one. Once the window is full size, the next
-//! page is read on a read-ahead thread while the caller consumes this one. A
-//! page that failed is read entry by entry, and an owner that missed its
-//! deadline is not asked again.
+//! in pages: a refill walks up to a window of entries and reads their positions
+//! as one owner-grouped page ([`ValueReader::read_many_entries`]), so a scan
+//! waits for one owner round trip per page instead of one per record. A
+//! buffered value is served only for the same key at the same version; any
+//! other entry is read by itself. The window starts at one entry and doubles per
+//! refill up to the iterator's `prefetch`, so a caller that takes one row (a
+//! seek for the newest version of a key) fetches one. A page that failed is read
+//! entry by entry, and an owner that missed its deadline is not asked again.
+//!
+//! The next page is not read while the caller consumes this one. Native has no
+//! read-ahead, and a direct read holds its ring, byte permits and file pins for
+//! one call, which must not span the caller's work.
 //!
 //! A live iterator is native's `IterationSource::Db`: unfiltered, no latch.
 //! A held [`RemoteCheckpoint`] is native's `DbCheckpoint`: it pins the current
@@ -31,12 +33,11 @@
 //! reads the view is dropped; there is no separate snapshot lifetime to get
 //! wrong.
 
-use super::{read_ahead, remote_error};
+use super::remote_error;
 use crate::cell::CellId;
 use crate::db::DbResult;
 use crate::distributed::hybrid::loader::CutLatch;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::hybrid::read::PageRead;
 use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::ConcurrentRemoteDatabase;
 use crate::distributed::storage::LocalDbError;
@@ -46,13 +47,11 @@ use crate::iterators::db_iterator::{DbIterator, IterationSource};
 use crate::iterators::{DistributedIterSource, IteratorResult};
 use crate::key_shape::{KeyIndexing, KeySpace, KeySpaceDesc};
 use minibytes::Bytes;
-use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::time::Instant;
 
 /// Default bound of the read-ahead window: the most index entries one refill
@@ -205,13 +204,6 @@ impl LocalScanMetrics {
     }
 }
 
-/// Where an index walk goes on: the cell and index key of the last entry it
-/// returned.
-struct WalkCursor {
-    cell: CellId,
-    prev_key: Option<Bytes>,
-}
-
 /// The fixed part of the walk step a `next_entry` call makes.
 #[derive(Clone, Copy)]
 struct Step<'a> {
@@ -229,40 +221,20 @@ struct Slot {
     row: Option<(Bytes, Bytes)>,
 }
 
-/// The read of the page after the buffered one.
-enum NextRead {
-    /// On a read-ahead thread. The lock is never taken: it makes the source
-    /// `Sync`, as `DistributedIterSource` asks.
-    InFlight(Mutex<mpsc::Receiver<PageRead>>),
-    /// No read-ahead thread was free: read when the caller gets there.
-    NotSent,
-    Failed(LocalDbError),
-}
-
-/// The page after the buffered one, walked while the caller consumes that.
-struct NextPage {
-    rows: Vec<(Bytes, VersionPosition)>,
-    read: NextRead,
-    tail: Option<WalkCursor>,
-}
-
 /// Values fetched ahead by one iterator. The index walk of each step decides
 /// what is returned; the buffer only saves the value round trips.
 #[derive(Default)]
 struct PrefetchState {
     /// In walk order.
     page: VecDeque<Slot>,
-    next: Option<NextPage>,
-    /// Where the walk behind `page` goes on, while there is no `next`.
-    tail: Option<WalkCursor>,
     /// Index entries the last refill was allowed to walk; zero before the first
     /// refill of a view.
     window: usize,
     /// Owners that missed a page deadline of this view.
     late: SmallVec<[usize; 2]>,
-    /// Index level buffers of the walk ahead; the step's walk has those of
+    /// Index level buffers of the refill walk; the step's walk has those of
     /// `DbIterator`.
-    ahead_cache: IndexIterCaches,
+    refill_cache: IndexIterCaches,
 }
 
 impl PrefetchState {
@@ -461,9 +433,7 @@ impl HybridIterSource {
                 }
                 ResolvedValue::Position(position) => position,
             };
-            let buffered = self.buffered(step, &found.key, position, found.cell.as_ref(), timing);
-            self.read_ahead(step, timing);
-            let row = match buffered {
+            let row = match self.buffered(step, &found.key, position, found.cell.as_ref(), timing) {
                 Some(row) => Some(row),
                 None => self.read_alone(step, &found.key, position, &cell, &prev_key, timing)?,
             };
@@ -530,49 +500,37 @@ impl HybridIterSource {
         }))
     }
 
-    /// Walk up to `limit` entries behind `from` and append the positions to
-    /// fetch to `rows`; a resident value needs no fetch. Returns where the walk
-    /// goes on. An index error ends it here: the step that gets there reports
-    /// it.
-    fn walk_ahead(
+    /// Walk up to `limit` entries behind `prev_key` and append the positions to
+    /// fetch to `rows`; a resident value needs no fetch. An index error ends the
+    /// walk: the step that gets there reports it.
+    fn walk_page(
         &mut self,
         step: Step<'_>,
-        mut from: WalkCursor,
+        mut cell: CellId,
+        mut prev_key: Bytes,
         limit: usize,
         rows: &mut Vec<(Bytes, VersionPosition)>,
         timing: &mut CallTiming,
-    ) -> Option<WalkCursor> {
-        let mut cache = std::mem::take(&mut self.state.ahead_cache);
+    ) {
+        let mut cache = std::mem::take(&mut self.state.refill_cache);
         let mut walked = 0;
-        let tail = loop {
-            if walked == limit {
-                break Some(from);
-            }
-            let found = self.walk_one(
-                step,
-                from.cell.clone(),
-                from.prev_key.clone(),
-                &mut cache,
-                timing,
-            );
+        while walked < limit {
+            let found = self.walk_one(step, cell, Some(prev_key), &mut cache, timing);
             let Ok(Some(found)) = found else {
-                break None;
+                break;
             };
             walked += 1;
             if let ResolvedValue::Position(position) = found.value {
                 rows.push((found.key.clone(), position));
             }
-            let Some(cell) = found.cell else {
-                break None;
+            let Some(next_cell) = found.cell else {
+                break;
             };
-            from = WalkCursor {
-                cell,
-                prev_key: Some(found.key),
-            };
-        };
-        self.state.ahead_cache = cache;
+            cell = next_cell;
+            prev_key = found.key;
+        }
+        self.state.refill_cache = cache;
         timing.walked_entries = timing.walked_entries.saturating_add(walked as u64);
-        tail
     }
 
     /// The buffered value of the entry the step found: the slot of the same
@@ -587,20 +545,15 @@ impl HybridIterSource {
         cell: Option<&CellId>,
         timing: &mut CallTiming,
     ) -> Option<(Bytes, Bytes)> {
-        loop {
-            self.state.pass(key, step.reverse);
-            if let Some(slot) = self.state.page.front() {
-                if slot.key != *key {
-                    return None;
-                }
-                let slot = self.state.page.pop_front()?;
-                return slot.row.filter(|_| slot.position == position);
-            }
-            match self.state.next.take() {
-                Some(next) => self.take_next(step.ks, next, timing),
-                None => self.refill(step, key, position, cell, timing),
-            }
+        self.state.pass(key, step.reverse);
+        if self.state.page.is_empty() {
+            self.refill(step, key, position, cell, timing);
         }
+        if self.state.page.front()?.key != *key {
+            return None;
+        }
+        let slot = self.state.page.pop_front()?;
+        slot.row.filter(|_| slot.position == position)
     }
 
     /// Fill the empty buffer with a page that starts at the step's entry. The
@@ -618,13 +571,9 @@ impl HybridIterSource {
         let mut rows = Vec::with_capacity(window);
         rows.push((key.clone(), position));
         timing.walked_entries = timing.walked_entries.saturating_add(1);
-        self.state.tail = cell.and_then(|cell| {
-            let from = WalkCursor {
-                cell: cell.clone(),
-                prev_key: Some(key.clone()),
-            };
-            self.walk_ahead(step, from, window - 1, &mut rows, timing)
-        });
+        if let Some(cell) = cell {
+            self.walk_page(step, cell.clone(), key.clone(), window - 1, &mut rows, timing);
+        }
         let values = self.fetch(step.ks, &rows, timing);
         self.install(rows, values, timing);
     }
@@ -644,29 +593,6 @@ impl HybridIterSource {
         let values = self.db.value_reader().read_many_entries(ks, rows);
         timing.fetch_ns = timing.fetch_ns.saturating_add(nanos_since(started));
         values
-    }
-
-    /// Buffer the next page, waiting for its read or making it.
-    fn take_next(&mut self, ks: KeySpace, next: NextPage, timing: &mut CallTiming) {
-        let values = match next.read {
-            NextRead::InFlight(reply) => {
-                let started = Instant::now();
-                let values = match reply.into_inner().recv() {
-                    Ok(page) => {
-                        self.db
-                            .value_reader()
-                            .decode_entry_batch(ks, &next.rows, page, |_| {})
-                    }
-                    Err(mpsc::RecvError) => Err(LocalDbError::new("read-ahead thread stopped")),
-                };
-                timing.fetch_ns = timing.fetch_ns.saturating_add(nanos_since(started));
-                values
-            }
-            NextRead::NotSent => self.fetch(ks, &next.rows, timing),
-            NextRead::Failed(error) => Err(error),
-        };
-        self.state.tail = next.tail;
-        self.install(next.rows, values, timing);
     }
 
     /// Buffer `rows` with what their read returned. A failed page leaves every
@@ -694,45 +620,6 @@ impl HybridIterSource {
                 position,
                 row: values.next().flatten(),
             }));
-    }
-
-    /// Once the window is full size and half of the page is consumed, walk the
-    /// page behind it and send its read to a read-ahead thread.
-    fn read_ahead(&mut self, step: Step<'_>, timing: &mut CallTiming) {
-        let window = self.state.window;
-        if window < 2
-            || window < self.prefetch
-            || self.state.page.len() > window / 2
-            || self.state.next.is_some()
-            || !self.state.late.is_empty()
-        {
-            return;
-        }
-        let Some(from) = self.state.tail.take() else {
-            return;
-        };
-        let mut rows = Vec::with_capacity(window);
-        let tail = self.walk_ahead(step, from, window, &mut rows, timing);
-        if rows.is_empty() {
-            self.state.tail = tail;
-            return;
-        }
-        let read = match self.db.value_reader().entry_batch(&rows) {
-            Ok(page) => {
-                let (sender, reply) = mpsc::sync_channel(1);
-                // A dropped iterator drops `reply`; the send then fails.
-                let sent = read_ahead::try_run(move || {
-                    let _ = sender.send(page.run());
-                });
-                if sent {
-                    NextRead::InFlight(Mutex::new(reply))
-                } else {
-                    NextRead::NotSent
-                }
-            }
-            Err(error) => NextRead::Failed(error),
-        };
-        self.state.next = Some(NextPage { rows, read, tail });
     }
 
     /// Read the step's entry by itself, with the one re-resolve of a retired

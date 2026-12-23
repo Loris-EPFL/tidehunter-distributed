@@ -139,23 +139,6 @@ fn latched_absent<T>(
     }
 }
 
-/// The reads of one value page: made by [`Self::run`] on any thread, verified
-/// and decoded by [`ValueReader::decode_entry_batch`].
-pub(crate) struct PageRead {
-    lanes: Arc<ReadService>,
-    batch: ReadBatch,
-    result: Result<(), LocalDbError>,
-}
-
-impl PageRead {
-    /// Make the reads on the calling thread's private ring, under the deadline
-    /// taken when the page was built.
-    pub(crate) fn run(mut self) -> Self {
-        self.result = self.batch.read_direct(&self.lanes);
-        self
-    }
-}
-
 /// Reads values by position. One instance per open database.
 ///
 /// `lanes` owns the bounded async read service and its owner connections;
@@ -606,18 +589,8 @@ impl ValueReader {
         &self,
         ks: KeySpace,
         rows: &[(K, VersionPosition)],
-        observe: impl FnMut(&Bytes),
+        mut observe: impl FnMut(&Bytes),
     ) -> Result<Vec<Option<(Bytes, Bytes)>>, LocalDbError> {
-        let page = self.entry_batch(rows)?.run();
-        self.decode_entry_batch(ks, rows, page, observe)
-    }
-
-    /// The owner reads of one page of [`Self::read_many_entries`], not yet
-    /// made. An iterator runs them on a read-ahead thread.
-    pub(crate) fn entry_batch<K: RowKey>(
-        &self,
-        rows: &[(K, VersionPosition)],
-    ) -> Result<PageRead, LocalDbError> {
         Self::check_page_len(rows.len())?;
         #[cfg(test)]
         self.injected_read_many_fault()?;
@@ -634,37 +607,18 @@ impl ValueReader {
         }
         #[cfg(test)]
         self.injected_dead_owner(&wanted)?;
-        let batch = ReadBatch::new(
+        let mut batch = ReadBatch::new(
             &self.lanes,
             vec![None; rows.len()],
             wanted,
             Instant::now() + self.read_timeout,
         )?;
-        Ok(PageRead {
-            lanes: Arc::clone(&self.lanes),
-            batch,
-            result: Ok(()),
-        })
-    }
-
-    /// Verify and decode a page of [`Self::entry_batch`] after its reads;
-    /// `rows` are the rows the page was built from.
-    pub(crate) fn decode_entry_batch<K: RowKey>(
-        &self,
-        ks: KeySpace,
-        rows: &[(K, VersionPosition)],
-        page: PageRead,
-        mut observe: impl FnMut(&Bytes),
-    ) -> Result<Vec<Option<(Bytes, Bytes)>>, LocalDbError> {
-        page.result?;
-        let mut batch = page.batch;
+        self.drain(&mut batch)?;
         let desc = self.shape.ks(ks);
         let mut members = Vec::with_capacity(rows.len());
         for (slot, (indexed_key, position)) in rows.iter().enumerate() {
-            let frame = batch
-                .values
-                .get_mut(slot)
-                .and_then(Option::take)
+            let frame = batch.values[slot]
+                .take()
                 .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
             observe(&frame);
             members.push((MemberKey::Indexed(indexed_key), *position, frame));

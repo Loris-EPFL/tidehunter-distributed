@@ -33,7 +33,6 @@ use std::time::Instant;
 mod coordinator_evidence;
 mod drop_cells;
 mod iter;
-mod read_ahead;
 #[cfg(test)]
 pub(crate) use iter::ScalarTestFault;
 pub(crate) mod kv_capture;

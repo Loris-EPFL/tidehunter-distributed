@@ -1725,7 +1725,7 @@ fn damage_wal_value(root: &std::path::Path, marker: &[u8]) -> usize {
 
 /// A live iterator answers each step with what is committed at that moment, as
 /// native: a row removed, overwritten or inserted between two `next` calls,
-/// inside the read-ahead or beyond it, is never served from the buffered page.
+/// inside the buffered page or beyond it, is never served from that page.
 #[test]
 fn live_iterator_steps_match_native_under_writes_between_them() {
     use crate::distributed::sui::Db;
@@ -1762,8 +1762,15 @@ fn live_iterator_steps_match_native_under_writes_between_them() {
     };
     for prefetch in [1usize, 2, 4, 64] {
         for reverse in [false, true] {
-            for key in FIRST..=LAST {
-                delete(key);
+            // What the round before left.
+            let left: Vec<_> = native
+                .iterator(ks)
+                .map(|row| row.expect("a scan row").0)
+                .collect();
+            for key in left {
+                for db in both {
+                    db.remove(ks, key.clone()).expect("clear the range");
+                }
             }
             for key in (FIRST..=LAST).step_by(10) {
                 put(key, 0);
@@ -1821,42 +1828,6 @@ fn live_iterator_steps_match_native_under_writes_between_them() {
     }
     let _ = native.wait_for_background_threads_to_finish();
     let _ = remote.wait_for_background_threads_to_finish();
-}
-
-/// Past the growing windows, the next page is read while the caller consumes
-/// the buffered one.
-#[test]
-fn live_iterator_reads_the_next_page_ahead() {
-    use crate::distributed::sui::Db;
-    let mut fixture = Fixture::new();
-    fixture.config.read_cache_bytes = 0;
-    let path = fixture.temp.path().join("authority");
-    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
-        .expect("open the fixture database");
-    let ks = db.ks("root");
-    for first in (0..40u32).step_by(4) {
-        let mut batch = db.write_batch();
-        for key in first..first + 4 {
-            batch.write(ks, key_bytes(key), vec![key as u8; 32]);
-        }
-        batch.commit().expect("commit");
-    }
-    let reader = &db.remote_for_test().reader;
-    let before = reader.fetched_members_for_test();
-    let mut iterator = db.iterator_with_prefetch(ks, 4);
-    let fetched: Vec<u64> = (0..6)
-        .map(|_| {
-            iterator.next().expect("a row").expect("readable");
-            reader.fetched_members_for_test() - before
-        })
-        .collect();
-    // Windows 1, 2 and 4; the next 4 are asked for when half of the first full
-    // page is consumed.
-    assert_eq!(fetched, [1, 3, 3, 7, 11, 11]);
-    let rest = iterator.collect::<Result<Vec<_>, _>>().expect("readable");
-    assert_eq!(rest.len(), 34);
-    assert_eq!(reader.fetched_members_for_test() - before, 40);
-    let _ = db.wait_for_background_threads_to_finish();
 }
 
 /// A page deadline names its owner: the iterator fails at that owner's first
