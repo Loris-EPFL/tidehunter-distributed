@@ -780,17 +780,29 @@ impl Client {
                 let validation =
                     LiveReadTiming::start(&self.live_counters, LiveTimingStage::Validation);
                 for (entry, frame) in page.entries[start..index].iter().zip(records) {
-                    // The owner accepted the frame; the batch's record CRCs
-                    // verify what this read returned.
+                    // The owner accepted the frame. The batch's record CRCs
+                    // verify what this read returned, except for the kind and
+                    // record count, which the owner sends.
                     let stream = Stream {
                         database: self.expected.inventory.database,
                         partition: self.expected.partition,
                         epoch: source_epoch,
                     };
+                    #[cfg_attr(not(test), allow(unused_mut))]
+                    let mut frame = frame.to_vec();
+                    #[cfg(test)]
+                    if let Some(kind_count) = self.recovery_read_kind_count {
+                        frame[8..12].copy_from_slice(&kind_count);
+                    }
+                    if frame.get(8..12) != Some(&entry.kind_count[..]) {
+                        return Err(RecoveryAttemptError::fatal(TcpError::new(
+                            "live recovery batch kind or record count differs from the owner's accepted frame",
+                        )));
+                    }
                     let batch = CompleteBatch::decode_owned(
                         &self.shape,
                         &stream,
-                        frame.to_vec(),
+                        frame,
                         self.expected.batch_limits,
                     )
                     .map_err(TcpError::component)?;

@@ -204,6 +204,9 @@ pub struct LiveRecordLocations {
 #[derive(Serialize, Deserialize)]
 pub(super) struct LiveRecoveryEntryWire {
     pub(super) receipt: Receipt,
+    /// The kind and record count word of the batch header, of the frame the
+    /// owner accepted. No record CRC covers it.
+    pub(super) kind_count: [u8; 4],
     pub(super) segment: LiveWalSegment,
     pub(super) binding: LiveTargetBinding,
     pub(super) offset: u64,

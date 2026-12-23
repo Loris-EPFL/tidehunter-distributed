@@ -2181,6 +2181,9 @@ def run_case(controller, job, api_module):
         })
         if (workspace / "logs/sui-tool.log").is_file():
             shutil.copy2(workspace / "logs/sui-tool.log", directory / "sui-tool.log")
+            if not native_restore:
+                receipt["queue_geometry"] = matched_settings.queue_geometry_evidence(
+                    (directory / "sui-tool.log").read_text(errors="replace"))
         try:
             export_case_progress(
                 list(restore_monitor.samples) if restore_monitor is not None else [],

@@ -887,6 +887,18 @@ impl LiveControllerPool {
         }
     }
 
+    /// The queue geometry the cached controller of `nqn` was connected with.
+    #[cfg(test)]
+    pub(crate) fn cached_geometry_for_test(
+        &self,
+        nqn: &str,
+    ) -> Option<crate::distributed::nvmeof::LiveQueueGeometry> {
+        match self.state.lock().ok()?.entries.get(nqn) {
+            Some(Entry::Ready { identity, .. }) => Some(identity.target.geometry),
+            _ => None,
+        }
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn register_local_namespace(
         &self,

@@ -65,10 +65,14 @@ A controller with `q` I/O queues, `p` poll queues and queue size `s` costs
 its current controllers plus one spare and one archive controller per 1,024
 archived files; and one reconnect controller (`tcp/live_archive.rs`,
 `nvmeof/target_accounting.rs`). The controllers of the previous open are
-deleted before the plan. The irdma
-limit used is 16,383 MRs and 2,044 QPs. When the plan does not fit, the open
-lowers the archive I/O queues and logs `live archive budget gate reduced
-io_queues from <a> to <b>`; if one queue does not fit, the open fails.
+deleted before the plan. The irdma limit used is 16,383 MRs and 2,044 QPs. A
+TCP owner checks no budget.
+
+When the plan does not fit, the open shrinks the queues only as far as needed:
+fewer archive I/O queues, then shallower archive queues down to 16, then fewer
+and shallower queues of the current controllers. It logs `live archive budget
+gate reduced the queues`. It fails only when one queue of 16 for every
+controller does not fit.
 
 ### Writes per open under an RDMA budget
 
@@ -101,8 +105,9 @@ fragment_bytes)`, before these sizes. Archived data takes controllers from the
 same budget, so the limit falls as the archive grows. To raise it, use a larger
 `wal_file_bytes` or fewer owners per RDMA device. TCP has no such limit.
 
-A reopen starts new streams, but the archive must still fit: each owner needs
-one archive controller per 1,024 archived files, and an open whose archive does
-not fit even with one queue each is refused with `live controller resource bound
-exhausted`. With 10 owners and the setup above, 11 archive controllers fit in
-all, so relocate or add RDMA devices before the archive grows past that.
+Each open also bounds the writers so that the next open fits with everything
+they write archived: what an open accepted can always be opened again. As the
+archive fills the device, the limit falls to zero; the database then opens and
+reads, and every write is refused, relocation and cell drops too, so nothing
+in the database shrinks the archive. Only a device with more MRs, or fewer
+owners per device, raises the limit again.

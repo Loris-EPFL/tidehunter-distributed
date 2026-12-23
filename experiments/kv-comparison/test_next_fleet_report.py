@@ -159,6 +159,26 @@ class ReportTest(unittest.TestCase):
         with self.assertRaisesRegex(report.ReportError, "lacks cells"):
             self.build({"r1": first, "r2": second})
 
+    def test_reduced_queues_make_only_their_cell_not_comparable(self):
+        rounds = self.round("r1")
+
+        def reduce(result):
+            phase = next(p for p in result["phases"] if p["workload"]["name"] == "read-c1")
+            phase["queue_geometry"] = {"reduced": [{"line": "live archive budget gate reduced"}]}
+
+        self.edit(self.cell(rounds, READ_CELL) / "paper_result.json", reduce)
+        text, _ = self.build({"r1": rounds})
+        for workload in ("read-c1", "mix50-c8"):
+            self.assertIn("| not comparable (NVMe queues reduced) |",
+                          self.line(text, "Throughput", "4 KiB", workload))
+        self.assertIn("clear:", self.line(text, "Throughput", "16 KiB", "read-c1"))
+        self.assertIn("NOT COMPARABLE: 4 KiB (round r1 read-c1: live archive budget gate", text)
+        # A campaign's distributed phase without the record is refused.
+        case = {(report.campaign.W1A, 4096): {"result": {"phases": [
+            {"workload": {"name": "read-c1"}}]}}}
+        with self.assertRaisesRegex(report.ReportError, "no record"):
+            report.queue_reductions({"r1": case}, rehearsal=False)
+
     def test_implausible_rows_are_suspicious(self):
         rounds = self.round("r1")
 

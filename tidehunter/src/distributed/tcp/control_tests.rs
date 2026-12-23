@@ -4336,8 +4336,8 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         report.current_controllers, 1,
         "a fresh epoch reserves one shard"
     );
-    assert_eq!(report.max_mr, 16383, "recorded irdma0 MR limit");
-    assert_eq!(report.max_qp, 2044, "recorded irdma0 QP limit");
+    assert_eq!(report.max_mr, u64::MAX, "a TCP target has no MR limit");
+    assert_eq!(report.max_qp, u64::MAX, "a TCP target has no QP limit");
     assert_eq!(
         report.current_write_geometry, None,
         "no write geometry was reported before the first archive open"

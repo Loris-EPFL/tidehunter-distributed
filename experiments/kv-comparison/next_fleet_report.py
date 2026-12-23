@@ -501,6 +501,38 @@ def claimed(metric, workload):
     return metric in CLAIMS.get(workload.removesuffix("-again"), ())
 
 
+def queue_reductions(rounds, rehearsal):
+    """`{cell: why}` of the cells whose distributed opens ran with fewer or
+    shallower NVMe queues than configured, so the arms are not comparable.
+
+    A campaign's distributed phases must say what they ran; only a rehearsal
+    fixture predates the record.
+    """
+    found = {}
+    for name, cells in rounds.items():
+        for (selection, size), case in cells.items():
+            if selection in NATIVE:
+                continue
+            if selection in RESTORE:
+                phases = [("restore", case["receipt"])]
+            else:
+                result = case["result"]
+                phases = [("fill", result.get("fill")), ("reopen", result.get("reopen"))]
+                phases += [(p["workload"]["name"], p) for p in result["phases"]]
+            cell = CELL_NAMES[(selection, size)]
+            for phase, record in phases:
+                if record is None:
+                    continue
+                geometry = record.get("queue_geometry")
+                if geometry is None:
+                    _require(rehearsal, f"round {name} {cell} {phase}: no record of "
+                             "the NVMe queue geometry")
+                elif geometry["reduced"]:
+                    found.setdefault(cell, f"round {name} {phase}: "
+                                     + geometry["reduced"][0]["line"])
+    return found
+
+
 def kind_of(workload):
     """The cell type a row's noise belongs to."""
     sweep = "sweep-" if workload.startswith("sweep-") else ""
@@ -548,7 +580,7 @@ def _defect(data, cell, workload, size, batch):
     return None
 
 
-def judge(data, skipped, rounds, expected, history, rehearsal):
+def judge(data, skipped, rounds, expected, history, rehearsal, reduced):
     """`{(metric, cell, workload): (status, text)}` of every compared row."""
     cells = {}
     for dist_selection, _, size in PAIRS:
@@ -563,6 +595,9 @@ def judge(data, skipped, rounds, expected, history, rehearsal):
             skips = skipped.get((cell, workload), {})
             if not rounds:
                 verdicts[key] = ("", "")
+                continue
+            if cell in reduced:
+                verdicts[key] = ("none", "not comparable (NVMe queues reduced)")
                 continue
             if skips:
                 verdicts[key] = ("none", "not comparable (not run: "
@@ -865,7 +900,9 @@ def build(rounds_spec, out, *, manifest=None, rehearsal=False, tool_receipts=(),
             if rounds and plan is None:
                 first, first_skipped, _, _ = collect(rounds, expected)
                 plan = repeat_plan(first, judge(first, first_skipped, list(rounds), expected,
-                                                history, rehearsal), expected)
+                                                history, rehearsal,
+                                                queue_reductions(rounds, rehearsal)),
+                                   expected)
             wanted = expected if plan is None else {key: expected[key] for key in plan}
             rounds[name] = load_round(directories, wanted, scratch, plan)
             absent = sorted(
@@ -887,7 +924,11 @@ def build(rounds_spec, out, *, manifest=None, rehearsal=False, tool_receipts=(),
                                if netdev_valid else
                                "does not count the RDMA payload or was not sampled: "
                                + NOT_MEASURED)
-        verdicts = judge(data, skipped, list(rounds), expected, history, rehearsal)
+        reduced = queue_reductions(rounds, rehearsal)
+        if reduced:
+            facts["settings"] += "; NOT COMPARABLE: " + "; ".join(
+                f"{cell} ({why})" for cell, why in reduced.items())
+        verdicts = judge(data, skipped, list(rounds), expected, history, rehearsal, reduced)
         remaining = repeat_plan(data, verdicts, expected) if rounds else {}
         facts["repeats"] = repeat_text(remaining) if rounds else "*Filled after round 1.*"
         facts["within_cell"] = within_cell(data, list(rounds), history)

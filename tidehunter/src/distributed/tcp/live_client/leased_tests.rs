@@ -589,6 +589,26 @@ fn leased_coordinator_crash_recovers_all_acknowledged_frames() {
 }
 
 #[test]
+fn a_sequence_below_the_last_framed_one_stops_the_writer_before_it_writes() {
+    let fixture = Fixture::new(16384);
+    let mut client = fixture.writer();
+    write(&mut client, &fixture.batch(2));
+    let written = fixture.metrics.snapshot().counts.completed_write_ops;
+    let error = client
+        .submit_and_drain_leased_group(1, vec![fixture.batch(1)], &WriteTimeline::default(), 2)
+        .expect_err("a lower sequence must not be framed");
+    assert!(
+        error.to_string().contains("not above the last framed one"),
+        "the refusal names the order: {error}"
+    );
+    assert_eq!(
+        fixture.metrics.snapshot().counts.completed_write_ops,
+        written
+    );
+    assert!(client.live_write_failed, "the writer must stay stopped");
+}
+
+#[test]
 fn leased_duplicate_group_is_rejected_before_lease_or_submission() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
@@ -1293,37 +1313,6 @@ fn leased_frame_bytes_equal_the_descriptor_path() {
     let mut bytes = vec![0xa5; frame.len()];
     frame.encode_into(&stream, offset, &mut bytes).unwrap();
     assert_eq!(bytes, expected);
-}
-
-#[test]
-fn leased_full_admission_has_no_latency_sample_and_retains_dma() {
-    use crate::distributed::nvmeof::live_io::LiveSubmitOutcome;
-    let fixture = Fixture::new(16384);
-    let mut client = fixture.writer();
-    let leased = client.lease_live_extent(1).unwrap();
-    client.install_leased_extent(leased).unwrap();
-    client.ensure_leased_queue().unwrap();
-    let io = &mut client.live_writer.as_mut().unwrap().io;
-    for id in 2..6 {
-        assert_eq!(
-            io.submit_write(id, 0, &[0; 4096], Instant::now() + PROGRESS_CAP)
-                .unwrap(),
-            LiveSubmitOutcome::Submitted
-        );
-    }
-    assert!(
-        client
-            .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2)
-            .is_err()
-    );
-    let counts = fixture.metrics.snapshot().counts;
-    assert_eq!(counts.leased_full_writes, 1);
-    assert_eq!(leased_latencies(&counts), [(0, 0); 5]);
-    assert!(client.drain_live_writer(&mut Vec::new(), None).is_err());
-    let mut failed = client.take_failed_live_writer().unwrap();
-    assert_eq!(failed.io.outstanding(), 4);
-    failed.drain_failed().unwrap();
-    assert_eq!(failed.io.outstanding(), 0);
 }
 
 #[test]

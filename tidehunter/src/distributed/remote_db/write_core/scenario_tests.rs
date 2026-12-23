@@ -2239,6 +2239,29 @@ fn a_duplicate_dispatch_hands_off_once() {
     drop(db);
 }
 
+/// A fail-stop sweep between a writer's draw and its slot initialisation finds
+/// the older slot and skips it; the writer's health check then fail-stops, which
+/// sweeps again. The write reports its version and returns its charge once.
+#[test]
+fn a_fail_stop_between_draw_and_initialisation_resolves_the_write_once() {
+    let fixture = hold_owner_fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (hook, drawn, resume) = gate();
+    core.test_hooks.lock().before_initialise = Some(hook);
+    let writer = spawn_write(&core, 0, vec![put(1, 1)]);
+    drawn.recv_timeout(WAIT).unwrap();
+    core.fail(LocalDbError::new("injected fail-stop"));
+    assert_eq!(returned(&core), 0, "the sweep skips the older slot");
+    resume.send(()).unwrap();
+    let error = writer.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.uncertain_version, Some(version(&core, 0)), "{error}");
+    wait_for("the write returns its charge", || returned(&core) == 1);
+    assert_partition_charges_returned(&core);
+    drop(core);
+    drop(db);
+}
+
 #[test]
 fn the_owning_caller_wakes_once() {
     let fixture = hold_owner_fixture();

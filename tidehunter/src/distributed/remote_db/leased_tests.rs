@@ -1675,7 +1675,9 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
         client.set_packed_page_inflight(4);
         client.leased_test_single_batch_groups();
         let _holds = [0, 1, 2, 3].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
-        client.leased_test_fail_flight(2, -libc::EIO);
+        // Frames and page writes share the ids: the second frame is 3 and the
+        // page write that carries it is 4.
+        client.leased_test_fail_flight(4, -libc::EIO);
         let (worker, failure) = worker(&fixture, client);
         let guard = worker.client.lock();
         let replies: Vec<_> = (0..4)

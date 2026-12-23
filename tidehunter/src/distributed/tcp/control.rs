@@ -2959,16 +2959,18 @@ impl ControlContext {
                     let mut receipts = Vec::new();
                     let mut plans = Vec::new();
                     for decoded in page.groups {
-                        for receipt in decoded.receipts {
+                        for (batch, receipt) in decoded.group.batches().iter().zip(decoded.receipts)
+                        {
                             plans.push(
                                 log.lease_replayed_batch(receipt, decoded.frame_end)
                                     .map_err(TcpError::component)?,
                             );
-                            receipts.push(Receipt {
+                            let receipt = Receipt {
                                 id: receipt.id(),
                                 version: receipt.version(),
                                 address: receipt.address(),
-                            });
+                            };
+                            receipts.push((receipt, batch.kind_count()));
                         }
                     }
                     let next = page
@@ -2992,9 +2994,10 @@ impl ControlContext {
                 let entries = receipts
                     .into_iter()
                     .zip(locations)
-                    .map(|(receipt, (segment, binding, offset, len))| {
+                    .map(|((receipt, kind_count), (segment, binding, offset, len))| {
                         live_wire::LiveRecoveryEntryWire {
                             receipt,
+                            kind_count,
                             segment,
                             binding,
                             offset,

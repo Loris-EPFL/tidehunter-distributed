@@ -2,7 +2,7 @@
 //! CQE or a polled work wake, and the ppoll fallback drains the wake only when
 //! `poll` reported it readable.
 
-use super::leased_tests::Fixture;
+use super::leased_tests::{Fixture, submitted_id};
 use super::{HeldWrite, LEASED_WAIT_CLAMP, LEASED_WAIT_SPIN_BUDGET, leased_write_span_ewma};
 
 use crate::distributed::sys::poll_reported_readable;
@@ -130,7 +130,7 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
     released.clear();
     // Frame 2: its CQE is posted before the wait, so the elapsed span is the
     // measured one and the spin can claim it. The wait must not park.
-    submit_until_ring_ready(&mut client, &fixture, 1);
+    let second = submit_until_ring_ready(&mut client, &fixture, 1);
     // Make the oldest flight's measured span meet the prediction, so this
     // check does not depend on the two frames taking the same time.
     let span = client
@@ -164,7 +164,7 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
         .progress_leased_flights(&mut released, None)
         .expect("the posted completion is delivered");
     assert_eq!(released.len(), 1, "the harvested write released no frame");
-    assert_eq!(released[0].0, 2, "the released frame differs");
+    assert_eq!(released[0].0, second, "the released frame differs");
     client.clear_worker_wake();
 }
 
@@ -182,7 +182,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     assert!(
         matches!(
             client
-                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true, false)
+                .submit_leased_group(1, vec![fixture.page_batch(0, 1)], &timeline, 2, true, false)
                 .expect("the fixture submits one frame"),
             LeasedSubmit::Submitted(1)
         ),
@@ -259,14 +259,10 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     // New work is entered while frame 1 is still unreleased. A release can
     // complete either frame first, so observe the enter before releasing
     // frame 1 and compare the drained frames as a set.
-    assert!(
-        matches!(
-            client
-                .submit_leased_group(1, vec![fixture.batch(1)], &timeline, 2, true, false)
-                .expect("the fixture submits a second frame"),
-            LeasedSubmit::Submitted(2)
-        ),
-        "the window had room for the new frame"
+    let second = submitted_id(
+        client
+            .submit_leased_group(1, vec![fixture.page_batch(1, 1)], &timeline, 2, true, false)
+            .expect("the fixture submits a second frame"),
     );
     let entered = submitted_writes(&client);
     client
@@ -293,7 +289,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     }
     let mut ids = released.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     ids.sort_unstable();
-    assert_eq!(ids, vec![1, 2], "the released frames differ");
+    assert_eq!(ids, vec![1, second], "the released frames differ");
     client.clear_worker_wake();
 }
 
@@ -369,17 +365,15 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
 }
 
 /// Submit frame `sequence` on the fixture queue without entering its SQE.
-fn submit_frame(client: &mut Client, from: &Fixture, sequence: u64) {
-    let timeline = WriteTimeline::default();
-    assert!(
-        matches!(
-            client
-                .submit_leased_group(1, vec![from.batch(sequence)], &timeline, 2, true, false)
-                .expect("the fixture submits one frame"),
-            LeasedSubmit::Submitted(_)
-        ),
-        "the fixture frame was deferred, so no CQE can post"
-    );
+fn submit_frame(client: &mut Client, from: &Fixture, sequence: u64) -> u64 {
+    // A page-sized frame shares no page with its neighbour, so its page write
+    // is queued at once even while an older one is unharvested.
+    let batch = from.page_batch(sequence, 1);
+    submitted_id(
+        client
+            .submit_leased_group(1, vec![batch], &WriteTimeline::default(), 2, true, false)
+            .expect("the fixture submits one frame"),
+    )
 }
 
 /// Enter the queued SQE without waiting and return once the kernel posts its
@@ -410,9 +404,10 @@ fn await_ring_completion(client: &mut Client) {
 
 /// Submit one frame on the fixture queue and return once its kernel CQE is
 /// posted in the ring. The caller keeps the ring entry: nothing harvests it.
-fn submit_until_ring_ready(client: &mut Client, from: &Fixture, sequence: u64) {
-    submit_frame(client, from, sequence);
+fn submit_until_ring_ready(client: &mut Client, from: &Fixture, sequence: u64) -> u64 {
+    let id = submit_frame(client, from, sequence);
     await_ring_completion(client);
+    id
 }
 
 /// A completion already in the ring ends the authoritative wait without one
@@ -806,11 +801,11 @@ fn leased_wait_submits_a_pending_sqe_before_the_spin() {
     client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     // Frame 1 is entered and its CQE stays posted, unharvested.
-    submit_until_ring_ready(&mut client, &fixture, 0);
+    let first = submit_until_ring_ready(&mut client, &fixture, 0);
     // One nanosecond of history puts every elapsed span inside the budget.
     client.leased_test_seed_write_span(Some(1));
     // Frame 2 is sealed but its SQE is still queued.
-    submit_frame(&mut client, &fixture, 1);
+    let second = submit_frame(&mut client, &fixture, 1);
     let entered = submitted_writes(&client);
     assert_eq!(entered, 1, "only frame 1 had been entered");
     let before = fixture.metrics.snapshot().counts;
@@ -834,7 +829,7 @@ fn leased_wait_submits_a_pending_sqe_before_the_spin() {
         .expect("both frames drain");
     let mut ids = released.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     ids.sort_unstable();
-    assert_eq!(ids, vec![1, 2], "the released frames differ");
+    assert_eq!(ids, vec![first, second], "the released frames differ");
     client.clear_worker_wake();
 }
 
