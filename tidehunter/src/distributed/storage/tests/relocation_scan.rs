@@ -33,7 +33,7 @@ fn relocation_page_reads_whole_groups_and_names_batches_below_the_end() {
     // of the first group, whose frame ends after that batch.
     for named in [5, 3] {
         let end = end_of(&receipts[named - 1]);
-        let page = log.relocation_page(0, end, 256, usize::MAX).unwrap();
+        let page = log.relocation_page(0, end, None, 256, usize::MAX).unwrap();
         assert_eq!(page.next, None);
         assert_eq!(page.start, 0);
         assert!(page.available_end >= end);
@@ -67,7 +67,9 @@ fn relocation_page_reads_whole_groups_and_names_batches_below_the_end() {
     let mut cursor = 0;
     let mut versions = Vec::new();
     loop {
-        let page = log.relocation_page(cursor, end, 1, usize::MAX).unwrap();
+        let page = log
+            .relocation_page(cursor, end, None, 1, usize::MAX)
+            .unwrap();
         versions.extend(page.batches.iter().map(|batch| batch.version.sequence));
         let Some(next) = page.next else { break };
         assert!(next > cursor && next < end);
@@ -77,9 +79,60 @@ fn relocation_page_reads_whole_groups_and_names_batches_below_the_end() {
     // Beyond the adopted end the owner defers with an empty page.
     let available = log.state.lock().appended_end;
     let behind = log
-        .relocation_page(0, available + 8, 256, usize::MAX)
+        .relocation_page(0, available + 8, None, 256, usize::MAX)
         .unwrap();
     assert!(behind.batches.is_empty());
     assert_eq!(behind.next, Some(0));
     assert_eq!(behind.available_end, available);
+}
+
+/// With a scan cut the owner names only the first batch at or above it,
+/// whether it is reached in one page or after several bounded ones, and reads
+/// nothing of a stream whose generation is below the cut's epoch.
+#[test]
+fn relocation_page_with_a_cut_names_only_the_first_batch_at_it() {
+    let temp = tempdir::TempDir::new("relocation-page-cut").unwrap();
+    let config = config(vec![3], 3);
+    let (log, receipts) = grouped_log(&temp.path().join("stream"), &config);
+    let end = end_of(&receipts[11]);
+    let epoch = config.inventory.epoch;
+    let cut = |sequence| Some(BatchVersion { epoch, sequence });
+    // One group per call: `max_bytes` 1 ends each call after its first group.
+    for max_bytes in [usize::MAX, 1] {
+        let mut cursor = 0;
+        let found = loop {
+            let page = log
+                .relocation_page(cursor, end, cut(7), 1, max_bytes)
+                .unwrap();
+            assert_eq!(page.start, cursor);
+            match page.next {
+                Some(next) => {
+                    assert!(page.batches.is_empty() && next > cursor);
+                    cursor = next;
+                }
+                None => break page.batches,
+            }
+        };
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].version.sequence, 7);
+        assert_eq!(found[0].address, receipts[7].address());
+        assert!(found[0].puts.is_empty());
+    }
+    let above = log
+        .relocation_page(0, end, cut(12), 256, usize::MAX)
+        .unwrap();
+    assert!(above.batches.is_empty() && above.next.is_none());
+    let older = log
+        .relocation_page(
+            0,
+            end,
+            Some(BatchVersion {
+                epoch: epoch + 1,
+                sequence: 0,
+            }),
+            256,
+            usize::MAX,
+        )
+        .unwrap();
+    assert!(older.batches.is_empty() && older.next.is_none());
 }

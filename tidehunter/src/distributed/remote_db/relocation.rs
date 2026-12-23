@@ -10,7 +10,9 @@
 //!    retained stream `(partition, fencing generation)`, the scan interval
 //!    `[callback start, durable end)`.
 //! 2. Page each stream's original batches from its owner (`RelocationPage`,
-//!    metadata only) and merge them in global
+//!    metadata only). Without a relocation filter no callback runs, and each
+//!    owner is asked only where its stream reaches `Q`. With a filter, merge
+//!    the batches in global
 //!    `(generation, batch sequence, member)` order with one page and one head
 //!    per stream. Every authenticated put of a filtered keyspace is read
 //!    through the ordinary position read and passed to the filter once,
@@ -435,11 +437,19 @@ impl ConcurrentRemoteDatabase {
         // Relocation pages and the pass's retirements share one session per
         // owner; neither uses the owner worker's control lane.
         let mut sessions = OwnerSessions::new(core.as_ref());
+        // Without a filter no callback runs: each owner only tells where its
+        // stream reaches `q`, and names no batch below it.
+        let filtered = self
+            .shape
+            .iter_ks()
+            .any(|ks| !ks.destroyed() && ks.relocation_filter().is_some());
+        let probe = (!filtered).then_some(q);
         // One page per stream first: the per-owner budget needs the stream's
         // current oldest unretired offset, and a kept survivor must never fall
         // outside a budget the pass later reclaims against.
         for cursor in &mut cursors {
-            self.fill_cursor(sessions.get(cursor.scan.node)?, cursor, q, cancel)?;
+            let client = sessions.get(cursor.scan.node)?;
+            self.fill_cursor(client, cursor, q, probe, cancel)?;
         }
         let mut callbacks = Vec::new();
         let mut stop: Option<(usize, BatchVersion, u64)> = None;
@@ -449,7 +459,8 @@ impl ConcurrentRemoteDatabase {
                 return Err(cancelled());
             }
             for cursor in &mut cursors {
-                self.fill_cursor(sessions.get(cursor.scan.node)?, cursor, q, cancel)?;
+                let client = sessions.get(cursor.scan.node)?;
+                self.fill_cursor(client, cursor, q, probe, cancel)?;
             }
             let Some(index) = (0..cursors.len())
                 .filter(|&index| !cursors[index].buffer.is_empty())
@@ -1167,6 +1178,7 @@ impl ConcurrentRemoteDatabase {
         client: &mut Client,
         cursor: &mut Cursor,
         q: BatchVersion,
+        probe: Option<BatchVersion>,
         cancel: &AtomicBool,
     ) -> Result<(), LocalDbError> {
         let deadline = Instant::now() + self.config.timeout;
@@ -1184,6 +1196,7 @@ impl ConcurrentRemoteDatabase {
                     cursor.scan.generation,
                     from,
                     cursor.scan.required_end,
+                    probe,
                     PAGE_BATCHES,
                 )
                 .map_err(|error| {

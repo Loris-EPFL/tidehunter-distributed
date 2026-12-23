@@ -3060,6 +3060,7 @@ impl ControlContext {
                 source_generation,
                 from,
                 end,
+                cut,
                 limit,
             } => NodeInventory::relocation_page(
                 &self.inventory,
@@ -3067,6 +3068,7 @@ impl ControlContext {
                 source_generation,
                 from,
                 end,
+                cut,
                 limit,
                 limits,
             )

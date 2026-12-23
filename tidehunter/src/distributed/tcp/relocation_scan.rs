@@ -3,7 +3,8 @@ use super::*;
 use crate::distributed::storage::RelocationPage;
 
 impl Client {
-    /// Metadata of the complete batches of one stream in `[from, end)`. An
+    /// Metadata of the complete batches of one stream in `[from, end)`, or,
+    /// with a `cut`, only the first batch at or above it, without puts. An
     /// empty page with `available_end < end` means the owner has not adopted
     /// the requested bytes yet. The reply is checked against the request: one
     /// partition and generation, ascending addresses and versions inside the
@@ -14,6 +15,7 @@ impl Client {
         source_generation: u64,
         from: u64,
         end: u64,
+        cut: Option<BatchVersion>,
         limit: u16,
     ) -> Result<RelocationPage, TcpError> {
         if limit == 0 || from > end || source_generation > authority_generation {
@@ -25,6 +27,7 @@ impl Client {
             source_generation,
             from,
             end,
+            cut,
             limit,
         })? {
             Response::RelocationPage(page)

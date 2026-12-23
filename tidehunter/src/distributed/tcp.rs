@@ -193,7 +193,8 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// 53 removes the inventory witness counters of the statistics replies, the
 /// lease namespace sync time and the preparation and lease sync owner events
 /// (payloads change in place).
-const PROTOCOL: u32 = 53;
+/// 54 adds the optional scan cut of RelocationPage (payload change in place).
+const PROTOCOL: u32 = 54;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -1015,6 +1016,9 @@ enum Request {
         source_generation: u64,
         from: u64,
         end: u64,
+        /// The scan cut of a pass without a relocation filter: the page then
+        /// names only the first batch at or above it.
+        cut: Option<BatchVersion>,
         limit: u16,
     },
     /// Tag 29. Host scope only; idempotent for an identical request.
