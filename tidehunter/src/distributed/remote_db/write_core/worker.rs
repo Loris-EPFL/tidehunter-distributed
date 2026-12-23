@@ -3,6 +3,7 @@
 use super::super::*;
 use super::allocation::ExtentQueue;
 use crate::distributed::hybrid::loader::AllocationView;
+use tidehunter_sync_core::wake::WaitAt;
 
 /// Move every per-batch extent the leased writer allocated since the last call
 /// into this stream's allocation queue, in WAL offset order.
@@ -174,8 +175,7 @@ impl ClientWorker {
                                     Some(&write_timeline),
                                 )
                             }
-                            WorkerItem::Control(Command::Stats(_))
-                            | WorkerItem::Control(Command::ArmProfile(..))
+                            WorkerItem::Control(Command::ArmProfile(..))
                             | WorkerItem::Control(Command::OwnerTimelineArm(..))
                             | WorkerItem::Control(Command::FinishProfile(_)) => {
                                 client.wait_leased_control(released, Some(&write_timeline))
@@ -719,7 +719,15 @@ impl ClientWorker {
                             if client.leased_flights_in_flight() != 0 {
                                 client.leased_test_note_flight_adoption_wait();
                             }
-                            if !worker_queue.park() && !queue_credit_blocked {
+                            // A ready frame waits for the adoption on the session
+                            // socket and the eventfd; every other wait below is a
+                            // thread park.
+                            let at = if deferred.is_some() {
+                                WaitAt::Io
+                            } else {
+                                WaitAt::Thread
+                            };
+                            if !worker_queue.park(at) && !queue_credit_blocked {
                                 continue;
                             }
                             if deferred.is_some() {
@@ -799,7 +807,7 @@ impl ClientWorker {
                             if let Some(counters) = &counters {
                                 counters.record_leased_inbox_spin_skip();
                             }
-                            if !worker_queue.park() {
+                            if !worker_queue.park(WaitAt::Thread) {
                                 continue;
                             }
                             if controls.len() == queue_capacity {
@@ -816,7 +824,7 @@ impl ClientWorker {
                             worker_queue.unpark();
                             continue;
                         }
-                        if !worker_queue.park() {
+                        if !worker_queue.park(WaitAt::Thread) {
                             continue;
                         }
                         drop(client);
@@ -906,7 +914,7 @@ impl ClientWorker {
                             || client.leased_flights_in_flight() >= client.leased_write_window()
                             || !matches!(queued.front(), Some(WorkerItem::Control(_))))
                     {
-                        if !worker_queue.park() && !queue_credit_blocked {
+                        if !worker_queue.park(WaitAt::Io) && !queue_credit_blocked {
                             continue;
                         }
                         let waited = client.wait_leased_flights();
@@ -943,9 +951,6 @@ impl ClientWorker {
                                 WorkerItem::Append(batches, reply) => {
                                     let first = batches[0].version();
                                     let _ = reply.send(Err(LocalDbError::unknown(first, &message)));
-                                }
-                                WorkerItem::Control(Command::Stats(reply)) => {
-                                    let _ = reply.send(Err(LocalDbError::new(&message)));
                                 }
                                 WorkerItem::Control(Command::ArmProfile(_, reply))
                                 | WorkerItem::Control(Command::OwnerTimelineArm(_, reply))
@@ -999,8 +1004,7 @@ impl ClientWorker {
                     }
 
                     match queued.front() {
-                        Some(WorkerItem::Control(Command::Stats(_)))
-                        | Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
+                        Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
                         | Some(WorkerItem::Control(Command::Seal(_, _)))
                         | Some(WorkerItem::Control(Command::ArmProfile(_, _)))
                         | Some(WorkerItem::Control(Command::FinishProfile(_)))
@@ -1030,10 +1034,6 @@ impl ClientWorker {
                                     );
                                     allocations.drain_to(target);
                                     let _ = ack.send(Ok(()));
-                                }
-                                Command::Stats(reply) => {
-                                    let _ =
-                                        reply.send(client.stats().map_err(LocalDbError::component));
                                 }
                                 Command::OwnerTimelineArm(limit, reply) => {
                                     let result = client

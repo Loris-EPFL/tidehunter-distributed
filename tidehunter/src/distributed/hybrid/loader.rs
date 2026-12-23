@@ -33,7 +33,7 @@ use super::position::VersionPosition;
 use super::region::StreamFront;
 use crate::context::{KsContext, ReadType, WalEntryKind};
 use crate::crc::CrcFrame;
-use crate::db::WalEntry;
+use crate::db::{TaggedIndexEntry, WalEntry};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::index::index_format::IndexFormat;
@@ -856,16 +856,16 @@ impl Loader for HybridLoader {
             .index_format()
             .serialize_index(data, &context.ks_config);
         let tag = blob_tag(<VersionPosition as IndexPosition>::LENGTH);
-        let mut tagged = Vec::with_capacity(BLOB_TAG_LEN + index.len());
-        tagged.extend_from_slice(&tag);
-        tagged.extend_from_slice(&index);
-        let tagged = minibytes::Bytes::from(tagged);
         context
             .metrics
             .flushed_bytes
             .with_label_values(&[name])
-            .inc_by(tagged.len() as u64);
-        let write = PreparedWalWrite::new(&WalEntry::Index(ks, tagged));
+            .inc_by((tag.len() + index.len()) as u64);
+        let write = PreparedWalWrite::new(&TaggedIndexEntry {
+            keyspace: ks,
+            tag: &tag,
+            index: &index,
+        });
         context.inc_wal_written(WalEntryKind::Index, write.len() as u64);
         let guard = self
             .index_writer

@@ -59,6 +59,22 @@ impl Fixture {
         Self::open(config, temp, PROGRESS_CAP)
     }
 
+    /// A single-partition owner that takes values of up to `value` bytes.
+    pub(crate) fn large_values(value: usize) -> Self {
+        let temp = tempdir::TempDir::new("leased-large-values").unwrap();
+        let mut config = tcp::tests::config(&temp.path().join("node"));
+        let group = value.next_multiple_of(4096) + 8192;
+        config.partition.partition = 2;
+        config.partition.inventory.partitions = vec![2];
+        config.partition.fragment_bytes = (group as u64 + 8).next_multiple_of(1 << 20);
+        config.partition.wal_file_bytes = 2 * config.partition.fragment_bytes;
+        config.partition.batch_limits.max_encoded_bytes = group - 4096;
+        config.partition.group_limits.max_encoded_bytes = group;
+        config.partition.max_batches = 4096;
+        config.partition.max_reference_metadata_bytes = 64 * 1024 * 1024;
+        Self::open(config, temp, PROGRESS_CAP)
+    }
+
     pub(crate) fn native_geometry() -> Self {
         let temp = tempdir::TempDir::new("leased-native-profile").unwrap();
         let mut config = tcp::tests::config(&temp.path().join("node"));
@@ -102,10 +118,13 @@ impl Fixture {
         let server_node = node.clone();
         let server_stop = stop.clone();
         let server_tls = tls.clone();
-        let limits = tcp::TcpLimits {
+        let mut limits = tcp::TcpLimits {
             io_timeout: client_timeout,
             ..Default::default()
         };
+        limits.max_frame_bytes = limits
+            .max_frame_bytes
+            .max(config.partition.group_limits.max_encoded_bytes + 512);
         let server = thread::spawn(move || {
             server_node
                 .serve(listener, server_tls, limits, server_stop)
@@ -157,6 +176,9 @@ impl Fixture {
     }
 
     fn configure_writer(&self, client: &mut Client) {
+        let group = self.config.partition.group_limits.max_encoded_bytes;
+        // A large group needs room for its aligned frame, and time to write it.
+        let large = group > 1024 * 1024;
         client
             .configure_live_nvme(
                 &LiveClientConfig {
@@ -167,11 +189,13 @@ impl Fixture {
                     owner_identities: Default::default(),
                     leased_write_window: Some(4),
                     max_inflight_requests: 4,
-                    max_inflight_bytes: (self.config.partition.group_limits.max_encoded_bytes
-                        + 4096)
-                        .max(128 * 1024),
+                    max_inflight_bytes: if large {
+                        2 * group + 4 * 4096
+                    } else {
+                        (group + 4096).max(128 * 1024)
+                    },
                     connect_timeout_ms: 1000,
-                    io_timeout_ms: 1000,
+                    io_timeout_ms: if large { 30_000 } else { 1000 },
                     queue_geometry: Default::default(),
                     archive_io_queues: None,
                     archive_queue_size: None,
@@ -189,6 +213,11 @@ impl Fixture {
     }
 
     pub(crate) fn big_batch(&self, sequence: u64) -> tcp::CompleteBatch {
+        self.value_batch(sequence, 5000)
+    }
+
+    /// A batch with one `len`-byte value.
+    pub(crate) fn value_batch(&self, sequence: u64, len: usize) -> tcp::CompleteBatch {
         let original = self.batch(sequence);
         crate::distributed::codec::CompleteBatch::new(
             &crate::key_shape::KeyShape::from_yaml(&self.config.shape_yaml).unwrap(),
@@ -197,7 +226,7 @@ impl Fixture {
             vec![crate::distributed::codec::Mutation::Put {
                 keyspace: crate::key_shape::KeySpace(0),
                 key: b"key1"[..].into(),
-                value: vec![sequence as u8; 5000].into(),
+                value: vec![sequence as u8; len].into(),
             }],
             self.config.partition.batch_limits,
         )
@@ -228,11 +257,8 @@ impl Fixture {
 /// oracle that replaced the removed owner-RPC `Client::read_records` (now a
 /// live NVMe-oF read).
 ///
-/// A leased receipt can name bytes the owner adopted whose frontier
-/// publication still lags the acknowledgement, so the production read
-/// boundary persists them before it serves the record
-/// (`load_serving_record_authority` → `persist_for_read`). This oracle takes
-/// the same step instead of asserting the read-side frontier directly.
+/// A leased receipt can name bytes the owner has not published yet. This
+/// oracle then adopts and persists them before it reads the record.
 ///
 /// A frame in a grant's preleased successor is acknowledged before the owner
 /// promotes that successor: with lease-ahead the closing extent's close runs
@@ -1722,7 +1748,7 @@ fn leased_switch_harvests_delayed_adoption_before_replacing_extent() {
     let (entered, release) = fixture
         .node
         .log_for_test(1)
-        .pause_live(LivePausePoint::FrameProbe);
+        .pause_live(LivePausePoint::RoundRead);
     client.submit_leased_adoption(true).unwrap();
     // Shared cap for the pause-entry and skip-marker progress loops below.
     let deadline = Instant::now() + PROGRESS_CAP;

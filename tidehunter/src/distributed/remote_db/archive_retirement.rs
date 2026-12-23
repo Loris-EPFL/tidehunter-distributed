@@ -71,17 +71,18 @@ pub(super) fn retire_archived_generation(
             owners.push((node, files));
         }
     }
-    for (node, files) in owners {
+    // One thread per owner: each waits for its own owner's roots and revokes.
+    super::endpoint_map(&mut owners, |_, (node, files)| {
         retire_owner_generation(
             core,
-            node,
+            *node,
             generation,
-            &files,
+            files,
             bytes,
             #[cfg(test)]
             crash,
-        )?;
-    }
+        )
+    })?;
     Ok(())
 }
 

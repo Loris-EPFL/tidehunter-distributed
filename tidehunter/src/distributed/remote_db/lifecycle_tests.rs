@@ -530,7 +530,9 @@ fn cancelled_control_reply_drains_before_worker_shutdown() {
     db.write_batch(fixture.operation(0, 51), vec![put(1)])
         .unwrap();
     let (reply, cancelled) = mpsc::sync_channel(1);
-    db.core.clients[0].send(Command::Stats(reply)).unwrap();
+    db.core.clients[0]
+        .send(Command::FinishProfile(reply))
+        .unwrap();
     drop(cancelled);
     let operation = fixture.operation(0, 52);
     let version = db.write_batch(operation, vec![put(2)]).unwrap();

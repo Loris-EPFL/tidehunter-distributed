@@ -10,10 +10,13 @@
 //! reversal and the skip/stop rules stay in the native `DbIterator`, so a
 //! remote database iterates exactly as a native one does.
 //!
-//! A refill walks up to N index entries ahead and resolves their positions as
-//! one owner-grouped value page ([`ValueReader::read_many_entries`]) in a
-//! bounded FIFO, so a scan waits for one owner round trip per page instead of
-//! one per record. The page keeps the scalar walk's cursor, cut, cell and
+//! A refill walks up to a window of index entries ahead and resolves their
+//! positions as one owner-grouped value page
+//! ([`ValueReader::read_many_entries`]) in a bounded FIFO, so a scan waits for
+//! one owner round trip per page instead of one per record. The window starts
+//! at one entry and doubles per refill up to the iterator's `prefetch`, so a
+//! caller that takes one row (a seek for the newest version of a key) walks and
+//! fetches one. The page keeps the scalar walk's cursor, cut, cell and
 //! tombstone-skip rules; a retired-member page failure falls back to the scalar
 //! read for every entry of that page, exactly as `get_many_with` does. The
 //! iterator owns the FIFO, so the read-ahead takes no lock.
@@ -45,7 +48,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-/// Default number of index entries one refill walks and fetches ahead.
+/// Default bound of the read-ahead window: the most index entries one refill
+/// walks and fetches ahead.
 const DEFAULT_PREFETCH: usize = 64;
 /// Maximum read-ahead window: the value path's maximum page size.
 const MAX_PREFETCH: usize = 256;
@@ -239,6 +243,9 @@ struct PrefetchState {
     expected: Option<ExpectedCursor>,
     walk: Option<WalkCursor>,
     exhausted: bool,
+    /// Index entries the last refill was allowed to walk; zero before the first
+    /// refill of a view.
+    window: usize,
 }
 
 impl PrefetchState {
@@ -248,6 +255,7 @@ impl PrefetchState {
         self.expected = None;
         self.walk = Some(WalkCursor { cell, prev_key });
         self.exhausted = false;
+        self.window = 0;
     }
 }
 
@@ -309,8 +317,8 @@ pub(super) fn live_iterator(
     live_iterator_with_prefetch(db, scanned, metrics, ks, DEFAULT_PREFETCH)
 }
 
-/// The live ordered view with an explicit read-ahead window, clamped to the
-/// value page bound. Tests use it to hit every refill boundary.
+/// The live ordered view with an explicit bound of the read-ahead window,
+/// clamped to the value page bound. Tests use it to hit every refill boundary.
 pub(super) fn live_iterator_with_prefetch(
     db: &Arc<ConcurrentRemoteDatabase>,
     scanned: Arc<AtomicU64>,
@@ -463,9 +471,10 @@ impl HybridIterSource {
         }
     }
 
-    /// Walk up to `prefetch` index entries from the stored cursor and resolve
+    /// Walk up to one window of index entries from the stored cursor and resolve
     /// their values as one page, appending live rows to the FIFO and any
-    /// failure to `pending_error` after the rows before it.
+    /// failure to `pending_error` after the rows before it. The window is twice
+    /// the last one, at least one and at most `prefetch`.
     fn refill_once(
         &mut self,
         ks: KeySpace,
@@ -484,10 +493,11 @@ impl HybridIterSource {
             desc.key_indexing(),
             KeyIndexing::Reduction(_, range) if range.start == 0
         );
-        let limit = self.prefetch;
+        let limit = (self.state.window * 2).clamp(1, self.prefetch);
         let stop_bound = self.stop_bound.clone();
         let latched_skips = self.latched_skips.clone();
         let state = &mut self.state;
+        state.window = limit;
 
         let Some(cursor) = state.walk.take() else {
             state.exhausted = true;

@@ -1,6 +1,5 @@
 //! Opt-in write-diagnostics profile of one storage node and its stage timers.
 
-use crate::distributed::reference_directory::LookupWork;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -41,10 +40,11 @@ pub struct StorageWriteProfile {
     /// Receipt and version lookups, conflict checks and exact-retry handling.
     #[serde(default)]
     pub append_conflict_lookup_ns: u64,
-    /// Identity/version lookups, one per batch checked by an append.
+    /// Version lookups, one per batch checked by an append.
     #[serde(default)]
     pub append_conflict_lookups: u64,
-    /// Pending-table slots examined by those lookups.
+    /// Stays 0: there is no pending table. Leaves the wire with the next
+    /// format change.
     #[serde(default)]
     pub append_conflict_pending_probes: u64,
     /// Receipt-window reads performed by those lookups.
@@ -53,11 +53,11 @@ pub struct StorageWriteProfile {
     /// Receipt/descriptor counts, fresh capacity and WAL frame geometry.
     #[serde(default)]
     pub append_geometry_capacity_ns: u64,
-    /// Resident metadata capacity checks and credit reservation, including
-    /// maintenance initiation on a reservation failure.
+    /// Stays 0: an append reserves no metadata. Leaves the wire with the next
+    /// format change.
     #[serde(default)]
     pub append_metadata_reservation_ns: u64,
-    /// Descriptor copies and prepared native-write construction.
+    /// Prepared native-write construction.
     #[serde(default)]
     pub append_descriptor_preparation_ns: u64,
     /// Native writer call through guard drop/storage copy; includes native locks,
@@ -199,14 +199,11 @@ impl StorageWriteProfile {
         self.persistence_capture = None;
     }
 
-    pub(super) fn add_lookup(&mut self, work: LookupWork) {
+    /// One version lookup of an append: one read of the replay window.
+    pub(super) fn count_lookup(&mut self) {
         self.append_conflict_lookups = self.append_conflict_lookups.saturating_add(1);
-        self.append_conflict_pending_probes = self
-            .append_conflict_pending_probes
-            .saturating_add(work.pending_probes);
-        self.append_conflict_history_lookups = self
-            .append_conflict_history_lookups
-            .saturating_add(work.history_lookups);
+        self.append_conflict_history_lookups =
+            self.append_conflict_history_lookups.saturating_add(1);
     }
 }
 
@@ -218,7 +215,6 @@ pub(super) enum WriteStage {
     AppendBasicValidation,
     AppendConflictLookup,
     AppendGeometryCapacity,
-    AppendMetadataReservation,
     AppendDescriptorPreparation,
     AppendWal,
     AppendPublication,
@@ -241,7 +237,6 @@ impl WriteStage {
             Self::AppendBasicValidation => &mut profile.append_basic_validation_ns,
             Self::AppendConflictLookup => &mut profile.append_conflict_lookup_ns,
             Self::AppendGeometryCapacity => &mut profile.append_geometry_capacity_ns,
-            Self::AppendMetadataReservation => &mut profile.append_metadata_reservation_ns,
             Self::AppendDescriptorPreparation => &mut profile.append_descriptor_preparation_ns,
             Self::AppendWal => &mut profile.append_wal_ns,
             Self::AppendPublication => &mut profile.append_publication_ns,
@@ -308,7 +303,6 @@ impl<'a> WriteTiming<'a> {
                     WriteStage::AppendBasicValidation
                         | WriteStage::AppendConflictLookup
                         | WriteStage::AppendGeometryCapacity
-                        | WriteStage::AppendMetadataReservation
                         | WriteStage::AppendDescriptorPreparation
                 ) {
                     profile.append_validation_ns = profile.append_validation_ns.saturating_add(ns);

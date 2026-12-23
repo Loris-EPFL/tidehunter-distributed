@@ -6,9 +6,9 @@
 //! of `batch_limits.max_encoded_bytes` (`storage.rs` `PartitionConfig::validate`,
 //! `group.rs` `encoded_member_len`), and the harness fixes the group bound at
 //! `RESEARCH_FRAGMENT_BYTES - 8`. The read path never consults the write batch
-//! limits: a batch read pages at 256 rows and splits each owner wave by the
-//! pending-read byte credit (`remote_db.rs` `get_many_with`,
-//! `hybrid/read.rs` `read_many`, `pending_read.rs` `dispatch_traced`).
+//! limits: a batch read pages at 256 rows and splits a wave above the read
+//! byte gate (`remote_db.rs` `get_many_with`, `hybrid/read.rs` `read_many`,
+//! `pending_read.rs` `read_members_before`).
 //!
 //! This fixture proves the intended geometry: stock 3 MiB batch limits with a
 //! 4 MiB fragment, 64 x 64 KiB values written and read back through one
