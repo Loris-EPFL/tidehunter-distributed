@@ -486,6 +486,14 @@ pub struct LiveControllerPool {
     inject_connect_rejected: std::sync::atomic::AtomicU32,
 }
 impl LiveControllerPool {
+    /// Whether the controller of `nqn` keeps a handle of namespace `nsid`.
+    #[cfg(test)]
+    pub(crate) fn holds_member(&self, nqn: &str, nsid: u32) -> bool {
+        let state = self.state.lock().expect("pool state");
+        matches!(state.entries.get(nqn), Some(Entry::Ready { lease, .. })
+            if lease.namespaces.lock().expect("namespace map").keys().any(|&(known, _)| known == nsid))
+    }
+
     /// Local-file pool fixture. It does not create or qualify a kernel controller.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn cache_local_shared_namespace(
@@ -624,6 +632,29 @@ impl LiveControllerPool {
 
     fn notify_changed(&self) {
         self.changed.notify_all();
+    }
+
+    /// Close the cached handles of retired members, each named by its subsystem
+    /// NQN and namespace ID. Their controller serves the other files of the
+    /// subsystem and stays, so nothing else closes them before it is dropped.
+    /// A handle a reader still holds closes with that reader.
+    pub(crate) fn forget_members(&self, members: impl Iterator<Item = (String, u32)>) {
+        // Dropped after the locks: the last handle closes its device.
+        let mut closed = Vec::new();
+        if let Ok(state) = self.state.lock() {
+            for (nqn, nsid) in members {
+                if let Some(Entry::Ready { lease, .. }) = state.entries.get(&nqn)
+                    && let Ok(mut namespaces) = lease.namespaces.lock()
+                {
+                    closed.extend(
+                        [false, true]
+                            .into_iter()
+                            .filter_map(|write| namespaces.remove(&(nsid, write))),
+                    );
+                }
+            }
+        }
+        drop(closed);
     }
 
     /// Disconnect only controllers for the exact retirement files. Busy/pending
