@@ -6,14 +6,17 @@
 //! write-protect attribute) under a bounded cap; nothing here is a sleep or a
 //! latency premise.
 
+use parking_lot::Mutex;
+use std::io::{Read as _, Write as _};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::super::pipeline_tests::Fixture;
 use super::super::write_core::write::owner_pin::on_owner;
-use super::super::{ConcurrentRemoteDatabase, RemoteDatabase};
+use super::super::{ConcurrentRemoteDatabase, RemoteDatabase, authority_lifecycle};
 use super::SendHook;
 use crate::distributed::codec::Mutation;
 use crate::distributed::tcp::Client;
@@ -204,6 +207,134 @@ fn a_shutdown_slower_than_the_lease_keeps_the_owner_leased_until_the_seal() {
     assert!(epoch > 0, "the fixture opened a fenced epoch");
 }
 
+/// Forwards each connection to `owner` and counts what the client sends. The
+/// first connection after `stall` is set is accepted and never answered.
+struct Proxy {
+    address: String,
+    stall: Arc<AtomicBool>,
+    links: Arc<Mutex<Vec<Link>>>,
+}
+
+struct Link {
+    client: TcpStream,
+    server: TcpStream,
+    sent: Arc<AtomicU64>,
+}
+
+impl Proxy {
+    fn start(owner: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a proxy port");
+        let address = listener.local_addr().expect("a bound proxy").to_string();
+        let stall = Arc::new(AtomicBool::new(false));
+        let links = Arc::new(Mutex::new(Vec::new()));
+        let (stalled, forwarded) = (Arc::clone(&stall), Arc::clone(&links));
+        std::thread::spawn(move || {
+            let mut unanswered = Vec::new();
+            for client in listener.incoming() {
+                let Ok(client) = client else { break };
+                if stalled.swap(false, Ordering::SeqCst) {
+                    unanswered.push(client);
+                    continue;
+                }
+                let server = TcpStream::connect(&owner).expect("the owner listens");
+                let sent = Arc::new(AtomicU64::new(0));
+                forwarded.lock().push(Link {
+                    client: client.try_clone().expect("a socket handle"),
+                    server: server.try_clone().expect("a socket handle"),
+                    sent: Arc::clone(&sent),
+                });
+                let mut from = client.try_clone().expect("a socket handle");
+                let mut to = server.try_clone().expect("a socket handle");
+                std::thread::spawn(move || {
+                    let mut bytes = [0; 4096];
+                    while let Ok(read @ 1..) = from.read(&mut bytes) {
+                        sent.fetch_add(read as u64, Ordering::SeqCst);
+                        if to.write_all(&bytes[..read]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to.shutdown(Shutdown::Both);
+                });
+                let (mut from, mut to) = (server, client);
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(Shutdown::Both);
+                });
+            }
+        });
+        Self {
+            address,
+            stall,
+            links,
+        }
+    }
+
+    /// Cuts every connection that sends while `during` runs, and leaves the
+    /// next new one unanswered. Returns how many it cut.
+    fn cut_the_senders(&self, during: impl FnOnce()) -> usize {
+        let sent = |link: &Link| link.sent.load(Ordering::SeqCst);
+        let before: Vec<u64> = self.links.lock().iter().map(sent).collect();
+        during();
+        self.stall.store(true, Ordering::SeqCst);
+        let links = self.links.lock();
+        let senders = links
+            .iter()
+            .zip(before)
+            .filter(|(link, before)| sent(link) != *before);
+        senders
+            .map(|(link, _)| {
+                let _ = link.client.shutdown(Shutdown::Both);
+                let _ = link.server.shutdown(Shutdown::Both);
+            })
+            .count()
+    }
+}
+
+/// One lost renewal session, then one new connection that gets no answer, must
+/// not lapse the lease: the renewer gives that connect a part of what is left
+/// and reaches the owner on the next one.
+#[test]
+fn one_unanswered_reconnect_does_not_lapse_the_lease() {
+    let mut fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("coordinator-lease-reconnect").expect("a temp directory"),
+        1,
+        64,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        1,
+        |config| config.coordinator_lease_ms = 3_000,
+        |_| {},
+    );
+    // A second database of the same owner, whose authority names the proxy.
+    let proxy = Proxy::start(fixture.config.endpoints[0].address.clone());
+    fixture.config.endpoints[0].address = proxy.address.clone();
+    fixture.config.storage.database = [0; 16];
+    let path = fixture.temp.path().join("authority-proxied");
+    authority_lifecycle::provision_for_test(&path, &fixture.shape, &mut fixture.config)
+        .expect("the owner provisions the database");
+    let db = RemoteDatabase::open_local_live_fixture(&path, &fixture.shape, fixture.config.clone())
+        .expect("the database opens");
+    let owner = fixture.hosts[0]
+        .database(&fixture.config.storage.database)
+        .expect("the owner serves the database");
+    let grants = || owner.coordinator_lease_state_for_test().0;
+    let deadline = Instant::now() + PROGRESS_CAP;
+    // On an idle database only the renewal session sends.
+    let cut = proxy.cut_the_senders(|| {
+        let seen = grants();
+        wait_until(deadline, "two renewals", || grants() >= seen + 2);
+    });
+    assert_eq!(cut, 1, "premise: the renewal session is cut");
+    let seen = grants();
+    wait_until(deadline, "renewals on a new session, or a lapse", || {
+        grants() >= seen + 4 || owner.coordinator_lease_state_for_test().1
+    });
+    assert!(
+        !owner.coordinator_lease_state_for_test().1,
+        "the owner lapsed the lease"
+    );
+    db.ensure_healthy().expect("the database serves");
+}
+
 #[test]
 fn open_asks_every_owner_for_its_first_grant_at_once() {
     let fixture = Fixture::new();
@@ -222,9 +353,9 @@ fn open_asks_every_owner_for_its_first_grant_at_once() {
     {
         let connect = std::mem::replace(
             &mut target.connect,
-            Box::new(|_| unreachable!("replaced below")),
+            Box::new(|_, _| unreachable!("replaced below")),
         );
-        target.connect = Box::new(move |stop| {
+        target.connect = Box::new(move |stop, within| {
             started.send(()).expect("the other session listens");
             other.recv_timeout(PROGRESS_CAP).map_err(|_| {
                 crate::distributed::tcp::TcpError::with_kind(
@@ -232,7 +363,7 @@ fn open_asks_every_owner_for_its_first_grant_at_once() {
                     "no partner session",
                 )
             })?;
-            connect(stop)
+            connect(stop, within)
         });
     }
     // Another holder is refused while the database renews: every owner fails,

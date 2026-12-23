@@ -459,7 +459,7 @@ impl Client {
                 self.live_leased.resume_attempt = attempt - 1;
                 self.live_leased.resume_steps = 0;
             }
-            let result = self.resume_once(kind, ceiling);
+            let result = self.resume_once(kind, ceiling, MAX_RESUME_ATTEMPTS + 1 - attempt);
             #[cfg(test)]
             self.live_leased
                 .attempt_steps
@@ -511,10 +511,15 @@ impl Client {
         }
     }
 
-    fn resume_once(&mut self, kind: BreakKind, ceiling: Instant) -> Result<(), TcpError> {
+    fn resume_once(
+        &mut self,
+        kind: BreakKind,
+        ceiling: Instant,
+        attempts_left: u32,
+    ) -> Result<(), TcpError> {
         // Step 1: a fresh control session on the same authenticated route.
         let started = Instant::now();
-        let rebuilt = self.rebuild_session(ceiling);
+        let rebuilt = self.rebuild_session(ceiling, attempts_left);
         self.resume_step(ResumeStep::Session, ceiling, started, rebuilt)?;
         #[cfg(test)]
         self.after_resume_step();
@@ -783,12 +788,15 @@ impl Client {
     ///
     /// The handshake is a `SessionProbe`, answered inline by the reactor: a
     /// stalled owner storage path cannot delay it through the control queue or
-    /// the owner-wide flush barrier. The connect is capped by the earlier of
-    /// `ceiling` and the live lease deadline; the lease's `ensure_writable`
-    /// checks stay at the steps that owned them, so a lapse is still reported
-    /// at the same step as before this change.
-    fn rebuild_session(&mut self, ceiling: Instant) -> Result<(), TcpError> {
-        let deadline = self.resume_bound(ceiling);
+    /// the owner-wide flush barrier. The connect is capped by this attempt's
+    /// share of the time to the earlier of `ceiling` and the live lease
+    /// deadline, so that a connect that gets no answer leaves the retry its
+    /// share. The lease's `ensure_writable` checks stay at the steps that own
+    /// them.
+    fn rebuild_session(&mut self, ceiling: Instant, attempts_left: u32) -> Result<(), TcpError> {
+        let now = Instant::now();
+        let left = self.resume_bound(ceiling).saturating_duration_since(now);
+        let deadline = now + left / attempts_left;
         let route = self.route.clone();
         let mut fresh = super::super::connect_shared::connect_probe(
             &route.endpoint,

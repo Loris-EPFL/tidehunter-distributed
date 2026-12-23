@@ -2379,17 +2379,18 @@ impl RemoteDatabase {
                 let shape = shape.clone();
                 durable_cut::PollTarget {
                     partition: endpoint.partition,
-                    // The owner requires a Status handshake on every new
-                    // session. Status reports the in-memory inventory and
-                    // does not flush the owner's logs. The first session
-                    // opens in `start`, before this epoch can append; the
-                    // lane waits on readiness and the poller's stop wake.
+                    // The first session opens in `start`, before this epoch
+                    // can append; the lane waits on readiness and the poller's
+                    // stop wake. A durable wait has `timeout`: a quarter of it
+                    // for one connect leaves time for others when one gets no
+                    // answer.
                     connect: Box::new(move |stop| {
                         Client::connect_progress_shared(
                             &address,
                             &tls,
                             client_config.clone(),
                             timeout,
+                            timeout / 4,
                             expected.clone(),
                             &shape,
                             stop,
