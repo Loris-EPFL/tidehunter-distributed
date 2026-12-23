@@ -104,7 +104,7 @@ fn a_key_the_schema_refuses_is_recovered_as_adopted() {
         .unwrap();
     assert_eq!(recovered.receipt_count(), 1);
     let error = recovered
-        .relocation_page(0, end, None, 256, usize::MAX)
+        .relocation_page(RelocationCursor::at(0), end, None, 256, usize::MAX)
         .unwrap_err();
     assert!(
         matches!(

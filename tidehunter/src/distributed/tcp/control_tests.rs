@@ -4953,6 +4953,64 @@ fn a_fence_and_its_archive_open_list_and_stat_each_retained_file_once() {
 }
 
 #[test]
+fn a_retirement_after_the_fence_drops_its_listing() {
+    let temp = tempdir::TempDir::new("archive-listing-retired").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path());
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    node.stop_file_preparers_for_test();
+    fs::write(
+        config
+            .root
+            .join("epoch_0000000000000001/wal_0000000000000001"),
+        vec![0u8; config.partition.wal_file_bytes as usize],
+    )
+    .unwrap();
+    let Response::Status(_) = live_fencing::extent_exchange(
+        &node,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+    ) else {
+        panic!("expected fence status");
+    };
+    let Response::Retired(_) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireWalFiles {
+            authority_epoch: 2,
+            epoch: 1,
+            files: vec![crate::distributed::storage::RetireProof {
+                file_start: 0,
+                inode: None,
+                seal_generation: None,
+            }],
+            witness: None,
+        },
+    ) else {
+        panic!("expected retirement");
+    };
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(ready.entry_count, 1, "the retired file is not exported");
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
 fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
     let temp = tempdir::TempDir::new("archive-multi-shard").unwrap();
     let (config, node) = live_fencing::open_live(temp.path());
