@@ -755,11 +755,6 @@ struct Extent {
     acknowledged: LeasedPrefix,
     reserved: LeasedPrefix,
     adopted: LeasedPrefix,
-    /// A resume closed this extent at the owner while its slots still wait in
-    /// the release deque. The slots are kept against this extent
-    /// until released; the owner already promoted the successor, so its frames
-    /// can be declared without another close.
-    closed_at_owner: bool,
     declared_through: u64,
     /// A packed rollover was decided for this grant: no frame may be appended
     /// to it again, not even one that still fits. The switch then flushes what
@@ -1963,7 +1958,6 @@ impl LeasedWriter {
                 count: 0,
                 digest: 0,
             },
-            closed_at_owner: false,
             declared_through: start,
             rollover: false,
             prefixes,
@@ -2057,7 +2051,7 @@ impl Extent {
         // applied, whose reply died with the old session. That is the rollover
         // completing, not a mismatch, but only when the owner adopted the whole
         // prefix this coordinator wrote: anything less would retire an extent
-        // whose retained frames still owe a resend.
+        // that has frames the owner never adopted.
         let rollover_completed = adoption.closed && !pending.close;
         if adoption.token != current.extent.token
             || adoption.adopted_end < pending.through
@@ -2066,7 +2060,7 @@ impl Extent {
             || (adoption.closed != pending.close && !rollover_completed)
             || (rollover_completed
                 && (pending.target != PendingTarget::Closing
-                    || (adoption.adopted_end != self.written_end && !self.closed_at_owner)))
+                    || adoption.adopted_end != self.written_end))
         {
             return Err(super::TcpError::new(
                 "leased adoption identity or frontier mismatch",
@@ -2256,25 +2250,6 @@ impl super::Client {
         Ok(())
     }
 
-    /// Record that the owner closed a closing extent while its slots still wait
-    /// in the release deque. The closed summary proves every slot's
-    /// bytes, including the tail marker, so settle its slots now.
-    fn mark_closing_closed_at_owner(&mut self, token: [u8; 16]) {
-        let cursor = self.live_leased.closing.as_ref().map(Extent::cursor);
-        for slot in self.live_leased.slots.iter_mut() {
-            if slot.token == token && cursor.is_some_and(|cursor| slot.end <= cursor) {
-                slot.completed = true;
-            }
-        }
-        if let Some(closing) = self.live_leased.closing.as_mut()
-            && closing.lease.extent.token == token
-        {
-            closing.closed_at_owner = true;
-        }
-        self.live_leased
-            .clear_pending_close(PendingTarget::Closing, token);
-    }
-
     /// Retire the current extent the owner closed. The final close of the
     /// shutdown drain targets `Current`, and a resume that re-issues its lost
     /// declaration runs the same bookkeeping as the synchronous close.
@@ -2456,20 +2431,6 @@ impl super::Client {
             PendingTarget::Current | PendingTarget::Prelease => self.live_leased.current.as_ref(),
         }
         .ok_or_else(|| super::TcpError::new("adoption work without an extent"))?;
-        let closing_done = target == PendingTarget::Closing
-            && self
-                .live_leased
-                .closing
-                .as_ref()
-                .is_some_and(|closing| closing.closed_at_owner);
-        if closing_done {
-            if self.live_leased.slots.has_token(extent.lease.extent.token) {
-                self.arm_adoption_intent();
-                return Ok(());
-            }
-            self.recycle_closing()?;
-            return Ok(());
-        }
         let close = target == PendingTarget::Closing;
         // The owner is never asked to read a range the coordinator has not
         // proven: `written_end` is that contiguous proven prefix.
@@ -2539,8 +2500,7 @@ impl super::Client {
     /// written past the declared frontier. `None` when nothing is unadopted, so
     /// an armed queue-wait intent is stale. A periodic request waits for
     /// `ADOPTION_COALESCE_FRAMES` frames or `ADOPTION_COALESCE_BYTES` bytes;
-    /// `flush` drops that threshold for a lifecycle event, and a retained-frame
-    /// deferral asks for the same flush so it can never wait forever.
+    /// `flush` drops that threshold for a lifecycle event.
     fn adoption_target(&self, flush: bool) -> Option<PendingTarget> {
         if let Some(closing) = self.live_leased.closing.as_ref() {
             // A close declares the extent's written prefix. A slot still in
@@ -3224,11 +3184,10 @@ impl super::Client {
         (group.len(), payload_bytes, members)
     }
 
-    /// Submit one assembled frame, resuming the write path once if the
-    /// submission hits a transient transport break (W1). The retry reuses the
-    /// same offset and cursor: the failed frame never advanced either. The
-    /// member blocks of `assembly` are kept for the retry, so a resumed attempt
-    /// seals the identical bytes into its fresh queue buffer.
+    /// Submit one assembled frame. A queue that cannot be opened for a transient
+    /// reason is resumed once (W1): no byte of the frame is on the device yet, so
+    /// the retry seals the same bytes into the fresh queue. A failed submission
+    /// lost the queue, which the resume refuses.
     ///
     /// Returns the flight id and the two instants of the accepted attempt.
     fn submit_leased_frame(
@@ -3287,13 +3246,11 @@ impl super::Client {
                 }
                 Err(error) => {
                     if attempt < resume::MAX_RESUME_ATTEMPTS && self.break_kind(&error).is_some() {
-                        attempt += 1;
                         // A failed submission lost the queue itself: a data
-                        // break, which stops the database (`resume.rs`).
+                        // break, which the resume refuses with the joined error.
                         self.live_leased.probe_unhealed = false;
                         self.record_original_break(BreakKind::Data, "submit_frame", &error);
                         self.resume_after_break(BreakKind::Data)?;
-                        continue;
                     }
                     return Err(error);
                 }
@@ -3845,10 +3802,9 @@ impl super::Client {
                         counters.record_unknown_write();
                     }
                     // The page write failed: its bytes are unknown, so no
-                    // frame it covers may be released. A resumed queue
-                    // rewrites the retained page at the same offset, and a
-                    // page-write retry holds this id until its last page
-                    // finishes, so a failed CQE never frees the page early.
+                    // frame it covers may be released. A page-write retry holds
+                    // this id until its last page finishes, so a failed CQE
+                    // never frees the page early.
                     if let Some(timeline) = timeline {
                         // The write of each sampled frame in flight ended.
                         for slot in self.live_leased.slots.iter_mut() {
