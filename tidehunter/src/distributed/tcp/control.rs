@@ -62,11 +62,13 @@ enum BarrierEnqueue {
 // partition's state lock orders their state changes, not this pool.
 const CONTROL_WORKERS: usize = 4;
 // Bound of one control's flush barrier. The barrier runs `flush_logs`, which
-// syncs every log, so a loaded disk can take seconds. For a lifecycle-class
-// control it stays below the 34.5 s deadline and the owner answers first; a
-// data-path control's shorter budget can expire first (peer timeout, not a
-// lost reply). A timeout fails only that control: no metadata was touched,
-// nothing is poisoned, and the flusher may still complete the barrier.
+// syncs every log, so a loaded disk can take seconds. A fence adds the time to
+// write back the bytes it reports (`fence_write_back`), as its deadline does.
+// For a lifecycle-class control the limit stays below the deadline and the
+// owner answers first; a data-path control's shorter budget can expire first
+// (peer timeout, not a lost reply). A timeout fails only that control: no
+// metadata was touched, nothing is poisoned, and the flusher may still
+// complete the barrier.
 const FLUSH_BARRIER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A control request whose queue wait plus handling passed this many
@@ -1770,9 +1772,15 @@ fn run(shared: &Shared) {
                     }
                 }
                 #[cfg(test)]
-                let timeout = Duration::from_millis(shared.barrier_cap_ms.load(Ordering::Relaxed));
+                let limit = Duration::from_millis(shared.barrier_cap_ms.load(Ordering::Relaxed));
                 #[cfg(not(test))]
-                let timeout = FLUSH_BARRIER_TIMEOUT;
+                let limit = FLUSH_BARRIER_TIMEOUT;
+                let timeout = match &request {
+                    Request::Fence { unsynced_bytes, .. } => {
+                        limit.saturating_add(super::fence_write_back(*unsynced_bytes))
+                    }
+                    _ => limit,
+                };
                 let result = barrier_result.recv_timeout(timeout);
                 let wait = barrier_started.map_or(0, elapsed_ns);
                 if measured {

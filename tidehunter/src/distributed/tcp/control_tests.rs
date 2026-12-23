@@ -527,6 +527,55 @@ fn diagnostics_reply_while_the_owner_flush_barrier_is_blocked() {
     drop(node);
 }
 
+/// The barrier before a fence writes back the unsynced tail, so its limit grows
+/// with the bytes the fence reports, and a sync that stalls past it still fails
+/// the fence.
+#[test]
+fn a_fence_barrier_waits_for_the_write_back_of_its_unsynced_bytes() {
+    let temp = tempdir::TempDir::new("fence-barrier-write-back").unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
+    fence_live(&node, 1);
+    let log = node.stream_log_for_test(1);
+    let (persist_entered, persist_resume) = log.pause_next_persist();
+    append_frame(
+        &log,
+        crate::distributed::types::RequestAuthority { epoch: 1 },
+        vec![batch(&config, 1, 0)],
+    )
+    .unwrap();
+    log.frontier().unwrap().request_sync().unwrap();
+    persist_entered
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the syncer parked in the pending persist");
+    drop(log);
+    node.control
+        .set_flush_barrier_cap_for_test(Duration::from_millis(100));
+    let fence = |unsynced_bytes| Request::Fence {
+        epoch: 2,
+        starts: Vec::new(),
+        unsynced_bytes,
+    };
+    let (completed, completions) = mpsc::sync_channel(8);
+    assert!(command(&node, 1, fence(0), 4096, &completed).is_ok());
+    let Err(error) = receive(&completions, 1).response else {
+        panic!("a fence without bytes to write back outlasted the limit");
+    };
+    assert!(
+        error.to_string().contains("did not answer a flush barrier"),
+        "{error}"
+    );
+    // One byte adds a second: a sync that ends within it lets the fence pass.
+    assert!(command(&node, 2, fence(1), 4096, &completed).is_ok());
+    thread::sleep(Duration::from_millis(300));
+    persist_resume.send(()).unwrap();
+    assert!(matches!(
+        receive(&completions, 2).response,
+        Ok(Response::Status(_))
+    ));
+    live_fencing::shutdown(&node, 2);
+}
+
 /// The owner's deferred-retirement counter crosses the `PartitionStats`
 /// payload, so a coordinator sum sees the same count as the owner.
 #[test]
