@@ -123,6 +123,39 @@ fn a_writer_leaves_an_owner_that_filled_while_it_waited_for_admission() {
         "the batch went to owner 1"
     );
     assert!(present(&mut db, 2));
+
+    // Every owner fills while the writer holds its grant: the same typed
+    // refusal, with no version named and the grant returned.
+    let (entered, waiting) = mpsc::sync_channel(1);
+    let (resume, resumed) = mpsc::sync_channel(1);
+    db.core
+        .room
+        .set_limits_for_test(u64::MAX / 8, u64::MAX / 8, 0);
+    db.core.clients[0]
+        .granted_end
+        .store(BYTE_LIMIT, Ordering::Relaxed);
+    db.core.test_hooks.lock().after_grant = Some((entered, resumed));
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| on_owner(0, || db.write_batch(vec![put(3)])));
+        waiting.recv_timeout(PROGRESS_CAP).expect("granted");
+        db.core.room.set_limits_for_test(1, u64::MAX / 8, 0);
+        resume.send(()).expect("the writer waits");
+        let refused = writer
+            .join()
+            .expect("the writer finishes")
+            .expect_err("no owner has room");
+        assert_eq!(refused.kind(), std::io::ErrorKind::StorageFull, "{refused}");
+        assert!(refused.uncertain_version.is_none(), "{refused}");
+    });
+    // Admission slots return with the tracker, not with the grant.
+    let charged = db.core.admission.charges();
+    assert_eq!((charged.requests, charged.bytes), (0, 0));
+    db.core
+        .room
+        .set_limits_for_test(u64::MAX / 8, u64::MAX / 8, 0);
+    db.write_batch(vec![put(3)])
+        .expect("write after room returns");
+    assert!(present(&mut db, 3));
 }
 
 #[test]
