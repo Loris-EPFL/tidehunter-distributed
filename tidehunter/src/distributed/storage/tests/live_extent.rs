@@ -437,7 +437,7 @@ fn a_new_file_is_synced_by_the_first_barrier_that_covers_it() {
     assert_eq!(third.segment.file_index, 1);
     assert_eq!(log.stats().namespace_syncs, before.namespace_syncs);
     assert_eq!(log.stats().wal_file_syncs, before.wal_file_syncs);
-    let (_, frame) = encoded(&config, vec![batch(&config, 2)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 2)], third.start);
     write(&third, third.start, &frame);
     log.adopt_live_extent(
         authority(&config),
@@ -879,7 +879,7 @@ fn power_loss_of_an_unsynced_newest_file_recovers_the_synced_prefix() {
     for damage in ["empty", "short", "missing"] {
         let (temp, config, log) = fixture();
         let first = log.lease_live_extent(authority(&config)).unwrap().0;
-        let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
+        let (group, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
         skip(&first, first.start + frame.len() as u64);
         log.adopt_live_extent(
