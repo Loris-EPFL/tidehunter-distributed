@@ -209,9 +209,9 @@ pub(crate) struct StoredSnapshot {
 /// `durable` is the store's durability gate, native's value WAL sync before the
 /// region. A pass that will store calls it after pass 2 captured every cell,
 /// with the exclusive version the region names through (its head, which covers
-/// the drop floor, and the relocation copies): `Ok(true)` once the owners
-/// synced it, `Ok(false)` when the pass must store nothing. No latch or region
-/// lock is held while it runs.
+/// the drop floor, the captured cell frontiers and the relocation copies):
+/// `Ok(true)` once the owners synced it, `Ok(false)` when the pass must store
+/// nothing. No latch or region lock is held while it runs.
 pub(crate) fn rebuild_control_region(
     table: &HybridTable,
     force_store: bool,
@@ -314,9 +314,18 @@ pub(crate) fn rebuild_control_region(
     // the floor (Release), so this Acquire read cannot miss it. Never lower
     // the stored head of the previous region.
     let stored_head = head.max(table.drop_cells_floor()).max(region.stored_head());
-    // Read after the capture, like the drop floor: a re-point the capture saw
-    // raised this floor before it.
-    let named_through = stored_head.max(table.relocation_floor());
+    // The blob floor: the highest version a blob the region names can hold. A
+    // flush writes only entries below the frontier it commits with its blob
+    // root, under one row lock, so the captured frontiers bound every captured
+    // blob; a head chosen before the passes does not (a flush may run past it).
+    // A relocation re-point puts copies above its cell's frontier, so their
+    // floor is read too, after the capture: a re-point the capture saw raised it
+    // before. A published frontier never covers a frame still in flight.
+    let named_through = snapshot
+        .data
+        .iter_cells()
+        .map(|cell| cell.last_processed)
+        .fold(stored_head.max(table.relocation_floor()), Ord::max);
 
     // Sparse GC: a file is reclaimable iff no position in the snapshot names it
     // and it sits below both safety bounds — a file written during this pass

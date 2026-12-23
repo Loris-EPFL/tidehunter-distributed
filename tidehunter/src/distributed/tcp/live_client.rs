@@ -1410,12 +1410,72 @@ fn record_tail_completion(
     tail.completed.insert(slot_id, completed_at);
 }
 
+/// The helper that opens the next WAL file's namespace ahead of the switch. At
+/// most one runs; dropping joins it, which its connect deadline bounds.
+#[derive(Default)]
+struct Attacher {
+    helper: Option<std::thread::JoinHandle<()>>,
+    /// Namespace UUID of the last file a helper was started for.
+    file: Option<[u8; 16]>,
+}
+
+impl Attacher {
+    /// Run `open` for the file of `uuid`, once per file.
+    fn start(&mut self, uuid: [u8; 16], open: impl FnOnce() + Send + 'static) {
+        if self.file == Some(uuid)
+            || self
+                .helper
+                .as_ref()
+                .is_some_and(|helper| !helper.is_finished())
+        {
+            return;
+        }
+        self.join();
+        self.helper = std::thread::Builder::new()
+            .name("wal-attach".into())
+            .spawn(open)
+            .ok();
+        self.file = Some(uuid);
+    }
+
+    fn join(&mut self) {
+        if let Some(helper) = self.helper.take() {
+            // A panicked helper left nothing behind; the switch opens the file.
+            let _ = helper.join();
+        }
+    }
+}
+
+impl Drop for Attacher {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+fn connect_target(
+    binding: &crate::distributed::nvmeof::live_storage::LiveTargetBinding,
+    geometry: crate::distributed::nvmeof::LiveQueueGeometry,
+) -> crate::distributed::nvmeof::live_connect::LiveConnectTarget {
+    crate::distributed::nvmeof::live_connect::LiveConnectTarget {
+        nqn: binding.nqn.clone(),
+        uuid: binding.uuid,
+        nsid: binding.nsid,
+        bytes: binding.bytes,
+        block_size: binding.block_size,
+        address: binding.address.clone(),
+        service: binding.service,
+        transport: binding.transport,
+        geometry,
+    }
+}
+
 /// The existing per-owner worker owns this state, with no additional lock.
 #[derive(Default)]
 pub(super) struct LeasedWriter {
     current: Option<Extent>,
     closing: Option<Extent>,
     next: Option<super::LiveLeased>,
+    attacher: Attacher,
     receipt_config: Option<super::PartitionConfig>,
     pending: Option<PendingAdoption>,
     pending_started: Option<Instant>,
@@ -1465,6 +1525,9 @@ pub(super) struct LeasedWriter {
     leased_write_span_ewma_ns: Option<u64>,
     worker_wake: Option<std::os::fd::RawFd>,
     worker_wake_registered: bool,
+    /// Highest exclusive end of an extent granted to this writer, for the
+    /// coordinator's stream room.
+    granted_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
     queue_rebound: bool,
     /// Frames submitted but not yet adopted, oldest first. Bound:
     /// `resume_retain_bytes`; full retention turns the next submission into
@@ -1791,9 +1854,15 @@ impl super::Client {
         released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
-        if !self.live_write_failed {
-            self.close_leased_extent(released, timeline)?;
-        }
+        let closed = if self.live_write_failed {
+            Ok(())
+        } else {
+            self.close_leased_extent(released, timeline)
+        };
+        // The helper holds a controller lease, which the pool shutdown needs.
+        // Joined after the close, which can start one.
+        self.live_leased.attacher.join();
+        closed?;
         self.drain_live_queue()
     }
 
@@ -1937,7 +2006,14 @@ mod packed_tests;
 mod tests;
 
 impl LeasedWriter {
+    fn note_grant(&self, end: u64) {
+        // Relaxed: a hint that publishes no other data.
+        self.granted_end
+            .fetch_max(end, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn install(&mut self, leased: super::LiveLeased, expected: &super::PartitionConfig) {
+        self.note_grant(leased.extent.end);
         // Client.expected is the immutable handshake identity. Retain one config
         // for shared receipt arithmetic, updating only the granted epoch/generation.
         let receipt_config = self.receipt_config.get_or_insert_with(|| expected.clone());
@@ -2414,6 +2490,7 @@ impl super::Client {
                     self.live_leased.lost_prelease = Some(leased);
                     return Ok(());
                 }
+                self.live_leased.note_grant(leased.extent.end);
                 self.live_leased.next = Some(leased);
                 Ok(())
             })
@@ -2461,7 +2538,59 @@ impl super::Client {
                 extent.declared_through = extent.declared_through.max(extent.adopted.end);
             }
         }
+        if result.is_ok() {
+            self.attach_next_file();
+        }
         result.map(|()| true)
+    }
+
+    /// Open the next extent's file in the background once its binding is known
+    /// and it is not the file of the queue, so that the switch to it and its
+    /// first read find its namespace open. A failure only leaves the switch to
+    /// open the namespace itself.
+    fn attach_next_file(&mut self) {
+        use crate::distributed::nvmeof::{
+            live_connect::ControllerAdoption, live_namespace::LiveNamespaceAccess,
+        };
+        let Some(next) = &self.live_leased.next else {
+            return;
+        };
+        let binding = &next.binding;
+        if self
+            .live_writer
+            .as_ref()
+            .is_none_or(|writer| writer.matches(binding))
+        {
+            return;
+        }
+        let (Some(pool), Some(config)) = (&self.live_pool, &self.live_config) else {
+            return;
+        };
+        let pool = Arc::clone(pool);
+        let target = connect_target(binding, config.queue_geometry);
+        let (host_nqn, host_id) = (config.host_nqn.clone(), config.host_id);
+        let timeout = std::time::Duration::from_millis(config.connect_timeout_ms);
+        let owner_incarnation = Some(self.connected_status().incarnation);
+        self.live_leased.attacher.start(binding.uuid, move || {
+            let deadline = std::time::Instant::now() + timeout;
+            let Ok((lease, ..)) = pool.acquire_shared(
+                &target,
+                &host_nqn,
+                host_id,
+                LiveNamespaceAccess::ReadWrite,
+                ControllerAdoption::Adopt { owner_incarnation },
+                deadline,
+            ) else {
+                return;
+            };
+            // The write queue opens read-write, the read path read-shared.
+            for access in [
+                LiveNamespaceAccess::ReadWrite,
+                LiveNamespaceAccess::ReadShared,
+            ] {
+                let _ = lease.namespace(target.nsid, target.uuid, access, deadline);
+            }
+        });
     }
 
     /// Called after delivering the frame receipts. A busy control slot is not an
@@ -2893,6 +3022,7 @@ impl super::Client {
         if bound {
             return Ok(());
         }
+        let mut previous = None;
         if self.live_writer.is_some() {
             // Replacing a queue that still owns DMA is safe only when nothing
             // waits on it. After a resume detached that queue, no flight is
@@ -2906,7 +3036,17 @@ impl super::Client {
                 }
             }
             self.live_leased.queue_rebound = true;
-            self.drain_live_queue()?;
+            if self
+                .live_writer
+                .as_ref()
+                .is_some_and(|writer| writer.io.outstanding() != 0)
+            {
+                return Err(super::TcpError::new(
+                    "live DMA remains owned; detach failed queue for drain",
+                ));
+            }
+            // A ring whose enter failed takes no more writes: build a new one.
+            previous = self.live_writer.take().filter(|writer| !writer.io.fatal());
         }
         // Move the grant out for the open: the helper needs `&mut self` and a
         // reference to the grant, which the borrow checker cannot split across
@@ -2916,9 +3056,59 @@ impl super::Client {
             .current
             .take()
             .ok_or_else(|| super::TcpError::new("live leased extent missing"))?;
-        let opened = self.open_leased_queue_with(&leased.lease);
+        let opened = self.open_leased_queue_with(&leased.lease, previous);
         self.live_leased.current = Some(leased);
         opened
+    }
+
+    /// The queue of `namespace`: the previous queue with the file swapped into
+    /// its ring, keeping the ring and write buffers, or a new queue.
+    fn queue_for(
+        &self,
+        previous: Option<LiveWriteQueue>,
+        target: crate::distributed::nvmeof::live_connect::LiveConnectTarget,
+        namespace: Arc<crate::distributed::nvmeof::live_namespace::LiveNamespace>,
+        lease: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerLease>>,
+        polled: bool,
+    ) -> Result<LiveWriteQueue, super::TcpError> {
+        if let Some(mut queue) = previous {
+            queue
+                .io
+                .replace_namespace(namespace)
+                .map_err(super::TcpError::component)?;
+            queue.target = target;
+            queue.lease = lease;
+            #[cfg(test)]
+            {
+                queue.controller_lost = None;
+                queue.drain_pause = None;
+            }
+            return Ok(queue);
+        }
+        let config = self
+            .live_config
+            .as_ref()
+            .ok_or_else(|| super::TcpError::new("live NVMe is not configured"))?;
+        let mut io = crate::distributed::nvmeof::live_io::LiveIo::new(
+            namespace,
+            config.max_inflight_requests,
+            config.max_inflight_bytes,
+            polled,
+        )
+        .map_err(super::TcpError::component)?;
+        io.configure_write_pool(self.leased_write_window(), self.leased_write_frame_bytes()?)
+            .map_err(super::TcpError::component)?;
+        Ok(LiveWriteQueue {
+            target,
+            io,
+            lease,
+            failed_accounting: None,
+            write_eio_published: (0, 0),
+            #[cfg(test)]
+            controller_lost: None,
+            #[cfg(test)]
+            drain_pause: None,
+        })
     }
 
     /// Bind the queue for a close whose released queue must be recreated,
@@ -2968,7 +3158,7 @@ impl super::Client {
                 attempt += 1;
                 self.live_leased.probe_unhealed = false;
                 self.record_original_break(BreakKind::Data, request, &error);
-                self.resume_after_break(BreakKind::Data)?;
+                self.resume_after_open_break()?;
                 match self.ensure_leased_queue() {
                     Ok(()) => return Ok(()),
                     Err(next) => {
@@ -2986,11 +3176,11 @@ impl super::Client {
     fn open_leased_queue_with(
         &mut self,
         leased: &super::LiveLeased,
+        previous: Option<LiveWriteQueue>,
     ) -> Result<(), super::TcpError> {
-        use crate::distributed::nvmeof::{
-            live_connect::LiveConnectTarget, live_io::LiveIo, live_namespace::LiveNamespaceAccess,
-        };
+        use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
         use std::time::{Duration, Instant};
+        let reused = previous.is_some();
         #[cfg(test)]
         if std::mem::take(&mut self.live_leased.fail_next_queue_open) {
             // The kernel stopped the pinned controller while this queue was
@@ -3004,17 +3194,7 @@ impl super::Client {
             .live_config
             .as_ref()
             .ok_or_else(|| super::TcpError::new("live NVMe is not configured"))?;
-        let target = LiveConnectTarget {
-            nqn: binding.nqn.clone(),
-            uuid: binding.uuid,
-            nsid: binding.nsid,
-            bytes: binding.bytes,
-            block_size: binding.block_size,
-            address: binding.address.clone(),
-            service: binding.service,
-            transport: binding.transport,
-            geometry: config.queue_geometry,
-        };
+        let target = connect_target(binding, config.queue_geometry);
         #[cfg(any(test, feature = "test-utils"))]
         if self.live_write_local_fixture {
             if let Some(pool) = &self.live_pool {
@@ -3033,27 +3213,11 @@ impl super::Client {
                 LiveNamespaceAccess::ReadWrite,
             )
             .map_err(super::TcpError::component)?;
-            let mut io = LiveIo::new(
-                namespace,
-                config.max_inflight_requests,
-                config.max_inflight_bytes,
-                false,
-            )
-            .map_err(super::TcpError::component)?;
-            io.configure_write_pool(self.leased_write_window(), self.leased_write_frame_bytes()?)
-                .map_err(super::TcpError::component)?;
-            self.live_writer = Some(LiveWriteQueue {
-                target,
-                io,
-                lease: None,
-                failed_accounting: None,
-                write_eio_published: (0, 0),
-                #[cfg(test)]
-                controller_lost: None,
-                #[cfg(test)]
-                drain_pause: None,
-            });
-            self.register_leased_worker_wake();
+            self.live_writer =
+                Some(self.queue_for(previous, target, Arc::new(namespace), None, false)?);
+            if !reused {
+                self.register_leased_worker_wake();
+            }
             return Ok(());
         }
         let pool = self
@@ -3124,15 +3288,6 @@ impl super::Client {
             // evicts the dead lease and reconnects. A live identity mismatch
             // keeps its fatal class.
             .map_err(super::namespace_open_error)?;
-        let mut io = LiveIo::new(
-            namespace,
-            config.max_inflight_requests,
-            config.max_inflight_bytes,
-            config.polled_writes,
-        )
-        .map_err(super::TcpError::component)?;
-        io.configure_write_pool(self.leased_write_window(), self.leased_write_frame_bytes()?)
-            .map_err(super::TcpError::component)?;
         if let Some(counters) = &self.live_counters
             && matches!(
                 acquisition,
@@ -3180,18 +3335,12 @@ impl super::Client {
                 },
             );
         }
-        self.live_writer = Some(LiveWriteQueue {
-            target,
-            io,
-            lease: Some(lease),
-            failed_accounting: None,
-            write_eio_published: (0, 0),
-            #[cfg(test)]
-            controller_lost: None,
-            #[cfg(test)]
-            drain_pause: None,
-        });
-        self.register_leased_worker_wake();
+        let polled = config.polled_writes;
+        self.live_writer =
+            Some(self.queue_for(previous, target, namespace, Some(lease), polled)?);
+        if !reused {
+            self.register_leased_worker_wake();
+        }
         Ok(())
     }
 
@@ -3214,6 +3363,11 @@ impl super::Client {
             return Err(super::TcpError::new("test group release differs"));
         }
         Ok(released.remove(0).1.into_vec())
+    }
+
+    /// The gauge this writer raises to the end of each granted extent.
+    pub(crate) fn granted_end(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.live_leased.granted_end)
     }
 
     pub(crate) fn set_worker_wake(&mut self, fd: std::os::fd::RawFd) {
@@ -3349,7 +3503,7 @@ impl super::Client {
                     attempt += 1;
                     self.live_leased.probe_unhealed = false;
                     self.record_original_break(BreakKind::Data, "bind_queue", &error);
-                    self.resume_after_break(BreakKind::Data)?;
+                    self.resume_after_open_break()?;
                     continue;
                 }
                 return Err(error);

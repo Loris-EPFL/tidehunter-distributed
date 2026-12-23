@@ -89,6 +89,9 @@ fn read_result<T>(
 pub(super) const ROOT: &str = "partition-wal-root-v1";
 const ROOT_FORMAT: u32 = 2;
 const MEMBER_MISMATCH: &str = "WAL member differs from the reference";
+/// Read bound of the WAL root: `MAX_ROOT_ENTRIES` seals of 49 bytes and as
+/// many retired ranges of 16 bytes, with room to spare.
+const MAX_ROOT_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) const FRAME_BOUNDARY: &str = "replay position is not a frame boundary";
 
 /// How a page scan must treat its start offset.
@@ -237,11 +240,11 @@ impl WalRoot {
 
     pub(super) fn open(path: &Path, config: &PartitionConfig) -> Result<Self, StorageError> {
         let file = File::open(path.join(ROOT))?;
-        if file.metadata()?.len() > MAX_METADATA_BYTES {
+        if file.metadata()?.len() > MAX_ROOT_BYTES {
             return Err(StorageError::Invalid("WAL root exceeds metadata limit"));
         }
         let mut bytes = Vec::new();
-        file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut bytes)?;
+        file.take(MAX_ROOT_BYTES + 1).read_to_end(&mut bytes)?;
         let body_len = bytes
             .len()
             .checked_sub(4)

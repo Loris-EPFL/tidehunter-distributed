@@ -303,16 +303,10 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Publication passes the actor ran",
         ),
         (
-            "actor_spin_hits_total",
-            c.actor_spin_hits,
-            false,
-            "Control messages the publication actor took during its pre-park spin",
-        ),
-        (
             "actor_parks_total",
             c.actor_parks,
             false,
-            "Pre-park spins that found nothing and fell back to the blocking control receive",
+            "Blocking control receives of the publication actor after its linger window",
         ),
         (
             "inline_installs_total",

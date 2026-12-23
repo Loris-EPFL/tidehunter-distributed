@@ -130,7 +130,10 @@ impl WriteCore {
         let Some(cut) = self.durable_cut.get() else {
             return Ok(true);
         };
-        let waited = self.wait_published_before(next).and_then(|()| {
+        let published = self.wait_published_before(next);
+        // The log bit of the step that did not finish.
+        let reason = if published.is_err() { 1 } else { 2 };
+        let waited = published.and_then(|()| {
             cut.wait_through(next, self.config.timeout, || {
                 // Relaxed: the canceller sets the flag and then takes the wait
                 // lock, held by this reader until it parks, to notify.
@@ -146,6 +149,16 @@ impl WriteCore {
                 Err(error)
             }
             Err(error) => {
+                // Relaxed: a diagnostic count and its log limit order nothing.
+                self.store_deferrals.fetch_add(1, Ordering::Relaxed);
+                if self
+                    .store_deferrals_logged
+                    .fetch_or(reason, Ordering::Relaxed)
+                    & reason
+                    == 0
+                {
+                    eprintln!("warning: region store deferred, the previous one stays: {error}");
+                }
                 *deferral = Some(error);
                 Ok(false)
             }
@@ -179,11 +192,10 @@ impl WriteCore {
         // A failed capture must fail the store, never shorten it: a region that
         // does not name a retained generation loses that stream's replay floor.
         let state = self.capture_publisher()?;
-        let retained =
-            super::super::fencing_generations::retained_below(&state.manifest, self.epoch);
+        let retained = super::super::fencing_generations::served_below(&state.manifest, self.epoch);
         let mut streams = Vec::with_capacity(self.config.endpoints.len() * retained.len());
         for endpoint in &self.config.endpoints {
-            for &(generation, _aborted) in &retained {
+            for &generation in &retained {
                 streams.push(OlderStream {
                     partition: endpoint.partition,
                     generation,
@@ -488,6 +500,7 @@ impl WriteCore {
         let skip_checkpoint = std::mem::take(&mut self.test_hooks.lock().skip_shutdown_checkpoint);
         #[cfg(not(test))]
         let skip_checkpoint = false;
+        let mut deferred_store = None;
         if result.is_ok() && !skip_checkpoint {
             // Test hooks at the shutdown snapshot: park here (so a test can
             // observe the closed allocation state), or fail before it stores
@@ -512,7 +525,12 @@ impl WriteCore {
             result = if interrupted {
                 Err(LocalDbError::new("injected shutdown snapshot interruption"))
             } else {
-                self.snapshot_table().map(|_| self.retire_left_files())
+                self.snapshot_with_gate(&AtomicBool::new(false), &mut deferred_store)
+                    .map(|_| {
+                        if deferred_store.is_none() {
+                            self.retire_left_files();
+                        }
+                    })
             };
         }
         self.stats
@@ -625,6 +643,11 @@ impl WriteCore {
             .store(elapsed(started), Ordering::Relaxed);
         if result.is_ok() {
             result = after_seal(self);
+        }
+        // Reported only now: the owners still seal, but the region on disk is
+        // the previous one.
+        if let Some(deferral) = deferred_store {
+            combine_error(&mut result, deferral);
         }
         if let Err(error) = &result {
             self.fail(LocalDbError::new(error.message()));

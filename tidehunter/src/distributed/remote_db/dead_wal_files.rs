@@ -340,19 +340,28 @@ fn retire_serving_stream(
         callback_from: watermark.callback_from,
         persisted_cut_next,
     };
+    // The page lists every file the stream still has, so the files below the
+    // last one that it does not list are retired.
+    let file_bytes = core.config.partition_config(1, partition).wal_file_bytes;
+    let mut retired = rows.last().map_or(0, |last| {
+        (last.file_start / file_bytes + 1).saturating_sub(rows.len() as u64)
+    });
     for chunk in proofs.chunks(MAX_PROOFS_PER_REQUEST) {
         if retire_proofs(core, client, node, partition, chunk, witness)? {
             left = left.saturating_sub(chunk.len());
+            retired += chunk.len() as u64;
         } else if chunk.len() > 1 {
             // One pinned file refuses the whole request: retire the others.
             for proof in chunk {
                 let proof = std::slice::from_ref(proof);
                 if retire_proofs(core, client, node, partition, proof, witness)? {
                     left = left.saturating_sub(1);
+                    retired += 1;
                 }
             }
         }
     }
+    core.room.retired(node, retired);
     Ok(u64::try_from(left).unwrap_or(u64::MAX))
 }
 
