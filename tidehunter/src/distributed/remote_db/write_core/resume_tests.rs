@@ -122,6 +122,60 @@ fn value(db: &mut super::super::RemoteDatabase, key: u32) -> Option<Vec<u8>> {
         .map(|value| value.to_vec())
 }
 
+/// The packed layout never resumes a data break: writes the lost queue
+/// admitted may still land and erase a later frame of their page. The database
+/// fail-stops with an error that asks for a reopen, and the reopen serves every
+/// confirmed write.
+#[test]
+fn a_packed_data_break_fail_stops_and_keeps_the_confirmed_writes() {
+    use super::super::pipeline_tests::Fixture;
+    use crate::key_shape::{KeyShape, KeyType};
+
+    let fixture = Fixture::new_with_config(
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.storage.fragment_bytes = 64 * 1024;
+            config.storage.wal_file_bytes = 128 * 1024;
+        },
+    );
+    let db = fixture.open();
+    db.write_batch(batch(&fixture, 1, 1), vec![put(1, 1)])
+        .expect("the first write is confirmed");
+    db.core.clients[1]
+        .client
+        .lock()
+        .leased_test_fail_write(-libc::ENODEV);
+    db.write_batch(batch(&fixture, 1, 2), vec![put(2, 2)])
+        .expect_err("a lost completion is never confirmed");
+    assert!(db.core.ensure_healthy().is_err(), "the database fail-stops");
+    let first = db
+        .core
+        .first_failure
+        .get()
+        .expect("the fail-stop records its first cause");
+    assert!(
+        first.contains("owner 1") && first.contains("reopen required"),
+        "the cause names the owner and the reopen: {first}"
+    );
+    assert!(
+        db.core.clients[1]
+            .client
+            .lock()
+            .leased_test_rewrites()
+            .is_empty(),
+        "a packed data break rewrites nothing"
+    );
+    drop(db);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 1), Some(vec![1; 32]));
+    reopened
+        .write_batch(batch(&fixture, 1, 3), vec![put(3, 3)])
+        .expect("the reopened database accepts a new write");
+    assert_eq!(value(&mut reopened, 3), Some(vec![3; 32]));
+}
+
 /// A coordinator lease that lapses between two steps of one resume is a
 /// fail-stop: the step that runs next observes the lapse, no resend is
 /// submitted after the lapse, the write whose completion reported the break is
@@ -148,6 +202,8 @@ fn lease_lapse_between_resume_steps_fail_stops_and_recovers_a_prefix() {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
+            // The block layout resumes the data break the lapse interrupts.
+            config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 128 * 1024;
             config.durable_cut.lag_ms = 3_600_000;
