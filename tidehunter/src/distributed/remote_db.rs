@@ -1405,6 +1405,7 @@ impl RemoteDatabase {
         // Acquire pairs with the close's AcqRel swap. The close sets the flag
         // before it stops anything, so a pass that saw a stop sees it here.
         if self.core.closing.load(std::sync::atomic::Ordering::Acquire) {
+            eprintln!("warning: snapshot pass failed during close: {error}");
             return;
         }
         self.poison(error);
