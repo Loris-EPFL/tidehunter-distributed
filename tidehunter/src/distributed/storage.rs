@@ -525,6 +525,9 @@ pub struct PartitionStats {
     /// Syncer barriers that synced the WAL and deferred the live root within a
     /// fragment (bounded policy; WAL-replay history only).
     pub live_frontier_deferred: u64,
+    /// Stays 0: an owner read requests no persistence. Leaves the wire with the
+    /// next format change.
+    pub read_persist_requests: u64,
     /// Retirement finish passes deferred because the allocator had not passed
     /// a victim. Exported from the owner's file maintenance counters.
     pub deferred_retirements: u64,
