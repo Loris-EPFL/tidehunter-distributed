@@ -4474,6 +4474,8 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             self.data.make_mut().rebase_on_as_of(blob, last_processed);
         }
         self.clear_after_flush(new_levels, last_processed, true);
+        #[cfg(feature = "experimental-distributed")]
+        self.clear_repoint_mark_if_clean();
         Ok(())
     }
 
@@ -4725,6 +4727,17 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 .flush_update
                 .with_label_values(&["unmerge"])
                 .inc();
+        }
+        #[cfg(feature = "experimental-distributed")]
+        self.clear_repoint_mark_if_clean();
+    }
+
+    /// A completed flush that leaves the cell clean wrote all of it, also a
+    /// re-point at or above its cut: flat entries are written whatever the cut.
+    #[cfg(feature = "experimental-distributed")]
+    fn clear_repoint_mark_if_clean(&mut self) {
+        if !self.state.is_dirty() {
+            self.unflushed_repoint = None;
         }
     }
 
