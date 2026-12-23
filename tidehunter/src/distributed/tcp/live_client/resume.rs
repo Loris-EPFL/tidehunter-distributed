@@ -93,14 +93,15 @@ fn millis(duration: Duration) -> u64 {
 }
 
 /// Which side of the write path lost its transport. It decides one thing: a
-/// data-queue break detaches the queue and rewrites the retained suffix, while
-/// a session break keeps the live queue and only reconnects the control session.
+/// data-queue break detaches the queue and resumes only when every write
+/// completed, while a session break keeps the live queue and only reconnects
+/// the control session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BreakKind {
     /// The control session is unusable; the NVMe-oF queue may still progress.
     Session,
     /// The NVMe-oF queue lost its controller, so no CQE of a submitted frame
-    /// can be trusted and the unadopted suffix must be rewritten.
+    /// can be trusted.
     Data,
 }
 
@@ -226,11 +227,11 @@ impl Client {
     /// application reopens it. A shutdown close resumes while it still holds the
     /// writer; only after the drain took the writer is there nothing to resume.
     ///
-    /// A data break of the packed layout is not resumed. Writes the lost queue
-    /// admitted may still land, and nothing drains them: a page image among them
-    /// is older than the rewritten page and would erase a confirmed frame
-    /// appended to it. The block layout writes each frame once, so its rewrite
-    /// is identical. [`Self::resume_after_open_break`] is the one exception.
+    /// A data break with writes outstanding is not resumed. Writes the lost
+    /// queue admitted may still land, and nothing drains them: a page image
+    /// among them is older than a rewrite of its page and would erase a
+    /// confirmed frame appended to it. [`Self::resume_after_open_break`] is the
+    /// one exception.
     ///
     /// The fail-stop needs no drain. A page has one image in flight and its
     /// buffer only appends, so a late image is the newest one and holds every
@@ -655,12 +656,11 @@ impl Client {
             BreakKind::Data => {
                 self.detach_live_queue()?;
                 // A cached lease and its namespace are the ones that just
-                // failed. Evict them before any open, so the rewrite reconnects
-                // through the registry instead of reusing the dead controller.
+                // failed. Evict them before any open, so it reconnects through
+                // the registry instead of reusing the dead controller.
                 self.evict_lost_controllers(ceiling)?;
-                // It comes here only with every write completed: a rewrite that
-                // is lost in turn could land over a later frame of its page, so
-                // there is nothing to rewrite.
+                // It comes here only with every write completed, so there is
+                // nothing to rewrite.
                 Ok(())
             }
             BreakKind::Session => {

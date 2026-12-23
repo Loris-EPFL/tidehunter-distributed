@@ -689,6 +689,14 @@ impl SlotRing {
         self.slots[index].as_mut()
     }
 
+    #[cfg(test)]
+    fn back_mut(&mut self) -> Option<&mut Slot> {
+        let index = self.next_seq.checked_sub(1).filter(|seq| *seq >= self.release_seq)?;
+        self.slots
+            .get_mut(usize::try_from(index % self.slots.len() as u64).ok()?)
+            .and_then(Option::as_mut)
+    }
+
     /// Drop the release-order front where it lies, so the frame's record is not
     /// moved out. The caller has already proven it durable and committed.
     fn drop_front(&mut self) {
@@ -3475,6 +3483,12 @@ impl super::Client {
             .ok_or_else(|| super::TcpError::new("live frame size overflow"))
     }
 
+    /// Frames submitted and not yet released. The leased write window bounds
+    /// these; page writes have their own bound.
+    pub(crate) fn leased_frames_in_flight(&self) -> usize {
+        self.live_leased.slots.len()
+    }
+
     pub(crate) fn leased_flights_in_flight(&self) -> usize {
         // A packed page write owes one CQE of its own, and it can outlive every
         // slot it covers, so it counts as a flight for the wait gate.
@@ -3808,6 +3822,15 @@ impl super::Client {
                         ));
                         if let Some(counters) = &self.live_counters {
                             counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
+                            if slot.sampled {
+                                // The sampled put's own completion wait: the
+                                // same span, restricted to the sampled cohort.
+                                counters.record_timing(
+                                    LiveTimingStage::LeasedPutCompletion,
+                                    elapsed,
+                                    1,
+                                );
+                            }
                         }
                         if let Some(timeline) = timeline {
                             complete_live_io(timeline, slot);
@@ -4550,6 +4573,7 @@ impl super::Client {
         )
         .map_err(super::TcpError::component)?;
         let frame_len = group.len();
+        let build_ns = build_started.map(super::elapsed_ns);
         let build_completed = build_started.map(|_| Instant::now());
         let config = self
             .live_config
@@ -4580,6 +4604,10 @@ impl super::Client {
         {
             return Ok(LeasedSubmit::Deferred(group.into_batches()));
         }
+        // A sampled put records this frame's encode and submit once, at this
+        // successful submission. The submit stage starts where the build ended;
+        // the copy into the page is its encode and is subtracted from it.
+        let submit_started = sampled.then(|| build_completed.unwrap_or_else(Instant::now));
         // Deferred attempts do not consume timeline membership or group capacity.
         let sample =
             timeline.live_group(owner, group.batches().iter().map(|batch| batch.version()));
@@ -4830,6 +4858,7 @@ impl super::Client {
             .ok_or_else(|| super::TcpError::new("leased flight ID exhausted"))?;
         self.live_leased.next_flight_id = id;
         timeline.live_group_event(sample, Stage::LiveIoStarted);
+        let copy_started = sampled.then(Instant::now);
         self.live_leased.packed.append(
             cursor,
             &group,
@@ -4840,6 +4869,7 @@ impl super::Client {
         timeline.live_group_event(sample, Stage::LiveFrameEncoded);
         // The frame's bytes are in the packed page buffer, so the lane
         // blocks are free here.
+        let copy_ns = copy_started.map_or(0, super::elapsed_ns);
         self.live_leased.lanes.release(&mut assembly);
         let current = self
             .live_leased
@@ -4958,7 +4988,34 @@ impl super::Client {
             // it, as the worker's post-return sample did. The members are
             // the mutation values the frame sealed, not its batch count.
             counters
-                .record_leased_frame_shape(frame_members, self.leased_flights_in_flight() as u64);
+                .record_leased_frame_shape(frame_members, self.leased_frames_in_flight() as u64);
+        }
+        if std::mem::take(&mut self.live_leased.queue_rebound) {
+            timeline.live_group_event(sample, Stage::LiveQueueRebound);
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.live_leased.invalidate_adoption_token)
+            && let Some(current) = &mut self.live_leased.current
+        {
+            current.lease.extent.token[0] ^= 1;
+            // The frame really was written to this grant, so its slot keeps
+            // naming it: the adoption request must be the exchange that
+            // disagrees with the owner, not the local release walk.
+            if let Some(slot) = self.live_leased.slots.back_mut() {
+                slot.token = current.lease.extent.token;
+            }
+        }
+        if let (Some(started), Some(counters)) = (submit_started, self.live_counters.as_ref()) {
+            counters.record_timing(
+                LiveTimingStage::LeasedPutEncode,
+                build_ns.unwrap_or(0).saturating_add(copy_ns),
+                1,
+            );
+            counters.record_timing(
+                LiveTimingStage::LeasedPutSubmit,
+                super::elapsed_ns(started).saturating_sub(copy_ns),
+                1,
+            );
         }
         Ok(LeasedSubmit::Submitted(id))
     }

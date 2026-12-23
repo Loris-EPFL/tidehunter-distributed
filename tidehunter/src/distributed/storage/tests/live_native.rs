@@ -92,7 +92,10 @@ fn a_recovered_suffix_reads_back_after_another_reopen() {
     let (_temp, path, config, receipts) = crashed(1, 3);
     drop(recover(&path, &config).unwrap());
     let again = recover(&path, &config).unwrap();
-    assert_eq!(again.appended_frontier(), receipts.len() as u64 * 4096);
+    assert_eq!(
+        again.appended_frontier(),
+        frame_end(*receipts.last().unwrap())
+    );
     for receipt in receipts {
         assert_eq!(again.read_batch(receipt).unwrap().id(), receipt.id());
     }

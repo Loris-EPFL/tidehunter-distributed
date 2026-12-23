@@ -666,7 +666,12 @@ impl PartitionLog {
             bytes.clone(),
             BatchLimits::UNBOUNDED,
             GroupLimits::UNBOUNDED,
-        )?;
+        )
+        .map_err(|error| match error {
+            // Not a frame: the same verdict as an invalid boundary.
+            GroupError::Frame(_) => StorageError::Invalid(FRAME_BOUNDARY),
+            error => error.into(),
+        })?;
         let position = WalPosition::new(offset, frame_len as u32);
         let mut receipts = Vec::with_capacity(group.batches().len());
         for (batch, member) in group.batches().iter().zip(group.batch_offsets()) {
