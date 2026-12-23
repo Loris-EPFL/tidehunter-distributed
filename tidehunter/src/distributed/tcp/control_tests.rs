@@ -288,6 +288,7 @@ fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
         receive(&completions, 2).response.unwrap(),
         Response::Status(_)
     ));
+    let barriers = node.flush_barriers_sent();
     assert!(
         command(
             &node,
@@ -307,6 +308,11 @@ fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
         panic!("wrong retirement page response")
     };
     assert_eq!(files.len(), 1);
+    assert_eq!(
+        node.flush_barriers_sent(),
+        barriers,
+        "a file listing took the owner-wide flush barrier"
+    );
     let proof = |file_start| crate::distributed::storage::RetireProof {
         file_start,
         inode: None,
