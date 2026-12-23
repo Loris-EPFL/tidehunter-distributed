@@ -276,8 +276,26 @@ impl Session {
         Ok(Self::from_parts(None, sock, 0, false))
     }
     fn queue<T: Serialize>(&mut self, id: u64, body: &T, limit: usize) -> Result<(), TcpError> {
+        // A frame refused by its size counts as a failed encode too.
         let began = self.time_work.then(Instant::now);
-        let queued = self.queue_inner(id, body, limit);
+        let queued = self
+            .queue_size(id, body, limit)
+            .and_then(|size| self.queue_inner(id, body, limit, size));
+        self.stats.frame_encode.record(began, &queued);
+        queued.map(|_| ())
+    }
+
+    /// Queues one frame of `size` bytes, which [`Self::queue_size`] returned
+    /// for the same `id`, `body` and `limit`.
+    fn queue_sized<T: Serialize>(
+        &mut self,
+        id: u64,
+        body: &T,
+        limit: usize,
+        size: usize,
+    ) -> Result<(), TcpError> {
+        let began = self.time_work.then(Instant::now);
+        let queued = self.queue_inner(id, body, limit, size);
         self.stats.frame_encode.record(began, &queued);
         queued.map(|_| ())
     }
@@ -323,6 +341,7 @@ impl Session {
         id: u64,
         body: &T,
         limit: usize,
+        size: usize,
     ) -> Result<usize, TcpError> {
         if self.closed {
             return Err(TcpError::new("session is closed"));
@@ -332,12 +351,6 @@ impl Session {
             id,
             body,
         };
-        let size = wire_codec(limit)
-            .serialized_size(&message)
-            .map_err(TcpError::component)? as usize;
-        if size == 0 || size > limit {
-            return Err(TcpError::new("frame length exceeds limit"));
-        }
         let retained = self.spare_output.capacity().max(size + 4);
         if self.output.len() == SESSION_REQUESTS || !self.output_fits(retained) {
             return Err(TcpError::new("session output credit exceeded"));
@@ -376,11 +389,10 @@ impl Session {
             return;
         }
         let notice = Response::Error(message.into());
-        if !self
-            .queue_size(0, &notice, limit)
-            .is_ok_and(|size| self.can_queue(size))
-            || self.queue(0, &notice, limit).is_err()
-        {
+        let Ok(size) = self.queue_size(0, &notice, limit) else {
+            return;
+        };
+        if !self.can_queue(size) || self.queue_sized(0, &notice, limit, size).is_err() {
             return;
         }
         // Every turn that reports progress wrote or retired bytes of a finite
@@ -1285,7 +1297,8 @@ impl Client {
             return Ok(false);
         }
         let id = self.reactor.allocate_id()?;
-        self.stream.queue(id, request, self.frame_limit)?;
+        self.stream
+            .queue_sized(id, request, self.frame_limit, size)?;
         self.reactor.control = Some((id, deadline));
         self.reactor.control_request = Some(request_kind_name(request));
         self.reactor.control_decode_ns = 0;
@@ -1380,7 +1393,8 @@ impl Client {
             );
         }
         let queue_began = profile.as_ref().map(|_| Instant::now());
-        self.stream.queue(id, request, self.frame_limit)?;
+        self.stream
+            .queue_sized(id, request, self.frame_limit, queue_size)?;
         if let Some(profile) = profile.as_deref_mut() {
             profile.request_encode_ns += size_ns + queue_began.map_or(0, elapsed_ns);
             profile.request_encode_count += 1;
