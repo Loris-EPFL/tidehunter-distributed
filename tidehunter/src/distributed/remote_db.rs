@@ -2047,7 +2047,12 @@ impl RemoteDatabase {
         // untouched and no owner fenced. Trimming first is not possible: an
         // owner trim is fenced by the reserved generation itself. The soft
         // pressure signal after open is what keeps databases from getting here.
-        check_stream_bound(config.endpoints.len(), manifest.generations.len())?;
+        // Only generations that served get a stream (see `seed_positions`), so
+        // any number of failed opens leaves the bound alone.
+        check_stream_bound(
+            config.endpoints.len(),
+            fencing_generations::served_below(&manifest, manifest.next_generation).len(),
+        )?;
         // One durable replacement folds a previous reservation into Aborted,
         // appends Reserved(g) and advances the never-reused counter before ANY
         // owner may activate g. A failed partial fence is aborted by the next open.
@@ -2066,6 +2071,9 @@ impl RemoteDatabase {
             Some(OpenInterruption::AfterFences(count)) => Some(count),
             _ => None,
         };
+        // The authority's served retained generations: the streams this open
+        // loads and replays, and one recovery entry per served epoch.
+        let served_retained = fencing_generations::served_below(&manifest, epoch);
         #[cfg(not(any(test, feature = "test-utils")))]
         let fence_count = clients.len();
         #[cfg(any(test, feature = "test-utils"))]
@@ -2089,7 +2097,7 @@ impl RemoteDatabase {
                 .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("inventory sweep: {error}"))
                 })?;
-            let history =
+            let mut history =
                 fencing_generations::owner_history(partition, &entries, &manifest, epoch)?;
             // The tail of each retained older stream is what its owner reports;
             // nothing is derived from replay (see `seed_positions`).
@@ -2108,6 +2116,9 @@ impl RemoteDatabase {
                     ),
                 })
                 .collect();
+            // The tails above cover aborted reservations too, so that data in
+            // one fails the open. They hold none and get no stream.
+            history.retain(|generation| served_retained.binary_search(generation).is_ok());
             if let Some(metrics) = &live_metrics {
                 metrics.record_fence(super::nvmeof::live_metrics::LiveFenceEvidence {
                     partition: config.endpoints[node].partition,
@@ -2247,9 +2258,6 @@ impl RemoteDatabase {
                 retained_streams.push((*partition, generation));
             }
         }
-        // The authority's served retained generations: the recovery plan writes
-        // one entry per served epoch older than this open's epoch.
-        let served_retained = fencing_generations::served_below(&manifest, epoch);
         // The cut record is checked before the table opens, so an old format
         // reports its named refusal before a region-version mismatch.
         let loaded_record = durable_cut::CutRecord::load(&path, config.storage.database, epoch)?;

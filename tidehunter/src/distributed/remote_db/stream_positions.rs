@@ -87,17 +87,15 @@ impl StreamPressure {
 }
 
 /// The stream positions an open starts with: one entry per owner partition and
-/// retained older generation.
+/// served retained generation.
 ///
 /// `retained` is the manifest's retained generations below the serving one,
 /// each with `true` for an aborted reservation. An owner that reports a tail
 /// gets exactly that tail; only a final (sealed or abandoned) generation is
 /// `complete`, and the relocation scan and trim eligibility treat an incomplete
-/// one as blocking. An owner that does not list an *aborted* generation holds no
-/// log for it (its complete fenced ledger was swept, so a reservation that
-/// never reached the owner has nothing there): that is a recorded empty,
-/// complete stream, not an absent entry. Any other generation an owner does not
-/// report has no proof of its tail and fails the open.
+/// one as blocking. A served generation an owner does not report has no proof
+/// of its tail and fails the open. An aborted one gets no entry; an owner that
+/// reports data in it fails the open.
 ///
 /// The tail is never derived from replay: replay stops at the stored front's
 /// suffix, so its end can be below the real tail, which would make the
@@ -114,11 +112,12 @@ pub(super) fn seed_positions(
 ) -> Result<BTreeMap<(u32, u64), StreamPosition>, LocalDbError> {
     // The reservation already refused an over-bound table (`check_stream_bound`),
     // and trim only shrinks `retained`; this is the invariant, not a user error.
-    if stream_count(partitions.len(), retained.len()) > MAX_REGION_STREAMS {
+    let served = retained.iter().filter(|(_, aborted)| !aborted).count();
+    if stream_count(partitions.len(), served) > MAX_REGION_STREAMS {
         return Err(LocalDbError::new(format!(
-            "{} owners with {} retained generations exceed the {MAX_REGION_STREAMS}-stream bound",
-            partitions.len(),
-            retained.len()
+            "{} owners with {served} retained generations exceed the {MAX_REGION_STREAMS}-stream \
+             bound",
+            partitions.len()
         )));
     }
     let reported: BTreeMap<(u32, u64), &OwnerTail> = tails
@@ -128,13 +127,15 @@ pub(super) fn seed_positions(
     let mut positions = BTreeMap::new();
     for &partition in partitions {
         for &(generation, aborted) in retained {
-            let (durable_end, complete) = match reported.get(&(partition, generation)) {
+            let tail = reported.get(&(partition, generation));
+            if aborted {
                 // An aborted reservation never acknowledged a write
                 // (`fencing_generations::retained_below`): bytes in its log are
                 // state this authority cannot explain. The open fails closed
-                // here, before any trim or deferral decision, and reads nothing
-                // beyond the tails the fence sweep already collected.
-                Some(tail) if aborted && tail.durable_end > 0 => {
+                // here, before any trim decision, and reads nothing beyond the
+                // tails the fence sweep already collected. An empty one holds
+                // nothing to scan or cover: it gets no stream.
+                if tail.is_some_and(|tail| tail.durable_end > 0) {
                     return Err(LocalDbError::with_kind(
                         std::io::ErrorKind::InvalidData,
                         format!(
@@ -143,13 +144,12 @@ pub(super) fn seed_positions(
                         ),
                     ));
                 }
-                Some(tail) => (tail.durable_end, tail.complete),
-                None if aborted => (0, true),
-                None => {
-                    return Err(LocalDbError::new(format!(
-                        "owner {partition} did not report retained generation {generation}"
-                    )));
-                }
+                continue;
+            }
+            let Some(tail) = tail else {
+                return Err(LocalDbError::new(format!(
+                    "owner {partition} did not report retained generation {generation}"
+                )));
             };
             positions.insert(
                 (partition, generation),
@@ -157,8 +157,8 @@ pub(super) fn seed_positions(
                     partition,
                     epoch: generation,
                     last_offset: None,
-                    durable_end,
-                    complete,
+                    durable_end: tail.durable_end,
+                    complete: tail.complete,
                 },
             );
         }
