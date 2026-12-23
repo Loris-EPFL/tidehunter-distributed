@@ -674,6 +674,12 @@ fn the_next_open_trims_the_generation_of_an_open_that_failed_late() {
     );
     let db = harness.open().unwrap();
     assert_eq!(db.epoch(), 3);
+    // The premise: this open's archive did export the generation's files.
+    for worker in &db.core.clients {
+        let client = worker.client.lock();
+        let archive = client.live_archive(3).unwrap();
+        assert!(archive.entries().any(|((generation, _), _)| *generation == 2));
+    }
     harness.put(&db, 1, 3);
     harness.put(&db, 2, 4);
     for node in &harness.fixture.nodes {
@@ -682,6 +688,62 @@ fn the_next_open_trims_the_generation_of_an_open_that_failed_late() {
     for generations in harness.owner_generations() {
         assert!(!generations.contains(&2), "{generations:?}");
     }
+}
+
+/// Data on both owners keeps generation 1 retained, so the open-time
+/// maintenance trims nothing; owner 0 then holds an unused generation 2.
+fn with_unused_generation_on_owner_zero() -> Harness {
+    let harness = Harness::new();
+    let db = harness.open().unwrap();
+    harness.put(&db, 0, 5);
+    harness.put(&db, 1, 5);
+    fail_stop_without_checkpoint(db);
+    harness.fail_after_one_fence();
+    harness
+}
+
+/// An owner that refuses the trim stays healthy: the open succeeds, the owner
+/// takes writes and the next open trims the generation.
+#[test]
+fn a_refused_unused_trim_does_not_fail_the_open_and_the_next_one_retries() {
+    let harness = with_unused_generation_on_owner_zero();
+    // A second partial fence seals generation 2. A handle on its log held
+    // elsewhere then makes the owner refuse the trim.
+    harness.fail_after_one_fence();
+    let held = harness.fixture.nodes[0].sealed_log_for_test(2);
+    let db = harness.open().unwrap();
+    assert!(harness.owner_generations()[0].contains(&2));
+    harness.put(&db, 0, 6);
+    drop(held);
+    fail_stop_without_checkpoint(db);
+    let mut db = harness.open().unwrap();
+    assert!(!harness.owner_generations()[0].contains(&2));
+    assert_eq!(value(&mut db, 0), Some(vec![6; 32]));
+}
+
+/// A trim that fails past its ledger step leaves the owner unhealthy, as at
+/// every other trim. The open still succeeds, but that owner takes no write
+/// until it restarts, which finishes the deletion.
+#[test]
+fn an_unused_trim_that_fails_after_its_ledger_step_needs_an_owner_restart() {
+    let mut harness = with_unused_generation_on_owner_zero();
+    harness.fixture.nodes[0].fail_next_generation_trim(OwnerTrimCrash::AfterLedger);
+    let db = harness.open().unwrap();
+    assert!(harness.fixture.nodes[0].status().is_err());
+    let write = on_owner(0, || {
+        db.write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: 0u32.to_be_bytes().to_vec().into(),
+            value: vec![6; 32].into(),
+        }])
+    });
+    assert!(write.is_err());
+    drop(db);
+    harness.fixture.stop_owners();
+    harness.fixture.restart_owners().unwrap();
+    assert!(!harness.owner_generations()[0].contains(&2));
+    let mut db = harness.open().unwrap();
+    assert_eq!(value(&mut db, 0), Some(vec![5; 32]));
 }
 
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
