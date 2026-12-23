@@ -1334,6 +1334,7 @@ pub(crate) const MEASUREMENT_COORDINATOR_COUNTERS: &[&str] = &[
     "read_profile_admission_parks",
     "read_profile_admission_wakes",
     "read_profile_batch_pages",
+    "read_profile_completed",
     "write_authority_prepare_ns",
     "write_authority_admit_ns",
     "write_authority_windows",
