@@ -605,9 +605,10 @@ impl HybridTable {
     /// ordinary pass is a no-op on an idle database or under a held checkpoint,
     /// forever. The forced pass re-writes the region at the stored head after
     /// force-flushing every dirty cell: native `rebuild_control_region_from`,
-    /// where the cut stays and the blob content changes. The flush clamp is
-    /// `last_processed_at_capture`; a `q` above it cannot be covered (promotion
-    /// would pass a held cut), so the caller defers.
+    /// where the cut stays and the blob content changes. It stores nothing when
+    /// its cut is below the stored cut or a re-point is in no blob. The flush
+    /// clamp is `last_processed_at_capture`; a `q` above it cannot be covered
+    /// (promotion would pass a held cut), so the caller defers.
     pub(crate) fn snapshot_for_relocation_with(
         &self,
         q: BatchVersion,
@@ -1365,11 +1366,12 @@ impl TableInner {
         };
         let context = self.contexts.ks_context(ks);
         let loader = self.loader.as_ref();
+        // `moved` is the highest version re-pointed or dropped.
         let apply_in_index = |index: &mut IndexTable<VersionPosition>,
                               key: &[u8],
                               expected: &VersionPosition,
                               new: &VersionPosition,
-                              changed: &mut bool| {
+                              moved: &mut Option<BatchVersion>| {
             index.apply_update(key, |tagged| {
                 let (current, kind) = VersionPosition::untag(*tagged);
                 if kind != IndexEntryKind::Removed
@@ -1377,7 +1379,7 @@ impl TableInner {
                     && below_target(current)
                 {
                     *tagged = new.tag(kind);
-                    *changed = true;
+                    *moved = (*moved).max(Some(current.batch()));
                 }
             });
         };
@@ -1414,7 +1416,7 @@ impl TableInner {
                     )
                 },
                 |index, _levels, below| {
-                    let mut changed = false;
+                    let mut moved = None;
                     let rows = match below {
                         Some(BelowL0::L1(mut merged)) => {
                             // The live table is the fresher side: its L0 rows
@@ -1427,31 +1429,34 @@ impl TableInner {
                         None => Vec::new(),
                     };
                     for (key, expected, new) in updates {
-                        apply_in_index(index, key, expected, new, &mut changed);
+                        apply_in_index(index, key, expected, new, &mut moved);
                     }
                     for (at, current) in rows {
                         let (key, expected, new) = &updates[at];
                         if index.get_update_position(key).is_some() {
                             // A write during the read, or an earlier re-point
                             // of the same key, put it in the table.
-                            apply_in_index(index, key, expected, new, &mut changed);
+                            apply_in_index(index, key, expected, new, &mut moved);
                         } else if current.same_physical(expected) && below_target(current) {
                             // Shard blobs are deepest-level L1 (no tombstones):
                             // lift only the re-pointed entry so untouched shard
                             // rows stay out of live `index` and untouched shards
                             // are not rewritten on the next promote.
                             index.insert(key.clone(), *new);
-                            changed = true;
+                            moved = moved.max(Some(current.batch()));
                         }
                     }
                     let dropped = if drop_entries {
-                        drop_index_rows_and_cached_values(index, &below_target, &mut changed)
+                        drop_index_rows_and_cached_values(index, &below_target, &mut moved)
                     } else {
                         Vec::new()
                     };
-                    Ok((dropped, changed))
+                    Ok(((dropped, moved), moved.is_some()))
                 },
-                |entry, dropped| {
+                |entry, (dropped, moved)| {
+                    if let Some(version) = *moved {
+                        entry.note_repoint(version);
+                    }
                     for key in dropped {
                         entry.drop_cached_value(key);
                     }
@@ -1853,7 +1858,7 @@ fn read_below_l0(
 fn drop_index_rows_and_cached_values(
     index: &mut IndexTable<VersionPosition>,
     below_target: &impl Fn(VersionPosition) -> bool,
-    changed: &mut bool,
+    moved: &mut Option<BatchVersion>,
 ) -> Vec<Bytes> {
     let doomed: Vec<(Bytes, VersionPosition)> = index
         .iter()
@@ -1870,9 +1875,9 @@ fn drop_index_rows_and_cached_values(
     });
     let keys: Vec<Bytes> = doomed.iter().map(|(key, _)| key.clone()).collect();
     for (key, position) in doomed {
+        *moved = (*moved).max(Some(position.batch()));
         index.remove(key, position);
     }
-    *changed = true;
     keys
 }
 

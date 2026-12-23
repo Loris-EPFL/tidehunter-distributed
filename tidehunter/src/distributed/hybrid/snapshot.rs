@@ -292,6 +292,10 @@ pub(crate) fn rebuild_control_region(
     if let Some(error) = injected(SnapshotBoundary::AfterFlush) {
         return Err(error);
     }
+    // A re-point is in no WAL: a forced store covers it only once a flush wrote
+    // it. Read after pass 1 and before pass 2 captures the levels, which only
+    // move forward.
+    let unwritten_repoint = force_store && large_table.has_unflushed_repoint();
 
     let relocate_files = RelocateFiles::from_accumulator(
         alive_bytes,
@@ -386,12 +390,13 @@ pub(crate) fn rebuild_control_region(
     // the unlink: both passes above always run, so a stalled cut still
     // force-flushes, relocates and collects garbage exactly as native does.
     //
-    // A forced store whose snapshot cut falls below its promotion frontier
-    // cannot have flushed every dirty cell below that frontier: a concurrent
-    // checkpoint pin latched NONE after the head read and lowered the loader
-    // frontier during the pass. No region is stored, the previous one stays
-    // authoritative, and the next trigger retries.
-    if force_store && cut < flush_frontier {
+    // A forced store covers a relocation: every re-point must be in a blob,
+    // and its cut must not move back. A checkpoint pin that latched NONE during
+    // the pass can keep a re-point out of its flush. No region is stored then,
+    // the previous one stays authoritative, and the next trigger retries. A
+    // cell written during the pass only holds the cut back; the pass that
+    // retires on this store checks that its scan cut is covered.
+    if force_store && (unwritten_repoint || cut < stored) {
         return Ok(StoredSnapshot {
             cut: stored,
             stored: false,
