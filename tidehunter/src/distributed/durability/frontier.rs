@@ -213,6 +213,9 @@ struct State {
     parked_flush_waits: u64,
     #[cfg(test)]
     undue_rounds: u64,
+    /// Completions that woke the syncer. Test observation only.
+    #[cfg(test)]
+    completion_wakes: u64,
 }
 
 /// The appended frontier at the instant the syncer picked its fsync target.
@@ -234,7 +237,7 @@ pub struct Frontier {
     state: Mutex<State>,
     /// Notified when the synced frontier advances, on syncer exit and on failure.
     synced_cv: Condvar,
-    /// Wakes the single syncer: appended advanced, demand rose, stop, or failure.
+    /// Wakes the single syncer: an append finished a fragment, demand rose, stop, or failure.
     syncer_cv: Condvar,
     /// Notified when the pending buffer shrinks, on stop and on failure.
     space_cv: Condvar,
@@ -279,6 +282,8 @@ impl Frontier {
                 parked_flush_waits: 0,
                 #[cfg(test)]
                 undue_rounds: 0,
+                #[cfg(test)]
+                completion_wakes: 0,
             }),
             synced_cv: Condvar::new(),
             syncer_cv: Condvar::new(),
@@ -381,11 +386,21 @@ impl Frontier {
                 if st.pending.front().is_some_and(|next| next.start < end) {
                     return Err(FrontierError::Overlap);
                 }
+                let before = st.appended_end;
                 self.advance(st, completion);
                 // A blocked writer proceeds when the buffer drains or when the
                 // frontier reaches its start, so every advance wakes them.
                 self.space_cv.notify_all();
-                self.syncer_cv.notify_one();
+                // An append makes a sync due only when it finishes a fragment;
+                // demands and stop wake the syncer themselves. A busy syncer
+                // reads the frontier again before it waits.
+                if st.appended_end / self.fragment_bytes > before / self.fragment_bytes {
+                    #[cfg(test)]
+                    {
+                        st.completion_wakes += 1;
+                    }
+                    self.syncer_cv.notify_one();
+                }
                 return Ok(());
             }
             let at = st.pending.partition_point(|queued| queued.start < start);
@@ -626,8 +641,14 @@ impl Frontier {
         self.state.lock().undue_rounds
     }
 
-    /// Test barrier: block until the syncer has evaluated its cadence with unsynced data
-    /// and found nothing due, more times than `baseline` (read through
+    /// Test hook: how many completions woke the syncer.
+    #[cfg(test)]
+    pub(super) fn completion_wakes(&self) -> u64 {
+        self.state.lock().completion_wakes
+    }
+
+    /// Test barrier: wake the syncer and block until it has evaluated its cadence with
+    /// unsynced data and found nothing due, more times than `baseline` (read through
     /// [`Frontier::undue_rounds`] before the completion under test). Panics with a message
     /// if `deadline` (a hang guard, never a premise) passes first.
     ///
@@ -636,6 +657,12 @@ impl Frontier {
     /// because the syncer was merely late.
     #[cfg(test)]
     pub(super) fn wait_undue_rounds_above(&self, baseline: u64, deadline: Instant) {
+        // A completion inside a fragment does not wake the syncer; this wake is the
+        // spurious one the syncer must tolerate. The lock keeps it from being lost.
+        {
+            let _state = self.state.lock();
+            self.syncer_cv.notify_one();
+        }
         self.wait_test_counter("undue syncer rounds", baseline + 1, deadline, |st| {
             st.undue_rounds
         });

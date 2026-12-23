@@ -304,12 +304,18 @@ fn native_cadence_syncs_when_a_fragment_is_finalized() {
         0,
         "inside the first fragment nothing is due, however old"
     );
+    assert_eq!(
+        f.completion_wakes(),
+        0,
+        "an append inside a fragment wakes nothing"
+    );
     f.complete(50, 130, 1).unwrap();
     // The boundary at 100 was crossed. One fsync covers the whole appended frontier.
     f.wait_synced_passive(130, soon_instant()).unwrap();
     assert_eq!(*calls.lock().unwrap(), vec![130]);
     let baseline = f.undue_rounds();
     f.complete(130, 190, 1).unwrap();
+    assert_eq!(f.completion_wakes(), 1, "only the boundary woke the syncer");
     f.wait_undue_rounds_above(baseline, soon_instant());
     assert_eq!(f.synced(), 130, "the open fragment stays unsynced");
     syncer.shutdown().unwrap();
