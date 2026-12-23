@@ -43,7 +43,7 @@ use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -56,9 +56,6 @@ pub(super) const RECORD: &str = "durable-cut.v1";
 /// 2: the old record also held a periodic live cut and owner continuity marks.
 /// 3: `format`, `database` and `truncations` only.
 const FORMAT: u32 = 3;
-/// Actor re-evaluation period without a report: the publisher advances the
-/// floor without a message.
-const ACTOR_TICK: Duration = Duration::from_millis(250);
 /// A waiter whose target is not covered nudges the owners again after this
 /// time: a poll that raced the first nudge may have consumed it.
 const RENUDGE: Duration = Duration::from_secs(1);
@@ -708,6 +705,13 @@ struct Shared {
     /// each nudge tick. `None` when the cut was started without a publisher
     /// (tests); the guard and wake are no-ops then.
     publisher: Option<Arc<PublisherShared>>,
+    /// What the actor has to do, set by [`Shared::wake_actor`] and by stop.
+    /// A leaf lock: the actor releases it before it evaluates.
+    events: Mutex<Events>,
+    events_cv: Condvar,
+    /// Running [`DurableCut::wait_through`] calls. While one waits, the
+    /// publisher wakes the actor after it advanced the floor.
+    waiters: AtomicUsize,
     /// Test hook: one count per completed owner-poller park, in endpoint order.
     #[cfg(test)]
     park_samples: Box<[AtomicU64]>,
@@ -731,6 +735,12 @@ impl Shared {
         if let Some(wake) = self.poller_wakes.get(owner) {
             let _ = wake.try_send(());
         }
+    }
+
+    /// Ask the actor to evaluate again. Wakes before its evaluation coalesce.
+    fn wake_actor(&self) {
+        self.events.lock().pending = true;
+        self.events_cv.notify_one();
     }
 
     /// Whether a stop is in progress. Acquire pairs with the Release store in
@@ -782,17 +792,33 @@ pub struct DurableCutStats {
     pub targeted_syncs: u64,
 }
 
-enum Message {
-    Report { owner: usize, synced_next: u64 },
-    Stop,
+#[derive(Default)]
+struct Events {
+    /// A report, a waiter or the floor may have moved the cut.
+    pending: bool,
+    /// Evaluate once more and exit; set after every poller joined.
+    stop: bool,
+}
+
+/// Counts one waiting [`DurableCut::wait_through`] call.
+struct Waiter<'a>(&'a AtomicUsize);
+
+impl<'a> Waiter<'a> {
+    fn register(waiters: &'a AtomicUsize) -> Self {
+        // SeqCst: see `DurableCut::published`.
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        // A publisher that still sees it wakes the actor once more, harmlessly.
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct Running {
-    /// Owner: the actor (sole receiver). Capacity: owners + 8. Senders: one
-    /// report per poller turn. Full queue: senders wait (blocking `send`); a
-    /// poller holds no lock while it sends. Stop: sent after every poller
-    /// joined; the actor exits on it or on disconnect.
-    messages: mpsc::SyncSender<Message>,
     /// One stop wake and handle per poller. The wake interrupts a parked
     /// progress wait; it is never drained. A nudge reuses the poller's control
     /// wake ([`Shared::poller_wakes`]), not this one.
@@ -857,6 +883,9 @@ impl DurableCut {
             failure: Mutex::new(None),
             counters: Counters::default(),
             publisher,
+            events: Mutex::new(Events::default()),
+            events_cv: Condvar::new(),
+            waiters: AtomicUsize::new(0),
             #[cfg(test)]
             park_samples: (0..owners).map(|_| AtomicU64::new(0)).collect(),
             #[cfg(test)]
@@ -864,16 +893,14 @@ impl DurableCut {
             #[cfg(test)]
             owner_nudges: (0..owners).map(|_| AtomicU64::new(0)).collect(),
         });
-        let (messages, inbox) = mpsc::sync_channel(owners + 8);
         let actor_shared = shared.clone();
         let actor = thread::Builder::new()
             .name("value-wal-durable-cut".to_owned())
-            .spawn(move || run_actor(&inbox, &actor_shared, Tracker::new(owners)))
+            .spawn(move || run_actor(&actor_shared, Tracker::new(owners)))
             .map_err(LocalDbError::component)?;
         let cut = Self {
             shared: shared.clone(),
             running: Mutex::new(Some(Running {
-                messages: messages.clone(),
                 pollers: Vec::with_capacity(owners),
                 actor,
             })),
@@ -885,19 +912,11 @@ impl DurableCut {
             .enumerate()
         {
             let shared = shared.clone();
-            let messages = messages.clone();
             let poller_wake = wake.clone();
             let handle = thread::Builder::new()
                 .name(format!("value-wal-durable-{}", target.partition))
                 .spawn(move || {
-                    poll_owner(
-                        owner,
-                        &target,
-                        client,
-                        &shared,
-                        &messages,
-                        (&control, &poller_wake),
-                    );
+                    poll_owner(owner, &target, client, &shared, (&control, &poller_wake));
                 })
                 .map_err(LocalDbError::component)?;
             if let Some(running) = cut.running.lock().as_mut() {
@@ -922,13 +941,17 @@ impl DurableCut {
     /// floor's `Release` store ([`super::floor::PublishedFloor::advance`] runs
     /// after `publish_pass` returns, in the actor's `pass`).
     pub(super) fn published(&self, next: u64) {
-        // Release pairs with a reader's Acquire load. The receipt stores of
-        // every batch below `next` happen before this store: each was made
-        // before its worker handed the receipt to the actor, and the actor
-        // makes this store only after it received them. A reader loads this
-        // first, then the receipted ends, so it never sees a floor without its
-        // receipts.
-        self.shared.published.fetch_max(next, Ordering::Release);
+        // A reader loads this first, then the receipted ends: the receipt
+        // stores of every batch below `next` happen before this store (each was
+        // made before its worker handed the receipt to the publication actor,
+        // which stores only after it received them), so it never sees a floor
+        // without its receipts. SeqCst with the waiter count below: either this
+        // load sees a waiter and wakes the actor, or the actor, woken by that
+        // waiter after it registered, sees this floor.
+        self.shared.published.fetch_max(next, Ordering::SeqCst);
+        if self.shared.waiters.load(Ordering::SeqCst) > 0 {
+            self.shared.wake_actor();
+        }
     }
 
     /// Active, bounded wait for the in-memory cut to cover `next`: every batch
@@ -964,6 +987,9 @@ impl DurableCut {
         // the nudge park is this waiter's slice, so a missed or coalesced-
         // away wake can never strand the wait until the timeout.
         let _cold = ColdWaiterGuard::option(shared.publisher.as_deref());
+        // Registered before the wake: see `published`.
+        let _waiter = Waiter::register(&shared.waiters);
+        shared.wake_actor();
         let deadline = Instant::now() + timeout;
         let mut guard = shared.advanced.lock();
         let mut nudge_at = Instant::now();
@@ -1072,6 +1098,10 @@ impl DurableCut {
     }
 
     pub(super) fn stats(&self) -> DurableCutStats {
+        // Without a waiter a floor advance alone does not wake the actor:
+        // retirement reads `persisted_next` here, so its next read sees the cut
+        // at today's floor.
+        self.shared.wake_actor();
         let counters = &self.shared.counters;
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         DurableCutStats {
@@ -1116,9 +1146,8 @@ impl DurableCut {
                 Shared::bump(&self.shared.counters.poll_failures);
             }
         }
-        // Err: the actor already exited (panic); joined below.
-        let _ = running.messages.send(Message::Stop);
-        drop(running.messages);
+        self.shared.events.lock().stop = true;
+        self.shared.events_cv.notify_one();
         if running.actor.join().is_err() {
             Shared::bump(&self.shared.counters.persist_failures);
         }
@@ -1144,7 +1173,6 @@ fn poll_owner(
     target: &PollTarget,
     client: Client,
     shared: &Shared,
-    messages: &mpsc::SyncSender<Message>,
     (control, wake): (&mpsc::Receiver<()>, &Arc<WakeFd>),
 ) {
     let epoch = shared.epoch;
@@ -1243,12 +1271,7 @@ fn poll_owner(
         // Release: the waiters' and the actor's reads.
         state.synced.fetch_max(synced_next, Ordering::Release);
         Shared::bump(&shared.counters.reports);
-        if messages
-            .send(Message::Report { owner, synced_next })
-            .is_err()
-        {
-            return;
-        }
+        shared.wake_actor();
     }
 }
 
@@ -1258,38 +1281,25 @@ fn valid_report(report: &DurableProgressReport, epoch: u64) -> bool {
         && report.synced.is_none_or(|version| version.epoch == epoch)
 }
 
-/// Service loop: runs until `Stop` or until every sender is gone.
-fn run_actor(inbox: &mpsc::Receiver<Message>, shared: &Shared, mut tracker: Tracker) {
-    let drain = shared.owners.len() + 8;
+/// Service loop: one evaluation per batch of wakes, until stop.
+fn run_actor(shared: &Shared, mut tracker: Tracker) {
     let mut persisted = 0u64;
     let mut receipted = vec![0u64; shared.owners.len()];
-    let mut stopping = false;
     loop {
-        let mut next = match inbox.recv_timeout(ACTOR_TICK) {
-            Ok(message) => Some(message),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        let stopping = {
+            let mut events = shared.events.lock();
+            while !events.pending && !events.stop {
+                shared.events_cv.wait(&mut events);
+            }
+            events.pending = false;
+            events.stop
         };
-        // Batch at most `drain` messages per evaluation. The last iteration
-        // fetches nothing, so no received message is ever dropped.
-        for taken in 1..=drain {
-            match next.take() {
-                Some(Message::Report { owner, synced_next }) => {
-                    tracker.report(owner, synced_next);
-                }
-                Some(Message::Stop) => stopping = true,
-                None => {}
-            }
-            if stopping || taken == drain {
-                break;
-            }
-            match inbox.try_recv() {
-                Ok(message) => next = Some(message),
-                Err(_) => break,
-            }
+        for (owner, state) in shared.owners.iter().enumerate() {
+            // Acquire pairs with the poller's Release of its report.
+            tracker.report(owner, state.synced.load(Ordering::Acquire));
         }
         // Floor first, then receipts: see `DurableCut::published`.
-        let published = shared.published.load(Ordering::Acquire);
+        let published = shared.published.load(Ordering::SeqCst);
         for (slot, state) in receipted.iter_mut().zip(shared.owners.iter()) {
             *slot = state.receipted.load(Ordering::Acquire);
         }
