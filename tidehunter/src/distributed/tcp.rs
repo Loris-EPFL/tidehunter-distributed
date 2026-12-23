@@ -1388,6 +1388,7 @@ impl StorageNode {
         let live_nvme_selected = inventory.live_target_configured;
         let lifecycle = inventory.lifecycle.clone();
         let readers = inventory.readers.clone();
+        let active = inventory.active_stream();
         let terminal = inventory.terminal.clone();
         let persistence_failed = inventory.persistence_failed.clone();
         let partition = inventory.config.partition.clone();
@@ -1397,6 +1398,7 @@ impl StorageNode {
             inventory: inventory.clone(),
             lifecycle,
             readers,
+            active,
             closed: AtomicBool::new(false),
             terminal,
             poison_pending: Arc::new(AtomicBool::new(false)),

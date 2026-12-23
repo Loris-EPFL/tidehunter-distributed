@@ -33,13 +33,12 @@ fn in_overlay(fixture: &Order) -> bool {
     let cut = table.last_processed();
     table
         .large_table()
-        .update_cell_index_with_cleanup(
+        .update_cell_index(
             table.contexts().ks_context(fixture.ks),
             &fixture.cell(0),
             table.loader(),
             // Under `cfg(test)` any overlay key is over the promote threshold.
             |index, _| Ok((index.should_promote_to_flat(cut), false)),
-            |_, _| {},
         )
         .expect("read the cell index")
         .expect("the cell exists")

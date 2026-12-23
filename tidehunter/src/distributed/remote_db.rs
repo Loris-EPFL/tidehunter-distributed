@@ -2335,8 +2335,10 @@ impl RemoteDatabase {
         // stored front resumes there; one without (a generation opened and not
         // yet snapshotted) replays from its start. Batches below the loaded
         // region's cut are read again and dropped by the replay merge.
-        let mut fronts = Vec::new();
         let mut live_streams = Vec::new();
+        // The retained streams that still hold a batch to replay.
+        let mut pending_fronts = Vec::new();
+        let mut pending_streams = Vec::new();
         for (node, partition) in partitions.iter().enumerate() {
             for generation in histories[node].iter().copied() {
                 live_streams.push((*partition, generation));
@@ -2354,7 +2356,20 @@ impl RemoteDatabase {
                             }
                         }
                     };
-                fronts.push(front);
+                // A final tail at the stored front: every batch of the stream
+                // is in the stored index, so no page is asked for it. A tail
+                // below the front means the owner lost bytes the index covers;
+                // the page request then refuses the open.
+                let covered = owner_tails.iter().any(|tail| {
+                    tail.partition == *partition
+                        && tail.generation == generation
+                        && tail.complete
+                        && tail.durable_end == front.replay_from
+                });
+                if !covered {
+                    pending_streams.push((*partition, generation));
+                    pending_fronts.push(front);
+                }
             }
         }
         recovery_stats.stale_region_rows_skipped = u64::try_from(
@@ -2382,8 +2397,8 @@ impl RemoteDatabase {
                 &table,
                 &mut transport,
                 |version| cut_plan.keep(version),
-                &fronts,
-                &live_streams,
+                &pending_fronts,
+                &pending_streams,
             )?
         };
         // Count the replayed suffix in the index's value-byte counter before
