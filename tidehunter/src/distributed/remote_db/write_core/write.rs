@@ -675,7 +675,8 @@ impl WriteCore {
             let block_started = self.write_timeline.block_started();
             // A fresh DropCells allocation holds the range gate outside its
             // short allocate transaction and installs the barrier before it
-            // releases, so no higher sequence can publish ahead of it. Order:
+            // releases, so no higher batch with a row in the dropped cells can
+            // publish ahead of it. Order:
             // range gate → owner order → slot; it never takes Admission while
             // holding the gate, and the publication actor takes the gate alone,
             // never while it holds an index, owner or slot lock.

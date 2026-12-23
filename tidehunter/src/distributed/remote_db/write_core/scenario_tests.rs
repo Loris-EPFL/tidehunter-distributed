@@ -1052,9 +1052,10 @@ fn paused_insert_does_not_block_a_same_key_write_or_the_worker_turn() {
     db.shutdown().unwrap();
 }
 
-/// A held lower write blocks its `DropCells` and every higher write through
-/// the range barrier; the drop publishes only after the lower prefix and the
-/// higher writes publish only after the drop, with no abort escape.
+/// A held lower write blocks its `DropCells`, and through the range barrier
+/// every higher write into the dropped cells; the drop publishes only after the
+/// lower prefix and those writes publish only after the drop, with no abort
+/// escape.
 #[test]
 fn held_lower_write_orders_drop_cells_and_later_writers() {
     for no_linger in [false, true] {
