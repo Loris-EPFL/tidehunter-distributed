@@ -1108,8 +1108,10 @@ impl RemoteDatabaseConfig {
                 // Retention inequality: a resume window must retain every
                 // write the cap admits at its largest size. Packed pages admit
                 // page writes, not just frames, and their default cap is two.
-                // The packed layout retains no write; for it this is the
-                // open-time bound on the page writes in flight.
+                // The packed layout retains no write; the check stays for it
+                // so that the accepted configurations do not change. It does
+                // not keep the page writes in flight within
+                // `max_inflight_bytes`.
                 let packed = self.effective_frame_packing().is_pack();
                 let page_writes = self.target_inflight.unwrap_or(if packed {
                     PACKED_PAGE_INFLIGHT_DEFAULT
