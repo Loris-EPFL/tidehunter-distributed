@@ -1875,7 +1875,7 @@ impl DirectReads {
 
     #[cfg(test)]
     pub(super) fn control_session_broken_for_test(&self, node: usize) -> bool {
-        self.clients[node].lock().session_broken_for_test()
+        self.clients[node].lock().is_broken()
     }
 
     /// Run `hook` on the ring of the next read before it submits.

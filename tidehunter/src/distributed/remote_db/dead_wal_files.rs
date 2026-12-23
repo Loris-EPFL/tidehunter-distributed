@@ -100,14 +100,20 @@ impl WriteCore {
         if left == 0 {
             return;
         }
-        let _retirement = self.retirement.lock();
-        if let Err(error) = core_retire_dead_wal_files(self, &mut OwnerSessions::new(self))
+        let mut retirement = self.retirement.lock();
+        let mut sessions = OwnerSessions::resume(self, std::mem::take(&mut *retirement));
+        if let Err(error) = core_retire_dead_wal_files(self, &mut sessions)
             // Relaxed: it only limits the log.
             && !self.retirement_warned.swap(true, Ordering::Relaxed)
         {
             eprintln!(
                 "warning: retirement of {left} left files failed, later retirements retry: {error}"
             );
+        }
+        // The next retry uses the same sessions, while files are left.
+        // Relaxed: a count under the retirement lock.
+        if self.retirement_left.load(Ordering::Relaxed) != 0 {
+            *retirement = sessions.into_connections();
         }
     }
 }

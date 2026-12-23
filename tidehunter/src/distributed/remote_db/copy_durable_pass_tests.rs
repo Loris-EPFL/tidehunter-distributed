@@ -3017,6 +3017,9 @@ fn a_pinned_file_does_not_stop_the_run_and_the_snapshot_thread_retires_it() {
         );
         std::thread::yield_now();
     }
+    // The retries keep their sessions; the next one opens a broken one again.
+    let broken = core.retirement.lock().break_sessions_for_test();
+    assert!(broken > 0, "no session was kept between the retries");
     fixture.nodes[0].release_session_pins(session);
     while db.remote_for_test().relocation_files_left() > 0 {
         assert!(Instant::now() < deadline, "files are still left");
