@@ -301,6 +301,11 @@ impl<C: IndexCut> SnapshotEntryData<C> {
 pub(crate) struct LargeTableSnapshot<C: IndexCut = LastProcessed> {
     pub data: LargeTableContainer<SnapshotEntryData<C>>,
     pub replay_from: C,
+    /// Every cell's byte cadence (`flushed_at`) keyed by `(keyspace id, cell)`,
+    /// for a versioned instantiation to persist beside its control region (the
+    /// frontier alone cannot carry it). Empty without a separate cadence.
+    #[cfg(feature = "experimental-distributed")]
+    pub flushed_at: BTreeMap<(u8, CellId), u64>,
 }
 
 /// A single pending operation to apply within a batch, used by [`LargeTable::apply_pending_batch`].
@@ -1971,15 +1976,27 @@ impl<P: IndexPosition> LargeTable<P> {
         // minimum below; the empty-database case replays from it too.
         let mut replay_from = loader.snapshot_replay_bound();
         let mut data = Vec::with_capacity(self.table.len());
+        #[cfg(feature = "experimental-distributed")]
+        let mut flushed_at = BTreeMap::new();
         for ks_table in self.table.iter() {
-            let (ks_data, ks_replay_from) = self.ks_snapshot(ks_table, loader);
+            let (ks_data, ks_replay_from) = self.ks_snapshot(
+                ks_table,
+                loader,
+                #[cfg(feature = "experimental-distributed")]
+                &mut flushed_at,
+            );
             data.push(ks_data);
             if let Some(ks_replay_from) = ks_replay_from {
                 replay_from = cmp::min(replay_from, ks_replay_from);
             }
         }
         let data = LargeTableContainer { data };
-        LargeTableSnapshot { data, replay_from }
+        LargeTableSnapshot {
+            data,
+            replay_from,
+            #[cfg(feature = "experimental-distributed")]
+            flushed_at,
+        }
     }
 
     /// Takes snapshot of a given key space.
@@ -1991,6 +2008,7 @@ impl<P: IndexPosition> LargeTable<P> {
         &self,
         ks_table: &KsTable<P>,
         loader: &L,
+        #[cfg(feature = "experimental-distributed")] flushed_at: &mut BTreeMap<(u8, CellId), u64>,
     ) -> KsSnapshot<P> {
         let mut replay_from: Option<P::Cut> = None;
         // Collect all cells from all rows into one BTreeMap
@@ -2007,6 +2025,11 @@ impl<P: IndexPosition> LargeTable<P> {
                 };
                 entry.promote_pending(loader);
                 entry.advance_clean_frontier(loader_last_processed, loader_flushed_at);
+                #[cfg(feature = "experimental-distributed")]
+                if P::SEPARATE_CADENCE {
+                    let cell = (ks_table.context.id().0, entry.cell.clone());
+                    flushed_at.insert(cell, entry.flushed_at());
+                }
                 // `entry.levels()` is the full on-disk level list for this
                 // cell. Today it's always len 0 or 1; persisting it verbatim
                 // means the snapshot shape will grow with no extra work once
@@ -2757,25 +2780,6 @@ impl<P: IndexPosition> LargeTable<P> {
         if let Some(entry) = row.try_entry_mut(cell) {
             entry.set_flushed_at(bytes);
         }
-    }
-
-    /// Every cell's byte cadence (`flushed_at`) keyed by `(keyspace id, cell)`,
-    /// for a versioned instantiation to persist beside its control region (the
-    /// frontier alone cannot carry it). Takes each row lock in turn, one at a
-    /// time; the view is per-row consistent, not a single atomic cut.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn flushed_at_snapshot(&self) -> BTreeMap<(u8, CellId), u64> {
-        let mut snapshot = BTreeMap::new();
-        for ks_table in &self.table {
-            let ks = ks_table.context.id().0;
-            for mutex in ks_table.rows.mutexes() {
-                let row = mutex.lock();
-                for entry in row.entries.iter() {
-                    snapshot.insert((ks, entry.cell.clone()), entry.flushed_at());
-                }
-            }
-        }
-        snapshot
     }
 
     /// Test-only view of an entry's state name (the state enum is private).

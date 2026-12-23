@@ -1151,11 +1151,6 @@ impl TableInner {
         self.allocation.fronts()
     }
 
-    /// Every cell's byte position, for the V4 region (A26).
-    pub(crate) fn cell_bytes(&self) -> BTreeMap<(u8, CellId), u64> {
-        self.table.flushed_at_snapshot()
-    }
-
     /// Drains every owner stream up to `target` and waits for each ack.
     ///
     /// One cold request per real store. A worker that already failed drops its
