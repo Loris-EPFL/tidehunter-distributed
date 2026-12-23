@@ -179,7 +179,11 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// (payload change in place).
 /// 48 removes `lease_next` from AdoptLiveExtent and the successor lease from
 /// its reply (payloads change in place).
-const PROTOCOL: u32 = 48;
+/// 49 removes the old attached controllers from the Fence report and the
+/// read-only commissioning counter from the live target statistics (payloads
+/// change in place). An owner no longer write-protects its archive exports,
+/// which an older coordinator refuses.
+const PROTOCOL: u32 = 49;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
