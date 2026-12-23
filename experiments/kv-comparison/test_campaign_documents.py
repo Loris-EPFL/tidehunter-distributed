@@ -90,7 +90,6 @@ def _sample_remote(profile, owners=1):
         "max_admitted_batches": 16384,
         "max_pending_batches": 128,
         "max_pending_bytes": 256 * 1024 ** 2,
-        "pipelined_writes": True,
         "read_cache_bytes": 0,
         "read_memory_allowance_bytes": values.get("read_memory_allowance_bytes",
                                                   512 * 1024 ** 2),

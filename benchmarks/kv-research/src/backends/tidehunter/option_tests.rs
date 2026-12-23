@@ -100,7 +100,6 @@ fn external_document() -> serde_json::Value {
         "max_pending_batches": 64,
         "max_pending_bytes": 33_554_432,
         "owner_append_occupancy": 16,
-        "pipelined_writes": true,
         "read_cache_bytes": 0,
         "read_memory_allowance_bytes": 134_217_728,
         "max_pending_reads": 64,

@@ -98,7 +98,6 @@ pub(super) fn coordinator_config(
         inbox_spin_us: 0,
         ack_spin_us: 0,
         owner_append_occupancy: DEFAULT_OWNER_APPEND_OCCUPANCY,
-        pipelined_writes: true,
         leased_submit_redrain: true,
         target_inflight: None,
         max_wait_us: 0,

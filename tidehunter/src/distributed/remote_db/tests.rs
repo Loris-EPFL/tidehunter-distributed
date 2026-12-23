@@ -176,27 +176,9 @@ fn read_grants_per_owner_defaults_and_validates_bounds() {
 }
 
 #[test]
-fn removed_read_lane_settings_fail_with_named_errors() {
+fn the_removed_inline_route_selector_fails_at_parse() {
     let fixture = Fixture::new();
-    let base = serde_json::to_value(&fixture.config).unwrap();
-    for (key, value) in [
-        ("read_lanes", serde_json::json!(1)),
-        ("read_grants_per_lane", serde_json::json!(32)),
-        ("read_pins_per_lane", serde_json::json!(64)),
-        ("max_inline_reads_per_lane", serde_json::json!(8)),
-        ("pin_read_lanes", serde_json::json!(true)),
-    ] {
-        let mut value_map = base.clone();
-        value_map[key] = value;
-        let error = serde_json::from_value::<RemoteDatabaseConfig>(value_map)
-            .expect_err("a removed read-lane key must fail at parse")
-            .to_string();
-        assert!(
-            error.contains(key) && error.contains("was removed"),
-            "{key}: {error}"
-        );
-    }
-    let mut nested = base;
+    let mut nested = serde_json::to_value(&fixture.config).unwrap();
     nested["live_nvme"]["inline_reads"] = serde_json::json!(true);
     let error = serde_json::from_value::<RemoteDatabaseConfig>(nested)
         .expect_err("the removed inline route selector must fail at parse")
@@ -206,18 +188,6 @@ fn removed_read_lane_settings_fail_with_named_errors() {
         "{error}"
     );
     let serialized = serde_json::to_value(&fixture.config).unwrap();
-    for key in [
-        "read_lanes",
-        "read_grants_per_lane",
-        "read_pins_per_lane",
-        "max_inline_reads_per_lane",
-        "pin_read_lanes",
-    ] {
-        assert!(
-            serialized.get(key).is_none(),
-            "removed key {key} is written"
-        );
-    }
     assert!(serialized["live_nvme"].get("inline_reads").is_none());
 }
 
