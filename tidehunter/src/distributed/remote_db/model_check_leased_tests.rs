@@ -28,7 +28,6 @@ pub(super) fn boundaries(_case: &Case) -> Vec<&'static str> {
 }
 
 pub(super) fn configure(config: &mut RemoteDatabaseConfig, profile: LeasedCase) {
-    config.pin_hash_owner = false;
     config.storage.batch_limits.max_encoded_bytes = 256 * 1024 - 4096;
     config.storage.group_limits.max_encoded_bytes = 256 * 1024 - 8;
     config.storage.group_limits.max_batches = 1;

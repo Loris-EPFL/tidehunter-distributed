@@ -9,6 +9,7 @@
 //! Ordinary-file fixture only: the kernel namespace drain is the lab's to
 //! prove; here the owner control path and pin accounting are real.
 
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::codec::Mutation;
 use crate::key_shape::KeySpace;
@@ -49,7 +50,7 @@ fn cold_read(db: &mut RemoteDatabase, key: u32) -> Option<Vec<u8>> {
 fn a_serving_generation_read_holds_an_owner_pin() {
     let fixture = super::pipeline_tests::Fixture::new();
     let mut db = fixture.open();
-    db.submit(fixture.operation(0, 0), vec![put(0, 1)]).unwrap();
+    on_owner(0, || db.submit(vec![put(0, 1)])).unwrap();
     db.drain().unwrap();
     super::pipeline_tests::wait_publication_tails(&db.core, 1);
     db.clear_read_cache();
@@ -70,7 +71,7 @@ fn a_serving_generation_read_holds_an_owner_pin() {
 fn a_sealed_generation_read_after_a_reopen_holds_an_owner_pin() {
     let fixture = super::pipeline_tests::Fixture::new();
     let mut db = fixture.open();
-    db.submit(fixture.operation(0, 0), vec![put(0, 1)]).unwrap();
+    on_owner(0, || db.submit(vec![put(0, 1)])).unwrap();
     db.drain().unwrap();
     super::pipeline_tests::wait_publication_tails(&db.core, 1);
     db.clear_read_cache();
@@ -122,7 +123,7 @@ fn a_sealed_generation_read_after_a_reopen_holds_an_owner_pin() {
 fn close_releases_retained_pins_before_seal() {
     let fixture = super::pipeline_tests::Fixture::new();
     let mut db = fixture.open();
-    db.submit(fixture.operation(0, 0), vec![put(0, 1)]).unwrap();
+    on_owner(0, || db.submit(vec![put(0, 1)])).unwrap();
     db.drain().unwrap();
     super::pipeline_tests::wait_publication_tails(&db.core, 1);
     db.clear_read_cache();

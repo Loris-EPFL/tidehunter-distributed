@@ -6,7 +6,6 @@
 use super::*;
 
 const PREFIX: &str = "partition-required-wal-v1-";
-const MAX_WITNESSES: usize = 1040;
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct FileWitness {
@@ -117,40 +116,29 @@ pub(super) fn persist(
 }
 
 pub(crate) fn remove_covered(path: &Path, file_count: u64) -> Result<(), StorageError> {
-    let mut removed = false;
-    // At most one bounded post-root window can exist. Rescan bounded pages so
-    // deleting directory entries cannot make readdir skip a remaining witness.
-    for _ in 0..=MAX_WITNESSES.div_ceil(256) {
-        let mut paths = Vec::with_capacity(256);
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name
-                .to_str()
-                .ok_or(StorageError::Invalid("non-UTF8 witness filename"))?;
-            let authority_name = name
-                .strip_prefix('.')
-                .and_then(|name| name.strip_suffix(".pending"))
-                .unwrap_or(name);
-            if parse(authority_name)?.is_some_and(|file| file < file_count) {
-                paths.push(entry.path());
-                if paths.len() == 256 {
-                    break;
-                }
-            }
+    // List first and remove after: a removal during a directory read can make
+    // the read skip a witness. The list holds at most one name and one pending
+    // name per used file.
+    let mut covered = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .ok_or(StorageError::Invalid("non-UTF8 witness filename"))?;
+        let authority_name = name
+            .strip_prefix('.')
+            .and_then(|name| name.strip_suffix(".pending"))
+            .unwrap_or(name);
+        if parse(authority_name)?.is_some_and(|file| file < file_count) {
+            covered.push(entry.path());
         }
-        if paths.is_empty() {
-            if removed {
-                File::open(path)?.sync_all()?;
-            }
-            return Ok(());
-        }
-        for path in paths {
-            fs::remove_file(path)?;
-        }
-        removed = true;
     }
-    Err(StorageError::Invalid(
-        "covered WAL witness cleanup exceeds bound",
-    ))
+    for witness in &covered {
+        fs::remove_file(witness)?;
+    }
+    if !covered.is_empty() {
+        File::open(path)?.sync_all()?;
+    }
+    Ok(())
 }

@@ -4,7 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Stable original operation identity, retained across retries and failover.
+/// The identity of a batch in its database, as its header carries it. The
+/// coordinator derives it from the batch version ([`BatchId::of_version`]).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct BatchId {
     pub database: [u8; 16],
@@ -22,6 +23,21 @@ pub struct RequestAuthority {
 pub struct BatchVersion {
     pub epoch: u64,
     pub sequence: u64,
+}
+
+impl BatchId {
+    /// The id of the batch at `version`: the 16 header bytes are its epoch and
+    /// sequence. A version names one batch, so no two batches of a database
+    /// share an id.
+    pub fn of_version(database: [u8; 16], version: BatchVersion) -> Self {
+        let mut operation = [0; 16];
+        operation[..8].copy_from_slice(&version.epoch.to_le_bytes());
+        operation[8..].copy_from_slice(&version.sequence.to_le_bytes());
+        Self {
+            database,
+            operation,
+        }
+    }
 }
 
 /// Logical last-write order, including repeated keys in the same batch.

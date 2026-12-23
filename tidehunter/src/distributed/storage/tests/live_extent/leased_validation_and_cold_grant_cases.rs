@@ -145,12 +145,15 @@ fn leased_many_small_frames_respect_the_round_frame_budget() {
     let count = ADOPTION_ROUND_FRAMES + 8;
     let mut end = 0;
     let mut receipts = Vec::new();
+    let mut digest = 0;
     for sequence in 0..count {
         let (group, frame) = encoded(
             &config,
             vec![sized_batch(&config, sequence as u64, 64 * 1024)],
         );
-        receipts.extend(expected(&config, &group, end, frame.len()));
+        let appended = expected(&config, &group, end, frame.len());
+        digest = chain(digest, &group, &appended);
+        receipts.extend(appended);
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }
@@ -161,13 +164,7 @@ fn leased_many_small_frames_respect_the_round_frame_budget() {
         .0;
     assert_eq!(adoption.adopted_end, end);
     assert_eq!(adoption.receipt_count, count as u64);
-    assert_eq!(
-        adoption.receipt_digest,
-        receipts
-            .iter()
-            .copied()
-            .fold([0; 32], extend_live_receipt_digest)
-    );
+    assert_eq!(adoption.receipt_digest, digest);
     assert_eq!(log.receipt_page(0, count).unwrap(), receipts);
     let diagnostics = log.live_test_diagnostics().adoption;
     assert_eq!(diagnostics.frames, count as u64);
@@ -275,13 +272,9 @@ fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
         let persistence = log.persistence.lock();
         let lease = log.resolve_live_record(&reference).unwrap();
         assert_eq!(cold_frontiers(&log), before);
-        // A hybrid member address names the frame itself, so this plan
-        // carries no batch descriptor authority (storage/leased_member.rs
-        // documents `authority_bytes() == 0` for that path). The positive
-        // premise is the pinned member range; the payload CRC check runs on
-        // the read below.
+        // A hybrid member address names the frame itself: the premise is the
+        // pinned member range; the payload CRC check runs on the read below.
         let member_address = member_address_of_reference(&reference).unwrap();
-        assert_eq!(lease._plan.authority_bytes(), 0);
         assert_eq!(
             (lease.offset, lease.len),
             (
@@ -290,7 +283,6 @@ fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
             ),
             "the cold grant pins exactly the member frame range"
         );
-        log.evict_authority_cache();
         let mut member = vec![0; lease.len as usize];
         lease
             ._plan
@@ -388,7 +380,6 @@ fn cold_grant_rejects_foreign_exact_membership_and_torn_native_frames() {
     let scalar_start = reference.batch_address.offset + 8 + u64::from(reference.descriptor.offset);
     assert!(scalar_start > reference.batch_address.offset + 8);
     write(&extent, reference.batch_address.offset + 8, &[0xff]);
-    log.evict_authority_cache();
     assert!(log.resolve_live_record(&reference).is_err());
     write(&extent, extent.start, &frame);
     // Tear the inner native frame, not the outer live group's zero padding.
@@ -486,7 +477,6 @@ fn cold_grant_rechecks_promotion_and_retains_pin_through_retirement() {
         .unwrap();
     resume.send(()).unwrap();
     let lease = read.join().unwrap().unwrap();
-    log.evict_authority_cache();
     log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
     assert!(log.retire_wal_files(&[0]).is_err());
     let mut bytes = vec![0; lease.len as usize];
@@ -513,6 +503,8 @@ fn cold_grant_reloads_normal_authority_after_healthy_extent_close() {
     ] {
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
+        // As in the owner: the appended frontier releases adopted frames.
+        log.attach_frontier(&DurabilityConfig::default()).unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let (reference, frame) = cold_record(&config, &extent, 0);
         skip(&extent, extent.start + frame.len() as u64);
