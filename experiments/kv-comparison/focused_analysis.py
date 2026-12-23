@@ -1009,7 +1009,12 @@ def stages_component_summary(export, cases, ops, writes, reads, floors):
                 add('network (wire, both stacks, TLS, dispatch)',
                     stages.get('exchange minus owner handler (wire, both network stacks, TLS, dispatch)'))
                 handler, persist = stages.get('owner_handler_ns', {}), stages.get('owner_append_persist_ns', {})
-                if (handler.get('mean_us') is not None and persist.get('mean_us') is not None
+                # The engine no longer times append persistence; only old evidence has that stage.
+                timed_persist = 'owner_append_persist_ns' in stages
+                if not timed_persist:
+                    add('owner software', {**handler,
+                        'selection': 'whole owner handler; persistence is not timed separately'} if handler else None)
+                elif (handler.get('mean_us') is not None and persist.get('mean_us') is not None
                         and handler.get('count') == persist.get('count')):
                     add('owner software', {'mean_us': handler['mean_us'] - persist['mean_us'],
                         'count': handler['count'], 'exactness': 'derived_mean_difference',
@@ -1018,8 +1023,9 @@ def stages_component_summary(export, cases, ops, writes, reads, floors):
                 add(OWNER_PERSIST, {**persist, 'selection': 'owner append_persist; inclusive of software, not physical SSD service'} if persist else None)
                 if op['route'] != 'native' and job.get('diagnostics', {}).get('write_timeline_limit'):
                     network = stages.get('exchange minus owner handler (wire, both network stacks, TLS, dispatch)', {})
+                    required = (handler, persist, network) if timed_persist else (handler, network)
                     separated = all(s.get('mean_us') is not None and s.get('count') == rep.get('n')
-                                    for s in (handler, persist, network))
+                                    for s in required)
                     if not separated:
                         hide(('network (wire, both stacks, TLS, dispatch)', 'owner software', OWNER_PERSIST),
                              'not measured: owner envelopes are shared or unavailable')
@@ -1038,8 +1044,7 @@ def stages_component_summary(export, cases, ops, writes, reads, floors):
                             'mean_us': barrier['mean_us'] * barrier['count'] / rep['n'],
                             'selection': 'barrier file total per measured API call'})
                 add('residual', stages.get('unattributed'))
-                # The engine no longer records owner append persistence.
-                if 'owner_append_persist_ns' not in stages:
+                if not timed_persist:
                     components.pop(OWNER_PERSIST, None)
             for name, value in components.items():
                 row = {**{k: op[k] for k in ('route', 'shape', 'size_bytes', 'concurrency', 'durability',
