@@ -179,7 +179,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// 47 makes the live adoption proof a running CRC-32 (`u32`, was a 32 byte
 /// BLAKE2b digest) over each batch's version, address and member-frame CRC
 /// (payload change in place).
-const PROTOCOL: u32 = 47;
+/// 48 removes `lease_next` from AdoptLiveExtent and the successor lease from
+/// its reply (payloads change in place).
+const PROTOCOL: u32 = 48;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -330,11 +332,15 @@ pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
 /// `StorageNode::live_inline_export_stats` counts how often each one did.
 /// Other data requests do not use it.
 ///
-/// A fence also drains every namespace of the epoch it seals. A write that
-/// still waits for its data from a lost controller holds that drain until the
-/// target tears the controller down: at its keep-alive expiry, at most twice
-/// the 5 s the coordinator requests (`live_connect::keep_alive_tmo`), well
-/// below this bound.
+/// A fence also drains the namespaces still in use of the epoch it seals,
+/// which waits for the writes the target admitted. For a lost host that sends
+/// nothing, the target ends that wait at keep-alive expiry, at most twice the
+/// 5 s the coordinator requests (`live_connect::keep_alive_tmo`). No such
+/// bound holds while the host's keep-alives continue and one I/O queue stalls,
+/// while a write is blocked on the owner's disk, or for a controller whose
+/// keep-alive was raised to 60..=255 s for its delete
+/// (`delete_keep_alive_tmo`). This timeout does not stop a drain: the request
+/// fails and the owner goes on with the fence.
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_millis(34_500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -949,7 +955,6 @@ enum Request {
         token: [u8; 16],
         through: u64,
         close: bool,
-        lease_next: bool,
     },
     /// Tag 19.
     OpenLiveExports { authority_epoch: u64 },
@@ -1138,8 +1143,8 @@ impl Request {
             // fence revokes every export). The grant itself is memory work and
             // stays short.
             | Self::LeaseLiveExtent { .. } => true,
-            Self::AdoptLiveExtent { lease_next, .. } => *lease_next,
-            Self::ReleaseLiveEpochPin { .. }
+            Self::AdoptLiveExtent { .. }
+            | Self::ReleaseLiveEpochPin { .. }
             | Self::LiveTargetStats
             | Self::ProcessResources { .. } => false,
             Self::ReadEvidence { evict, .. } => *evict,

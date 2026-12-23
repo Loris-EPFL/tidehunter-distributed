@@ -1596,12 +1596,6 @@ impl PartitionLog {
         ))
     }
 
-    /// [`Self::check_file_cap`] of the file the next live grant would start in.
-    pub(crate) fn check_next_grant_file_cap(&self) -> Result<(), StorageError> {
-        let file = self.next_live_grant_file_index()?;
-        self.check_file_cap(&self.state.lock(), file)
-    }
-
     /// Validate without changing the allocator; both grant paths use this check.
     fn validate_live_extent_grant(
         &self,
@@ -3956,43 +3950,6 @@ impl PartitionLog {
             .ok_or(StorageError::Sealed)?
             .position()
             .div_ceil(self.config().wal_file_bytes))
-    }
-
-    /// File index the next live grant would start in: the open extent's end
-    /// when one is open, otherwise the writer position.
-    pub fn next_live_grant_file_index(&self) -> Result<u64, StorageError> {
-        let state = self.state.lock();
-        if !state.live {
-            return Err(StorageError::Invalid("not a live WAL stream"));
-        }
-        let start = if let Some(open) = state.open_live_extent.as_ref() {
-            open.extent.end
-        } else {
-            state
-                .writer
-                .as_ref()
-                .ok_or(StorageError::Sealed)?
-                .position()
-        };
-        Ok(start / self.config().wal_file_bytes)
-    }
-
-    /// Test hook: create files `1..=through` through the mapper.
-    #[cfg(test)]
-    pub(crate) fn prepare_files_for_test(&self, through: u64) {
-        let preparer = {
-            let state = self.state.lock();
-            state
-                .writer
-                .as_ref()
-                .expect("live writer")
-                .external_file_preparer()
-        };
-        for file in 1..=through {
-            preparer
-                .ensure(crate::wal::position::WalFileId::from_u64(file))
-                .unwrap_or_else(|error| panic!("prepare file {file}: {error}"));
-        }
     }
 
     /// Test hook: place the allocator at `position` and set the durable

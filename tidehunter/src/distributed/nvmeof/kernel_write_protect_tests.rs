@@ -173,18 +173,20 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
     controller
         .disconnect(Instant::now() + Duration::from_secs(20))
         .expect("disconnect the remote controller");
+    // A read-only open also requires the host and the identify data to report
+    // the namespace write-protected.
     let (mut controller, namespace) = connections
         .connect(
             &target,
             &config.host_nqn,
             rand::random::<[u8; 16]>(),
-            LiveNamespaceAccess::ReadWrite,
+            LiveNamespaceAccess::ReadOnly,
             ControllerAdoption::Fresh {
                 owner_incarnation: None,
             },
             Instant::now() + Duration::from_secs(20),
         )
-        .expect("connect after the drain");
+        .expect("connect read-only after the drain");
     let drained_path = namespace.namespace_path.clone();
     drop(namespace);
     assert!(

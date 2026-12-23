@@ -1588,7 +1588,7 @@ def _contract_core_matrix(spec, sources):
 FOCUSED_SELECTIONS = ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS,
                       "campaign_b_w1", "campaign_b_w2", "campaign_b_w4_k",
                       "campaign_b_w4_k_rehearsal")
-FOCUSED_COUNTS = {"nvmeof_path_compact": 123, "nvmeof_path_core": 53, "nvmeof_path_fix": 29,
+FOCUSED_COUNTS = {"nvmeof_path_compact": 123, "nvmeof_path_core": 53, "nvmeof_path_fix": 27,
                   "nvmeof_first_put": 12, "nvmeof_contracts": 30, "nvmeof_contracts_crossing": 31,
                   "nvmeof_contracts_crossing2": 32, "nvmeof_parallel_writes": 44, "nvmeof_single_caller": 20, "valkey_rdma_reads": 22,
                   "nvmeof_reads_geometry": 74, "nvmeof_reads_geometry_rest": 20, "nvmeof_reads_geometry_rest2": 18}
@@ -1630,7 +1630,7 @@ NVMEOF_PATH_SETTING_KEYS = {
 _FOCUSED_GROUP_COUNTS = {
     "nvmeof_path_compact": {"G18N": 32, "G18W": 19, "G18R": 24, "G18M": 18, "G18B": 22, "G18X": 8},
     "nvmeof_path_core": {"G18N": 17, "G18W": 11, "G18R": 12, "G18M": 7, "G18B": 4, "G18X": 2},
-    "nvmeof_path_fix": {"G19W": 15, "G19R": 5, "G19N": 8, "G19X": 1},
+    "nvmeof_path_fix": {"G19W": 13, "G19R": 5, "G19N": 8, "G19X": 1},
     "nvmeof_first_put": {"G20W": 9, "G20R": 1, "G20N": 2},
     "nvmeof_contracts": {"G21W": 12, "G21R": 8, "G21N": 10},
     "nvmeof_contracts_crossing": {"G21W": 12, "G21R": 8, "G21N": 10, "G22W": 1},
@@ -1898,6 +1898,8 @@ def _clone_job(result, selection, item, group, *, case_label=None, **overrides):
     if job["backend"] != "native":
         job["history_persistence"] = "wal_replay"
     if job.get("nvmeof_route") == "live":
+        # The engine always leases ahead. `live_lease_ahead` stays as a constant
+        # label because the sealed job documents and their case ids carry it.
         job.update(live_lease_ahead=True, live_polled_writes=False)
     job.update(overrides)
     identity = hashlib.sha256(json.dumps(
@@ -1916,8 +1918,6 @@ def _nvmeof_path_fix(path):
         return _clone_source(path, "G18W", backend, size, concurrency, repeat,
                       durability_tier=tier, diagnostics=None, measurement_operations=4096)
     leased64 = [_clone_job(result, "nvmeof_path_fix", put(size=65536, concurrency=16, repeat=r), "G19W") for r in (0, 1)]
-    for r in (0, 1):
-        _clone_job(result, "nvmeof_path_fix", put(size=65536, concurrency=16, repeat=r), "G19W", live_lease_ahead=False)
     for concurrency in (1, 16):
         for r in (0, 1):
             _clone_job(result, "nvmeof_path_fix", put(concurrency=concurrency, repeat=r), "G19W")
@@ -4180,8 +4180,8 @@ def admit_live_write_contract(job, backend_info):
                     "poll_queues": job["live_poll_queues"]}
         if (configuration.get("live_export_mode", "per_owner") != "per_owner"
                 or configuration.get("live_queue_geometry") != geometry
-                or any(configuration.get(key, None if key in job else default) != job.get(key, default)
-                       for key, default in (("live_lease_ahead", True), ("live_polled_writes", False)))):
+                or configuration.get("live_polled_writes", None if "live_polled_writes" in job else False)
+                != job.get("live_polled_writes", False)):
             raise ValueError("live export mode or queue geometry differs")
     if job.get("selection") in ("nvmeof_parallel_writes", "nvmeof_single_caller", "nvmeof_f6", "nvmeof_f6b", "nvmeof_f8", "nvmeof_f7_highmem32", "nvmeof_reads_geometry", "nvmeof_reads_geometry_rest", "nvmeof_reads_geometry_rest2", "valkey_rdma_reads") and job["live_write_mode"] == "leased":
         configuration = backend_info.get("configuration", {})

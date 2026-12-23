@@ -385,23 +385,6 @@ impl<T> ProbedMutex<T> {
     pub(crate) fn lock_parking(&self) -> MutexGuard<'_, T> {
         mutex_lock_parking(self.class, &self.inner)
     }
-
-    /// One non-blocking acquisition: `None` when the mutex is busy, which is a
-    /// contention for the class. Nothing blocked, so no wait is recorded; a
-    /// snapshot that retries on `None` counts each attempt.
-    pub(crate) fn try_lock(&self) -> Option<MutexProbe<'_, T>> {
-        let acquisitions = acquisition(self.class);
-        match self.inner.try_lock() {
-            Some(guard) => Some(MutexProbe {
-                guard,
-                _arm: sampled_hold(self.class, acquisitions),
-            }),
-            None => {
-                contended(self.class);
-                None
-            }
-        }
-    }
 }
 
 /// A `parking_lot::RwLock` read acquisition charged to `class`.

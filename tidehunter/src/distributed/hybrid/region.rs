@@ -240,7 +240,7 @@ impl HybridControlRegion {
 
 /// The most cells `shape` can name in a control region: the exact count of
 /// every uniform keyspace. A prefix-addressed keyspace has a data-dependent
-/// cell set, bounded only by the region file limit, so it adds no static bound.
+/// cell set, so it adds no static bound.
 pub(crate) fn max_region_cells(shape: &KeyShape) -> usize {
     shape
         .iter_ks()

@@ -675,8 +675,8 @@ Seal and approval follow the leased A/B rules above. If the many-files canary
 `live_export_mode: "per_file"` in each live job, generate the matrix again and
 seal again. A new launch needs a new approval.
 
-`nvmeof_path_fix` (37 cases, run 13) is the confirmation selection for the `wal_replay` owner history,
-lease-ahead and polled writes. It uses the same hosts, reservation, expiry and commands (`SELECTION` =
+`nvmeof_path_fix` (27 cases) is the confirmation selection for the `wal_replay` owner history
+and polled writes. It uses the same hosts, reservation, expiry and commands (`SELECTION` =
 `nvmeof_path_fix`). Its first 8 cases are canaries; the fourth stops the run when its cold read is not
 device-served.
 
