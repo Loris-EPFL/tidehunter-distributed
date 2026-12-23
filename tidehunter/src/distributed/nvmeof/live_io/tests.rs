@@ -206,6 +206,44 @@ fn fixture() -> (tempdir::TempDir, LiveIo) {
 }
 
 #[test]
+fn a_replaced_namespace_takes_the_next_writes() {
+    let wake = crate::distributed::sys::eventfd().expect("a wake eventfd");
+    let (dir, mut io) = fixture();
+    let second = dir.path().join("next");
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&second)
+        .unwrap()
+        .set_len(8192)
+        .unwrap();
+    let next = Arc::new(
+        LiveNamespace::open_local_file(&second, 8192, 4096, LiveNamespaceAccess::ReadWrite)
+            .unwrap(),
+    );
+    let first_data = write_pattern(&mut io, 0, 3);
+
+    // Not harvested yet, so the write is still in flight.
+    io.submit_write(7, 4096, &[1; 4096], Instant::now() + PROGRESS_CAP)
+        .unwrap();
+    assert!(
+        io.replace_namespace(Arc::clone(&next)).is_err(),
+        "a queue with a write in flight keeps its namespace"
+    );
+    completion(&mut io);
+
+    // Registering queues a wake poll that no enter has taken yet.
+    io.register_worker_wake(wake.as_raw_fd()).unwrap();
+    io.replace_namespace(next).unwrap();
+    let next_data = write_pattern(&mut io, 0, 5);
+    assert_eq!(
+        std::fs::read(dir.path().join("wal")).unwrap()[..4096],
+        first_data
+    );
+    assert_eq!(std::fs::read(second).unwrap()[..4096], next_data);
+}
+
+#[test]
 fn polled_ring_reads_or_reports_unsupported() {
     fn unsupported(error: LiveIoError) {
         let LiveIoError::Io(error) = error else {
