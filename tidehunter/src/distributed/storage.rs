@@ -1932,8 +1932,8 @@ impl PartitionLog {
                     validated,
                 } in prepared.into_iter().flatten()
                 {
-                    let result = validated.and_then(|validated| {
-                        self.publish_adoption_frame(&mut state, &mut open, start, len, validated)
+                    let result = validated.and_then(|group| {
+                        self.publish_adoption_frame(&mut state, &mut open, start, len, group)
                     });
                     adoption_round_span.set_end_a(open.adoption.adopted_end);
                     #[cfg(test)]
@@ -2347,8 +2347,8 @@ impl PartitionLog {
             len,
             open.extent.segment.bytes,
         )?;
-        let validated = self.decode_live_frame(&frame)?;
-        let step = self.publish_adoption_frame(state, open, start, len, validated)?;
+        let group = self.decode_live_frame(&frame)?;
+        let step = self.publish_adoption_frame(state, open, start, len, group)?;
         // Publication dropped the group and every slice of `frame`, so the read
         // allocation returns to the extent instead of being reallocated.
         open.buffer = frame.into_vec();
@@ -2361,7 +2361,7 @@ impl PartitionLog {
         open: &mut OpenLiveExtent,
         start: u64,
         len: u64,
-        validated: ValidatedLiveFrame,
+        group: CompleteGroup,
     ) -> Result<LiveFrameStep, StorageError> {
         for batch in group.batches() {
             // A version names one batch. An operation id can return with a new

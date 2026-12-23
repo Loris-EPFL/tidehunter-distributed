@@ -972,7 +972,7 @@ fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
         .writer
         .close_leased_extent(&mut Vec::new(), None)
         .unwrap();
-    source.writer.fence_to(3).unwrap();
+    source.writer.fence_to(3, Vec::new()).unwrap();
     let mut client = source.client();
     open_archive(&mut client, 3);
     let mut clients = [client];
@@ -999,6 +999,7 @@ fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
         partition: PARTITION_SPILL,
         generation,
         replay_from: 0,
+        synced_end: 0,
     });
     let _hook = hooks::install(move |_| std::thread::sleep(APPLY));
     let mut transport = ReplayTransport {

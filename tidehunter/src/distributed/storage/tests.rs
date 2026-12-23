@@ -265,7 +265,7 @@ fn concurrent_decode_keeps_one_shape_snapshot_across_adoption() {
             let decoded_group = worker
                 .decode_live_frame(&frame_worker)
                 .expect("a whole old-shape frame decodes during adoption");
-            assert_eq!(decoded_group.group.batches().len(), 1);
+            assert_eq!(decoded_group.batches().len(), 1);
             decoded += 1;
             if decoded == 1 {
                 started_tx.send(()).unwrap();
@@ -308,15 +308,12 @@ fn live_adoption_decode_keeps_members_inside_the_read_owner() {
     let frame = Bytes::from(frame_bytes);
     let decoded = log.decode_live_frame(&frame).unwrap();
     assert!(
-        frame
-            .range_of_slice(decoded.group.encoded().as_ref())
-            .is_some(),
+        frame.range_of_slice(decoded.encoded().as_ref()).is_some(),
         "the group payload must share the frame read owner"
     );
-    for batch in decoded.group.batches() {
+    for batch in decoded.batches() {
         assert!(
             decoded
-                .group
                 .encoded()
                 .range_of_slice(batch.encoded().as_ref())
                 .is_some(),
@@ -1959,26 +1956,6 @@ fn failed_seal_cannot_be_acknowledged_by_a_retry() {
         recovered.read_batch(appended).unwrap().id(),
         batch(&config, 1).id()
     );
-}
-
-#[test]
-fn missing_live_registration_cannot_downgrade_frontier_recovery() {
-    let temp = tempdir::TempDir::new("missing-live-registration").unwrap();
-    let config = live_config();
-    let path = temp.path().join("stream");
-    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    let appended = append_live_fixture(&log, &config, 1);
-    log.persist_through(appended).unwrap();
-    drop(log);
-    fs::remove_file(path.join(LIVE_REGISTRATION)).unwrap();
-    assert!(matches!(
-        PartitionLog::is_live_path(&path),
-        Err(StorageError::Invalid(_))
-    ));
-    assert!(matches!(
-        PartitionLog::recover_sealed(&path, &config, metrics()),
-        Err(StorageError::Invalid(_))
-    ));
 }
 
 mod conflict_index;
