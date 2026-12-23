@@ -1,7 +1,7 @@
 # Distributed write-durability tiers
 
-Code: `tidehunter/src/distributed/durability/` (`mod.rs`, `frontier.rs`, `native.rs`, `tests.rs`). Code for durable-prefix recovery: `tidehunter/src/distributed/remote_db/durable_cut.rs`.
-`ReceiptDurability` is an in-memory label. Durable-prefix recovery adds one coordinator file (`durable-cut.v1`, see [Native recovery](#native-recovery-durable-prefix)). It also adds the owner `DurableProgress` request. The wire tag is frozen in `tidehunter/src/distributed/tcp/wire_tag_tests.rs`.
+Code: `tidehunter/src/distributed/durability/` (`mod.rs`, `frontier.rs`, `tests.rs`). Code for durable-prefix recovery: `tidehunter/src/distributed/remote_db/durable_cut.rs`.
+Durable-prefix recovery adds one coordinator file (`durable-cut.v1`, see [Native recovery](#native-recovery-durable-prefix)). It also adds the owner `DurableProgress` request. The wire tag is frozen in `tidehunter/src/distributed/tcp/wire_tag_tests.rs`.
 
 ## Decision
 
@@ -24,11 +24,10 @@ it stores the region. Explicit flush is a separate barrier.
 
 | Property | Native |
 |---|---|
-| Receipt label (`ReceiptDurability::as_str`) | `appended` |
 | Acknowledgement condition | owner **appended** frontier covers the batch |
 | Waits for fsync | no |
 | Background fsync | native cadence, no age bound by default; immediately when requested |
-| Explicit flush | `native::flush`, `frontier::flush_all` |
+| Explicit flush | `frontier::flush_all` |
 | Matched benchmark cohort (`comparison_cohort`) | `native_pagecache` |
 
 Source of the contract: Tidehunter paper §3.1 and §5
@@ -72,8 +71,7 @@ Positions are byte offsets in the owner WAL. A completed range is `[start, end)`
 * **Synced frontier** (`Frontier::synced`): the highest offset below which every position is durable. Only the syncer advances it, after its fsync callback returned `Ok`.
 * **Syncer** (`Syncer::spawn`): one thread for each owner WAL. It captures the whole appended frontier. It calls `sync(end)` once, without any lock. Then it publishes the synced frontier and wakes the waiters. Every batch that completed during the fsync is covered by the next call. Group commit needs no per-request queue.
 * **Cadence** (`SyncPolicy`, default `SyncPolicy::native(fragment_bytes)`): the syncer runs when the appended frontier is past a fragment boundary above the synced frontier. Native Tidehunter syncs a WAL map when it is finalized (paper §3.1, no other trigger). `fragment_bytes` is the owner storage `fragment_bytes`. Pass it to `DurabilityConfig::frontier_config(start, fragment_bytes)`. The syncer also runs immediately when any waiter exists. `max_unsynced_age_ms: Option<u64>` (config key `max_unsynced_age_ms`, default `None`) is an opt-in extra sync trigger. It is stronger than native. It is not a guaranteed bound (see the failure matrix). It is not part of the native-matched contract. A run that sets it is not a native-matched run and must say so.
-* **Waiters** block on condition variables. `wait_appended` is the acknowledgement. `request_sync` + `wait_flush` is the flush.
-* **Flush**: `native::flush(frontier, deadline)` takes the appended frontier at the call. It requests a sync of that frontier. It waits until the synced frontier reaches it. It therefore covers everything acknowledged before the call.
+* **Waiters** block on condition variables. The acknowledgement waits for none of them: the appended frontier covers a batch once its writer publishes it. `request_sync` + `wait_flush` is the flush of one owner: it takes the appended frontier at the call and waits until the synced frontier reaches it, so it covers everything acknowledged before the call.
 * **`flush_all(owners, deadline)`**: it starts a flush on every owner (`FlushTarget::begin_flush`). Then it waits for all of them against one deadline (`finish_flush`). The fsyncs run in parallel on the owner syncers. The report has one result for each owner. One failing owner does not hide the others. The coordinator implements `FlushTarget` for a remote owner client. Begin means send the request. Finish means await the reply.
 
 ## Recovery invariant
@@ -185,8 +183,8 @@ Partial rebuild of one owner is not supported. Do not try to rebuild only the lo
 ## Counters (`Frontier::stats`)
 
 Lag between appended and synced is unbounded by design under the native cadence. Monitor it. The lag counters are `lag_bytes`, `lag_batches`, `lag_age` now, and `peak_lag_*` at the start of any fsync.
-The syncer counters are `fsync_calls`, `fsync_failures`, `fsync_bytes`, `fsync_batches`, `max_batches_per_fsync` and `batches_per_fsync()`.
-The wait counters show waits that blocked, with the blocked time: `appended_waits`, `synced_waits`, `flush_requests`, `flush_waits`, `flush_wait_ns`, `flush_wait_max_ns`.
+The syncer counters are `fsync_calls`, `fsync_failures`, `fsync_bytes`, `fsync_batches` and `max_batches_per_fsync`.
+The wait counters show waits that blocked, with the blocked time: `flush_requests`, `flush_waits`, `flush_wait_ns`, `flush_wait_max_ns`.
 The completion buffer counters are `pending_completions`, `peak_pending_completions` and `completion_full_waits`.
 `lag_age` of the oldest unsynced position overestimates the age of positions appended during an fsync. Those positions count from the fsync start. Use `peak_lag_*` and `lag_*` to see whether the triggers keep up. Nothing in this module limits lag.
 
