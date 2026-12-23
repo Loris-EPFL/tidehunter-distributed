@@ -893,12 +893,13 @@ impl LiveIo {
 
     /// Point this queue's own namespace at `namespace`, keeping the ring and
     /// its buffers. Refused while an operation is queued or in flight, so no
-    /// write planned for the old namespace can reach a device afterwards.
+    /// write planned for the old namespace can reach a device afterwards. A
+    /// queued wake poll names no file and stays.
     pub(crate) fn replace_namespace(
         &mut self,
         namespace: Arc<LiveNamespace>,
     ) -> Result<(), LiveIoError> {
-        if self.closed || !self.operations.is_empty() || !self.queued.is_empty() {
+        if self.closed || !self.operations.is_empty() {
             return Err(LiveIoError::Invalid("queue is closed or busy"));
         }
         if self.namespace.is_none() {

@@ -1410,22 +1410,33 @@ fn record_tail_completion(
 /// The helper that opens the next WAL file's namespace ahead of the switch. At
 /// most one runs; dropping joins it, which its connect deadline bounds.
 #[derive(Default)]
-struct Attacher(Option<std::thread::JoinHandle<()>>);
+struct Attacher {
+    helper: Option<std::thread::JoinHandle<()>>,
+    /// Namespace UUID of the last file a helper was started for.
+    file: Option<[u8; 16]>,
+}
 
 impl Attacher {
-    fn start(&mut self, open: impl FnOnce() + Send + 'static) {
-        if self.0.as_ref().is_some_and(|helper| !helper.is_finished()) {
+    /// Run `open` for the file of `uuid`, once per file.
+    fn start(&mut self, uuid: [u8; 16], open: impl FnOnce() + Send + 'static) {
+        if self.file == Some(uuid)
+            || self
+                .helper
+                .as_ref()
+                .is_some_and(|helper| !helper.is_finished())
+        {
             return;
         }
         self.join();
-        self.0 = std::thread::Builder::new()
+        self.helper = std::thread::Builder::new()
             .name("wal-attach".into())
             .spawn(open)
             .ok();
+        self.file = Some(uuid);
     }
 
     fn join(&mut self) {
-        if let Some(helper) = self.0.take() {
+        if let Some(helper) = self.helper.take() {
             // A panicked helper left nothing behind; the switch opens the file.
             let _ = helper.join();
         }
@@ -2546,7 +2557,7 @@ impl super::Client {
         let (host_nqn, host_id) = (config.host_nqn.clone(), config.host_id);
         let timeout = std::time::Duration::from_millis(config.connect_timeout_ms);
         let owner_incarnation = Some(self.connected_status().incarnation);
-        self.live_leased.attacher.start(move || {
+        self.live_leased.attacher.start(binding.uuid, move || {
             let deadline = std::time::Instant::now() + timeout;
             let Ok((lease, ..)) = pool.acquire_shared(
                 &target,
@@ -3020,7 +3031,8 @@ impl super::Client {
                     "live DMA remains owned; detach failed queue for drain",
                 ));
             }
-            previous = self.live_writer.take();
+            // A ring whose enter failed takes no more writes: build a new one.
+            previous = self.live_writer.take().filter(|writer| !writer.io.fatal());
         }
         // Move the grant out for the open: the helper needs `&mut self` and a
         // reference to the grant, which the borrow checker cannot split across

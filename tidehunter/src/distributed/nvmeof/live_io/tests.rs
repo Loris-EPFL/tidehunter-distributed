@@ -207,6 +207,7 @@ fn fixture() -> (tempdir::TempDir, LiveIo) {
 
 #[test]
 fn a_replaced_namespace_takes_the_next_writes() {
+    let wake = crate::distributed::sys::eventfd().expect("a wake eventfd");
     let (dir, mut io) = fixture();
     let second = dir.path().join("next");
     OpenOptions::new()
@@ -231,6 +232,8 @@ fn a_replaced_namespace_takes_the_next_writes() {
     );
     completion(&mut io);
 
+    // Registering queues a wake poll that no enter has taken yet.
+    io.register_worker_wake(wake.as_raw_fd()).unwrap();
     io.replace_namespace(next).unwrap();
     let next_data = write_pattern(&mut io, 0, 5);
     assert_eq!(
