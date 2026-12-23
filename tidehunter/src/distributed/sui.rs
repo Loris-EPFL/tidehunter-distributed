@@ -17,13 +17,14 @@ use super::codec::Mutation;
 use super::remote_db::{ConcurrentRemoteDatabase, RemoteDatabase, RemoteDatabaseConfig};
 use super::write_timeline::{WriteTimelineExport, WriteTimelineSample, WriteTimelineStage};
 use crate::config::Config;
-use crate::context::DbOpKind;
+use crate::context::{DbOpKind, WalEntryKind};
 use crate::db::{Db as NativeDb, DbError};
 use crate::key_shape::{KeyShape, KeySpace};
 use crate::lock_metrics::{self, LockClass, ShardedCounter};
 use crate::metrics::{MetricHistogram, MetricIntCounter, Metrics, TimerExt};
 use crate::minibytes::Bytes;
 use parking_lot::RwLock;
+use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -603,33 +604,103 @@ impl Remote {
 /// its backend, so each call is observed exactly once and internal work
 /// (relocation, snapshots, retries, audits) is not counted. The label values
 /// are native's: `get` per key of a `multi_get`, `exists` per key of a
-/// `multi_exists`, and `write_batch` with the native untagged `ks=""`.
+/// `multi_exists`, `insert` and `remove` per keyspace, and `write_batch` with
+/// the native untagged `ks=""`. A committed write also counts, as native does,
+/// its WAL record bytes per keyspace and kind, and a batch its puts and
+/// deletes.
 struct EngineOpMetrics {
     get: Vec<MetricHistogram>,
     exists: Vec<MetricHistogram>,
+    insert: Vec<MetricHistogram>,
+    remove: Vec<MetricHistogram>,
+    record_bytes: Vec<MetricIntCounter>,
+    tombstone_bytes: Vec<MetricIntCounter>,
+    batch_puts: MetricIntCounter,
+    batch_deletes: MetricIntCounter,
     write_batch: MetricHistogram,
     write_batch_times: MetricIntCounter,
 }
 
+/// The WAL bytes of the native record frame of `mutation`.
+fn record_frame_bytes(mutation: &Mutation) -> u64 {
+    (super::frame::RECORD_HEADER_LEN + mutation.native_len()) as u64
+}
+
+/// What native counts for one batch, taken before the batch moves into its
+/// commit and recorded only when the commit succeeds.
+#[derive(Default)]
+struct BatchTally {
+    puts: u64,
+    deletes: u64,
+    /// Record and tombstone bytes of each keyspace the batch names.
+    bytes: SmallVec<[(KeySpace, u64, u64); 8]>,
+}
+
+impl BatchTally {
+    fn of(mutations: &[Mutation]) -> Self {
+        let mut tally = Self::default();
+        for mutation in mutations {
+            let (keyspace, put) = match mutation {
+                Mutation::Put { keyspace, .. } => (*keyspace, true),
+                Mutation::Delete { keyspace, .. } => (*keyspace, false),
+                Mutation::DropCells { .. } => continue,
+            };
+            let at = tally
+                .bytes
+                .iter()
+                .position(|(known, ..)| *known == keyspace)
+                .unwrap_or_else(|| {
+                    tally.bytes.push((keyspace, 0, 0));
+                    tally.bytes.len() - 1
+                });
+            let bytes = record_frame_bytes(mutation);
+            if put {
+                tally.puts += 1;
+                tally.bytes[at].1 += bytes;
+            } else {
+                tally.deletes += 1;
+                tally.bytes[at].2 += bytes;
+            }
+        }
+        tally
+    }
+}
+
 impl EngineOpMetrics {
     fn new(metrics: &Metrics, shape: &KeyShape) -> Self {
+        let ops = |op: DbOpKind| -> Vec<MetricHistogram> {
+            shape
+                .iter_ks()
+                .map(|ks| {
+                    metrics
+                        .db_op_mcs
+                        .with_label_values(&[op.as_ref(), ks.name()])
+                })
+                .collect()
+        };
+        let wal_bytes = |kind: WalEntryKind| -> Vec<MetricIntCounter> {
+            shape
+                .iter_ks()
+                .map(|ks| {
+                    metrics
+                        .wal_written_bytes_type
+                        .with_label_values(&[kind.as_ref(), ks.name()])
+                })
+                .collect()
+        };
         Self {
-            get: shape
-                .iter_ks()
-                .map(|ks| {
-                    metrics
-                        .db_op_mcs
-                        .with_label_values(&[DbOpKind::Get.as_ref(), ks.name()])
-                })
-                .collect(),
-            exists: shape
-                .iter_ks()
-                .map(|ks| {
-                    metrics
-                        .db_op_mcs
-                        .with_label_values(&[DbOpKind::Exists.as_ref(), ks.name()])
-                })
-                .collect(),
+            get: ops(DbOpKind::Get),
+            exists: ops(DbOpKind::Exists),
+            insert: ops(DbOpKind::Insert),
+            remove: ops(DbOpKind::Remove),
+            record_bytes: wal_bytes(WalEntryKind::Record),
+            tombstone_bytes: wal_bytes(WalEntryKind::Tombstone),
+            batch_puts: metrics
+                .write_batch_operations
+                .with_label_values(&["", "put"]),
+            batch_deletes: metrics
+                .write_batch_operations
+                .with_label_values(&["", "delete"]),
             // Native's batch op carries the batch tag in the `ks` label; the
             // Sui adapter has no tags, so it uses native's default empty tag.
             write_batch: metrics.db_op_mcs.with_label_values(&["write_batch", ""]),
@@ -646,6 +717,32 @@ impl EngineOpMetrics {
 
     fn exists_timer(&self, ks: KeySpace) -> impl Drop + '_ {
         self.exists[ks.as_usize()].mcs_timer_ref()
+    }
+
+    /// The timer of one `insert`, or of one `remove` when `delete` is set.
+    fn single_timer(&self, ks: KeySpace, delete: bool) -> impl Drop + '_ {
+        let ops = if delete { &self.remove } else { &self.insert };
+        ops[ks.as_usize()].mcs_timer_ref()
+    }
+
+    /// The WAL bytes of one committed `insert` or `remove`.
+    fn record_single(&self, ks: KeySpace, delete: bool, bytes: u64) {
+        let counters = if delete {
+            &self.tombstone_bytes
+        } else {
+            &self.record_bytes
+        };
+        counters[ks.as_usize()].inc_by(bytes);
+    }
+
+    /// The WAL bytes and operations of one committed batch.
+    fn record_batch(&self, tally: &BatchTally) {
+        for &(ks, records, tombstones) in &tally.bytes {
+            self.record_bytes[ks.as_usize()].inc_by(records);
+            self.tombstone_bytes[ks.as_usize()].inc_by(tombstones);
+        }
+        self.batch_puts.inc_by(tally.puts);
+        self.batch_deletes.inc_by(tally.deletes);
     }
 
     fn write_batch_timer(&self) -> impl Drop {
@@ -1948,10 +2045,10 @@ impl Db {
         }
         self.commit_one(ks, key.into(), None)
     }
-    /// One remote put, or a delete without `value`: the commit of a one-member
-    /// [`WriteBatch`], with the same gate and capture records, and no builder.
-    /// The builder holds an `Arc<Db>`, so each write would change the count
-    /// that all writers share.
+    /// One remote put, or a delete without `value`: one record committed with
+    /// the gate and capture records of a [`WriteBatch`], and no builder. The
+    /// builder holds an `Arc<Db>`, so each write would change the count that
+    /// all writers share. Its metrics are native's `insert` or `remove`.
     fn commit_one(&self, keyspace: KeySpace, key: Bytes, value: Option<Bytes>) -> Result<()> {
         let mut capture = kv_capture::Batch::begin(self.capture_id);
         if let Some(capture) = &mut capture {
@@ -1965,10 +2062,21 @@ impl Db {
             },
             None => Mutation::Delete { keyspace, key },
         };
+        let delete = matches!(mutation, Mutation::Delete { .. });
+        let bytes = record_frame_bytes(&mutation);
         let result = {
             let _gate = self.commit_gate();
-            self.commit_remote(vec![mutation], None)
+            let _timer = self
+                .engine_ops
+                .as_ref()
+                .map(|metrics| metrics.single_timer(keyspace, delete));
+            self.commit_window(vec![mutation], None)
         };
+        if result.is_ok()
+            && let Some(metrics) = &self.engine_ops
+        {
+            metrics.record_single(keyspace, delete, bytes);
+        }
         if let Some(capture) = capture {
             capture.finish(result.is_ok());
         }
@@ -1992,14 +2100,12 @@ impl Db {
         }
         Ok(())
     }
+    /// Commit one [`WriteBatch`] with native's batch metrics.
     fn commit_remote(
         &self,
         mutations: Vec<Mutation>,
         sample: Option<WriteTimelineSample>,
     ) -> Result<()> {
-        let Backend::Remote(remote) = &self.backend else {
-            return Err(error("not a remote database"));
-        };
         if mutations.is_empty() {
             return self.validate_cached_read();
         }
@@ -2011,6 +2117,26 @@ impl Db {
             .engine_ops
             .as_ref()
             .map(EngineOpMetrics::write_batch_times_timer);
+        let tally = self
+            .engine_ops
+            .as_ref()
+            .map(|metrics| (metrics, BatchTally::of(&mutations)));
+        let result = self.commit_window(mutations, sample);
+        if result.is_ok()
+            && let Some((metrics, tally)) = tally
+        {
+            metrics.record_batch(&tally);
+        }
+        result
+    }
+    fn commit_window(
+        &self,
+        mutations: Vec<Mutation>,
+        sample: Option<WriteTimelineSample>,
+    ) -> Result<()> {
+        let Backend::Remote(remote) = &self.backend else {
+            return Err(error("not a remote database"));
+        };
         self.operations.fetch_add(1, Ordering::Relaxed);
         self.run_commit(&remote.write_commit, || {
             remote
