@@ -4,6 +4,88 @@
 use super::*;
 
 impl LiveIo {
+    pub(crate) fn stats(&self) -> LiveIoStats {
+        self.stats
+    }
+
+    /// Writes one aligned whole frame, copied into an owned buffer.
+    pub(crate) fn submit_write(
+        &mut self,
+        id: u64,
+        offset: u64,
+        data: &[u8],
+        deadline: Instant,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        let namespace = self.own_namespace()?;
+        if namespace.access != LiveNamespaceAccess::ReadWrite {
+            return Err(LiveIoError::Invalid("namespace is read only"));
+        }
+        let (start, size, member) = self.range(namespace.bytes, offset, data.len())?;
+        if member != 0 || size != data.len() {
+            return Err(LiveIoError::Invalid("write must cover aligned whole frame"));
+        }
+        self.submit(
+            id,
+            smallvec::smallvec![PlannedRead {
+                file_index: 0,
+                direct_fd: None,
+                offset: start,
+                len: size,
+                members: smallvec::smallvec![MemberSlice {
+                    index: 0,
+                    start: 0,
+                    len: size,
+                }],
+            }],
+            Some(WriteData::Borrowed(data)),
+            deadline,
+            Instant::now(),
+            None,
+        )
+    }
+
+    /// Plan one read against this queue's own namespace.
+    pub(crate) fn plan_read_request(
+        &self,
+        ranges: &[(u64, usize)],
+    ) -> Result<ReadPlan, LiveIoError> {
+        let namespace = self
+            .namespace
+            .as_ref()
+            .ok_or(LiveIoError::Invalid("queue has no own namespace"))?;
+        let reads = self.plan_reads_single(0, namespace.bytes, ranges)?;
+        Ok(ReadPlan { reads })
+    }
+
+    /// Submit a read planned against this queue's own namespace.
+    pub(crate) fn submit_planned_reads_traced(
+        &mut self,
+        id: u64,
+        plan: ReadPlan,
+        deadline: Instant,
+        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        self.submit_planned(id, plan, deadline, Instant::now(), trace, true)
+    }
+
+    /// Plan and submit one read against this queue's own namespace.
+    pub(crate) fn submit_reads(
+        &mut self,
+        id: u64,
+        ranges: &[(u64, usize)],
+        deadline: Instant,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        let plan = self.plan_read_request(ranges)?;
+        self.submit_planned_reads_traced(id, plan, deadline, None)
+    }
+
+    /// Cancellation does not release ownership or imply that a write had no effect.
+    pub(crate) fn cancel(&mut self, id: u64) {
+        if let Some(r) = self.requests.get_mut(&id) {
+            r.cancelled_at.get_or_insert_with(Instant::now);
+        }
+    }
+
     /// Wake-poll CQEs reaped so far. Test only: proves a producer write reached
     /// the ring without being mistaken for a frame completion.
     pub(crate) fn wake_poll_completions(&self) -> u64 {

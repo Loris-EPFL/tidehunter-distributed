@@ -23,6 +23,7 @@ impl Buffer {
 }
 
 pub(super) enum WriteData<'a> {
+    #[cfg(test)]
     Borrowed(&'a [u8]),
     Owned(&'a mut Option<Buffer>),
 }

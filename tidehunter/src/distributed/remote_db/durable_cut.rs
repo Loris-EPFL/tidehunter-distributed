@@ -175,8 +175,6 @@ impl CutRecord {
         })?;
         // Coordinator device attribution: not Exact output.
         super::coordinator_io::record_installed(
-            path,
-            RECORD,
             bytes.len(),
             super::coordinator_io::CoordinatorIoCategory::DurableCut,
         );
