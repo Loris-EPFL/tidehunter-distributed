@@ -684,6 +684,41 @@ def compare_arm_jobs(native_job, distributed_job):
         raise MatchedSettingsError("the arms differ: " + "; ".join(differences))
 
 
+# What an open logs when it takes NVMe queues below the configured ones to fit
+# the RDMA device's registrations; nothing else reports it.
+_QUEUE_BUDGET_LINE = re.compile(r"live (?:controller|archive) budget")
+_QUEUE_GEOMETRY = re.compile(
+    r"LiveQueueGeometry \{ io_queues: (\d+), queue_size: (\d+), poll_queues: (\d+) \}")
+_ARCHIVE_GEOMETRY = re.compile(
+    r"live archive geometry: io_queues=(\d+) queue_size=(\d+) poll_queues=(\d+)")
+
+
+def _geometry(numbers):
+    return dict(zip(("io_queues", "queue_size", "poll_queues"), map(int, numbers)))
+
+
+def queue_geometry_evidence(log_text, requested=None):
+    """The queue geometry of the opens in one log against the `requested` one.
+
+    `reduced` holds every shrink line, with the write and archive geometry it
+    left when the line states them; an empty list means the opens kept the
+    requested queues. `archive` lists the archive geometries the opens logged.
+    """
+    archive, reduced = [], []
+    for line in log_text.splitlines():
+        found = _ARCHIVE_GEOMETRY.search(line)
+        if found and _geometry(found.groups()) not in archive:
+            archive.append(_geometry(found.groups()))
+        if _QUEUE_BUDGET_LINE.search(line):
+            # "write <asked> -> <left>, archive <asked> -> <left>"
+            stated = _QUEUE_GEOMETRY.findall(line)
+            entry = {"line": line.strip()[:512]}
+            if len(stated) == 4:
+                entry.update(write=_geometry(stated[1]), archive=_geometry(stated[3]))
+            reduced.append(entry)
+    return {"requested": requested, "archive": archive, "reduced": reduced}
+
+
 def binary_sha256(path):
     """SHA-256 of an arm binary; None when the path is not given."""
     if path is None:
