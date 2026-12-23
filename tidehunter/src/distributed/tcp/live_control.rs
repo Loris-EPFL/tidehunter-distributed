@@ -106,20 +106,6 @@ impl Client {
             .as_ref()
             .filter(|archive| archive.epoch == epoch)
     }
-    /// WAL files this session can attach at `epoch`: the owner's current
-    /// exports and the archived files.
-    pub(crate) fn attachable_wal_files(&self, epoch: u64) -> u64 {
-        let current = self
-            .live_exports
-            .as_ref()
-            .filter(|(known, ..)| *known == epoch)
-            .map_or(0, |(.., count)| *count);
-        let archived = self
-            .live_archive(epoch)
-            .map_or(0, |archive| archive.entries().count() as u64);
-        current + archived
-    }
-
     pub(crate) fn live_transport(&self) -> Option<crate::distributed::nvmeof::NvmeofTransport> {
         self.live_exports
             .as_ref()
@@ -877,9 +863,7 @@ impl Client {
     }
 
     /// Replace an aborted session before the next control RPC: the read lane
-    /// calls it before its next read, and the client's lifecycle retry
-    /// ([`Client::exchange_lifecycle`]) calls it after a typed timeout on a
-    /// retry-safe request. A healthy client is left unchanged.
+    /// calls it before its next read. A healthy client is left unchanged.
     ///
     /// The aborted session leaves no session behind, so the next control RPC
     /// would otherwise find none. The fresh session reuses the client's

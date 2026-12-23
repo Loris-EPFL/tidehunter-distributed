@@ -334,23 +334,44 @@ impl Client {
     /// application reopens it. A shutdown close resumes while it still holds the
     /// writer; only after the drain took the writer is there nothing to resume.
     ///
-    /// A data break of the packed layout is never resumed. Writes the lost queue
+    /// A data break of the packed layout is not resumed. Writes the lost queue
     /// admitted may still land, and nothing drains them: a page image among them
     /// is older than the rewritten page and would erase a confirmed frame
     /// appended to it. The block layout writes each frame once, so its rewrite
-    /// is identical.
+    /// is identical. [`Self::resume_after_open_break`] is the one exception.
+    ///
+    /// The fail-stop needs no drain. A page has one image in flight and its
+    /// buffer only appends, so a late image is the newest one and holds every
+    /// confirmed byte of its page; the reopen replays what it finds. It also
+    /// stops the database when an owner stall lets two deadline windows pass
+    /// without a completion, although the lease usually stops it first.
     pub(crate) fn resume_after_break(&mut self, kind: BreakKind) -> Result<(), TcpError> {
+        self.resume_unless_unsettled(kind, false)
+    }
+
+    /// Resume after a queue that could not be opened, which carried no write.
+    /// With no detached queue and no frame or page write outstanding, every
+    /// write of the file has its completion, so no older page image exists in
+    /// any layout.
+    pub(crate) fn resume_after_open_break(&mut self) -> Result<(), TcpError> {
+        let settled = !self.live_leased.queue_detached
+            && self.live_leased.slots.is_empty()
+            && self.live_leased.packed.inflight.is_empty();
+        self.resume_unless_unsettled(BreakKind::Data, settled)
+    }
+
+    fn resume_unless_unsettled(&mut self, kind: BreakKind, settled: bool) -> Result<(), TcpError> {
         // A new attempt owns the failure flag: a refusal below or an episode
         // error sets it again, and a success leaves it clear, so a stale flag
         // can never suppress a later legitimate resume.
         self.live_leased.resume_failed = false;
-        if kind == BreakKind::Data && self.frame_packing.is_pack() {
+        if kind == BreakKind::Data && self.frame_packing.is_pack() && !settled {
             self.live_leased.resume_failed = true;
             self.record_resume_refused();
             return Err(self.join_original_break(TcpError::with_kind(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "owner {}: the write queue was lost with writes of unknown state, \
+                    "owner {}: the write queue broke with writes that may still land, \
                      which the packed layout cannot rewrite; reopen required",
                     self.expected.partition
                 ),
@@ -759,6 +780,12 @@ impl Client {
                 // failed. Evict them before any open, so the rewrite reconnects
                 // through the registry instead of reusing the dead controller.
                 self.evict_lost_controllers(ceiling)?;
+                // The packed layout comes here only with every write completed:
+                // nothing is missing on the target, and a rewrite that is lost
+                // in turn could land over a later frame of its page.
+                if self.frame_packing.is_pack() {
+                    return Ok(());
+                }
                 let frames = self.rewrite_retained(ceiling)?;
                 // Packed frames appended after the last flush have no retained
                 // entry yet; the open page buffer is their only copy.
@@ -908,7 +935,7 @@ impl Client {
         if let Some(config) = self.live_config.as_mut() {
             config.connect_timeout_ms = config.connect_timeout_ms.min(capped_ms);
         }
-        let result = self.open_leased_queue_with(leased);
+        let result = self.open_leased_queue_with(leased, None);
         if let (Some(config), Some(previous)) = (self.live_config.as_mut(), previous) {
             config.connect_timeout_ms = previous;
         }
@@ -1001,11 +1028,15 @@ impl Client {
             return Ok(());
         }
         let remaining = self.remaining_resume(deadline)?;
+        let bound = Instant::now() + remaining;
         let previous = self.timeout;
         self.timeout = previous.min(remaining);
-        let result = self
-            .submit_leased_adoption(true)
-            .and_then(|()| self.wait_leased_adoption());
+        let result = self.submit_leased_adoption(true).and_then(|()| {
+            // A prelease takes a lifecycle budget whatever the session
+            // timeout is; the resume's bound still ends the wait.
+            self.bound_control_reply(bound);
+            self.wait_leased_adoption()
+        });
         self.timeout = previous;
         result?;
         self.remaining_resume(deadline)?;

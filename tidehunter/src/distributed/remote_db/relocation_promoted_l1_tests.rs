@@ -17,7 +17,6 @@
 use super::super::pipeline_tests::{Fixture, newest_cut};
 use super::super::retained_generation_tests::{FILE, FRAGMENT, VALUE, WRITES, key, shape};
 use crate::distributed::codec::BatchLimits;
-use crate::distributed::durability::DurableCutConfig;
 use crate::distributed::group::GroupLimits;
 use crate::distributed::sui::Db;
 use std::fs;
@@ -25,10 +24,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-/// The owner pollers sample their nudge flag every quarter lag: a short lag
-/// keeps the copy durability wait's own request served, and no test relies on
-/// the timer.
-const QUIET_LAG_MS: u64 = 10_000;
 /// Bound of every coordinator and owner operation; only a stuck operation
 /// turns into a failure, no test relies on it expiring.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -51,10 +46,6 @@ fn promoted_fixture() -> Fixture {
             config.index.snapshot_unload_threshold = 0;
             config.index.relocation_max_reclaim_pct = 100;
             config.index.l0_max_entries = Some(2);
-            config.durable_cut = DurableCutConfig {
-                lag_ms: QUIET_LAG_MS,
-                ..DurableCutConfig::default()
-            };
             config.storage.batch_limits = BatchLimits {
                 max_operations: 32,
                 max_encoded_bytes: 64 * 1024,
