@@ -249,7 +249,10 @@ fn a_close_refuses_a_nonzero_byte_in_the_packed_tail_padding() {
         &page,
     );
     let end = extent.start + fill as u64;
-    assert!(!end.is_multiple_of(4096), "premise: the last page has padding");
+    assert!(
+        !end.is_multiple_of(4096),
+        "premise: the last page has padding"
+    );
     write_tail_marker(&extent.segment.path, extent.segment.bytes, end, extent.end);
     write_at(&extent.segment.path, end % extent.segment.bytes, &[1]);
 
