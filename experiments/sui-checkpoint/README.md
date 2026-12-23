@@ -1018,6 +1018,9 @@ exported before the exact-owned fleet termination attempt.
   remote commit and `write_commit_timed_calls` the commits whose time is in
   `write_commit_ns`. The stages: `write_gate_wait`, `scalar_read`, `bulk_read`, `write_commit`,
   `read_submit`, `read_admission_wait`, `read_detached_wait` and `read_finish`.
+  `scalar_read` and `bulk_read` record only while the read profile selects
+  reads; `scalar_read_ns_available` and `bulk_read_ns_available` show that one
+  was requested.
   The old owner-wait fields were removed with the adapter owner mutex.
   Ordinary remote writers hold their thread's shard of a gate that only a
   diagnostic arm or disarm takes whole; a flush stops no writer. Native retains

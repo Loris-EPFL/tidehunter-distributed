@@ -20,7 +20,7 @@ use crate::config::Config;
 use crate::context::DbOpKind;
 use crate::db::{Db as NativeDb, DbError};
 use crate::key_shape::{KeyShape, KeySpace};
-use crate::lock_metrics::{self, LockClass};
+use crate::lock_metrics::{self, LockClass, ShardedCounter};
 use crate::metrics::{MetricHistogram, MetricIntCounter, Metrics, TimerExt};
 use crate::minibytes::Bytes;
 use parking_lot::RwLock;
@@ -562,8 +562,10 @@ pub struct Db {
     durable_native: AtomicBool,
     native_write_profile: NativeWriteProfile,
     operations: AtomicU64,
-    pub read_calls: AtomicU64,
-    pub read_keys: AtomicU64,
+    /// Read by the Sui metrics sampler. Every read adds to both, so each is
+    /// split per thread: readers share no counter line.
+    pub read_calls: ShardedCounter,
+    pub read_keys: ShardedCounter,
     /// Rows returned by remote iterators; read by the Sui metrics sampler.
     pub scan_records: Arc<AtomicU64>,
 }
@@ -701,13 +703,15 @@ fn remote_multi_get<K: AsRef<[u8]>>(
     let trace = caller_id.and_then(|id| remote.db.begin_read_trace(id, keys.len()));
     // One call for any key count: the table pages internally at the value
     // reader's bounded window, so no separate large-read path exists.
-    let values = remote.bulk_read.run(|| {
-        if let Some(trace) = trace.as_ref() {
-            remote.db.traced_get_many(ks, keys, Some(trace))
-        } else {
-            remote.db.get_many(ks, keys)
-        }
-    });
+    let values = remote
+        .bulk_read
+        .run_sampled(remote.db.read_profile_timing(), || {
+            if let Some(trace) = trace.as_ref() {
+                remote.db.traced_get_many(ks, keys, Some(trace))
+            } else {
+                remote.db.get_many(ks, keys)
+            }
+        });
     let output: Vec<_> = match values {
         Ok(values) => values
             .into_iter()
@@ -732,7 +736,11 @@ fn remote_contains_many<K: AsRef<[u8]>>(
     if keys.is_empty() {
         return Vec::new();
     }
-    let values = remote.bulk_read.run(|| remote.db.contains_many(ks, keys));
+    let values = remote
+        .bulk_read
+        .run_sampled(remote.db.read_profile_timing(), || {
+            remote.db.contains_many(ks, keys)
+        });
     match values {
         Ok(values) => values
             .into_iter()
@@ -1003,8 +1011,8 @@ impl Db {
             durable_native: AtomicBool::new(false),
             native_write_profile: NativeWriteProfile::default(),
             operations: AtomicU64::new(0),
-            read_calls: AtomicU64::new(0),
-            read_keys: AtomicU64::new(0),
+            read_calls: ShardedCounter::new(),
+            read_keys: ShardedCounter::new(),
             scan_records: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -1270,10 +1278,12 @@ impl Db {
         set("read_profile_transport_progress_available", 0);
         set("read_profile_transport_cq_available", 0);
         set("scalar_read_ns_available", 0);
+        set("bulk_read_ns_available", 0);
         set("read_index_ns_available", 0);
         if let Backend::Remote(remote) = &self.backend {
             let read_timing_available = u64::from(remote.db.read_profile_enabled());
             set("scalar_read_ns_available", read_timing_available);
+            set("bulk_read_ns_available", read_timing_available);
             set("read_index_ns_available", read_timing_available);
             set(
                 "coordinator_outcome_resident_bytes",
@@ -1492,10 +1502,12 @@ impl Db {
         set("read_profile_transport_progress_available", 0);
         set("read_profile_transport_cq_available", 0);
         set("scalar_read_ns_available", 0);
+        set("bulk_read_ns_available", 0);
         set("read_index_ns_available", 0);
         if let Backend::Remote(remote) = &self.backend {
             let read_timing_available = u64::from(remote.db.read_profile_enabled());
             set("scalar_read_ns_available", read_timing_available);
+            set("bulk_read_ns_available", read_timing_available);
             set("read_index_ns_available", read_timing_available);
             set(
                 "coordinator_outcome_resident_bytes",
@@ -1931,9 +1943,7 @@ impl Db {
             db.insert(ks, key, value)?;
             return self.native_barrier(true);
         }
-        let mut batch = self.write_batch();
-        batch.write(ks, key, value);
-        batch.commit()
+        self.commit_one(ks, key.into(), Some(value.into()))
     }
     pub fn remove(self: &Arc<Self>, ks: KeySpace, key: impl Into<Bytes>) -> Result<()> {
         if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::DELETE, 1) {
@@ -1951,9 +1961,33 @@ impl Db {
             db.remove(ks, key)?;
             return self.native_barrier(true);
         }
-        let mut batch = self.write_batch();
-        batch.delete(ks, key);
-        batch.commit()
+        self.commit_one(ks, key.into(), None)
+    }
+    /// One remote put, or a delete without `value`: the commit of a one-member
+    /// [`WriteBatch`], with the same gate and capture records, and no builder.
+    /// The builder holds an `Arc<Db>`, so each write would change the count
+    /// that all writers share.
+    fn commit_one(&self, keyspace: KeySpace, key: Bytes, value: Option<Bytes>) -> Result<()> {
+        let mut capture = kv_capture::Batch::begin(self.capture_id);
+        if let Some(capture) = &mut capture {
+            capture.member(keyspace, &key, value.as_deref());
+        }
+        let mutation = match value {
+            Some(value) => Mutation::Put {
+                keyspace,
+                key,
+                value,
+            },
+            None => Mutation::Delete { keyspace, key },
+        };
+        let result = {
+            let _gate = self.commit_gate();
+            self.commit_remote(vec![mutation], None)
+        };
+        if let Some(capture) = capture {
+            capture.finish(result.is_ok());
+        }
+        result
     }
     fn native_barrier(&self, foreground: bool) -> Result<()> {
         if self.durable_native.load(Ordering::Relaxed)
