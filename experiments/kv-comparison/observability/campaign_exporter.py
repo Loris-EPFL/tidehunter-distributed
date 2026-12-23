@@ -95,7 +95,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # wait and the control wait behind an adoption. All are monotonic sums or
     # counts in live_metrics.rs.
     "publication_lag_ns", "publication_lag_samples", "actor_busy_ns",
-    "actor_busy_samples", "actor_passes", "actor_spin_hits", "actor_parks",
+    "actor_busy_samples", "actor_passes", "actor_parks",
     "inline_installs", "leased_seal_members", "leased_seal_samples",
     "leased_slots_in_flight", "leased_slots_in_flight_samples",
     "adoption_queue_wait_ns",

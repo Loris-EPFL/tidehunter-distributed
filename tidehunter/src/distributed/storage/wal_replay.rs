@@ -89,6 +89,9 @@ fn read_result<T>(
 pub(super) const ROOT: &str = "partition-wal-root-v1";
 const ROOT_FORMAT: u32 = 2;
 const MEMBER_MISMATCH: &str = "WAL member differs from the reference";
+/// Read bound of the WAL root: `MAX_ROOT_ENTRIES` seals of 49 bytes and as
+/// many retired ranges of 16 bytes, with room to spare.
+const MAX_ROOT_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) const FRAME_BOUNDARY: &str = "replay position is not a frame boundary";
 
 /// How a page scan must treat its start offset.
@@ -237,11 +240,11 @@ impl WalRoot {
 
     pub(super) fn open(path: &Path, config: &PartitionConfig) -> Result<Self, StorageError> {
         let file = File::open(path.join(ROOT))?;
-        if file.metadata()?.len() > MAX_METADATA_BYTES {
+        if file.metadata()?.len() > MAX_ROOT_BYTES {
             return Err(StorageError::Invalid("WAL root exceeds metadata limit"));
         }
         let mut bytes = Vec::new();
-        file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut bytes)?;
+        file.take(MAX_ROOT_BYTES + 1).read_to_end(&mut bytes)?;
         let body_len = bytes
             .len()
             .checked_sub(4)
@@ -1455,7 +1458,13 @@ impl PartitionLog {
         };
         let expected = log.config();
         let mut cursor = root.scan_from;
-        let scan_bound = scan_end.max(strict_end);
+        // Nothing behind a SEAL belongs to the stream: a write admitted before
+        // the fence can reach the file after it. The synced prefix can end
+        // above the SEAL, in the padding of its last fragment.
+        let (strict_end, scan_bound) = recorded.as_ref().map_or_else(
+            || (strict_end, scan_end.max(strict_end)),
+            |sealed| (strict_end.min(sealed.physical_end), sealed.physical_end),
+        );
         let mut tail_seen = frontier
             .as_ref()
             .and_then(|frontier| frontier.tail.as_ref())
@@ -1673,7 +1682,7 @@ impl PartitionLog {
         // fragment (bounded by the scan end) for a valid frame above it. An I/O error
         // leaves continuity unknown, so it fails recovery instead of reading as clean.
         let mut probe = (cursor / expected.fragment_bytes + 1) * expected.fragment_bytes;
-        while live && gap && !recovery_hole && probe < scan_end {
+        while live && gap && !recovery_hole && probe < scan_end.min(scan_bound) {
             let file_start = probe / expected.wal_file_bytes * expected.wal_file_bytes;
             if !root.retired.contains(file_start) {
                 recovery_hole = log.probe_valid_frame(&mut file, probe)?;
@@ -1693,6 +1702,16 @@ impl PartitionLog {
         if let Some(rewrite) = rewrite {
             log.finish_suffix_rewrite(rewrite)?;
         }
+        // Before anything is installed: a refused open leaves the files as they
+        // were.
+        if recorded
+            .as_ref()
+            .is_some_and(|sealed| sealed.physical_end != physical_end)
+        {
+            return Err(StorageError::Invalid(
+                "sealed inventory no longer matches surviving frames",
+            ));
+        }
         log.wal.persist_registered_files()?;
         if live
             && physical_end > frontier.as_ref().map_or(0, |frontier| frontier.end)
@@ -1702,14 +1721,6 @@ impl PartitionLog {
             adopted.end = physical_end;
             adopted.tail = Some(tail);
             install_metadata(&log.path, LIVE_FRONTIER, &encode_metadata(&adopted)?)?;
-        }
-        if recorded
-            .as_ref()
-            .is_some_and(|sealed| sealed.physical_end != physical_end)
-        {
-            return Err(StorageError::Invalid(
-                "sealed inventory no longer matches surviving frames",
-            ));
         }
         // Recovered end floor, only for a stream without a SEAL record (the
         // first recovery of an owner-crashed stream) whose floored end

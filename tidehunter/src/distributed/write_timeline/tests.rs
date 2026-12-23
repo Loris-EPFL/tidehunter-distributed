@@ -144,10 +144,8 @@ fn live_group_links_coalesced_calls_and_preserves_failed_control() {
     timeline.arm(2, 1).unwrap();
     let a = timeline.begin(11).unwrap();
     let b = timeline.begin(12).unwrap();
-    timeline.operation(a, [1; 16]);
-    timeline.operation(b, [2; 16]);
-    timeline.batch([1; 16], versions[0]);
-    timeline.batch([2; 16], versions[1]);
+    timeline.batch(a, [1; 16], versions[0]);
+    timeline.batch(b, [2; 16], versions[1]);
     let group = timeline.live_group(3, versions.into_iter()).unwrap();
     timeline.live_group_token(Some(group), [9; 16]);
     timeline.live_group_event(Some(group), WriteTimelineStage::LiveIoStarted);
@@ -188,16 +186,14 @@ fn live_group_limit_and_stale_generation_are_explicit() {
     };
     timeline.arm(1, 1).unwrap();
     let sample = timeline.begin(1).unwrap();
-    timeline.operation(sample, [1; 16]);
-    timeline.batch([1; 16], version);
+    timeline.batch(sample, [1; 16], version);
     let stale = timeline.live_group(1, [version].into_iter()).unwrap();
     assert!(timeline.live_group(1, [version].into_iter()).is_none());
     let first = timeline.finish().unwrap();
     assert_eq!(first.dropped_live_groups, 1);
     timeline.arm(1, 1).unwrap();
     let sample = timeline.begin(2).unwrap();
-    timeline.operation(sample, [2; 16]);
-    timeline.batch([2; 16], version);
+    timeline.batch(sample, [2; 16], version);
     timeline.live_group(1, [version].into_iter()).unwrap();
     timeline.live_group_token(Some(stale), [7; 16]);
     timeline.live_group_event(Some(stale), WriteTimelineStage::LiveIoCompleted);
@@ -254,10 +250,14 @@ fn stale_sample_cannot_mutate_rearmed_session() {
     assert_eq!(first.incomplete_calls, 1);
     timeline.arm(1, 1).unwrap();
     let current = timeline.begin(2).unwrap();
-    timeline.operation(stale, [7; 16]);
+    let version = BatchVersion {
+        epoch: 1,
+        sequence: 1,
+    };
+    timeline.batch(stale, [7; 16], version);
     timeline.event(stale, WriteTimelineStage::GateAcquired);
     timeline.complete(stale, Some("stale".into()));
-    timeline.operation(current, [8; 16]);
+    timeline.batch(current, [8; 16], version);
     timeline.complete(current, None);
     let next = timeline.finish().unwrap();
     assert_eq!(next.records[0].caller_sample_id, 2);

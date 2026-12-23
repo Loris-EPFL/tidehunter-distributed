@@ -27,8 +27,8 @@ pub use read_trace::ReadTraceSnapshot;
 pub(crate) use read_trace::{ReadTraceCallGuard, ReadTraceChild};
 
 /// Builder of the deterministic position hash used by the direct grant
-/// snapshots and page deduplication. The keys are engine positions, never
-/// caller text.
+/// snapshots, page deduplication and the read rings' maps. The keys are engine
+/// positions and numbers this process assigns, never caller text.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PositionHashBuilder;
 

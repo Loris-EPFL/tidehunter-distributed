@@ -16,6 +16,7 @@
 //! cell that raises the write limit is rejected before measurement, and this
 //! test is the guard that keeps the read path independent of that limit.
 use super::super::pipeline_tests::Fixture;
+use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
 
 /// Stock research write limits: 3 MiB per complete batch, one 4 MiB fragment.
@@ -68,11 +69,9 @@ fn get_many_64_of_64kib_reads_with_stock_batch_limits() {
     // One owner serves every partition the fixture maps to; write 64 keys as
     // two 32-member batches (each under the stock 3 MiB bound: 32 * 64 KiB
     // plus framing stays below it).
-    for (index, chunk) in [0..32u32, 32..64].into_iter().enumerate() {
+    for chunk in [0..32u32, 32..64] {
         let mutations: Vec<Mutation> = chunk.map(large_put).collect();
-        original
-            .write_batch(fixture.operation(0, index as u64), mutations)
-            .unwrap();
+        on_owner(0, || original.write_batch(mutations)).unwrap();
     }
     original.drain().unwrap();
     drop(original);

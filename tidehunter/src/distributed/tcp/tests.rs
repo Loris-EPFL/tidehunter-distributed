@@ -239,20 +239,10 @@ fn native_node_has_no_live_target_shutdown_evidence() {
     assert!(node.finish_live_target_shutdown().unwrap().is_none());
 }
 pub(super) fn batch(config: &NodeConfig, epoch: u64, sequence: u64) -> CompleteBatch {
-    let id = (sequence * 1024..)
-        .map(|n| {
-            let mut operation = [0; 16];
-            operation[..8].copy_from_slice(&n.to_be_bytes());
-            operation[8..].copy_from_slice(&epoch.to_be_bytes());
-            BatchId {
-                database: config.partition.inventory.database,
-                operation,
-            }
-        })
-        .find(|id| {
-            config.partition.inventory.partition_for(*id).unwrap() == config.partition.partition
-        })
-        .unwrap();
+    let id = BatchId::of_version(
+        config.partition.inventory.database,
+        BatchVersion { epoch, sequence },
+    );
     CompleteBatch::new(
         &shape(),
         id,

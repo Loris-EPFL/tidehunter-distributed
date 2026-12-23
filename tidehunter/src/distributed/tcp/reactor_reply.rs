@@ -190,19 +190,22 @@ pub(super) fn flush_responses(
 ) -> Result<bool, TcpError> {
     let mut progressed = false;
     for (&id, request) in pending.iter_mut() {
-        if request.ready_response.is_some() {
-            // Check the deadline while the reply is still present, so the
-            // stage note can name a reply that was ready but not queued.
-            let now = Instant::now();
-            if now >= request.deadline {
-                return Err(request.deadline_error(
-                    control,
-                    id,
-                    "had a response ready to send",
-                    now,
-                    replay_stages.describe(id, request, now),
-                ));
-            }
+        // `take` on an empty option still copies the whole response, and this
+        // runs for every pending request on every sweep.
+        if request.ready_response.is_none() {
+            continue;
+        }
+        // Check the deadline while the reply is still present, so the stage
+        // note can name a reply that was ready but not queued.
+        let now = Instant::now();
+        if now >= request.deadline {
+            return Err(request.deadline_error(
+                control,
+                id,
+                "had a response ready to send",
+                now,
+                replay_stages.describe(id, request, now),
+            ));
         }
         let Some(response) = request.ready_response.take() else {
             continue;

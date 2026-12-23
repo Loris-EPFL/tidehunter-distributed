@@ -134,7 +134,9 @@ pub(crate) fn record_read_io_delta(
         counters.record_read(delta.operations, delta.bytes);
     }
     counters.record_copy_bytes_avoided(delta.copy_bytes_avoided);
-    counters.record_read_eio(delta.read_eio_retries, delta.read_eio_exhausted);
+    if delta.read_eio_retries | delta.read_eio_exhausted != 0 {
+        counters.record_read_eio(delta.read_eio_retries, delta.read_eio_exhausted);
+    }
     counters.record_read_enters(delta.enters);
     counters.record_timing(LiveTimingStage::Queue, delta.queue_ns, delta.submissions);
     counters.record_timing(LiveTimingStage::Submit, delta.submit_ns, delta.submissions);

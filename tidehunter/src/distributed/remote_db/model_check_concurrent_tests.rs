@@ -4,6 +4,7 @@
 //! sequential oracle in the parent module. Local-file leased I/O is not a power
 //! loss simulator or a kernel NVMe-oF proof.
 use super::*;
+use crate::distributed::remote_db::write_core::write::owner_pin::{on_candidates, on_owner};
 use crate::distributed::tcp::HeldWrite;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use rand::seq::SliceRandom;
@@ -12,12 +13,12 @@ pub(super) fn wave(
     db: &ConcurrentRemoteDatabase,
     recorder: &Recorder,
     case: &Case,
-    operations: &[[u8; 16]],
+    candidates: &[(usize, usize)],
     plan: &[Vec<Edit>],
     wave: usize,
 ) {
-    // Four identities, each invoked twice by eight callers. A barrier makes
-    // every invocation overlap, including duplicate identities during flight.
+    // Four planned batches, each written twice by eight callers. A barrier
+    // makes every invocation overlap, including both writes of one batch.
     let mut ids = std::array::from_fn::<_, 8, _>(|caller| wave * 4 + caller % 4);
     ids.shuffle(&mut StdRng::seed_from_u64(case.seed ^ wave as u64));
     let barrier = Barrier::new(9);
@@ -30,9 +31,11 @@ pub(super) fn wave(
                     edits: plan[id].clone(),
                 });
                 barrier.wait();
-                let version = db
-                    .write_batch(operations[id], mutations(&plan[id], case.value_bytes()))
-                    .unwrap();
+                let (first, second) = candidates[id];
+                let version = on_candidates(first, second, || {
+                    db.write_batch(mutations(&plan[id], case.value_bytes()))
+                })
+                .unwrap();
                 recorder.ack(call, format!("{version:?}"));
             });
         }
@@ -150,7 +153,6 @@ fn fixture() -> Fixture {
         2,
         |config| {
             config.storage.batch_limits.max_operations = 32;
-            config.pin_hash_owner = false;
         },
         |_| {},
     )
@@ -170,15 +172,14 @@ fn wait_held_completion(client: &Arc<Mutex<Client>>) -> Result<(), &'static str>
 }
 
 #[test]
-fn write_model_retry_during_flight_after_publication_and_flush_in_flight() {
+fn write_model_flush_waits_for_a_write_in_flight() {
     let fixture = fixture();
     let original = fixture.open();
-    // Hold the completion of owner 0's next leased frame: the original write
-    // stays in flight until the test releases it.
+    // Hold the completion of owner 0's next leased frame: the write stays in
+    // flight until the test releases it.
     let writer = original.core.clients[0].client.clone();
     let _hold = writer.lock().leased_test_hold(HeldWrite::Frame(0));
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
-    let operation = fixture.operation(0, 42);
     let edits = vec![
         Edit {
             key: 0,
@@ -189,56 +190,30 @@ fn write_model_retry_during_flight_after_publication_and_flush_in_flight() {
             value: Some(1),
         },
     ];
-    // Two writers share a capacity-two result channel; the flusher has one
-    // result slot. All senders are joined after releasing the held completion.
-    let (written, writes) = mpsc::sync_channel(2);
+    let (written, writes) = mpsc::sync_channel(1);
     let (flushed, flush) = mpsc::sync_channel(1);
-    let (invoked, invocations) = mpsc::sync_channel(2);
+    let (invoked, invocations) = mpsc::sync_channel(1);
     thread::scope(|scope| {
-        let written_first = written.clone();
-        let invoked_retry = invoked.clone();
         let edits = &edits;
         let db = &db;
         scope.spawn(move || {
-            written_first
-                .send(db.write_batch(operation, mutations(edits, 8)))
+            written
+                .send(on_owner(0, || db.write_batch(mutations(edits, 8))))
                 .unwrap()
         });
         let paused = wait_held_completion(&writer);
         scope.spawn(move || {
-            invoked_retry.send(()).unwrap();
-            written
-                .send(db.write_batch(operation, mutations(edits, 8)))
-                .unwrap();
-        });
-        scope.spawn(move || {
-            // Invocation is recorded while the original write is held in flight.
+            // Invocation is recorded while the write is held in flight.
             invoked.send(()).unwrap();
             flushed.send(db.flush_durable()).unwrap();
         });
-        let retry_invoked = invocations.recv_timeout(PROGRESS_CAP);
         let flush_invoked = invocations.recv_timeout(PROGRESS_CAP);
-        let deadline = Instant::now() + PROGRESS_CAP;
-        let both_reserved = loop {
-            if db.pipeline_stats().concurrent_queued_peak >= 2 {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            thread::yield_now();
-        };
         let before_release = writes.try_recv();
         let flush_before_release = flush.try_recv();
         // Release before asserting so a failed assertion cannot strand a join.
         writer.lock().leased_test_release_held();
         paused.unwrap();
-        retry_invoked.unwrap();
         flush_invoked.unwrap();
-        assert!(
-            both_reserved,
-            "retry never reserved while first write was in flight"
-        );
         assert!(matches!(before_release, Err(mpsc::TryRecvError::Empty)));
         assert!(matches!(
             flush_before_release,
@@ -246,79 +221,39 @@ fn write_model_retry_during_flight_after_publication_and_flush_in_flight() {
         ));
     });
     let first = writes.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
-    let retry = writes.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
-    assert_eq!(first, retry);
     flush.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
-    // A published retry must not overwrite a newer value or allocate a version.
-    db.write_batch(
-        fixture.operation(1, 43),
-        mutations(
+    on_owner(1, || {
+        db.write_batch(mutations(
             &[Edit {
                 key: 0,
                 value: Some(2),
             }],
             8,
-        ),
-    )
+        ))
+    })
     .unwrap();
-    assert_eq!(
-        db.write_batch(operation, mutations(&edits, 8)).unwrap(),
-        first
-    );
-    assert_eq!(
-        db.get(KeySpace(0), &key_bytes(0))
-            .unwrap()
-            .unwrap()
-            .as_ref(),
-        2u64.to_le_bytes()
-    );
-    assert!(
-        db.write_batch(
-            operation,
-            mutations(
-                &[Edit {
-                    key: 0,
-                    value: Some(99)
-                }],
-                8
-            )
-        )
-        .is_err()
-    );
     // The plain index flush the production wrapper exposes, not a relocation pass.
     db.write_core().flush_index().unwrap();
     db.shutdown().unwrap();
     // A client clone keeps the live connection registry (and its lock) alive.
     drop(writer);
     let reopened = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
-    // OWNER decision (BOARD 2026-11-20, decision 2): the retry window is empty
-    // after a restart, so a retry after the reopen is a new write. It takes a
-    // version in the new epoch and carries the old payload, so it overwrites
-    // the newer value 2 of key 0 with 1; a second retry inside this epoch
-    // returns the new version and applies nothing.
-    let retried = reopened
-        .write_batch(operation, mutations(&edits, 8))
-        .unwrap();
-    assert!(retried.epoch > first.epoch, "{retried:?} vs {first:?}");
-    assert_eq!(
-        reopened
-            .write_batch(operation, mutations(&edits, 8))
-            .unwrap(),
-        retried
-    );
-    assert_eq!(
-        reopened
-            .get(KeySpace(0), &key_bytes(0))
-            .unwrap()
-            .unwrap()
-            .as_ref(),
-        1u64.to_le_bytes()
-    );
+    for (key, value) in [(0, 2u64), (1, 1)] {
+        assert_eq!(
+            reopened
+                .get(KeySpace(0), &key_bytes(key))
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            value.to_le_bytes(),
+            "key {key} after {first:?}"
+        );
+    }
     reopened.shutdown().unwrap();
 }
 
 #[test]
-fn write_model_uncertain_append_fail_stops_and_recovers_identity() {
+fn write_model_uncertain_append_fail_stops_and_recovers() {
     let fixture = fixture();
     let original = fixture.open();
     // Owner 0's next frame reaches its WAL file but completes with EIO: the
@@ -328,7 +263,6 @@ fn write_model_uncertain_append_fail_stops_and_recovers_identity() {
         .lock()
         .leased_test_fail_write(-libc::EIO);
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
-    let operation = fixture.operation(0, 99);
     let edits = vec![
         Edit {
             key: 0,
@@ -339,22 +273,20 @@ fn write_model_uncertain_append_fail_stops_and_recovers_identity() {
             value: Some(7),
         },
     ];
-    let error = db.write_batch(operation, mutations(&edits, 8)).unwrap_err();
+    let error = on_owner(0, || db.write_batch(mutations(&edits, 8))).unwrap_err();
     let uncertain = error
         .uncertain_version
         .expect("unknown write outcome must be unknown, not aborted");
-    assert!(
-        db.write_batch(fixture.operation(1, 100), mutations(&edits, 8))
-            .is_err()
-    );
-    assert!(db.write_batch(operation, mutations(&edits, 8)).is_err());
+    for owner in [1, 0] {
+        assert!(on_owner(owner, || db.write_batch(mutations(&edits, 8))).is_err());
+    }
     assert!(db.get(KeySpace(0), &key_bytes(0)).is_err());
     assert!(db.published_cut().is_err());
     assert!(db.flush_durable().is_err());
     assert!(db.write_core().flush_index().is_err());
     assert!(db.shutdown().is_err());
     let reopened = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
-    // Replay recovers the unknown outcome's frame before any retry.
+    // Replay recovers the unknown outcome's frame before any new write.
     for key in 0..2 {
         assert_eq!(
             reopened
@@ -365,22 +297,10 @@ fn write_model_uncertain_append_fail_stops_and_recovers_identity() {
             7u64.to_le_bytes()
         );
     }
-    // OWNER decision (BOARD 2026-11-20, decision 2): the retry window is empty
-    // after a restart, so a retry after the reopen is a new write. It takes a
-    // version in the new epoch; a second retry inside this epoch returns that
-    // version and allocates nothing.
-    let retried = reopened
-        .write_batch(operation, mutations(&edits, 8))
-        .unwrap();
+    let written = on_owner(0, || reopened.write_batch(mutations(&edits, 8))).unwrap();
     assert!(
-        retried.epoch > uncertain.epoch,
-        "{retried:?} vs {uncertain:?}"
-    );
-    assert_eq!(
-        reopened
-            .write_batch(operation, mutations(&edits, 8))
-            .unwrap(),
-        retried
+        written.epoch > uncertain.epoch,
+        "{written:?} vs {uncertain:?}"
     );
     for key in 0..2 {
         assert_eq!(
@@ -426,8 +346,7 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
             value: Some(1),
         })
         .collect();
-    db.write_batch(fixture.operation(0, 500), mutations(&first, 4096))
-        .unwrap();
+    on_owner(0, || db.write_batch(mutations(&first, 4096))).unwrap();
     // A lane's first read sends OpenLiveExports, an exclusive owner control
     // that waits behind in-flight stream adoptions, so a first read on a
     // fresh lane would wait for the paused close below until its deadline.
@@ -443,13 +362,12 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
             value: Some(2),
         })
         .collect();
-    let operation = fixture.operation(0, 501);
     let (written, result) = mpsc::sync_channel(1);
     let read = thread::scope(|scope| {
         let db = &db;
         scope.spawn(|| {
             written
-                .send(db.write_batch(operation, mutations(&second, 4096)))
+                .send(on_owner(0, || db.write_batch(mutations(&second, 4096))))
                 .unwrap()
         });
         let paused = entered.recv_timeout(PROGRESS_CAP);
@@ -569,8 +487,7 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
             value: Some(1),
         })
         .collect();
-    db.write_batch(fixture.operation(0, 500), mutations(&first, 4096))
-        .unwrap();
+    on_owner(0, || db.write_batch(mutations(&first, 4096))).unwrap();
     let (entered, release) = log.pause_live(LivePausePoint::CloseSuffix);
     let second: Vec<_> = (32..54)
         .map(|key| Edit {
@@ -578,13 +495,12 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
             value: Some(2),
         })
         .collect();
-    let operation = fixture.operation(0, 501);
     let (written, result) = mpsc::sync_channel(1);
     let (read, barriers, exports_opened) = thread::scope(|scope| {
         let db = &db;
         scope.spawn(|| {
             written
-                .send(db.write_batch(operation, mutations(&second, 4096)))
+                .send(on_owner(0, || db.write_batch(mutations(&second, 4096))))
                 .unwrap()
         });
         let paused = entered.recv_timeout(PROGRESS_CAP);

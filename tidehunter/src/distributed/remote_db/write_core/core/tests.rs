@@ -1,5 +1,6 @@
 use super::*;
 use crate::distributed::remote_db::pipeline_tests::Fixture;
+use crate::distributed::remote_db::write_core::write::owner_pin::on_owner;
 
 /// Observable-progress guard. No test waits on a clock premise: the condition
 /// is a counter or flag another thread sets, and this bound only turns a hang
@@ -22,16 +23,14 @@ fn begin_failure_fences_cached_and_completed_values_before_notifications() {
     let fixture = Fixture::new();
     let mut database = fixture.open();
     let key = 17u32.to_be_bytes();
-    database
-        .write_batch(
-            fixture.operation(0, 17),
-            vec![Mutation::Put {
-                keyspace: KeySpace(0),
-                key: key.to_vec().into(),
-                value: vec![7; 32].into(),
-            }],
-        )
-        .unwrap();
+    on_owner(0, || {
+        database.write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: key.to_vec().into(),
+            value: vec![7; 32].into(),
+        }])
+    })
+    .unwrap();
     // The first read fills the read cache from the owner; the second is a
     // cache hit that no owner round trip would gate.
     assert_eq!(
@@ -116,10 +115,9 @@ fn finish_failure_releases_every_waiter_without_reusing_unknowns() {
     let fixture = Fixture::new();
     let database = fixture.open();
     let core = Arc::clone(&database.core);
-    let sequence = core.sequencer.allocate(crate::distributed::types::BatchId {
-        database: fixture.config.storage.database,
-        operation: fixture.operation(0, 18),
-    });
+    let sequence = core
+        .sequencer
+        .allocate(fixture.config.storage.database, core.epoch);
     let version = BatchVersion {
         epoch: core.epoch,
         sequence,

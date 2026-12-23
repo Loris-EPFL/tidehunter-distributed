@@ -4,6 +4,7 @@
 
 use super::durable_cut::RECORD;
 use super::pipeline_tests::Fixture;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::tcp::HeldWrite;
 use crate::distributed::test_bounds::PROGRESS_CAP;
@@ -85,9 +86,7 @@ fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
     let mut fixture = wide_fixture(1, quiet());
     let db = fixture.open();
     let epoch = db.epoch();
-    let baseline = db
-        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    let baseline = on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core
         .await_copies_durable(baseline, &std::sync::atomic::AtomicBool::new(false))
         .expect("sync the baseline batch");
@@ -95,17 +94,14 @@ fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
     let durable_end = log.durable_progress().synced_end;
     let ks = fixture.shape.iter_ks().next().expect("one keyspace");
     let cell = ks.cell_id(&10u32.to_be_bytes());
-    let dropped = db
-        .core
-        .write_drop_cells(
-            fixture.operation(0, 2),
-            Mutation::DropCells {
-                keyspace: ks.id(),
-                first_cell: cell.clone(),
-                last_cell: cell,
-            },
-        )
-        .unwrap();
+    let dropped = on_owner(0, || {
+        db.core.write_drop_cells(Mutation::DropCells {
+            keyspace: ks.id(),
+            first_cell: cell.clone(),
+            last_cell: cell,
+        })
+    })
+    .unwrap();
     let drop_end = {
         let address = db
             .core
@@ -157,26 +153,21 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
     );
     let db = fixture.open();
     let epoch = db.epoch();
-    let baseline = db
-        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    let baseline = on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core
         .await_copies_durable(baseline, &std::sync::atomic::AtomicBool::new(false))
         .expect("sync the baseline batch");
     db.core.flush_index().expect("store the initial region");
     let ks = fixture.shape.iter_ks().next().expect("one keyspace");
     let cell = ks.cell_id(&10u32.to_be_bytes());
-    let dropped = db
-        .core
-        .write_drop_cells(
-            fixture.operation(0, 2),
-            Mutation::DropCells {
-                keyspace: ks.id(),
-                first_cell: cell.clone(),
-                last_cell: cell,
-            },
-        )
-        .unwrap();
+    let dropped = on_owner(0, || {
+        db.core.write_drop_cells(Mutation::DropCells {
+            keyspace: ks.id(),
+            first_cell: cell.clone(),
+            last_cell: cell,
+        })
+    })
+    .unwrap();
     let drop_end = {
         let address = db
             .core
@@ -342,9 +333,7 @@ fn lost_owner_tail_stops_at_the_first_missing_batch() {
         let mut fixture = wide_fixture(2, quiet());
         let db = fixture.open();
         let epoch = db.epoch();
-        let v0 = db
-            .write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-            .unwrap();
+        let v0 = on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
         assert_eq!(v0.sequence, 0);
         db.core.flush_durable().unwrap();
         db.core.wait_settled().unwrap();
@@ -353,13 +342,9 @@ fn lost_owner_tail_stops_at_the_first_missing_batch() {
             .durable_progress()
             .synced_end;
         arm_owner_persist_failure(&fixture, lost, epoch);
-        let v1 = db
-            .write_batch(fixture.operation(lost as u32, 2), vec![put(2, 2)])
-            .unwrap();
+        let v1 = on_owner(lost as u32, || db.write_batch(vec![put(2, 2)])).unwrap();
         assert_eq!(v1.sequence, 1);
-        let ahead = db
-            .write_batch(fixture.operation((1 - lost) as u32, 3), vec![put(3, 3)])
-            .unwrap();
+        let ahead = on_owner((1 - lost) as u32, || db.write_batch(vec![put(3, 3)])).unwrap();
         assert_eq!(ahead.sequence, 2);
         assert_owner_persist_failure(&fixture, lost, epoch);
         super::tests::fail_stop_without_checkpoint(db);
@@ -405,8 +390,7 @@ fn a_missing_batch_drops_later_batches_on_several_owners() {
     let mut fixture = wide_fixture(3, quiet());
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
     db.core.flush_durable().unwrap();
     db.core.wait_settled().unwrap();
     let synced = fixture.nodes[1]
@@ -414,12 +398,9 @@ fn a_missing_batch_drops_later_batches_on_several_owners() {
         .durable_progress()
         .synced_end;
     arm_owner_persist_failure(&fixture, 1, epoch);
-    db.write_batch(fixture.operation(1, 2), vec![put(2, 2)])
-        .unwrap();
-    db.write_batch(fixture.operation(2, 3), vec![put(3, 3)])
-        .unwrap();
-    db.write_batch(fixture.operation(0, 4), vec![put(4, 4)])
-        .unwrap();
+    on_owner(1, || db.write_batch(vec![put(2, 2)])).unwrap();
+    on_owner(2, || db.write_batch(vec![put(3, 3)])).unwrap();
+    on_owner(0, || db.write_batch(vec![put(4, 4)])).unwrap();
     assert_owner_persist_failure(&fixture, 1, epoch);
     super::tests::fail_stop_without_checkpoint(db);
     fixture.stop_owners();
@@ -453,16 +434,12 @@ fn same_owner_middle_frame_gap_stops_at_the_missing_batch() {
     let mut fixture = wide_fixture(1, quiet());
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
     db.core.flush_durable().unwrap();
     arm_owner_persist_failure(&fixture, 0, epoch);
-    db.write_batch(fixture.operation(0, 2), vec![put(2, 2)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(2, 2)])).unwrap();
     let damaged = receipt_range(&db, 1);
-    let later = db
-        .write_batch(fixture.operation(0, 3), vec![put(3, 3)])
-        .unwrap();
+    let later = on_owner(0, || db.write_batch(vec![put(3, 3)])).unwrap();
     assert_eq!(later.sequence, 2);
     assert_owner_persist_failure(&fixture, 0, epoch);
     super::tests::fail_stop_without_checkpoint(db);
@@ -505,14 +482,10 @@ fn epoch_chain(empty_first: bool, claim_first: u64) -> EpochChain {
     let db = fixture.open();
     let first = db.epoch();
     if !empty_first {
-        db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-            .unwrap();
-        db.write_batch(fixture.operation(1, 2), vec![put(2, 2)])
-            .unwrap();
-        db.write_batch(fixture.operation(0, 3), vec![put(3, 3)])
-            .unwrap();
-        db.write_batch(fixture.operation(1, 4), vec![put(4, 4)])
-            .unwrap();
+        on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
+        on_owner(1, || db.write_batch(vec![put(2, 2)])).unwrap();
+        on_owner(0, || db.write_batch(vec![put(3, 3)])).unwrap();
+        on_owner(1, || db.write_batch(vec![put(4, 4)])).unwrap();
     }
     crash(db);
 
@@ -526,10 +499,8 @@ fn epoch_chain(empty_first: bool, claim_first: u64) -> EpochChain {
             "premise: epoch 1 replays fully before epoch 2"
         );
     }
-    db.write_batch(fixture.operation(0, 5), vec![put(5, 5)])
-        .unwrap();
-    db.write_batch(fixture.operation(1, 6), vec![put(6, 6)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(5, 5)])).unwrap();
+    on_owner(1, || db.write_batch(vec![put(6, 6)])).unwrap();
     crash(db);
 
     let mut db = fixture.open();
@@ -540,8 +511,7 @@ fn epoch_chain(empty_first: bool, claim_first: u64) -> EpochChain {
         [Some(5), Some(6)],
         "premise: epoch 2 replays fully before epoch 3"
     );
-    db.write_batch(fixture.operation(0, 7), vec![put(7, 7)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(7, 7)])).unwrap();
     crash(db);
     write_record(&fixture, &[(first, claim_first), (second, 2)]);
     EpochChain {
@@ -681,8 +651,7 @@ fn a_range_drop_above_the_first_missing_batch_does_not_apply() {
     let mut fixture = wide_fixture(2, quiet());
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core.flush_durable().unwrap();
     db.core.wait_settled().unwrap();
     let synced = fixture.nodes[1]
@@ -690,22 +659,18 @@ fn a_range_drop_above_the_first_missing_batch_does_not_apply() {
         .durable_progress()
         .synced_end;
     arm_owner_persist_failure(&fixture, 1, epoch);
-    db.write_batch(fixture.operation(1, 2), vec![put(20, 2)])
-        .unwrap();
+    on_owner(1, || db.write_batch(vec![put(20, 2)])).unwrap();
     let ks = fixture.shape.iter_ks().next().expect("one keyspace");
     let keyspace = ks.id();
     let cell = ks.cell_id(&10u32.to_be_bytes());
-    let dropped = db
-        .core
-        .write_drop_cells(
-            fixture.operation(0, 3),
-            Mutation::DropCells {
-                keyspace,
-                first_cell: cell.clone(),
-                last_cell: cell,
-            },
-        )
-        .unwrap();
+    let dropped = on_owner(0, || {
+        db.core.write_drop_cells(Mutation::DropCells {
+            keyspace,
+            first_cell: cell.clone(),
+            last_cell: cell,
+        })
+    })
+    .unwrap();
     assert_eq!(dropped.sequence, 2);
     assert_owner_persist_failure(&fixture, 1, epoch);
     super::tests::fail_stop_without_checkpoint(db);
@@ -746,11 +711,7 @@ fn lose_tail_after_a_stored_region(
     let epoch = db.epoch();
     let other = (1 - lost) as u32;
     let lost_u32 = lost as u32;
-    db.write_batch(
-        fixture.operation(0, keys[0].into()),
-        vec![put(keys[0].into(), keys[0])],
-    )
-    .unwrap();
+    on_owner(0, || db.write_batch(vec![put(keys[0].into(), keys[0])])).unwrap();
     db.core.flush_durable().unwrap();
     db.core.flush_index().unwrap();
     let synced = fixture.nodes[lost]
@@ -758,16 +719,11 @@ fn lose_tail_after_a_stored_region(
         .durable_progress()
         .synced_end;
     arm_owner_persist_failure(fixture, lost, epoch);
-    db.write_batch(
-        fixture.operation(lost_u32, keys[1].into()),
-        vec![put(keys[1].into(), keys[1])],
-    )
+    on_owner(lost_u32, || {
+        db.write_batch(vec![put(keys[1].into(), keys[1])])
+    })
     .unwrap();
-    db.write_batch(
-        fixture.operation(other, keys[2].into()),
-        vec![put(keys[2].into(), keys[2])],
-    )
-    .unwrap();
+    on_owner(other, || db.write_batch(vec![put(keys[2].into(), keys[2])])).unwrap();
     assert_owner_persist_failure(fixture, lost, epoch);
     // A pass may defer or fail; it must not store the unsynced rows.
     let _ = db.core.snapshot_table();
@@ -855,11 +811,7 @@ fn stored_index_above_the_recovered_end_refuses_the_open() {
     let db = fixture.open();
     let epoch = db.epoch();
     for key in 0..5u32 {
-        db.write_batch(
-            fixture.operation(0, u64::from(key) + 1),
-            vec![put(key, key as u8 + 1)],
-        )
-        .unwrap();
+        on_owner(0, || db.write_batch(vec![put(key, key as u8 + 1)])).unwrap();
     }
     db.core.flush_durable().unwrap();
     db.core.wait_settled().unwrap();
@@ -900,10 +852,8 @@ fn several_clients_in_sequence_share_the_recovered_prefix() {
     let first = {
         let db = fixture.open();
         let epoch = db.epoch();
-        db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-            .unwrap();
-        db.write_batch(fixture.operation(1, 2), vec![put(2, 2)])
-            .unwrap();
+        on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
+        on_owner(1, || db.write_batch(vec![put(2, 2)])).unwrap();
         crash(db);
         epoch
     };
@@ -916,10 +866,8 @@ fn several_clients_in_sequence_share_the_recovered_prefix() {
             [Some(1), Some(2)],
             "client 2 sees client 1's prefix"
         );
-        db.write_batch(fixture.operation(0, 3), vec![put(3, 3)])
-            .unwrap();
-        db.write_batch(fixture.operation(1, 4), vec![put(4, 4)])
-            .unwrap();
+        on_owner(0, || db.write_batch(vec![put(3, 3)])).unwrap();
+        on_owner(1, || db.write_batch(vec![put(4, 4)])).unwrap();
         crash(db);
     }
     let third = second + 1;
@@ -932,10 +880,8 @@ fn several_clients_in_sequence_share_the_recovered_prefix() {
             "client 3 sees the earlier clients' prefix"
         );
         arm_owner_persist_failure(&fixture, 0, third);
-        db.write_batch(fixture.operation(0, 5), vec![put(5, 5)])
-            .unwrap();
-        db.write_batch(fixture.operation(0, 6), vec![put(6, 6)])
-            .unwrap();
+        on_owner(0, || db.write_batch(vec![put(5, 5)])).unwrap();
+        on_owner(0, || db.write_batch(vec![put(6, 6)])).unwrap();
         let range = receipt_range(&db, 1);
         assert_owner_persist_failure(&fixture, 0, third);
         super::tests::fail_stop_without_checkpoint(db);
@@ -1076,20 +1022,17 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
     let mut db = fixture.open();
     let mut observed = Vec::new();
     for phase in 0..4u32 {
-        let first = db
-            .write_batch(
-                fixture.operation(0, u64::from(phase) * 2 + 1),
-                vec![put_value(phase * 2 + 1, (phase + 1) as u8)],
-            )
-            .unwrap();
+        let first = on_owner(0, || {
+            db.write_batch(vec![put_value(phase * 2 + 1, (phase + 1) as u8)])
+        })
+        .unwrap();
         db.core
             .await_copies_durable(first, &std::sync::atomic::AtomicBool::new(false))
             .expect("sync the first batch");
         db.core.flush_index().expect("store the region pair");
-        db.write_batch(
-            fixture.operation(0, u64::from(phase) * 2 + 2),
-            vec![put_value(phase * 2 + 2, (phase + 11) as u8)],
-        )
+        on_owner(0, || {
+            db.write_batch(vec![put_value(phase * 2 + 2, (phase + 11) as u8)])
+        })
         .unwrap();
         let before_close = db.core.table.index_value_bytes();
         crash(db);
@@ -1131,8 +1074,7 @@ fn lagging_owner_is_nudged_and_idle_owner_does_not_pin_the_cut() {
     let db = fixture.open();
     let cut = db.core.durable_cut.get().unwrap();
     let persisted = cut.persisted_events();
-    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
     // Parallel publication advances the published floor only on tracker
     // passes, and the durable cut is the minimum of that floor and the
     // synced ends: settle so the crossing feeds the cut before the event
@@ -1145,8 +1087,7 @@ fn lagging_owner_is_nudged_and_idle_owner_does_not_pin_the_cut() {
     let (entered, resume) = fixture.nodes[0]
         .log_for_test(db.epoch())
         .pause_next_persist();
-    db.write_batch(fixture.operation(0, 2), vec![put(2, 2)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(2, 2)])).unwrap();
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(persisted.try_recv().is_err(), "cut moved before the sync");
     assert!(db.durable_cut_stats().nudges > warm.nudges);
@@ -1280,12 +1221,9 @@ fn flush_waits_for_owner_sync_before_returning() {
     let fixture = wide_fixture(1, quiet());
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core.flush_durable().expect("warm up the epoch lease");
-    let version = db
-        .write_batch(fixture.operation(0, 2), vec![put(11, 2)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
         let address = db
@@ -1369,18 +1307,14 @@ fn flush_nudges_only_the_lagging_owner() {
     let fixture = wide_fixture(2, quiet());
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
-    db.write_batch(fixture.operation(1, 1), vec![put(11, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
+    on_owner(1, || db.write_batch(vec![put(11, 1)])).unwrap();
     db.core.flush_durable().expect("warm up both owners");
     let before = [
         db.core.durable_cut_owner_nudges(0),
         db.core.durable_cut_owner_nudges(1),
     ];
-    let version = db
-        .write_batch(fixture.operation(0, 2), vec![put(12, 2)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![put(12, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
         let address = db
@@ -1443,9 +1377,7 @@ fn flush_waiting_when_the_cut_stops_returns_the_stopped_error() {
     );
     let db = fixture.open();
     let epoch = db.epoch();
-    let version = db
-        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
         let address = db
@@ -1498,12 +1430,9 @@ fn flush_times_out_with_a_wedged_owner() {
     );
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core.flush_durable().expect("warm up the epoch lease");
-    let version = db
-        .write_batch(fixture.operation(0, 2), vec![put(11, 2)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
         let address = db
@@ -1548,11 +1477,9 @@ fn flush_reports_a_terminal_owner_failure() {
     let mut fixture = wide_fixture(1, quiet());
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core.flush_durable().expect("warm up the epoch lease");
-    db.write_batch(fixture.operation(0, 2), vec![put(11, 2)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     log.fail_next_persist();
     let error = db
@@ -1577,12 +1504,9 @@ fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
     let mut fixture = wide_fixture(1, quiet());
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core.flush_durable().expect("warm up the epoch lease");
-    let version = db
-        .write_batch(fixture.operation(0, 2), vec![put(11, 2)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
         let address = db
@@ -1664,9 +1588,7 @@ fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
         "the durable cut advanced so the snapshot stores a region"
     );
     // A tail batch above the stored snapshot stays unsynced.
-    let tail = db
-        .write_batch(fixture.operation(0, 3), vec![put(12, 3)])
-        .unwrap();
+    let tail = on_owner(0, || db.write_batch(vec![put(12, 3)])).unwrap();
     let durable_end = log.durable_progress().synced_end;
     let tail_end = {
         let address = db
@@ -1734,8 +1656,7 @@ fn confirmed_frame_above_a_missing_held_frame_is_not_recovered() {
         let hold = client.leased_test_hold(HeldWrite::Frame(0));
         (hold, client.leased_test_reaped_writes())
     };
-    db.submit(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    on_owner(0, || db.submit(vec![put(10, 1)])).unwrap();
     assert!(
         wait_frames_written(&db, 0, reaped, 1),
         "the held front frame must reach the owner WAL"
@@ -1751,10 +1672,8 @@ fn confirmed_frame_above_a_missing_held_frame_is_not_recovered() {
     );
     let frame_offset = extent_start % fixture.config.storage.wal_file_bytes;
     let frame_len = cursor - extent_start;
-    db.submit(fixture.operation(0, 2), vec![put(11, 2)])
-        .unwrap();
-    db.submit(fixture.operation(1, 3), vec![put(20, 3)])
-        .unwrap();
+    on_owner(0, || db.submit(vec![put(11, 2)])).unwrap();
+    on_owner(1, || db.submit(vec![put(20, 3)])).unwrap();
     let deadline = std::time::Instant::now() + PROGRESS_CAP;
     while value(&mut db, 11) != Some(2) || value(&mut db, 20) != Some(3) {
         assert!(

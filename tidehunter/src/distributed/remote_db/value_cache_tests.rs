@@ -89,8 +89,7 @@ fn owner_fetches(db: &RemoteDatabase) -> u64 {
 fn a_published_value_is_resident_and_costs_no_owner_read() {
     let fixture = fixture("remote-cache-resident", cached_shape(16));
     let mut db = fixture.open();
-    db.write_batch([1; 16], vec![put(&key(1), 1)])
-        .expect("write");
+    db.write_batch(vec![put(&key(1), 1)]).expect("write");
     db.drain().expect("drain");
     db.core.wait_settled().expect("settled");
     let published = db.stats().published_batches;
@@ -127,8 +126,7 @@ fn a_reopen_refills_the_cache_from_the_owner() {
     let ks = KeySpace(0);
     {
         let db = fixture.open();
-        db.write_batch([1; 16], vec![put(&key(1), 1)])
-            .expect("write");
+        db.write_batch(vec![put(&key(1), 1)]).expect("write");
         db.drain().expect("drain");
         db.shutdown().expect("shutdown");
     }
@@ -183,7 +181,7 @@ fn a_batch_refills_the_cache_of_hashed_and_reduced_keyspaces() {
         let keys = vec![vec![1u8, 2, 3, 4], vec![5u8, 6, 7, 8]];
         {
             let db = fixture.open();
-            db.write_batch([1; 16], vec![put(&keys[0], 1), put(&keys[1], 2)])
+            db.write_batch(vec![put(&keys[0], 1), put(&keys[1], 2)])
                 .expect("write");
             db.drain().expect("drain");
             db.shutdown().expect("shutdown");
@@ -227,12 +225,10 @@ fn a_checkpoint_read_serves_the_as_of_value_without_refilling() {
     let fixture = fixture("remote-cache-checkpoint", cached_shape(16));
     let ks = KeySpace(0);
     let mut db = fixture.open();
-    db.write_batch([1; 16], vec![put(&key(1), 1)])
-        .expect("first write");
+    db.write_batch(vec![put(&key(1), 1)]).expect("first write");
     wait_visible(&mut db, ks, &key(1), &[1; 8]);
     let checkpoint = db.checkpoint().expect("checkpoint");
-    db.write_batch([2; 16], vec![put(&key(1), 2)])
-        .expect("second write");
+    db.write_batch(vec![put(&key(1), 2)]).expect("second write");
     wait_visible(&mut db, ks, &key(1), &[2; 8]);
     // Only the native per-cell LRU (holding the newer value) and the owners can
     // answer now.
@@ -267,22 +263,18 @@ fn a_refused_write_leaves_no_resident_value() {
     let ks = KeySpace(0);
     let mut db = fixture.open();
     // The fixture admits at most 2048 encoded bytes per batch.
-    db.write_batch(
-        [1; 16],
-        vec![Mutation::Put {
-            keyspace: ks,
-            key: Bytes::copy_from_slice(&key(1)),
-            value: Bytes::from(vec![7; 8192]),
-        }],
-    )
+    db.write_batch(vec![Mutation::Put {
+        keyspace: ks,
+        key: Bytes::copy_from_slice(&key(1)),
+        value: Bytes::from(vec![7; 8192]),
+    }])
     .expect_err("an oversized member is refused before admission");
     assert_eq!(
         db.get(ks, &key(1)).unwrap(),
         None,
         "a write that never published leaves nothing readable",
     );
-    db.write_batch([2; 16], vec![put(&key(1), 8)])
-        .expect("write");
+    db.write_batch(vec![put(&key(1), 8)]).expect("write");
     db.drain().expect("drain");
     assert_eq!(
         db.get(ks, &key(1)).unwrap().as_deref(),
@@ -391,8 +383,7 @@ fn an_unloaded_cell_serves_its_resident_value() {
     );
     let ks = KeySpace(0);
     let mut db = fixture.open();
-    db.write_batch([1; 16], vec![put(&key(1), 1)])
-        .expect("write");
+    db.write_batch(vec![put(&key(1), 1)]).expect("write");
     db.drain().expect("drain");
     db.core.wait_settled().expect("settled");
     // The durable-cut record of this fixture lags the published prefix; the
@@ -953,7 +944,7 @@ fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_its_keys() {
     let cut_fixture = fixture("remote-cache-batch-fallback-cut", cached_shape(0));
     let cut_db = cut_fixture.open();
     cut_db
-        .write_batch([7; 16], vec![put(&key(1), 1), put(&key(2), 2)])
+        .write_batch(vec![put(&key(1), 1), put(&key(2), 2)])
         .expect("write");
     cut_db.drain().expect("drain");
     let cut = cut_db.core.table.current();
