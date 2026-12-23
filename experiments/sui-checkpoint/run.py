@@ -632,10 +632,9 @@ def validate_profiles(counters, databases, write_limit):
                 or stats['write_profile_captured_connections'] != expected
                 or not 0 < stats['write_profile_sampled_requests'] <= write_limit * expected
                 or any((stats.get('write_profile_storage_' + field) or 0) <= 0
-                       for field in ('append_calls', 'persist_calls', 'file_persist_calls'))
-                or any(stats.get('write_profile_storage_' + field) != 0
-                       for field in ('append_errors', 'persist_errors'))):
-            raise ValueError(f'bounded write profile lacks complete successful append/persistence coverage: {name}')
+                       for field in ('persist_calls', 'file_persist_calls'))
+                or stats.get('write_profile_storage_persist_errors') != 0):
+            raise ValueError(f'bounded write profile lacks complete successful persistence coverage: {name}')
         if (is_fabric_transport(databases[name]['tls']['transport'])
                 and any((stats.get(prefix + 'cq_timed_calls') or 0) <= 0
                         for prefix in ('write_profile_client_transport_', 'write_profile_transport_'))):

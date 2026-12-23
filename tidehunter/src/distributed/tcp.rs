@@ -199,7 +199,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// grows with them (payloads change in place).
 /// 57 makes the RelocationPage cursor name a batch and put inside a group
 /// frame, so a page splits over replies (payload change in place).
-const PROTOCOL: u32 = 57;
+/// 58 removes the fields of the removed append path from the write profile and
+/// the owner timeline records (payloads change in place).
+const PROTOCOL: u32 = 58;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;

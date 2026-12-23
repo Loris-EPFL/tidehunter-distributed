@@ -18,53 +18,6 @@ pub struct PersistenceCapture {
 /// other partitions. Ordinary writes take no diagnostic timestamps.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StorageWriteProfile {
-    /// Append invocations, including retries, rejected requests and unwinding.
-    pub append_calls: u64,
-    /// Append invocations that did not return success (including unwinding).
-    pub append_errors: u64,
-    /// Successful all-existing append invocations; no native append occurred.
-    pub append_retries: u64,
-    /// Newly appended and reference-published complete groups.
-    pub appended_groups: u64,
-    /// Receipts returned by successful appends, including exact retries.
-    pub appended_receipts: u64,
-    /// Entire append implementation, including lock waits and failed stages.
-    pub append_total_ns: u64,
-    /// Time acquiring the append state mutex, excluding validation.
-    pub append_state_lock_wait_ns: u64,
-    /// Inclusive sum of the five exclusive validation/preparation stages below.
-    pub append_validation_ns: u64,
-    /// Epoch, state, group/schema and per-batch admission validation.
-    #[serde(default)]
-    pub append_basic_validation_ns: u64,
-    /// Receipt and version lookups, conflict checks and exact-retry handling.
-    #[serde(default)]
-    pub append_conflict_lookup_ns: u64,
-    /// Version lookups, one per batch checked by an append.
-    #[serde(default)]
-    pub append_conflict_lookups: u64,
-    /// Stays 0: there is no pending table. Leaves the wire with the next
-    /// format change.
-    #[serde(default)]
-    pub append_conflict_pending_probes: u64,
-    /// Receipt-window reads performed by those lookups.
-    #[serde(default)]
-    pub append_conflict_history_lookups: u64,
-    /// Receipt/descriptor counts, fresh capacity and WAL frame geometry.
-    #[serde(default)]
-    pub append_geometry_capacity_ns: u64,
-    /// Stays 0: an append reserves no metadata. Leaves the wire with the next
-    /// format change.
-    #[serde(default)]
-    pub append_metadata_reservation_ns: u64,
-    /// Prepared native-write construction.
-    #[serde(default)]
-    pub append_descriptor_preparation_ns: u64,
-    /// Native writer call through guard drop/storage copy; includes native locks,
-    /// allocation and rollover, not just memory copying or device time.
-    pub append_wal_ns: u64,
-    /// Receipt/map/reference-directory publication after native guard drop.
-    pub append_publication_ns: u64,
     /// Persistence invocations, including empty input and durable retries.
     pub persist_calls: u64,
     /// Persistence invocations not returning success (including unwinding).
@@ -105,13 +58,6 @@ pub struct StorageWriteProfile {
     pub persist_barriers: u64,
     #[serde(default)]
     pub persist_barrier_receipts: u64,
-    /// Flusher batches that ran one barrier, and the queued append commands they
-    /// completed under it (queued commands per barrier = second / first). Set
-    /// only by the owner flusher; direct storage calls leave both zero.
-    #[serde(default)]
-    pub flush_batches: u64,
-    #[serde(default)]
-    pub flush_batch_commands: u64,
     /// Present only for a non-noop single persist invocation; aggregates omit it.
     pub persistence_capture: Option<PersistenceCapture>,
 }
@@ -124,24 +70,6 @@ impl StorageWriteProfile {
             };
         }
         add_fields!(
-            append_calls,
-            append_errors,
-            append_retries,
-            appended_groups,
-            appended_receipts,
-            append_total_ns,
-            append_state_lock_wait_ns,
-            append_validation_ns,
-            append_basic_validation_ns,
-            append_conflict_lookup_ns,
-            append_conflict_lookups,
-            append_conflict_pending_probes,
-            append_conflict_history_lookups,
-            append_geometry_capacity_ns,
-            append_metadata_reservation_ns,
-            append_descriptor_preparation_ns,
-            append_wal_ns,
-            append_publication_ns,
             persist_calls,
             persist_errors,
             persist_noops,
@@ -160,8 +88,6 @@ impl StorageWriteProfile {
             durable_publications,
             persist_barriers,
             persist_barrier_receipts,
-            flush_batches,
-            flush_batch_commands,
         );
         self.persistence_capture = None;
     }

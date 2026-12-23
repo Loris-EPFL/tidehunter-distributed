@@ -301,6 +301,8 @@ def owner_timeline(timeline):
     rows = []
     for field in ("handler_ns", "append_persist_ns", "append_wal_ns",
                   "control_queue_ns", "appender_queue_ns", "flusher_queue_ns"):
+        if not any(field in record for record in owners.values()):
+            continue
         values = [owners[key][field] for key in linked
                   if key in owners and owners[key].get(field) is not None]
         row = _row("owner_" + field, sum(values), len(values),
