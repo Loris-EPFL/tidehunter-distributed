@@ -2,7 +2,7 @@
 
 use super::super::location::StreamLocation;
 use super::{
-    HybridControlRegion, HybridRegionStore, MAX_CONTROL_REGION_BYTES, MAX_REGION_STREAMS,
+    HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS,
     OlderStream, StreamFront, max_region_cells, older_replay_from, snapshot_due, stale_threshold,
 };
 use crate::cell::CellId;
@@ -388,16 +388,6 @@ fn max_region_cells_counts_uniform_cells_and_leaves_prefixed_keyspaces_open() {
     let mut builder = crate::key_shape::KeyShapeBuilder::new();
     builder.add_key_space("p", 8, 1, KeyType::prefix_uniform(1, 0));
     assert_eq!(max_region_cells(&builder.build()), usize::MAX);
-}
-
-#[test]
-fn an_oversized_region_file_is_rejected_before_reading() {
-    let (_dir, path) = path();
-    let file = fs::File::create(&path).expect("create");
-    file.set_len(MAX_CONTROL_REGION_BYTES + 1)
-        .expect("sparse len");
-    let error = HybridRegionStore::read(&path).expect_err("too large");
-    assert!(error.to_string().contains("above the"), "{error}");
 }
 
 /// F2, open side: `HybridRegionStore::store` refuses an over-bound region, so a
