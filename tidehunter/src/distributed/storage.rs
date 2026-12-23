@@ -2988,10 +2988,10 @@ impl PartitionLog {
                     .ok_or_else(|| io::Error::other("WAL file offset overflow"))?;
                 // Skip a file the WAL root names as retired.
                 // (a) `state.durable_end` (the `start` of this loop) is assigned
-                // only in this function and in recovery (`wal_replay.rs`). The
-                // file-seal install moves only the root's `synced_end`. So a
-                // sealed file of the RUNNING generation can retire while
-                // `durable_end` is still below it.
+                // only in this function, in the graceful seal and in recovery
+                // (`wal_replay.rs`). The file-seal install moves only the root's
+                // `synced_end`. So a sealed file of the RUNNING generation can
+                // retire while `durable_end` is still below it.
                 // (b) A retired file was durable when it retired: its exact
                 // seal is installed after `sync_sealed_file`, with
                 // `synced_end >= seal.end`. Skipping its sync is correct, and
