@@ -890,7 +890,7 @@ impl Client {
         if let Some(config) = self.live_config.as_mut() {
             config.connect_timeout_ms = config.connect_timeout_ms.min(capped_ms);
         }
-        let result = self.open_leased_queue_with(leased);
+        let result = self.open_leased_queue_with(leased, None);
         if let (Some(config), Some(previous)) = (self.live_config.as_mut(), previous) {
             config.connect_timeout_ms = previous;
         }

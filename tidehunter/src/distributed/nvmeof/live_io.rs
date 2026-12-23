@@ -891,6 +891,34 @@ impl LiveIo {
         }
     }
 
+    /// Point this queue's own namespace at `namespace`, keeping the ring and
+    /// its buffers. Refused while an operation is queued or in flight, so no
+    /// write planned for the old namespace can reach a device afterwards.
+    pub(crate) fn replace_namespace(
+        &mut self,
+        namespace: Arc<LiveNamespace>,
+    ) -> Result<(), LiveIoError> {
+        if self.closed || !self.operations.is_empty() || !self.queued.is_empty() {
+            return Err(LiveIoError::Invalid("queue is closed or busy"));
+        }
+        if self.namespace.is_none() {
+            return Err(LiveIoError::Invalid("queue has no own namespace"));
+        }
+        if namespace.block_size != self.block_size {
+            return Err(LiveIoError::Invalid("namespace block size differs"));
+        }
+        if self.own_registered
+            && !self
+                .ring
+                .register_files_update(0, &[namespace.file.as_raw_fd()])
+                .is_ok_and(|updated| updated == 1)
+        {
+            return Err(LiveIoError::Invalid("cannot replace the fixed file"));
+        }
+        self.namespace = Some(namespace);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn attach(
         &mut self,
