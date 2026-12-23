@@ -5,6 +5,7 @@
 //! of the recovery scan and counts the batches of the stream. It is never
 //! persisted and holds no values and no record descriptors.
 use super::*;
+use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use std::collections::{HashMap, VecDeque};
 
 pub const WAL_REPLAY_WINDOW_BATCHES: usize = 4096;
@@ -26,7 +27,7 @@ pub(crate) struct HistoryRecord {
 pub(crate) struct History {
     entries: VecDeque<HistoryRecord>,
     /// Version sequence to ordinal; a log holds one epoch.
-    versions: HashMap<u64, usize>,
+    versions: HashMap<u64, usize, PositionHashBuilder>,
     root: HistoryRoot,
 }
 
@@ -34,7 +35,10 @@ impl History {
     pub(crate) fn new() -> Self {
         Self {
             entries: VecDeque::with_capacity(WAL_REPLAY_WINDOW_BATCHES),
-            versions: HashMap::with_capacity(WAL_REPLAY_WINDOW_BATCHES),
+            versions: HashMap::with_capacity_and_hasher(
+                WAL_REPLAY_WINDOW_BATCHES,
+                PositionHashBuilder,
+            ),
             root: HistoryRoot { count: 0, end: 0 },
         }
     }
