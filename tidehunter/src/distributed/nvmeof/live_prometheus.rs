@@ -390,7 +390,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "resume_failed_step_data_total",
             c.resume_failed_step_data,
             false,
-            "Write-resume attempts that failed in the data rewrite",
+            "Write-resume attempts that failed in the data step",
         ),
         (
             "resume_failed_step_declare_total",

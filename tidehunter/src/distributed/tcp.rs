@@ -642,7 +642,7 @@ impl From<TcpError> for io::Error {
     }
 }
 /// Whether `error` is a transport break that a write resume may heal (W1): a
-/// lost session or data queue whose writes can be re-issued as identical bytes.
+/// lost session, or a data queue with no write outstanding.
 ///
 /// Only transport classes qualify. A protocol error, a permission error and a
 /// typed remote verdict are the owner's answer and must still fail-stop, as

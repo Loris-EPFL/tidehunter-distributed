@@ -367,7 +367,7 @@ counter_fields!(
     resume_attempts,
     resume_refused,
     /// Refused or failed resume attempts by the step that observed the cause:
-    /// session rebuild, extent probe, data rewrite, declaration, queue reopen,
+    /// session rebuild, extent probe, data step, declaration, queue reopen,
     /// and the final bound check. The infallible retain reset has no slot.
     resume_failed_step_session,
     resume_failed_step_probe,

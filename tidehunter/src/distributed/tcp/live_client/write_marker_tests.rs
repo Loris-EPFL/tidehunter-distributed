@@ -334,8 +334,8 @@ fn a_rollover_closes_mid_file_and_at_a_file_end() {
 }
 
 /// The owner already applied the closing roll-over, but its reply died with
-/// the session. The resume must not write the closed extent (whose WAL file may
-/// already be sealed), and the closed summary settles its slots.
+/// the session. The resume retires the extent from the closed summary and must
+/// not write it (its WAL file may already be sealed).
 #[test]
 fn close_done_with_lost_reply_then_break_skips_closed_extent() {
     for at_file_end in [false, true] {

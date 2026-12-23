@@ -432,7 +432,7 @@ impl Client {
             .saturating_duration_since(Instant::now())
     }
 
-    /// One resume, retried once when its own reconnect or rewrite fails
+    /// One resume, retried once when its own reconnect or queue reopen fails
     /// transiently and the episode deadline has not passed.
     ///
     /// The first attempt's error is never dropped. When the retry ran, the
@@ -563,7 +563,7 @@ impl Client {
             let _ = release.recv();
         }
         let started = Instant::now();
-        let declaration = self.declare_resumed_adoption(kind == BreakKind::Data, ceiling);
+        let declaration = self.declare_resumed_adoption(ceiling);
         self.resume_step(ResumeStep::Declare, ceiling, started, declaration)?;
         #[cfg(test)]
         self.after_resume_step();
@@ -686,7 +686,7 @@ impl Client {
 
     /// The budget left for the next resume step, after rechecking the right to
     /// write. A lapsed lease and a spent budget both refuse the step, so no
-    /// exchange, queue open or rewrite starts past the episode's bound.
+    /// exchange or queue open starts past the episode's bound.
     ///
     /// `ceiling` is the episode's absolute bound. The lease stamp is read here,
     /// at the step that spends it, not copied when the episode began: a renewal
@@ -1108,23 +1108,10 @@ impl Client {
         }
     }
 
-    /// Declare the recovered frontier and settle the flights it proves written.
-    ///
-    /// `complete` is true only when every submitted frame is complete on the
-    /// target: either this resume rewrote and harvested it, or the owner had
-    /// already adopted it. The frontier is then `cursor`; a kept queue proves
-    /// only what it already released, so it uses `written_end`.
-    ///
-    /// The settlement is independent of the declaration exchange: a probe
-    /// resets `declared_through` to the owner's frontier, so when the frontier
-    /// already covers this prefix no request is sent, and those flights must
-    /// still be marked. Their CQEs died with the detached queue, so no later
-    /// progress pass can ever complete them.
-    fn declare_resumed_adoption(
-        &mut self,
-        complete: bool,
-        deadline: Instant,
-    ) -> Result<(), TcpError> {
+    /// Declare each extent's released prefix. A kept queue still owns the CQE
+    /// of every uncompleted flight, and a data break reaches here only with no
+    /// flight left, so this settles no slot itself.
+    fn declare_resumed_adoption(&mut self, deadline: Instant) -> Result<(), TcpError> {
         #[cfg(test)]
         if std::mem::take(&mut self.live_leased.fail_declare_once) {
             return Err(TcpError::with_kind(
@@ -1133,8 +1120,8 @@ impl Client {
             ));
         }
         for target in [PendingTarget::Closing, PendingTarget::Current] {
-            // A skip still needs the budget: the settlement below runs on the
-            // proof this step would have refreshed.
+            // A target with nothing to declare still needs the budget: a lapse
+            // or a spent budget fails the step.
             self.remaining_resume(deadline)?;
             let Some((_, token, _)) = self.extent_adoption(target) else {
                 continue;
@@ -1147,36 +1134,22 @@ impl Client {
             // written prefix, so a slot still in flight (submitted above
             // `written_end`) keeps the grant open; the worker closes it once
             // its last slot is released.
-            // With `complete`, resume proved every slot's bytes on the target,
-            // so the close may retire the grant while those rewritten slots
-            // wait in the release deque; the extent stays until they release.
-            let close = target == PendingTarget::Closing
-                && (complete || !self.live_leased.slots.has_token(token));
-            let already_closed = target == PendingTarget::Closing
-                && self
-                    .live_leased
-                    .closing
-                    .as_ref()
-                    .is_some_and(|closing| closing.closed_at_owner);
+            let close =
+                target == PendingTarget::Closing && !self.live_leased.slots.has_token(token);
             let Some(extent) = self.extent_mut(target) else {
                 continue;
             };
-            let through = if complete {
-                extent.cursor()
-            } else {
-                extent.written_end
-            };
-            let (epoch, token, start, declared) = (
+            let through = extent.written_end;
+            let (epoch, token, declared) = (
                 extent.lease.extent.segment.epoch,
                 extent.lease.extent.token,
-                extent.lease.extent.start,
                 extent.declared_through,
             );
             let declare = if close { extent.cursor() } else { through };
             // `declared_through` is the owner's validated frontier (the probe
             // set it), so a skip below it proves the same prefix the request
             // would have. A close never skips: nothing else retires the extent.
-            if !already_closed && (declare > declared || close) {
+            if declare > declared || close {
                 let pending = PendingAdoption {
                     through: declare,
                     close,
@@ -1201,11 +1174,7 @@ impl Client {
                     Ok(reply) => {
                         self.check_leased_adoption(pending, &reply)?;
                         if close {
-                            if self.live_leased.slots.has_token(token) {
-                                self.mark_closing_closed_at_owner(token);
-                            } else {
-                                self.recycle_closing()?;
-                            }
+                            self.recycle_closing()?;
                         } else {
                             let Some(extent) = self.extent_mut(target) else {
                                 continue;
@@ -1225,28 +1194,6 @@ impl Client {
                         self.await_owner_close(target, epoch, token, deadline)?;
                     }
                     Err(error) => return Err(error),
-                }
-            }
-            // Adoption reads the file on the owner, independently of this
-            // coordinator's CQEs. Marking is not release: the deque still
-            // waits for its own barrier or a covering flush.
-            //
-            // Only a rewritten path may settle past `written_end`: a kept queue
-            // still owns the CQE of every uncompleted flight, and marking one
-            // would make its own completion an unknown id.
-            let frontier = if complete {
-                through.max(declared)
-            } else {
-                through
-            };
-            for slot in self.live_leased.slots.iter_mut() {
-                // A skip marker carries no frame bytes and sits exactly at
-                // `written_end`, so the range test matches it at equality. Its
-                // slot is settled only by its original CQE or by the marker's
-                // completed rewrite; adoption alone never proves the marker
-                // write landed.
-                if slot.start >= start && slot.end <= frontier && slot.frame_len != 0 {
-                    slot.completed = true;
                 }
             }
         }
@@ -1390,20 +1337,7 @@ impl Client {
     /// written prefix, so the same bookkeeping runs for either target.
     fn retire_closed(&mut self, target: PendingTarget) -> Result<(), TcpError> {
         match target {
-            PendingTarget::Closing => {
-                let owed = self.live_leased.closing.as_ref().map(|closing| {
-                    (
-                        closing.lease.extent.token,
-                        self.live_leased.slots.has_token(closing.lease.extent.token),
-                    )
-                });
-                if let Some((token, true)) = owed {
-                    self.mark_closing_closed_at_owner(token);
-                    Ok(())
-                } else {
-                    self.recycle_closing()
-                }
-            }
+            PendingTarget::Closing => self.recycle_closing(),
             PendingTarget::Current => self.recycle_current(),
             PendingTarget::Prelease => Err(TcpError::new(
                 "a preleased extent cannot be closed by this resume",
