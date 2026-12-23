@@ -824,7 +824,13 @@ def live_nvmeof_metrics(evidence, labels):
     allowed = live_nvmeof_allowed_counters() | ARCHIVE_LIVE_NVME_COUNTERS
     if not isinstance(counters, dict) or not expected <= counters.keys() or counters.keys() - allowed:
         raise ValueError("incomplete live NVMe-oF measurement counters")
+    # The locks count only while a write or read profile is armed. Without one
+    # every class reads zero, which means not measured, not no contention.
+    locks_counted = any(counters[field] for field in counters
+                        if field.startswith("lock_") and field.endswith("_acquisitions"))
     for field in fields + tuple(field for field in extra_fields if field in counters):
+        if field.startswith("lock_") and not locks_counted:
+            continue
         metric = "kv_live_nvmeof_bytes" if field.endswith("_bytes") or field == "copy_bytes_avoided" else "kv_live_nvmeof_events"
         result += sample(metric, count(counters[field]), labels | {"counter": field})
     for stage in stages + tuple(stage for stage in extra_stages if stage + "_ns" in counters or stage + "_samples" in counters):
