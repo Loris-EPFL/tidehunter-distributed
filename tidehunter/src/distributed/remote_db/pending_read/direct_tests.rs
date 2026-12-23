@@ -1216,10 +1216,10 @@ fn direct_byte_budget_splits_a_page_and_preserves_order() {
 
 #[test]
 fn adjacent_members_of_a_page_share_their_blocks_in_one_wave() {
-    // One ring and a budget of two members' padded blocks: eight adjacent small
-    // members fit only because their blocks merge.
+    // Eight small members in neighbouring blocks: one merged buffer of them
+    // fits this budget with one ring, eight padded buffers would not.
     let case = Case::build(8, 1, WAIT);
-    case.reads.set_limits_for_test(Some(16 * 1024));
+    case.reads.set_limits_for_test(Some(40 * 1024));
     let members: Vec<_> = case
         .positions
         .iter()
