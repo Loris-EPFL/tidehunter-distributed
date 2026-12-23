@@ -1160,9 +1160,19 @@ def qualify(args):
         for proof_path in qualifications:
             qualification = json.loads(proof_path.read_text())
             loss = qualification.get("controller_loss") or {}
+            # A lost write controller stops the database; a reopen serves every
+            # confirmed write.
+            stop = loss.get("fail_stop") or {}
+            reopened = loss.get("reopened") or {}
             if (qualification.get("checks", {}).get("w1_controller_loss") is not True
-                    or loss.get("resumed", {}).get("sysfs_inode") in (None, loss.get("deleted", {}).get("sysfs_inode"))):
-                raise RuntimeError(f"controller-loss resume unproven in {proof_path}")
+                    or "reopen required" not in stop.get("cause", "")
+                    or stop.get("resume_refused", 0) < 1
+                    or stop.get("writes_before_stop", 0) < 1
+                    or stop.get("unknown_writes", 0) < 1
+                    or stop.get("writes_acknowledged_after_stop") != 0
+                    or reopened.get("confirmed_keys", 0) < 1
+                    or reopened.get("sysfs_inode") in (None, loss.get("deleted", {}).get("sysfs_inode"))):
+                raise RuntimeError(f"controller-loss fail-stop unproven in {proof_path}")
             read = loss.get("read") or {}
             read_deleted = read.get("deleted") or {}
             read_resumed = read.get("resumed") or {}
