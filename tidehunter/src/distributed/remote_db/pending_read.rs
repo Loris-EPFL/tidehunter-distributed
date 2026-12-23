@@ -411,7 +411,7 @@ impl ReadService {
         let result =
             self.direct
                 .read_members(&[(node, *position)], deadline, trace, self.max_bytes());
-        self.state.diagnostics.record_read(result.is_ok());
+        self.state.diagnostics.record_read(&result);
         result
     }
 
@@ -440,7 +440,7 @@ impl ReadService {
                 Ok(frames)
             }
             result => {
-                self.state.diagnostics.record_read(result.is_ok());
+                self.state.diagnostics.record_read(&result);
                 result.map(Frames::into_vec)
             }
         }

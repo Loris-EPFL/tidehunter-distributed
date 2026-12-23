@@ -626,9 +626,10 @@ Native and other stores reject a nonzero limit before opening a database.
 - the request status, errors and coverage;
 - engine read counters (`read_profile_*`: timeouts, retries, errors,
   relocation deferrals, export prefetches, admission parks and wakes);
-- the sample: the first `read_profile_limit` reads from the owners to return
-  (`read_profile_selected`), and how many of them returned their values
-  (`read_profile_completed`). A difference fails the case;
+- the sample: the first `read_profile_limit` reads from the owners to return,
+  relocation copy reads included (`read_profile_selected`), and how many of them
+  returned their values (`read_profile_completed`). A difference fails the case.
+  A read of a retired file takes no sample: it is read again;
 - `profile.stages`: `scalar_read` and `bulk_read`, the coordinator time of one
   adapter read call that starts while the sample is open;
 - a bounded, best-effort caller trace (`profile.caller_correlation.trace`,

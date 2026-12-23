@@ -84,17 +84,19 @@ impl ReadDiagnostics {
     }
 
     /// One read from the owners returned: it takes one sample while the
-    /// profile still selects reads. Past the limit this is one relaxed load.
-    /// Relaxed: statistics only.
-    pub(super) fn record_read(&self, succeeded: bool) {
+    /// profile still selects reads. A retired member takes none: the caller
+    /// resolves it again and that read takes the sample. Past the limit this is
+    /// one relaxed load. Relaxed: statistics only.
+    pub(super) fn record_read<T>(&self, result: &Result<T, LocalDbError>) {
         if self.timing()
+            && !matches!(result, Err(error) if member_read_is_retired(error))
             && self
                 .remaining
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok()
-            && succeeded
+            && result.is_ok()
         {
             self.completed.fetch_add(1, Ordering::Relaxed);
         }

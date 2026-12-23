@@ -1628,7 +1628,7 @@ impl KvBackend for TidehunterBackend {
                 "granularity": "API calls contain owner dispatch attempts and logical member indices; SQE tokens are scoped to the child/queue, slots can be reused; coalesced work is explicitly marked",
                 "membership_scope": "members and coalesced_members are logical API indices; coalesced_members identifies members joining pre-existing flights only. Within-attempt duplicates may share one physical reference, so neither membership count nor their difference is a physical I/O count. For live I/O, observed completions are unique paired nonzero (io_queue_id, io_token) events; sealed NVMe events describe logical requests, not SQEs.",
                 "limitations": "best effort; contention and bounded-cap drops are explicit; client elapsed time is not wire or media latency"},
-            "selection_policy": "the first N reads from the owners to return, failed reads included; coordinator cache hits and index misses take no sample",
+            "selection_policy": "the first N reads from the owners to return, failed reads and relocation copy reads included; coordinator cache hits, index misses and reads of a retired member take no sample",
             "selected_operations": selected,
             "completed_operations": completed,
             "coverage": {"selected_remote_requests": selected, "completed_remote_requests": completed, "profiled_owner_responses": 0, "reason": coverage_reason},
