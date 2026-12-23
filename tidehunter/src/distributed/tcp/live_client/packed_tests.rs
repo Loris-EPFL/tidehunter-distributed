@@ -362,7 +362,7 @@ impl ScriptedPages {
 
     fn complete(&mut self, id: u64) {
         self.pages.complete(id).expect("in flight");
-        self.pages.trim_to(self.pages.written_end);
+        self.pages.trim_to(self.pages.written_end).expect("trim");
     }
 }
 
@@ -419,6 +419,7 @@ fn held_frames_reach_the_pages_as_appended() {
         }
     }
     assert_eq!(scripted.pages.written_end, scripted.appended);
+    assert!(scripted.pages.held.is_empty(), "a written frame is let go");
     assert_eq!(disk[..expected.len()], expected[..]);
     assert!(disk[expected.len()..].iter().all(|byte| *byte == 0));
     assert!(
@@ -451,6 +452,52 @@ fn a_held_frame_writes_its_free_pages_beside_an_in_flight_write() {
             (packed::page_ceil(first.1), packed::page_ceil(second.1)),
         ]
     );
+}
+
+/// Each page write of a large frame has its own window: the frame is not late
+/// while its latest write is on time.
+#[test]
+fn a_frame_of_several_writes_takes_the_deadline_of_the_latest() {
+    let fixture = Fixture::large_values(256 * 1024);
+    let mut client = fixture.writer();
+    let timeline = WriteTimeline::default();
+    // Opens the queue with its whole budget, before the writes are made small.
+    client
+        .submit_and_drain_leased_group(1, vec![fixture.value_batch(1, 10)], &timeline, 2)
+        .expect("warm frame");
+    client
+        .live_config
+        .as_mut()
+        .expect("live config")
+        .max_inflight_bytes = 64 * 1024;
+    assert!(matches!(
+        client
+            .submit_leased_group(
+                1,
+                vec![fixture.value_batch(2, 200_000)],
+                &timeline,
+                2,
+                true,
+                false
+            )
+            .expect("submit"),
+        LeasedSubmit::Submitted(_)
+    ));
+    // The first write's window is spent when the next write starts.
+    let spent = std::time::Instant::now();
+    for slot in client.live_leased.slots.iter_mut() {
+        slot.deadline = spent;
+    }
+    client.flush_packed_page().expect("second page write");
+    assert_eq!(client.live_leased.packed.inflight.len(), 2);
+    let mut released = Vec::new();
+    client
+        .progress_leased_flights(&mut released, Some(&timeline))
+        .expect("the frame is on time");
+    client
+        .drain_leased_flights(&mut released, Some(&timeline))
+        .expect("drain");
+    assert_eq!(released.len(), 1);
 }
 
 /// A large frame is on the owner once its own write lands, whether or not the
@@ -564,7 +611,7 @@ fn packed_append_over_stale_bytes_writes_the_same_pages() {
         let mut expected = Vec::new();
         // The buffer's first byte, in extent offsets.
         for base in [0, PAGE] {
-            scripted.pages.trim_to(base as u64);
+            scripted.pages.trim_to(base as u64).expect("trim");
             while expected.len() < base + PAGE + 512 {
                 let frame = scripted.frame(sequence);
                 let mut bytes = vec![0; frame.len()];

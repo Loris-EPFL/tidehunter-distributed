@@ -1230,7 +1230,10 @@ impl PackedPages {
     /// Drop everything below the page that holds the contiguous written
     /// frontier. Bytes below it are on disk, and every flush copies its own
     /// bytes before submission, so no in-flight write needs the buffer.
-    fn trim_to(&mut self, frontier: u64) {
+    ///
+    /// A held frame the written frontier passed is replaced by its bytes in
+    /// that page, so a large value is not kept alive once it is on the owner.
+    fn trim_to(&mut self, frontier: u64) -> Result<(), super::TcpError> {
         let keep_from = crate::distributed::group::packed::page_floor(frontier);
         if keep_from > self.start {
             let drop = usize::try_from(self.index(keep_from)).unwrap_or(usize::MAX);
@@ -1240,6 +1243,28 @@ impl PackedPages {
             self.start = keep_from;
             self.held.retain(|held| held.end() > keep_from);
         }
+        while let Some(held) = self.held.first().filter(|held| held.end() <= frontier) {
+            // It ends above `start`, or the retain above had dropped it.
+            let from = held.at.max(self.start);
+            let len = (held.end() - from) as usize;
+            let at = self.index(from) as usize;
+            let filled = self.filled + len;
+            if self.buffer.len() < filled {
+                self.buffer.resize(filled, 0);
+            }
+            self.buffer.copy_within(at..self.filled, at + len);
+            held.frame
+                .encode_range_into(
+                    &held.stream,
+                    held.at,
+                    (from - held.at) as usize,
+                    &mut self.buffer[at..at + len],
+                )
+                .map_err(super::TcpError::component)?;
+            self.filled = filled;
+            self.held.remove(0);
+        }
+        Ok(())
     }
 }
 
@@ -3903,7 +3928,7 @@ impl super::Client {
                 // marks every slot the completed union now covers, never only
                 // the ones below this write's fill point.
                 let frontier = self.live_leased.packed.written_end;
-                self.live_leased.packed.trim_to(frontier);
+                self.live_leased.packed.trim_to(frontier)?;
                 let tail_armed = self.live_leased.leased_tail.is_some();
                 let mut newly_completed = [0u64; LEASED_SLOT_COUNT];
                 let mut newly_completed_len = 0usize;
@@ -4558,6 +4583,10 @@ impl super::Client {
         self.live_leased.packed.flushed_through = self.live_leased.packed.submitted_frontier();
         let frontier = self.live_leased.packed.flushed_through;
         for slot in self.live_leased.slots.iter_mut() {
+            // A frame of several writes is as late as its latest one.
+            if !slot.completed && slot.start < write_end && slot.end > base {
+                slot.deadline = deadline;
+            }
             if slot.sample.is_some() && slot.io_submitted.is_none() && slot.end <= frontier {
                 slot.io_submitted = Some(submitted_at);
             }
