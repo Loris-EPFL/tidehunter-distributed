@@ -678,7 +678,11 @@ fn the_next_open_trims_the_generation_of_an_open_that_failed_late() {
     for worker in &db.core.clients {
         let client = worker.client.lock();
         let archive = client.live_archive(3).unwrap();
-        assert!(archive.entries().any(|((generation, _), _)| *generation == 2));
+        assert!(
+            archive
+                .entries()
+                .any(|((generation, _), _)| *generation == 2)
+        );
     }
     harness.put(&db, 1, 3);
     harness.put(&db, 2, 4);
