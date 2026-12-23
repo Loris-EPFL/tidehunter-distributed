@@ -1,4 +1,3 @@
-use super::leased_lanes::LeasedLanes;
 use super::leased_tests::Fixture;
 use super::{HeldWrite, LeasedSubmit, PackedPages, PackedPendingWrite};
 use crate::crc::CrcFrame;
@@ -273,7 +272,6 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
 /// completions and page geometry instead of waiting for the device.
 struct ScriptedPages {
     pages: PackedPages,
-    lanes: LeasedLanes,
     stream: crate::distributed::frame::Stream,
     fixture: Fixture,
     appended: u64,
@@ -285,7 +283,6 @@ impl ScriptedPages {
         pages.reset([1; 16], 0);
         Self {
             pages,
-            lanes: LeasedLanes::default(),
             stream: log_stream(&fixture.config.partition),
             fixture,
             appended: 0,
@@ -304,9 +301,8 @@ impl ScriptedPages {
     fn push(&mut self, sequence: u64) -> (u64, u64) {
         let frame = self.frame(sequence);
         let start = self.appended;
-        let mut assembly = self.lanes.dispatch(&frame);
         self.pages
-            .append(start, &frame, &mut self.lanes, &mut assembly, &self.stream)
+            .append(start, &frame, &self.stream)
             .expect("append");
         self.appended += frame.len() as u64;
         (start, self.appended)
@@ -328,9 +324,8 @@ impl ScriptedPages {
         )
         .expect("exact frame");
         let start = self.appended;
-        let mut assembly = self.lanes.dispatch(&frame);
         self.pages
-            .append(start, &frame, &mut self.lanes, &mut assembly, &self.stream)
+            .append(start, &frame, &self.stream)
             .expect("append");
         self.appended += frame.len() as u64;
         (start, self.appended)
@@ -488,6 +483,20 @@ fn a_frame_of_several_writes_takes_the_deadline_of_the_latest() {
         .drain_leased_flights(&mut released, Some(&timeline))
         .expect("drain");
     assert_eq!(released.len(), 1);
+}
+
+/// A frame packs batches up to one page write; a larger batch goes alone.
+#[test]
+fn a_frame_packs_up_to_one_page_write() {
+    use crate::distributed::tcp::LiveGroupBudget;
+    let fixture = Fixture::large_values(32 << 20);
+    let budget = fixture.writer().live_group_budget();
+    let empty = LiveGroupBudget::EMPTY_PAYLOAD;
+    let batch = |mib: usize| fixture.value_batch(1, mib << 20);
+    let (count, payload) = budget.extend(0, empty, &[batch(10)]).expect("first");
+    assert!(budget.extend(count, payload, &[batch(5)]).is_some());
+    assert!(budget.extend(count, payload, &[batch(10)]).is_none());
+    assert!(budget.extend(0, empty, &[batch(20)]).is_some());
 }
 
 /// A large frame is on the owner once its own write lands, whether or not the

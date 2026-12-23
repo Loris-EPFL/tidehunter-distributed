@@ -731,6 +731,7 @@ pub(super) mod live_fencing {
     use super::*;
     use crate::distributed::group::CompleteGroup;
     use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+    use crate::distributed::nvmeof::live_storage::LiveWalSegment;
     use crate::distributed::nvmeof::live_target::{LiveFileIdentity, LiveTargetManager};
     use crate::distributed::nvmeof::{LiveTargetConfig, NvmeofTransport};
     use std::os::unix::fs::FileExt;
@@ -1941,12 +1942,13 @@ pub(super) mod live_fencing {
         node: &StorageNode,
         config: &NodeConfig,
         extents: usize,
-    ) -> u64 {
+    ) -> LiveWalSegment {
         let Response::LiveLeased(mut leased) =
             extent_exchange(node, Request::LeaseLiveExtent { epoch: 1 })
         else {
             panic!("expected leased extent")
         };
+        let first = leased.extent.segment.clone();
         for sequence in 0..extents {
             let frame = live_frame(
                 node,
@@ -1987,9 +1989,8 @@ pub(super) mod live_fencing {
                 leased = next;
             }
         }
-        let end = node.inventory.lock().active(1).unwrap().appended_frontier();
         fence_prepared(node, 2);
-        end
+        first
     }
 
     /// Exports the owner holds for a fenced epoch's first file, which the
@@ -2003,51 +2004,6 @@ pub(super) mod live_fencing {
         fence(node, epoch).unwrap();
         let log = node.log_for_test(epoch);
         wait_prepared(&log, 1);
-    }
-
-    fn history_page(
-        node: &StorageNode,
-        config: &NodeConfig,
-        from: u64,
-        end: u64,
-        sequence: u64,
-    ) -> live_wire::LiveRecoveryWire {
-        let Response::LiveRecovery(page) = extent_exchange(
-            node,
-            Request::ReplayLiveWal {
-                authority_epoch: 2,
-                source_epoch: 1,
-                from,
-                limit: 1,
-                require_end: end,
-            },
-        ) else {
-            panic!("expected WAL history page")
-        };
-        assert_eq!(page.entries.len(), 1);
-        let entry = &page.entries[0];
-        assert!(entry.binding.permanent);
-        let mut bytes = vec![0; entry.len as usize];
-        fs::File::open(&entry.segment.path)
-            .unwrap()
-            .read_exact_at(&mut bytes, entry.offset)
-            .unwrap();
-        assert_eq!(&bytes[..], batch(config, 1, sequence).encoded().as_ref());
-        page
-    }
-
-    fn release_history_page(node: &StorageNode, page: &live_wire::LiveRecoveryWire) {
-        assert!(matches!(
-            extent_exchange(
-                node,
-                Request::ReleaseLiveEpochPin {
-                    epoch: 2,
-                    token: page.epoch_pin_token,
-                },
-            ),
-            Response::NvmeofEpochReleased
-        ));
-        assert!(node.inventory.lock().live_pins.is_empty());
     }
 
     fn target_stats(node: &StorageNode) -> crate::distributed::nvmeof::LiveTargetStats {
@@ -2168,36 +2124,6 @@ pub(super) mod live_fencing {
         shutdown(&node, 4);
     }
 
-    #[test]
-    fn history_pages_reuse_retained_exports() {
-        {
-            let temp = tempdir::TempDir::new("retained-history-pages").unwrap();
-            let (config, node) = open_live(temp.path());
-            let end = leased_history(&node, &config, 2);
-            // The fence that sealed the stream write-protects its exports and
-            // keeps them for the life of their files.
-            assert!(target_stats(&node).owned_namespace_count > 0);
-            let first = history_page(&node, &config, 0, end, 0);
-            let exposed = target_stats(&node).namespaces_exposed;
-            release_history_page(&node, &first);
-            assert!(target_stats(&node).owned_namespace_count > 0);
-            let second = history_page(&node, &config, first.next.unwrap() as u64, end, 1);
-            assert_eq!(first.entries[0].segment, second.entries[0].segment);
-            assert!(
-                first.entries[0].binding == second.entries[0].binding,
-                "the sealed page reused a different export binding"
-            );
-            assert_eq!(target_stats(&node).namespaces_exposed, exposed);
-            release_history_page(&node, &second);
-            // A higher-epoch fence write-protects the sealed exports; they
-            // remain readable until their files are retired or the owner shuts
-            // down. The fenced epoch adds only its own prepared first file.
-            fence_prepared(&node, 3);
-            assert!(target_stats(&node).owned_namespace_count > 0);
-            shutdown(&node, 3);
-        }
-    }
-
     /// The packed layout's extent tail must not stop the owner's replay page.
     ///
     /// The rehearsal's cycle-1 open failed with `replay source failed: owner
@@ -2281,7 +2207,7 @@ pub(super) mod live_fencing {
             Request::ReplayLiveWal {
                 authority_epoch: 2,
                 source_epoch: 1,
-                from: 0,
+                from: live_wire::ReplayCursor::at(0),
                 limit: 16,
                 require_end: end,
             },
@@ -2289,7 +2215,7 @@ pub(super) mod live_fencing {
             panic!("expected WAL history page")
         };
         let versions: Vec<u64> = page
-            .entries
+            .batches
             .iter()
             .map(|entry| entry.receipt.version.sequence)
             .collect();
@@ -2298,8 +2224,7 @@ pub(super) mod live_fencing {
             vec![0, 1, 2, 3],
             "the history page crosses the packed tail and returns both extents' frames"
         );
-        assert_eq!(page.next, None, "the page covers the whole stream");
-        release_history_page(&node, &page);
+        assert!(page.next.is_none(), "the page covers the whole stream");
         shutdown(&node, 2);
     }
 
@@ -2308,10 +2233,7 @@ pub(super) mod live_fencing {
         for lifecycle in ["seal", "retire", "final"] {
             let temp = tempdir::TempDir::new("retained-history-lifecycle").unwrap();
             let (config, node) = open_live(temp.path());
-            let end = leased_history(&node, &config, 1);
-            let page = history_page(&node, &config, 0, end, 0);
-            let segment = &page.entries[0].segment;
-            release_history_page(&node, &page);
+            let segment = &leased_history(&node, &config, 1);
             assert!(target_stats(&node).owned_namespace_count > 0);
             node.with_lifecycle(|inventory, slot| {
                 let target = slot.as_mut().unwrap();
@@ -3304,7 +3226,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 53);
+    assert_eq!(PROTOCOL, 55);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }

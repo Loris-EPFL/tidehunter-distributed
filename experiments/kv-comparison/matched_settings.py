@@ -74,7 +74,7 @@ HYBRID_INDEX_FIELDS = (
 # nested `index` field and are checked by the HybridIndexConfig table.
 REMOTE_CONFIG_FIELDS = (
     "storage", "endpoints", "tls", "timeout", "admission_timeout",
-    "max_admitted_batches", "max_pending_batches", "max_pending_bytes",
+    "max_pending_batches", "max_pending_bytes",
     "owner_append_occupancy", "leased_submit_redrain",
     "target_inflight", "max_wait_us", "leased_min_batches_per_frame",
     "leased_seal_mode", "inbox_spin_us", "ack_spin_us",
@@ -85,7 +85,7 @@ REMOTE_CONFIG_FIELDS = (
     "index",
 )
 # Keys the engine no longer has. Older evidence still carries them.
-REMOVED_REMOTE_FIELDS = ("pipelined_writes", "durable_cut", "frame_packing")
+REMOVED_REMOTE_FIELDS = ("pipelined_writes", "durable_cut", "frame_packing", "max_admitted_batches")
 
 SHARED_INDEX_DESCRIPTIONS = {
     "frag_size": "WAL fragment size",

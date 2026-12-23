@@ -9,6 +9,10 @@
 //! position through the ordinary position read. Recovery replay stays
 //! sealed-only.
 //!
+//! A pass without a relocation filter runs no callback, so it asks with its
+//! scan cut: the page then names only the first batch at or above the cut,
+//! without its puts.
+//!
 //! The position is an owner-side full-address DTO ([`OwnerPosition`]): the
 //! owner has no location table, so it carries `(partition, generation)`
 //! directly and the coordinator translates it at the boundary. The copy ladder
@@ -67,6 +71,7 @@ impl PartitionLog {
         &self,
         from: u64,
         end: u64,
+        cut: Option<BatchVersion>,
         limit: usize,
         max_bytes: usize,
     ) -> Result<RelocationPage, StorageError> {
@@ -104,6 +109,23 @@ impl PartitionLog {
                 available_end,
                 batches: Vec::new(),
                 next: Some(from),
+            });
+        }
+        if let Some(cut) = cut {
+            let (batches, next) = self.cut_page(
+                cut,
+                from,
+                end,
+                available_end,
+                root.as_deref(),
+                limit,
+                max_bytes,
+            )?;
+            return Ok(RelocationPage {
+                start,
+                available_end,
+                batches,
+                next,
             });
         }
         // `end` is a coverage requirement, not a frame bound: a receipt end
@@ -165,5 +187,84 @@ impl PartitionLog {
             batches,
             next: page.next,
         })
+    }
+
+    /// The first batch at or above `cut` that starts in `[from, end)`, without
+    /// its puts, and the cursor to continue from when it was not reached. One
+    /// call reads about `max_bytes` of batches.
+    ///
+    /// Versions rise with the offsets of one stream, so a sealed file whose
+    /// last batch is below the cut, and every file before it, needs no read.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the bounds of one page request; one call site"
+    )]
+    fn cut_page(
+        &self,
+        cut: BatchVersion,
+        from: u64,
+        end: u64,
+        available_end: u64,
+        root: Option<&WalRoot>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<RelocationBatch>, Option<u64>), StorageError> {
+        // Every batch of this log has its fencing generation as its epoch.
+        let epoch = self.config().inventory.epoch;
+        if epoch < cut.epoch {
+            return Ok((Vec::new(), None));
+        }
+        let below = root
+            .into_iter()
+            .flat_map(|root| &root.sealed_files)
+            .filter(|seal| {
+                epoch == cut.epoch
+                    && seal
+                        .last_batch_sequence
+                        .is_some_and(|last| last < cut.sequence)
+            })
+            .map(|seal| seal.end)
+            .max();
+        let mut cursor = below.map_or(from, |below| below.max(from));
+        let mut read = 0usize;
+        // Each page moves the cursor toward `end`.
+        while cursor < end {
+            let page = self.replay_groups(
+                ReplayStart {
+                    at: cursor,
+                    end,
+                    proof: StartProof::Walk,
+                    live: self.live_stream,
+                },
+                available_end,
+                root,
+                None,
+                limit,
+                max_bytes,
+            )?;
+            for decoded in &page.groups {
+                for (batch, receipt) in decoded.group.batches().iter().zip(&decoded.receipts) {
+                    let address = receipt.address();
+                    if address.offset >= end {
+                        return Ok((Vec::new(), None));
+                    }
+                    if batch.version() >= cut {
+                        let found = RelocationBatch {
+                            version: batch.version(),
+                            address,
+                            puts: Vec::new(),
+                        };
+                        return Ok((vec![found], None));
+                    }
+                    read = read.saturating_add(address.len as usize);
+                }
+            }
+            match page.next {
+                Some(next) if read >= max_bytes => return Ok((Vec::new(), Some(next))),
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        Ok((Vec::new(), None))
     }
 }

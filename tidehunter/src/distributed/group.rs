@@ -210,23 +210,6 @@ impl LiveFrame {
         Ok(())
     }
 
-    /// Finish a frame whose batches are already in place at
-    /// [`Self::batch_offsets`]: the headers, the padding and the CRC. A copy
-    /// lane copies one batch away from the ordering thread; this is the only
-    /// part of [`Self::encode_into`] that must still run there.
-    pub(crate) fn seal_prefilled(
-        &self,
-        stream: &Stream,
-        offset: u64,
-        frame: &mut [u8],
-    ) -> Result<(), GroupError> {
-        if frame.len() != self.len {
-            return Err(GroupError::InvalidFormat);
-        }
-        frame::seal(stream, offset, &sources(&self.batches), frame)?;
-        Ok(())
-    }
-
     /// Encode this frame at `at` inside a larger page buffer whose first byte is
     /// at log offset `base`. Bytes outside the frame are untouched.
     #[cfg(test)]

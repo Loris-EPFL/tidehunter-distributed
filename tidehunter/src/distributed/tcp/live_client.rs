@@ -3,7 +3,6 @@
 use super::LiveQueueGeometry;
 use serde::{Deserialize, Serialize};
 
-mod leased_lanes;
 mod resume;
 mod resume_reaper;
 #[cfg(test)]
@@ -214,6 +213,9 @@ impl<'de> serde::Deserialize<'de> for LiveClientConfig {
 const PAGE_WRITE_BUDGET_WINDOWS: usize = 2;
 /// Hard cap on the bytes of page writes in flight per owner worker.
 const PAGE_WRITE_BUDGET_CAP: usize = 64 * 1024 * 1024;
+/// A frame above this size is held for the page writes that cover it; a
+/// smaller one is encoded into the page buffer.
+const HELD_FRAME_MIN: usize = 64 * 1024;
 /// Frames one asynchronous adoption request coalesces before submission. One
 /// owner round validates and publishes this many, so the request and the round
 /// have the same bound.
@@ -975,16 +977,12 @@ impl PackedPages {
 
     /// Append one exact frame at `cursor`. The caller has already reserved
     /// `cursor` in the extent, so the bytes here are exactly the bytes the
-    /// reservation names. The member bodies are placed by the copy lanes (or
-    /// inline when a lane did not return in time), exactly as the block layout
-    /// seals its frame; only the page prefix is the flush's own copy. A frame
-    /// too large for the lanes is held instead.
+    /// reservation names. A frame up to `HELD_FRAME_MIN` is encoded here; a
+    /// larger one is held instead.
     fn append(
         &mut self,
         cursor: u64,
         frame: &crate::distributed::group::LiveFrame,
-        lanes: &mut leased_lanes::LeasedLanes,
-        assembly: &mut leased_lanes::FrameAssembly,
         stream: &crate::distributed::frame::Stream,
     ) -> Result<(), super::TcpError> {
         if self.filled == 0 && self.held.is_empty() {
@@ -1003,7 +1001,7 @@ impl PackedPages {
         let frame_end = cursor
             .checked_add(frame.len() as u64)
             .ok_or_else(|| super::TcpError::new("packed frame end overflow"))?;
-        if frame.len() > leased_lanes::LANE_FRAME_MAX {
+        if frame.len() > HELD_FRAME_MIN {
             self.held.push(HeldFrame {
                 at: cursor,
                 len: frame.len() as u64,
@@ -1022,7 +1020,9 @@ impl PackedPages {
         if self.buffer.len() < end {
             self.buffer.resize(end, 0);
         }
-        lanes.seal(frame, assembly, stream, cursor, &mut self.buffer[at..end])?;
+        frame
+            .encode_into(stream, cursor, &mut self.buffer[at..end])
+            .map_err(super::TcpError::component)?;
         self.filled = end;
         self.appended_end = frame_end;
         Ok(())
@@ -1453,10 +1453,6 @@ pub(super) struct LeasedWriter {
     /// Frames sealed and not yet released, in reservation order. A slot owns
     /// its extent token, its receipt prefix and its caller handles.
     slots: SlotRing,
-    /// Bounded member-copy lanes (S4). The ordering thread dispatches a frame's
-    /// member copies here, does its own per-frame work while they run, and then
-    /// seals. Only this state and the frame path touch it.
-    lanes: leased_lanes::LeasedLanes,
     /// Caller handles exported by one release walk, keyed by the frame they
     /// belong to. Only frames that carried caller groups appear: a direct
     /// client's own submissions have none. The worker takes them once per turn.
@@ -1610,11 +1606,6 @@ pub(super) struct LeasedWriter {
     delay_write: bool,
     #[cfg(test)]
     corrupt_next_digest: bool,
-    /// Dispatch the next frame's member copies, then return it as deferred
-    /// without sealing or submitting: the crash point where a filled stage has
-    /// no WAL position (design test 3).
-    #[cfg(test)]
-    hold_dispatch: bool,
     #[cfg(test)]
     invalidate_adoption_token: bool,
     /// A test may pin the periodic coalescing trigger to one frame, so tests of
@@ -2395,9 +2386,7 @@ impl super::Client {
     /// first read find its namespace open. A failure only leaves the switch to
     /// open the namespace itself.
     fn attach_next_file(&mut self) {
-        use crate::distributed::nvmeof::{
-            live_connect::ControllerAdoption, live_namespace::LiveNamespaceAccess,
-        };
+        use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
         let Some(next) = &self.live_leased.next else {
             return;
         };
@@ -2424,7 +2413,7 @@ impl super::Client {
                 &host_nqn,
                 host_id,
                 LiveNamespaceAccess::ReadWrite,
-                ControllerAdoption::Adopt { owner_incarnation },
+                owner_incarnation,
                 deadline,
             ) else {
                 return;
@@ -3045,9 +3034,7 @@ impl super::Client {
             &config.host_nqn,
             config.host_id,
             LiveNamespaceAccess::ReadWrite,
-            crate::distributed::nvmeof::live_connect::ControllerAdoption::Adopt {
-                owner_incarnation: Some(self.connected_status().incarnation),
-            },
+            Some(self.connected_status().incarnation),
             deadline,
         );
         let (lease, acquisition, _) = match acquired {
@@ -3216,40 +3203,6 @@ impl super::Client {
         }
     }
 
-    /// Hand this frame's member copies to the bounded copy lanes. The lanes
-    /// start on first use; a client that cannot start one copies inline, so
-    /// this never fails and never waits for capacity.
-    fn dispatch_leased_copy(
-        &mut self,
-        group: &crate::distributed::group::LiveFrame,
-    ) -> leased_lanes::FrameAssembly {
-        self.live_leased
-            .lanes
-            .ensure_started(self.expected.partition);
-        let assembly = self.live_leased.lanes.dispatch(group);
-        if let Some(counters) = &self.live_counters {
-            counters.record_leased_copy_jobs(assembly.lane_jobs(), assembly.inline_jobs());
-        }
-        assembly
-    }
-
-    /// Start this owner's copy lanes once. The owner worker calls this before
-    /// its first frame, so the lanes carry the owner's thread names and the
-    /// worker's shutdown joins them; a direct client starts them on its first
-    /// frame instead.
-    pub(crate) fn spawn_leased_copy_lanes(&mut self) {
-        self.live_leased
-            .lanes
-            .ensure_started(self.expected.partition);
-    }
-
-    /// Close the copy lanes and join them. Bounded: a lane owns at most one
-    /// member block when its job channel closes, and a lane parked on the ready
-    /// channel is released by closing the receiver.
-    pub(crate) fn shutdown_leased_copy_lanes(&mut self) {
-        self.live_leased.lanes.shutdown();
-    }
-
     /// Exact encoded length, user payload bytes and member count of one owned
     /// frame.
     fn frame_shape(group: &crate::distributed::group::LiveFrame) -> (usize, u64, u64) {
@@ -3412,9 +3365,7 @@ impl super::Client {
                 }
             }
         };
-        // The member bytes are already in the copy lanes' blocks (or were
-        // copied inline): this is the frame's only ordering-thread byte work,
-        // the blocks into the owned buffer plus the headers and frame CRC.
+        // The page bytes and the held frames go into the owned buffer.
         let sealed = match seal {
             FrameSeal::Page { base } => self.live_leased.packed.write_into(*base, &mut buffer),
             FrameSeal::Skip { lead } => {
@@ -4878,17 +4829,6 @@ impl super::Client {
         // Shape evidence of this frame, taken before the copies so it describes
         // exactly the bytes and members that are sealed.
         let (frame_encoded_len, frame_payload_bytes, frame_members) = Self::frame_shape(&group);
-        // Member copies leave the ordering thread here (§5.5 step 1): the lanes
-        // fill their blocks while this thread computes the frame's receipts and
-        // prefix below. Nothing is reserved or submitted yet (I5), so a frame
-        // that is refused after this point leaves no WAL byte.
-        let mut assembly = self.dispatch_leased_copy(&group);
-        #[cfg(test)]
-        if std::mem::take(&mut self.live_leased.hold_dispatch) {
-            // The filled stage with no seal and no submission: the crash point
-            // of design test 3.
-            return Ok(LeasedSubmit::Deferred(group.into_batches()));
-        }
         let current = self
             .live_leased
             .current
@@ -4980,18 +4920,9 @@ impl super::Client {
         timeline.live_group_event(sample, Stage::LiveIoStarted);
         let copy_started = sampled.then(Instant::now);
         self.live_leased.framed = last_framed;
-        self.live_leased.packed.append(
-            cursor,
-            &group,
-            &mut self.live_leased.lanes,
-            &mut assembly,
-            &stream,
-        )?;
+        self.live_leased.packed.append(cursor, &group, &stream)?;
         timeline.live_group_event(sample, Stage::LiveFrameEncoded);
-        // The frame's bytes are in the packed page buffer, or in no lane block
-        // at all, so the lane blocks are free here.
         let copy_ns = copy_started.map_or(0, super::elapsed_ns);
-        self.live_leased.lanes.release(&mut assembly);
         let current = self
             .live_leased
             .current

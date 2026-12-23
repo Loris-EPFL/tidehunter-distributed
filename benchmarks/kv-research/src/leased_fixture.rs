@@ -64,7 +64,6 @@ const MAX_OWNERS: u32 = 16;
 #[serde(deny_unknown_fields)]
 pub(crate) struct CoordinatorSpec {
     pub timeout_secs: u64,
-    pub max_admitted_batches: usize,
     pub max_pending_batches: usize,
     pub max_pending_bytes: usize,
     pub read_memory_allowance_bytes: usize,
@@ -266,7 +265,6 @@ impl FixtureSpec {
                 "max_reference_metadata_bytes": self.max_reference_metadata_bytes},
             "endpoints": endpoints,
             "tls": trusted_tls(), "timeout": {"secs": coordinator.timeout_secs, "nanos": 0},
-            "max_admitted_batches": coordinator.max_admitted_batches,
             "max_pending_batches": coordinator.max_pending_batches,
             "max_pending_bytes": coordinator.max_pending_bytes,
             "owner_append_occupancy": 16, "read_cache_bytes": 0,
@@ -685,7 +683,7 @@ pub(crate) fn maybe_run_owner_child() -> BackendResult<bool> {
 pub(crate) struct BenchmarkGeometry {
     pub fragment_bytes: u64,
     pub wal_file_bytes: u64,
-    pub max_admitted_batches: usize,
+    pub max_batches_per_partition: usize,
     /// Coordinator index geometry; `None` keeps the hybrid's production
     /// defaults.
     pub index: Option<FixtureIndexGeometry>,
@@ -709,11 +707,10 @@ impl BenchmarkGeometry {
                 max_batches: 32,
                 max_encoded_bytes: 2 * MIB,
             },
-            max_batches_per_partition: self.max_admitted_batches,
+            max_batches_per_partition: self.max_batches_per_partition,
             max_reference_metadata_bytes: 64 * MIB,
             coordinator: CoordinatorSpec {
                 timeout_secs: 60,
-                max_admitted_batches: self.max_admitted_batches,
                 max_pending_batches: 64,
                 max_pending_bytes: 32 * MIB,
                 // Every lane charges its whole grant cache: two owners x

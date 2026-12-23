@@ -135,7 +135,7 @@ fn leased_recovered_replay_page_leases_the_stored_frames() {
         for decoded in &page.groups {
             for &receipt in &decoded.receipts {
                 let lease = recovered
-                    .lease_replayed_batch(receipt, decoded.frame_end)
+                    .lease_batch_span(receipt, decoded.frame_end)
                     .unwrap();
                 assert_eq!(lease.len, receipt.address().len, "persisted={persisted}");
                 let mut bytes = vec![0; lease.len as usize];

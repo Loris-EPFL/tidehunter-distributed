@@ -51,7 +51,7 @@ fn remote_config(id: u16, address: &str) -> RemoteDatabaseConfig {
             "fragment_bytes":4194304,"wal_file_bytes":16777216,"max_batches_per_partition":8192,
             "max_reference_metadata_bytes":67108864},
         "endpoints":[{"partition":0,"address":address,"server_name":"local-replay-fixture"}],
-        "tls":tls(),"timeout":{"secs":30,"nanos":0},"max_admitted_batches":8192,
+        "tls":tls(),"timeout":{"secs":30,"nanos":0},
         "max_pending_batches":64,"max_pending_bytes":33554432,"owner_append_occupancy":16,
         "read_cache_bytes":0,"read_memory_allowance_bytes":134217728,
         "max_pending_reads":64,"max_pending_read_bytes":16777216,"write_profile_limit":0,

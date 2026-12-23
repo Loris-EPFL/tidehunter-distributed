@@ -18,6 +18,11 @@ pub(in crate::distributed::remote_db) use tidehunter_sync_core::ledger::{
 };
 use tidehunter_sync_core::ledger::{Ledger, Limits, MAX_PACKED_HIGH};
 
+/// Relocation copy batches one caller keeps in flight. Each holds its
+/// admission grant until it publishes, so foreground writes queue behind at
+/// most these.
+const RELOCATION_COPIES_IN_FLIGHT: usize = 16;
+
 mod reads;
 
 /// The write bounds, fixed at open.
@@ -114,12 +119,12 @@ pub(super) struct Admission {
 }
 /// What a caller still holds of its grant: the parts not yet handed to a slot.
 /// Each version's part returns at its terminal state.
-pub(in crate::distributed::remote_db) struct WriteCredit {
-    admission: Arc<Admission>,
+pub(in crate::distributed::remote_db) struct WriteCredit<'a> {
+    admission: &'a Admission,
     charge: WriteGrant,
 }
 
-impl WriteCredit {
+impl WriteCredit<'_> {
     /// Moves one version's part to its slot. Called under the allocation
     /// locks before its sequence is taken: a panic after that keeps the
     /// charge rather than returning a slot of an unknown version.
@@ -128,7 +133,7 @@ impl WriteCredit {
     }
 }
 
-impl Drop for WriteCredit {
+impl Drop for WriteCredit<'_> {
     #[expect(
         clippy::expect_used,
         reason = "a credit that holds more than the ledger is a programmer error, not backpressure"
@@ -481,19 +486,19 @@ impl Admission {
 
     #[cfg(test)]
     pub(in crate::distributed::remote_db) fn reserve(
-        self: &Arc<Self>,
+        &self,
         bytes: usize,
         healthy: impl Fn() -> Result<(), LocalDbError>,
-    ) -> Result<WriteCredit, LocalDbError> {
+    ) -> Result<WriteCredit<'_>, LocalDbError> {
         self.reserve_grant(one_request(bytes), true, healthy)
     }
 
     pub(in crate::distributed::remote_db) fn reserve_grant(
-        self: &Arc<Self>,
+        &self,
         grant: WriteGrant,
         block: bool,
         healthy: impl Fn() -> Result<(), LocalDbError>,
-    ) -> Result<WriteCredit, LocalDbError> {
+    ) -> Result<WriteCredit<'_>, LocalDbError> {
         // A grant above the byte budget runs alone; this bound only keeps the
         // ledger's packed word far from overflow.
         if grant.bytes >= u32::MAX as usize {
@@ -525,13 +530,13 @@ impl Admission {
             .map_err(LocalDbError::component)?;
         }
         healthy()?;
-        let credit = |admission: &Arc<Self>| WriteCredit {
-            admission: admission.clone(),
+        let credit = || WriteCredit {
+            admission: self,
             charge: grant,
         };
         // Nobody waits: take without the mutex.
         if self.ledger.open() && self.take(&grant) {
-            return Ok(credit(self));
+            return Ok(credit());
         }
         let deadline = Instant::now() + self.timeout;
         let mut queues = self.queue.lock();
@@ -558,9 +563,10 @@ impl Admission {
             drop(queues);
             wake_granted(granted);
             return if taken {
-                Ok(credit(self))
+                Ok(credit())
             } else {
-                Err(LocalDbError::new(
+                Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::WouldBlock,
                     "TCP authority admission capacity reached",
                 ))
             };
@@ -579,7 +585,7 @@ impl Admission {
                     }
                     queues.live_waiters -= 1;
                     waiting.claimed = true;
-                    return Ok(credit(self));
+                    return Ok(credit());
                 }
                 WAITER_CLOSED => return Err(self.closed_error()),
                 _ => {
@@ -1117,7 +1123,9 @@ impl ConcurrentRemoteDatabase {
     }
 
     /// Writes one chunk of relocation copies to the serving generation and
-    /// returns where each landed, in input order.
+    /// returns where each landed, in input order. Up to
+    /// [`RELOCATION_COPIES_IN_FLIGHT`] of its batches are in flight at once,
+    /// fewer while admission has no room; on success all of them published.
     ///
     /// Each copy is a `Put` of the source member's own bytes (the key, the value
     /// and the native record encoding are unchanged, so its record CRC is the
@@ -1150,41 +1158,47 @@ impl ConcurrentRemoteDatabase {
         let mut members = Vec::with_capacity(mutations.len());
         let mut through = <BatchVersion as crate::wal::position::IndexCut>::NONE;
         let mut start = 0;
-        while start < mutations.len() {
-            let take = CompleteBatch::fitting_prefix_len(&mutations[start..], limits);
-            if take == 0 {
-                return Err(LocalDbError::new(format!(
-                    "a relocation copy in cell {cell:?} exceeds the batch limits"
-                )));
+        let mut in_flight = VecDeque::with_capacity(RELOCATION_COPIES_IN_FLIGHT);
+        let core = &self.database.core;
+        loop {
+            while start < mutations.len() && in_flight.len() < RELOCATION_COPIES_IN_FLIGHT {
+                let take = CompleteBatch::fitting_prefix_len(&mutations[start..], limits);
+                if take == 0 {
+                    return Err(LocalDbError::new(format!(
+                        "a relocation copy in cell {cell:?} exceeds the batch limits"
+                    )));
+                }
+                // Waits for admission only when no copy of this call is
+                // unfinished: an unfinished one holds a slot until this thread
+                // finishes it.
+                let chunk = mutations[start..start + take].to_vec();
+                let Some(queued) = core.submit_relocated(chunk, in_flight.is_empty())? else {
+                    break;
+                };
+                in_flight.push_back(queued);
+                start += take;
             }
-            let (written, version) =
-                self.write_relocated_chunk(mutations[start..start + take].to_vec())?;
-            members.extend(written);
+            // Oldest first, so the members keep the input order.
+            let Some(queued) = in_flight.pop_front() else {
+                return Ok((members, through));
+            };
+            // Every member address and payload CRC follows from the written
+            // batch exactly as publication derives them.
+            let (version, address, batch) = core.finish_relocated(queued)?;
+            members.extend(
+                member_positions(&batch, address)
+                    .map_err(LocalDbError::component)?
+                    .into_iter()
+                    .map(|(address, payload_crc)| RelocatedMember {
+                        address,
+                        payload_crc,
+                    }),
+            );
             through = through.max(BatchVersion {
                 epoch: version.epoch,
                 sequence: version.sequence.saturating_add(1),
             });
-            start += take;
         }
-        Ok((members, through))
-    }
-
-    fn write_relocated_chunk(
-        &self,
-        mutations: Vec<Mutation>,
-    ) -> Result<(Vec<RelocatedMember>, BatchVersion), LocalDbError> {
-        // Every member address and payload CRC follows from the written batch
-        // exactly as publication derives them.
-        let (version, address, batch) = self.database.core.write_relocated(mutations)?;
-        let members = member_positions(&batch, address)
-            .map_err(LocalDbError::component)?
-            .into_iter()
-            .map(|(address, payload_crc)| RelocatedMember {
-                address,
-                payload_crc,
-            })
-            .collect();
-        Ok((members, version))
     }
 
     /// Snapshot passes that were a no-op only because a reader latch held the

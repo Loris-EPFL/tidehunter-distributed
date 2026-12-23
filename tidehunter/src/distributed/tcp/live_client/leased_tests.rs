@@ -56,7 +56,7 @@ impl Fixture {
         // time. A test binary runs several fixtures on one machine, so the
         // suite's progress cap bounds a dead peer without failing a loaded
         // one (TST-9); a test that asserts a deadline sets its own.
-        Self::open(config, temp, PROGRESS_CAP)
+        Self::open(config, temp, PROGRESS_CAP, None)
     }
 
     /// A single-partition owner that takes values of up to `value` bytes.
@@ -72,7 +72,7 @@ impl Fixture {
         config.partition.group_limits.max_encoded_bytes = group;
         config.partition.max_batches = 4096;
         config.partition.max_reference_metadata_bytes = 64 * 1024 * 1024;
-        Self::open(config, temp, PROGRESS_CAP)
+        Self::open(config, temp, PROGRESS_CAP, None)
     }
 
     pub(crate) fn native_geometry() -> Self {
@@ -86,10 +86,34 @@ impl Fixture {
         config.partition.max_batches = 4096;
         config.partition.max_reference_metadata_bytes = 64 * 1024 * 1024;
         // Debug validation of a full 128 MiB backlog can exceed ten seconds.
-        Self::open(config, temp, Duration::from_secs(60))
+        Self::open(config, temp, Duration::from_secs(60), None)
     }
 
-    fn open(config: NodeConfig, temp: tempdir::TempDir, client_timeout: Duration) -> Self {
+    /// A single-partition owner whose TCP frame is `frame` bytes, smaller than
+    /// its largest group.
+    pub(crate) fn small_frames(frame: usize) -> Self {
+        let temp = tempdir::TempDir::new("leased-small-frames").unwrap();
+        let mut config = tcp::tests::config(&temp.path().join("node"));
+        config.partition.partition = 2;
+        config.partition.inventory.partitions = vec![2];
+        config.partition.fragment_bytes = 64 * 1024;
+        config.partition.wal_file_bytes = 2 * config.partition.fragment_bytes;
+        config.partition.batch_limits.max_operations = 4096;
+        config.partition.batch_limits.max_encoded_bytes = 32 * 1024;
+        config.partition.group_limits.max_batches = 256;
+        config.partition.group_limits.max_encoded_bytes = 64 * 1024 - 8;
+        config.partition.max_batches = 4096;
+        config.partition.max_reference_metadata_bytes = 64 * 1024 * 1024;
+        Self::open(config, temp, PROGRESS_CAP, Some(frame))
+    }
+
+    /// `frame` overrides the TCP frame limit, which else holds a whole group.
+    fn open(
+        config: NodeConfig,
+        temp: tempdir::TempDir,
+        client_timeout: Duration,
+        frame: Option<usize>,
+    ) -> Self {
         let node = StorageNode::open(config.clone(), tcp::tests::metrics()).unwrap();
         node.set_durability(DurabilityConfig::default()).unwrap();
         let state_dir = temp.path().join("target");
@@ -122,9 +146,11 @@ impl Fixture {
             io_timeout: client_timeout,
             ..Default::default()
         };
-        limits.max_frame_bytes = limits
-            .max_frame_bytes
-            .max(config.partition.group_limits.max_encoded_bytes + 512);
+        limits.max_frame_bytes = frame.unwrap_or(
+            limits
+                .max_frame_bytes
+                .max(config.partition.group_limits.max_encoded_bytes + 512),
+        );
         let server = thread::spawn(move || {
             server_node
                 .serve(listener, server_tls, limits, server_stop)
@@ -2590,67 +2616,4 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
         "the retried frame released no receipt"
     );
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
-}
-
-#[test]
-fn an_unsealed_frame_reserves_no_wal_position_and_writes_no_byte() {
-    let fixture = Fixture::new(32768);
-    let mut client = fixture.writer();
-    let timeline = WriteTimeline::default();
-    // One accepted single-member frame fixes the reservation front the next
-    // frame would take.
-    client
-        .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &timeline, 2)
-        .unwrap();
-    let current = client.live_leased.current.as_ref().unwrap();
-    let cursor = current.cursor();
-    let path = current.lease.extent.segment.path.clone();
-    let before = fixture.metrics.snapshot().counts;
-    // Dispatch a two-member frame's copies to the lane, then stop before the
-    // seal: the lane holds the member blocks and the frame has no WAL position
-    // and no submission (design test 3). Members of 8192 and 8184 encoded
-    // bytes make a 16,384 B frame, the largest the group cap admits, and two
-    // jobs fit one lane's `LANE_JOB_DEPTH`, so neither copy falls back inline
-    // on a host with few cores.
-    let overhead = fixture.value_batch(1, 1).encoded().len() - 1;
-    let members = vec![
-        fixture.value_batch(1, 8192 - overhead),
-        fixture.value_batch(2, 8184 - overhead),
-    ];
-    client.live_leased.hold_dispatch = true;
-    let LeasedSubmit::Deferred(returned) = client
-        .submit_leased_group(1, members, &timeline, 2, true, false)
-        .unwrap()
-    else {
-        panic!("the unsealed-frame seam admitted the frame");
-    };
-    assert_eq!(returned.len(), 2, "the deferred frame lost a batch");
-    let staged = fixture.metrics.snapshot().counts;
-    assert_eq!(
-        staged.leased_copy_lane_jobs,
-        before.leased_copy_lane_jobs + 2,
-        "the held frame did not hand its two member copies to a lane"
-    );
-    assert_eq!(
-        staged.leased_copy_inline, before.leased_copy_inline,
-        "a member of the held frame fell back inline instead of staging"
-    );
-    assert_eq!(
-        client.live_leased.current.as_ref().unwrap().cursor(),
-        cursor,
-        "an unsealed frame advanced the reservation front"
-    );
-    let file = std::fs::File::open(&path).unwrap();
-    let mut at = vec![0xffu8; 8192];
-    std::os::unix::fs::FileExt::read_exact_at(&file, &mut at, cursor).unwrap();
-    assert!(
-        at.iter().all(|&byte| byte == 0),
-        "an unsealed frame wrote bytes at its would-be WAL position {cursor}"
-    );
-    // The crashed attempt left nothing behind: the same batches are accepted
-    // at the same position, and their owner receipts match.
-    let receipts = client
-        .submit_and_drain_leased_group(1, returned, &timeline, 2)
-        .unwrap();
-    assert_eq!(receipts.len(), 2, "the retried frame released no receipt");
 }

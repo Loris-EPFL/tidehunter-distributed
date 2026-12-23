@@ -752,7 +752,12 @@ fn process_l1_blob<P: IndexPosition, L: Loader<Position = P>>(
     ctx: &KsContext,
     table: &mut IndexTable<P>,
 ) {
-    let _: bool = table.retain_above_position(loader.min_position(), ctx.has_promoted());
+    let floor = loader.min_position();
+    let filtered = ctx.ks_config.relocation_filter().is_some();
+    let _: bool = table.retain_positions(
+        |position| position.at_or_above_cut(floor) && !(filtered && loader.reclaimed(position)),
+        ctx.has_promoted(),
+    );
     run_compactor(ctx, table);
     table.clean_self();
 }

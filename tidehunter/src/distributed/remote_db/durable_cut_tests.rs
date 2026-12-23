@@ -1445,6 +1445,29 @@ fn flush_reports_a_terminal_owner_failure() {
     fixture.stop_owners();
 }
 
+/// A poller that cannot wait for its owner's progress can never certify that
+/// owner's writes: the cut fails as for a stopped owner, not as a timeout.
+#[test]
+fn flush_reports_a_lost_progress_wait() {
+    let mut fixture = wide_fixture(1);
+    let db = fixture.open();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
+    db.core.flush_durable().expect("warm up the epoch lease");
+    on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
+    db.core.lose_next_durable_poll_wait(0);
+    let error = db
+        .core
+        .flush_durable()
+        .expect_err("a lost progress wait must fail the flush");
+    assert!(
+        error.is_durable_cut_failed(),
+        "expected the typed durable-cut failure: {error}"
+    );
+    assert!(error.to_string().contains("injected lost wait"), "{error}");
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+}
+
 /// A snapshot stored after a flush must never name a batch the owner has not
 /// synced. With the owner persist withheld, the correct path makes the flush
 /// wait; the defective path returns Ok and lets the snapshot name the unsynced

@@ -38,7 +38,7 @@ class CampaignModeTests(unittest.TestCase):
         receipt = {'partition': 0, 'database': [1] * 16, 'address': '127.0.0.1:1',
                    'launch_nonce': 'nonce', 'pid': 1, 'boot_id': 'boot',
                    'started_unix_ns': 1,
-                   'durability': {'max_unsynced_age_ms': None, 'max_pending_completions': 8}}
+                   'durability': {'max_pending_completions': 8}}
         cloud_campaign.validate_owner_receipt(receipt, launch)
         explicit = dict(receipt, history_persistence='on_disk')
         cloud_campaign.validate_owner_receipt(explicit, launch)

@@ -648,10 +648,9 @@ impl LiveConnectionRegistry {
         Ok(outcome)
     }
 
-    /// Whether a recovery may adopt this identity's controller: its durable
-    /// intent must record the owner incarnation the caller now sees. A
-    /// different or unknown incarnation returns false and takes the fresh path.
-    pub(super) fn recovery_may_adopt(
+    /// Whether this identity's durable intent records the owner incarnation
+    /// the caller now sees. A different or unknown one returns false.
+    pub(super) fn intent_matches_owner(
         &self,
         target: &LiveConnectTarget,
         host_nqn: &str,
@@ -1276,10 +1275,18 @@ impl LiveConnectionRegistry {
         host_nqn: &str,
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
-        adoption: ControllerAdoption,
+        owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<(LiveController, LiveNamespaceBinding)> {
-        LiveController::connect(self, target, host_nqn, host_id, access, adoption, deadline)
+        LiveController::connect(
+            self,
+            target,
+            host_nqn,
+            host_id,
+            access,
+            owner_incarnation,
+            deadline,
+        )
     }
     /// Connect and verify the controller alone, for admin-only users such as
     /// the commissioning write-protect path.
