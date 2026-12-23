@@ -249,10 +249,13 @@ SUI_W2_W2N_VALUES = {
 }
 
 # Desktop rehearsal keeps the four-lane small geometry: native fragment
-# 4 MiB + 4096 B and file 8 MiB + 8192 B (2 * fragment), owner research
-# geometry 4 MiB / 8 MiB. The paper ratio rule maps both pairs exactly.
+# 4 MiB + 4096 B and file 32 fragments, owner research geometry 4 MiB /
+# 128 MiB. The paper ratio rule maps both pairs exactly. Smaller files leave
+# thousands of sealed files after a few seconds of writes, and their
+# retirement at an open outlasts the database timeout.
 REHEARSAL_FRAGMENT_BYTES = 4 * 1024 * 1024 + 4096
-REHEARSAL_WAL_FILE_BYTES = 2 * REHEARSAL_FRAGMENT_BYTES
+REHEARSAL_WAL_RATIO = 32
+REHEARSAL_WAL_FILE_BYTES = REHEARSAL_WAL_RATIO * REHEARSAL_FRAGMENT_BYTES
 DESKTOP_REHEARSAL_VALUES = {
     "frag_size": REHEARSAL_FRAGMENT_BYTES,
     "max_maps": 8,
@@ -285,7 +288,7 @@ DESKTOP_REHEARSAL_VALUES = {
     "index_blob_cache_min_bytes": 64 << 20,
     "wal_generations": 1,
     "owner_fragment_bytes": REHEARSAL_FRAGMENT_BYTES - 4096,
-    "owner_wal_file_bytes": REHEARSAL_WAL_FILE_BYTES - 8192,
+    "owner_wal_file_bytes": REHEARSAL_WAL_RATIO * (REHEARSAL_FRAGMENT_BYTES - 4096),
 }
 
 PROFILE_VALUES = {
