@@ -1755,7 +1755,7 @@ impl PartitionLog {
                 token: extent.token,
                 adopted_end: start,
                 receipt_count: 0,
-                receipt_digest: [0; 32],
+                receipt_digest: 0,
                 closed: false,
             },
             extent: extent.clone(),
@@ -2878,7 +2878,8 @@ impl PartitionLog {
                 batch,
                 member_position(position, *offset, batch),
             );
-            receipt_digest = extend_live_receipt_digest(receipt_digest, receipt);
+            receipt_digest =
+                extend_live_receipt_digest(receipt_digest, receipt, group.batch_crc(*offset));
             receipt_count += 1;
             let descriptors: Box<[_]> = batch.record_descriptors().into();
             let batch_credit = credit.take_batch(descriptors.len())?;

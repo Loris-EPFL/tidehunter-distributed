@@ -737,7 +737,7 @@ fn leased_bad_digest_poison_prevents_later_write_or_control() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     write(&mut client, &fixture.batch(0));
-    client.live_leased.current.as_mut().unwrap().prefixes[0].digest[0] ^= 1;
+    client.live_leased.current.as_mut().unwrap().prefixes[0].digest ^= 1;
     assert!(client.settle_leased_extent(&mut Vec::new(), None).is_err());
     let before = fixture.metrics.snapshot().counts;
     assert_eq!(before.adoption_async_samples, 0);

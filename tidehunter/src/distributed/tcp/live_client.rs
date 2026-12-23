@@ -498,7 +498,7 @@ impl Drop for LiveWriteQueue {
 struct LeasedPrefix {
     end: u64,
     count: u64,
-    digest: [u8; 32],
+    digest: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1952,17 +1952,17 @@ impl LeasedWriter {
             acknowledged: LeasedPrefix {
                 end: start,
                 count: 0,
-                digest: [0; 32],
+                digest: 0,
             },
             reserved: LeasedPrefix {
                 end: start,
                 count: 0,
-                digest: [0; 32],
+                digest: 0,
             },
             adopted: LeasedPrefix {
                 end: start,
                 count: 0,
-                digest: [0; 32],
+                digest: 0,
             },
             closed_at_owner: false,
             declared_through: start,
@@ -4892,7 +4892,7 @@ impl super::Client {
         queue_empty: bool,
         sampled: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
-        use crate::distributed::group::LiveFrame;
+        use crate::distributed::group::{LiveFrame, member_block_crc};
         use crate::distributed::nvmeof::live_storage::extend_live_receipt_digest;
         use crate::distributed::write_timeline::WriteTimelineStage as Stage;
         self.ensure_leased_healthy()?;
@@ -5219,12 +5219,16 @@ impl super::Client {
                 .count
                 .checked_add(1)
                 .ok_or_else(|| super::TcpError::new("leased receipt count overflow"))?;
-            prefix.digest = extend_live_receipt_digest(prefix.digest, appended);
+            prefix.digest = extend_live_receipt_digest(
+                prefix.digest,
+                appended,
+                member_block_crc(batch.encoded(), batch.encoded_crc()),
+            );
             receipts.push(receipt);
         }
         #[cfg(test)]
         if std::mem::take(&mut self.live_leased.corrupt_next_digest) {
-            prefix.digest[0] ^= 1;
+            prefix.digest ^= 1;
         }
         if self.frame_packing.is_pack() {
             // Bind the queue before the prefix or this frame's slot exists. A

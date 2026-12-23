@@ -19,7 +19,7 @@ use super::codec::{BatchLimits, CodecError, CompleteBatch, append_bytes};
 use super::types::{BatchId, BatchVersion};
 use crate::crc::{CrcFrame, IntoBytesFixed};
 use crate::key_shape::KeyShape;
-use bytes::{BufMut, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use minibytes::Bytes;
 use smallvec::SmallVec;
 use std::borrow::Borrow;
@@ -597,6 +597,13 @@ impl CompleteGroup {
     /// batch's `encoded().len() + 8`; alignment padding is not part of its frame.
     pub fn batch_offsets(&self) -> &[u32] {
         &self.batch_offsets
+    }
+
+    /// The CRC-32 in the member frame at `offset`, one of
+    /// [`Self::batch_offsets`]. Each constructor computes it or verifies it
+    /// against the batch bytes.
+    pub(crate) fn batch_crc(&self, offset: u32) -> u32 {
+        (&self.encoded[offset as usize + 4..]).get_u32()
     }
 
     pub fn encoded(&self) -> &Bytes {
