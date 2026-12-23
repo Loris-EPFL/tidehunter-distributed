@@ -18,7 +18,7 @@
 use super::pipeline_tests::Fixture;
 use super::tests::checkpoint_put;
 use super::*;
-use crate::distributed::hybrid::region::MAX_REGION_STREAMS;
+use crate::distributed::hybrid::region::{MAX_REGION_STREAMS, PRODUCTION_REGION_STREAMS};
 use crate::key_shape::KeyType;
 
 const OWNERS: usize = 2;
@@ -217,4 +217,33 @@ fn a_reservation_at_the_bound_is_refused_with_nothing_persisted_or_fenced() {
             .as_deref(),
         Some([7u8; 32].as_slice())
     );
+}
+
+/// The authority manifest of a database at the production stream bound, with
+/// one owner (the most generations) and the widest numbers, still persists and
+/// reads back.
+#[test]
+fn a_manifest_at_the_production_stream_bound_persists_and_reads_back() {
+    let fixture = crafted(1);
+    let mut manifest = read_manifest(&fixture);
+    let generations = PRODUCTION_REGION_STREAMS as u64 - 1;
+    let first = u64::MAX - generations;
+    manifest.generations = (first..u64::MAX)
+        .map(|generation| AuthorityGeneration {
+            generation,
+            state: GenerationState::Reserved,
+        })
+        .collect();
+    manifest.callback_starts = (first..u64::MAX)
+        .map(|fencing_generation| CallbackStart {
+            partition: u32::MAX,
+            fencing_generation,
+            from: u64::MAX,
+        })
+        .collect();
+    persist_manifest(&fixture.authority(), &manifest, CoordinatorIoCategory::Open)
+        .expect("persist at the bound");
+    let read = read_manifest(&fixture);
+    assert_eq!(read.generations.len(), generations as usize);
+    assert_eq!(read.callback_starts, manifest.callback_starts);
 }
