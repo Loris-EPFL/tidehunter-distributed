@@ -470,6 +470,12 @@ impl ReadService {
         self.direct.checked_out_rings_for_test()
     }
 
+    /// Take every ring a read of `owner` may claim until the guard drops.
+    #[cfg(test)]
+    pub(super) fn hold_rings_for_test(&self, owner: usize) -> impl Drop + '_ {
+        self.direct.hold_rings_for_test(Some(owner))
+    }
+
     #[cfg(test)]
     pub(super) fn direct_stop_polls_for_test(&self) -> usize {
         self.direct.stop_polls_for_test()
@@ -552,6 +558,6 @@ impl Drop for ReadService {
 mod concurrent;
 
 #[cfg(test)]
-mod fd_limit_tests;
-#[cfg(test)]
 mod direct_tests;
+#[cfg(test)]
+mod fd_limit_tests;
