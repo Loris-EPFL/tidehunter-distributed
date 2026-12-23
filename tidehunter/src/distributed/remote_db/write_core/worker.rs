@@ -757,10 +757,12 @@ impl ClientWorker {
                             let waited = client.wait_session_reply_or_wake(worker_wake_fd);
                             worker_queue.unpark();
                             match waited {
-                                // Nothing was waited for and no frame needs the
-                                // reply now: a transport without a wait
-                                // descriptor must not spin here.
-                                Ok(false) if deferred.is_none() => {
+                                // Nothing was waited for. Buffered output is
+                                // sent by the next turn's progress; only a
+                                // transport without a wait descriptor would
+                                // spin here, and then only while no frame
+                                // needs the reply.
+                                Ok(false) if deferred.is_none() && !client.session_can_wait() => {
                                     drop(client);
                                     thread::park_timeout(Duration::from_millis(1));
                                 }
