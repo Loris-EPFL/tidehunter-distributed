@@ -1259,7 +1259,7 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "adoption_frontier_samples",
     "control_adoption_waits",
     "control_adoption_wait_ns",
-    // Always-on lock evidence (lock_metrics.rs): acquisitions, contended
+    // Lock evidence of the armed profiles (lock_metrics.rs): acquisitions, contended
     // acquisitions, their blocking wait and the sampled hold of every
     // instrumented lock class. Monotonic `fetch_add` counters, so they are
     // measurement deltas like the publisher split above.

@@ -196,6 +196,17 @@ def install():
 
     gcp_runtime.qualify_physical_trace = qualify_physical_trace
 
+    def block_autoconnect():
+        _record('nvme_autoconnect', 'no udevd in the rehearsal guest; nothing is masked')
+        return {'rehearsal': 'not masked'}
+
+    def require_no_engine_controller():
+        # The guest sees the host's controllers, which other local runs may own.
+        _record('nvme_controllers', 'host controllers not checked')
+
+    gcp_runtime.block_autoconnect = block_autoconnect
+    gcp_runtime.require_no_engine_controller = require_no_engine_controller
+
     import cloud_controller
     import datetime
 

@@ -108,7 +108,7 @@ fn the_seed_path_reports_the_short_invariant_and_the_reservation_the_operator_me
 #[test]
 fn admission_refuses_a_stream_that_is_not_a_retained_fencing_generation() {
     let retained = vec![vec![1, 2], vec![2]];
-    let indexes = HashMap::from([(10u32, 0usize), (11, 1)]);
+    let indexes = [(10u32, 0usize), (11, 1)].into_iter().collect();
     let positions = BTreeMap::new();
     admit_stream(&positions, &retained, &indexes, 10, 2).expect("retained");
     admit_stream(&positions, &retained, &indexes, 11, 2).expect("retained");
@@ -129,7 +129,7 @@ fn admission_refuses_a_stream_that_is_not_a_retained_fencing_generation() {
 fn admission_fails_closed_at_the_stream_bound() {
     let generations: Vec<u64> = (1..=(MAX_REGION_STREAMS as u64 + 1)).collect();
     let retained = vec![generations.clone()];
-    let indexes = HashMap::from([(0u32, 0usize)]);
+    let indexes = [(0u32, 0usize)].into_iter().collect();
     let mut positions = BTreeMap::new();
     for &generation in &generations[..MAX_REGION_STREAMS] {
         positions.insert((0, generation), position(0, generation));
