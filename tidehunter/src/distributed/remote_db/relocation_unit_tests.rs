@@ -55,22 +55,26 @@ fn a_two_generation_cell_classifies_by_its_own_stream() {
     // One cell holding entries of generations 3 and 5 at the same offset 50.
     // Generation 3's target is 100 bytes, generation 5's is 40, so the two
     // entries must land on opposite sides.
-    let targets = [(3u32, 100u64), (5u32, 40u64)];
+    let targets = RelocationTargets::new(vec![(5, 40), (3, 100)]);
     let old = position(3, 50);
     let live = position(5, 50);
     assert!(
-        below_target(&old, &targets),
+        targets.below(&old),
         "generation 3 at 50 is below its own 100-byte target"
     );
     assert!(
-        !below_target(&live, &targets),
+        !targets.below(&live),
         "generation 5 at 50 is above its own 40-byte target"
+    );
+    assert!(
+        !targets.below(&position(3, 100)),
+        "a target end is exclusive"
     );
     // A check that ignored the location would classify one of them wrongly:
     // against generation 3's larger target the live entry looks dead.
-    assert!(!below_target(&live, &[(3, 100)]));
+    assert!(!RelocationTargets::new(vec![(3, 100)]).below(&live));
     // Against generation 5's smaller target the old entry keeps its position.
-    assert!(!below_target(&old, &[(5, 40)]));
+    assert!(!RelocationTargets::new(vec![(5, 40)]).below(&old));
 }
 
 fn position(location_id: u32, offset: u64) -> VersionPosition {
