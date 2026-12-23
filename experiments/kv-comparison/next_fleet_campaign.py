@@ -242,6 +242,8 @@ def _device_jobs(fleet):
                           if not fleet["native"] else None))
         if not fleet["native"]:
             job["coordinator_read_memory_allowance_bytes"] = _read_allowance()
+            # The engine default; the controller's own default is off.
+            job["owner_wal_prewrite"] = True
         jobs.append(job)
     return jobs
 
