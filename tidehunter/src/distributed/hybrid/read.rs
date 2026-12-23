@@ -182,6 +182,10 @@ pub(crate) struct ValueReader {
     /// Test-only owner that never answers, with the batches that asked it.
     #[cfg(test)]
     dead_owner: std::sync::Mutex<Option<(usize, usize)>>,
+    /// Test-only count of the members asked from owners by [`Self::fetch`] and
+    /// [`Self::read_many_entries`], the two reads of an iterator.
+    #[cfg(test)]
+    fetched_members: AtomicU64,
 }
 
 impl ValueReader {
@@ -217,7 +221,15 @@ impl ValueReader {
             read_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
             dead_owner: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fetched_members: AtomicU64::new(0),
         }
+    }
+
+    /// Test-only: see `fetched_members`.
+    #[cfg(test)]
+    pub(crate) fn fetched_members_for_test(&self) -> u64 {
+        self.fetched_members.load(Ordering::Relaxed)
     }
 
     /// Arm or clear a test-only failure of every single fetch.
@@ -440,6 +452,8 @@ impl ValueReader {
         if let Some(kind) = *self.read_fault.lock().expect("read fault lock") {
             return Err(LocalDbError::with_kind(kind, "test: injected read failure"));
         }
+        #[cfg(test)]
+        self.fetched_members.fetch_add(1, Ordering::Relaxed);
         let (node, address) = self.resolve(position)?;
         let deadline = Instant::now() + self.read_timeout;
         let mut frames =
@@ -550,6 +564,9 @@ impl ValueReader {
         Self::check_page_len(rows.len())?;
         #[cfg(test)]
         self.injected_read_many_fault()?;
+        #[cfg(test)]
+        self.fetched_members
+            .fetch_add(rows.len() as u64, Ordering::Relaxed);
         let mut groups: Vec<Vec<(usize, PhysicalValueAddress)>> =
             vec![Vec::new(); self.lanes.owner_count()];
         for (slot, (_, position)) in rows.iter().enumerate() {
