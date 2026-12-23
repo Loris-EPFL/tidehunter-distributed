@@ -869,6 +869,16 @@ impl RemoteDatabaseConfig {
         Ok(())
     }
 
+    /// This configuration with at least `grants` read grants per owner, checked
+    /// against the read memory allowance.
+    fn with_read_grants(mut self, grants: usize) -> Result<Self, LocalDbError> {
+        if grants > self.read_grants_per_owner {
+            self.read_grants_per_owner = grants;
+            self.validate_read_memory()?;
+        }
+        Ok(self)
+    }
+
     /// Refuse a ring pool whose read memory does not fit the coordinator read
     /// memory allowance, so a high concurrency bound fails at open instead of
     /// over-committing read memory.
@@ -896,7 +906,7 @@ impl RemoteDatabaseConfig {
             .ok_or_else(|| LocalDbError::new("read memory charge overflows"))?;
         if needed > self.read_memory_allowance_bytes {
             return Err(LocalDbError::new(format!(
-                "read rings exceed the coordinator read memory allowance: {rings} rings x {ring_bytes} bytes, plus {} read_grants_per_owner x {} bytes and {} owner pins x {} bytes metadata per owner over {owners} owners, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
+                "read rings exceed the coordinator read memory allowance: {rings} rings x {ring_bytes} bytes, plus {} read_grants_per_owner x {} bytes and {} owner pins x {} bytes metadata per owner over {owners} owners, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes; raise read_memory_allowance_bytes to at least {needed}",
                 self.read_grants_per_owner,
                 super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
                 self.owner_live_pin_capacity(),
@@ -2193,16 +2203,26 @@ impl RemoteDatabase {
                 plan.geometry.io_queues, plan.geometry.queue_size, plan.geometry.poll_queues,
             );
         }
-        for (plan, report) in archive_plans.iter().zip(&reports) {
-            let needed = usize::try_from(plan.archive_shards)
-                .unwrap_or(usize::MAX)
-                .saturating_add(usize::try_from(report.current_controllers).unwrap_or(usize::MAX));
-            if needed > config.read_grants_per_owner {
-                return Err(LocalDbError::new(format!(
-                    "archive shards plus current controllers ({needed}) exceed read_grants_per_owner ({})",
-                    config.read_grants_per_owner
-                )));
-            }
+        // A grant caches one subsystem: each archive shard, and each current
+        // shard this generation can grow to. `read_grants_per_owner` is a
+        // wish; a database that needs more gets it, within the allowance.
+        let current_shards = super::nvmeof::MAX_CURRENT_FILES_PER_OWNER
+            .div_ceil(super::nvmeof::live_storage::FILES_PER_SUBSYSTEM);
+        let needed = archive_plans
+            .iter()
+            .zip(&reports)
+            .map(|(plan, report)| {
+                u64::from(plan.archive_shards)
+                    + u64::from(report.current_controllers).max(current_shards)
+            })
+            .max()
+            .unwrap_or(0);
+        let config = config.with_read_grants(usize::try_from(needed).unwrap_or(usize::MAX))?;
+        if let Some(pool) = &live_pool {
+            let clients = config.endpoints.len() * RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER;
+            pool.raise_capacity(
+                clients.saturating_mul(config.read_grants_per_owner.saturating_add(1)),
+            );
         }
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
