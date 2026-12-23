@@ -14,7 +14,7 @@ use super::core::WriteCore;
 use super::sequencer::Resolution;
 use super::write::candidate_owners;
 use super::write::next_owner_draw;
-use super::write::owner_pin::{on_candidates, on_owner, on_owners};
+use super::write::owner_pin::{on_candidates, on_owner};
 use crate::cell::CellId;
 use crate::distributed::codec::Mutation;
 use crate::distributed::remote_db::RemoteDatabase;
@@ -1685,47 +1685,6 @@ fn a_held_owner_does_not_stop_writes_to_other_owners() {
     db.shutdown().unwrap();
 }
 
-/// A window over several owners runs as one segment per owner change, with
-/// versions in input order.
-#[test]
-fn a_window_over_several_owners_keeps_input_order() {
-    let fixture = Fixture::new();
-    let mut db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let inputs: Vec<_> = (0..12u32).map(|key| vec![put(key, 1)]).collect();
-    let versions = on_owners(&[0, 1, 2], || core.submit_many(&inputs)).unwrap();
-    assert_eq!(
-        versions,
-        (0..12).map(|n| version(&core, n)).collect::<Vec<_>>()
-    );
-    core.wait_settled().unwrap();
-    assert_eq!(value(&mut db, 11), Some(vec![1; 32]));
-    assert_eq!(core.admission.charges(), AdmissionCharges::default());
-    drop(core);
-    db.shutdown().unwrap();
-}
-
-/// A window above one owner's share runs as consecutive segments.
-#[test]
-fn a_window_above_one_owners_share_is_admitted_in_segments() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.max_pending_batches = 128;
-    });
-    let mut db = fixture.open();
-    let core = Arc::clone(&db.core);
-    assert!(core.admission.bounds().share < 128);
-    let inputs: Vec<_> = (0..128u32).map(|key| vec![put(key, 1)]).collect();
-    assert_eq!(
-        on_owner(0, || core.submit_many(&inputs)).unwrap().len(),
-        128
-    );
-    core.wait_settled().unwrap();
-    assert_eq!(value(&mut db, 127), Some(vec![1; 32]));
-    assert_eq!(core.admission.charges(), AdmissionCharges::default());
-    drop(core);
-    db.shutdown().unwrap();
-}
-
 /// Holds owner 0's next completion and starts one write on it. The hold checks
 /// here, once the frame is in flight, that it matched; it lasts until
 /// `release_held`.
@@ -2366,31 +2325,6 @@ fn oversized_batch_is_refused_before_allocation_and_leaves_no_hole() {
     assert_eq!(value(&mut reopened, 2), Some(vec![2; 32]));
     assert!(reopened.core.ensure_healthy().is_ok());
     reopened.shutdown().unwrap();
-}
-
-#[test]
-fn submit_many_split_segments_all_apply_without_timeout() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.storage.max_batches_per_partition = 1;
-    });
-    let mut db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let inputs = vec![vec![put(1, 1)], vec![put(2, 2)]];
-    let versions = on_owner(0, || core.submit_many(&inputs)).unwrap();
-    assert_eq!(versions, vec![version(&core, 0), version(&core, 1)]);
-    core.drain().unwrap();
-    for sequence in [0, 1] {
-        assert!(
-            !core.sequencer.slot(sequence).data.lock().caller_applies,
-            "no caller waits for sequence {sequence}"
-        );
-    }
-    assert_eq!(value(&mut db, 1), Some(vec![1; 32]));
-    assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
-    core.wait_settled().unwrap();
-    assert_eq!(core.admission.charges(), AdmissionCharges::default());
-    drop(core);
-    db.shutdown().unwrap();
 }
 
 #[test]

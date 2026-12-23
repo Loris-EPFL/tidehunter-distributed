@@ -1098,89 +1098,38 @@ fn sui_timing_visitors_export_authority_split_counters() {
 }
 
 #[test]
-fn authority_split_counters_cover_single_and_multiple_batch_windows() {
+fn authority_split_counters_count_each_write() {
     crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
-    for batches in [1, 4] {
-        let fixture = scalar_window_fixture();
-        let original = fixture.open();
-        let window: Vec<_> = (0..batches).map(|index| vec![large_put(index)]).collect();
-        on_owner(0, || original.submit_many(&window)).unwrap();
-        let db = ConcurrentRemoteDatabase::new(original).unwrap();
-        db.write_core().flush_index().unwrap();
-        db.visit_write_metrics(|snapshot| {
-            assert_eq!(snapshot.authority.authority_windows, 1);
-            assert_eq!(snapshot.authority.authority_batches, u64::from(batches));
-            assert!(snapshot.authority.authority_prepare_ns > 0);
-            assert!(snapshot.authority.authority_admit_ns > 0);
-        });
-        let deadline = Instant::now() + HANG_GUARD;
-        loop {
-            if db
-                .try_visit_write_metrics(|snapshot| {
-                    assert_eq!(snapshot.authority.authority_windows, 1);
-                    assert_eq!(snapshot.authority.authority_batches, u64::from(batches));
-                    assert!(snapshot.authority.authority_prepare_ns > 0);
-                    assert!(snapshot.authority.authority_admit_ns > 0);
-                })
-                .is_some()
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
-        db.shutdown().unwrap();
-    }
-}
-
-#[test]
-fn submit_many_window_keeps_admission_order() {
-    crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
-    let mut fixture = scalar_window_fixture();
-    // One owner's share holds the whole window of one owner.
-    fixture.config.max_pending_batches = 80;
+    let fixture = scalar_window_fixture();
     let original = fixture.open();
-    let window: Vec<_> = (0..16).map(|index| vec![large_put(index)]).collect();
-    let versions = on_owner(0, || original.submit_many(&window)).unwrap();
-    let db = ConcurrentRemoteDatabase::new(original).unwrap();
-    for (index, version) in versions.iter().enumerate() {
-        assert_eq!(version.epoch, versions[0].epoch);
-        assert_eq!(version.sequence, versions[0].sequence + index as u64);
-        assert_eq!(get(&db, index as u32), Some(vec![index as u8; 64 * 1024]));
+    for index in 0..4 {
+        on_owner(0, || original.submit(vec![large_put(index)])).unwrap();
     }
+    let db = ConcurrentRemoteDatabase::new(original).unwrap();
     db.write_core().flush_index().unwrap();
-    let stats = db.pipeline_stats();
-    assert_eq!(stats.concurrent_admitted, 16);
-    assert_eq!(stats.prepare_calls, 1);
-    assert!(stats.prepare_task_ns > 0);
+    db.visit_write_metrics(|snapshot| {
+        assert_eq!(snapshot.authority.authority_windows, 4);
+        assert_eq!(snapshot.authority.authority_batches, 4);
+        assert!(snapshot.authority.authority_prepare_ns > 0);
+        assert!(snapshot.authority.authority_admit_ns > 0);
+    });
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        if db
+            .try_visit_write_metrics(|snapshot| {
+                assert_eq!(snapshot.authority.authority_windows, 4);
+                assert_eq!(snapshot.authority.authority_batches, 4);
+                assert!(snapshot.authority.authority_prepare_ns > 0);
+                assert!(snapshot.authority.authority_admit_ns > 0);
+            })
+            .is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
     db.shutdown().unwrap();
-}
-
-#[test]
-fn failed_later_segment_fail_stops_with_uncertain_prefix() {
-    let mut fixture = Fixture::new_with_capacity(4);
-    fixture.config.max_pending_batches = 64;
-    let db = fixture.open();
-    // Every batch goes to one partition with a four-batch fresh directory, so
-    // the window splits into segments 0..4 and 4..8.
-    let writes: Vec<_> = (0..8u32).map(|key| vec![put(key, key as u8 + 1)]).collect();
-    let next = db.core.next_sequence();
-    // Encoding of the second segment fails after its allocation (one-shot).
-    db.core.test_hooks.lock().fail_prepared_sequence = Some(next + 5);
-    let error = on_owner(0, || db.submit_many(&writes)).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("injected caller encoding failure")
-    );
-    // The first segment allocated an uncertain prefix; the second segment's
-    // post-allocation encoding failure fail-stops instead of aborting a hole.
-    assert_eq!(
-        error.uncertain_version.map(|version| version.sequence),
-        Some(next)
-    );
-    assert!(db.core.ensure_healthy().is_err());
-    assert!(db.shutdown().is_err());
 }
 
 #[test]
@@ -1677,12 +1626,10 @@ fn all_invalid_writes_release_budget_and_keep_owner_healthy() {
             value: vec![1; 32].into(),
         }]
     };
-    // One whole invalid window, then four invalid scalar callers.
-    assert!(
-        original
-            .submit_many(&(0..4).map(invalid).collect::<Vec<_>>())
-            .is_err()
-    );
+    // Four invalid submits, then four invalid scalar callers.
+    for index in 0..4 {
+        assert!(original.submit(invalid(index)).is_err());
+    }
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     for index in 0..4 {
         assert!(db.write_batch(invalid(index)).is_err());
