@@ -967,6 +967,13 @@ impl WriteCore {
     }
 }
 
+/// Preserve the exact message and uncertain version of a fail-stop cause.
+pub(in crate::distributed::remote_db) fn copy_error(error: &LocalDbError) -> LocalDbError {
+    let mut copy = LocalDbError::new(error.message());
+    copy.uncertain_version = error.uncertain_version;
+    copy
+}
+
 /// Test-only owner choice for the batches the current thread plans.
 #[cfg(test)]
 pub(in crate::distributed::remote_db) mod owner_pin {
@@ -1031,11 +1038,4 @@ pub(in crate::distributed::remote_db) mod owner_pin {
             PIN.set(std::mem::take(&mut self.0));
         }
     }
-}
-
-/// Preserve the exact message and uncertain version of a fail-stop cause.
-pub(in crate::distributed::remote_db) fn copy_error(error: &LocalDbError) -> LocalDbError {
-    let mut copy = LocalDbError::new(error.message());
-    copy.uncertain_version = error.uncertain_version;
-    copy
 }
