@@ -660,7 +660,6 @@ impl OwnerHost {
             total.lease += next.lease;
             total.prelease += next.prelease;
             total.resolve += next.resolve;
-            total.replay += next.replay;
         }
         total
     }

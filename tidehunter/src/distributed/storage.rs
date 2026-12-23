@@ -3606,7 +3606,7 @@ impl PartitionLog {
         self.live_lease(plan, reference.batch_address.offset)
     }
 
-    /// [`Self::lease_replayed_batch`] for a batch decoded on its own.
+    /// [`Self::lease_batch_span`] for a batch decoded on its own.
     #[cfg(test)]
     pub(crate) fn resolve_live_batch(
         self: &Arc<Self>,
@@ -3616,14 +3616,13 @@ impl PartitionLog {
         if member.receipt != receipt {
             return Err(StorageError::Invalid("foreign batch receipt"));
         }
-        self.lease_replayed_batch(receipt, member.group_end)
+        self.lease_batch_span(receipt, member.group_end)
     }
 
-    /// Lease the whole span of a batch for recovery. The caller decoded it from
-    /// the WAL, so `receipt` names that batch and `group_end` is the end of its
-    /// frame. Metadata only; the reader of the lease reads and validates the
-    /// batch.
-    pub(crate) fn lease_replayed_batch(
+    /// Lease the whole span of a batch. The caller decoded it from the WAL, so
+    /// `receipt` names that batch and `group_end` is the end of its frame.
+    #[cfg(test)]
+    pub(crate) fn lease_batch_span(
         self: &Arc<Self>,
         receipt: AppendedBatch,
         group_end: u64,

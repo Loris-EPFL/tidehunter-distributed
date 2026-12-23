@@ -8,8 +8,8 @@
 //! keeps its whole block alive, so a long-lived cache should copy before
 //! retaining.
 use super::{Client, TcpError};
-use crate::distributed::nvmeof::live_connect::{ControllerAdoption, LiveConnectTarget};
-use crate::distributed::nvmeof::live_io::{LiveIoStats, NamespaceSlot, ReadIoDelta};
+use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
+use crate::distributed::nvmeof::live_io::{NamespaceSlot, ReadIoDelta};
 use crate::distributed::nvmeof::live_metrics::{
     LiveNamespaceIdentity, LiveNvmeCounters, LiveRouteEvidence, LiveTimingStage,
 };
@@ -60,66 +60,7 @@ impl Drop for LiveReadTiming {
     }
 }
 
-pub(super) fn record_read_io_stats(
-    counters: &LiveNvmeCounters,
-    before: &LiveIoStats,
-    after: &LiveIoStats,
-    recovery: bool,
-) {
-    if after.submissions == before.submissions
-        && after.completions == before.completions
-        && after.enters == before.enters
-        && after.copy_bytes_avoided == before.copy_bytes_avoided
-        && after.read_eio_retries == before.read_eio_retries
-        && after.read_eio_exhausted == before.read_eio_exhausted
-    {
-        return;
-    }
-    let operations = after
-        .completed_read_ops
-        .saturating_sub(before.completed_read_ops);
-    let bytes = after
-        .completed_read_bytes
-        .saturating_sub(before.completed_read_bytes);
-    if recovery {
-        counters.record_recovery_read(operations, bytes);
-    } else {
-        counters.record_read(operations, bytes);
-    }
-    counters.record_copy_bytes_avoided(
-        after
-            .copy_bytes_avoided
-            .saturating_sub(before.copy_bytes_avoided),
-    );
-    counters.record_read_eio(
-        after
-            .read_eio_retries
-            .saturating_sub(before.read_eio_retries),
-        after
-            .read_eio_exhausted
-            .saturating_sub(before.read_eio_exhausted),
-    );
-    counters.record_read_enters(after.enters.saturating_sub(before.enters));
-    let ns = |n: u128| n.min(u64::MAX as u128) as u64;
-    counters.record_timing(
-        LiveTimingStage::Queue,
-        ns(after.queue_ns.saturating_sub(before.queue_ns)),
-        after.submissions.saturating_sub(before.submissions),
-    );
-    counters.record_timing(
-        LiveTimingStage::Submit,
-        ns(after.submit_ns.saturating_sub(before.submit_ns)),
-        after.submissions.saturating_sub(before.submissions),
-    );
-    counters.record_timing(
-        LiveTimingStage::Completion,
-        ns(after.submit_to_cq_ns.saturating_sub(before.submit_to_cq_ns)),
-        after.completions.saturating_sub(before.completions),
-    );
-}
-
-/// Record one pre-computed delta. Field for field what
-/// [`record_read_io_stats`] records, without a second copy of the block.
+/// Record one pre-computed delta of a read ring's counters.
 pub(crate) fn record_read_io_delta(
     counters: &LiveNvmeCounters,
     delta: ReadIoDelta,
@@ -2208,9 +2149,7 @@ impl LiveReadCache {
             return Err(failed("live controller pool unavailable"));
         };
         let setup = LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
-        let adoption = ControllerAdoption::Adopt {
-            owner_incarnation: Some(client.connected_status().incarnation),
-        };
+        let owner_incarnation = Some(client.connected_status().incarnation);
         let acquisition = if scope.generation == authority_epoch || scope.archive_slots.is_some() {
             // The serving generation uses the permanent per-owner export and
             // an archive shard is a read-only shared controller; neither is a
@@ -2220,7 +2159,7 @@ impl LiveReadCache {
                 &config.host_nqn,
                 config.host_id,
                 access,
-                adoption,
+                owner_incarnation,
                 connect_deadline,
             )
         } else {
@@ -2231,7 +2170,7 @@ impl LiveReadCache {
                 &config.host_nqn,
                 config.host_id,
                 access,
-                adoption,
+                owner_incarnation,
                 connect_deadline,
                 (
                     scope.partition,

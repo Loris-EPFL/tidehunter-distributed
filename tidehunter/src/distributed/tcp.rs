@@ -73,7 +73,6 @@ mod relocation_scan;
 pub use diagnostics::{ConnectionProfile, PollingProfile, SocketProfile, WorkProfile};
 #[cfg(test)]
 pub(crate) use live_control::ClientLiveArchive;
-pub use live_control::{LiveRecoveryEntry, LiveRecoveryPage};
 mod live_wire;
 
 pub use live_wire::{
@@ -91,9 +90,9 @@ mod tests;
 #[cfg(test)]
 mod transport_security_tests;
 
-use super::codec::CompleteBatch;
 #[cfg(test)]
 use super::codec::Mutation;
+use super::codec::{CompleteBatch, ReplayBatch};
 use super::storage::StorageError;
 use super::storage::{DurableBatch, PartitionConfig, PartitionStats, ScanStart};
 use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
@@ -193,7 +192,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// 53 removes the inventory witness counters of the statistics replies, the
 /// lease namespace sync time and the preparation and lease sync owner events
 /// (payloads change in place).
-const PROTOCOL: u32 = 53;
+/// 54 sends each replayed batch without its values, and no export grant or
+/// pin with the page.
+const PROTOCOL: u32 = 54;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -473,7 +474,7 @@ pub struct NodeStatus {
     pub fence_prepare: Option<Box<live_wire::FencePrepareReport>>,
 }
 pub struct RecoveryPage {
-    pub batches: Vec<(CompleteBatch, DurableBatch)>,
+    pub batches: Vec<(ReplayBatch, DurableBatch)>,
     pub next: Option<usize>,
 }
 
@@ -984,7 +985,7 @@ enum Request {
     ReplayLiveWal {
         authority_epoch: u64,
         source_epoch: u64,
-        from: u64,
+        from: live_wire::ReplayCursor,
         limit: usize,
         require_end: u64,
     },
@@ -1207,14 +1208,6 @@ struct Receipt {
     address: PhysicalValueAddress,
 }
 impl Receipt {
-    fn from_durable(batch: DurableBatch) -> Self {
-        let batch = batch.appended();
-        Self {
-            id: batch.id(),
-            version: batch.version(),
-            address: batch.address(),
-        }
-    }
     fn durable(self) -> DurableBatch {
         DurableBatch::from_validated_parts(self.id, self.version, self.address)
     }
@@ -2018,10 +2011,6 @@ pub struct Client {
     /// synthetic token. Never set in production.
     #[cfg(test)]
     synthetic_permanent_pin: bool,
-    /// Test-only: what a live recovery read returns as the kind and record
-    /// count word of each batch header, as a damaged read would.
-    #[cfg(test)]
-    recovery_read_kind_count: Option<[u8; 4]>,
     /// Test-only injected control replies, consumed in order before the real
     /// exchange. Used to exercise coordinator protocol fallbacks without an
     /// owner.

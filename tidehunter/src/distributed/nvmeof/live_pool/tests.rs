@@ -40,9 +40,7 @@ fn strict_and_shared_acquisitions_share_one_subsystem_controller() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -59,9 +57,7 @@ fn strict_and_shared_acquisitions_share_one_subsystem_controller() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadShared,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
             (0, 1, 1),
         )
@@ -103,9 +99,7 @@ fn ready_identity_mismatch_is_refused_without_replacing_the_controller() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("a ready controller with another identity is refused"),
@@ -155,9 +149,7 @@ fn acquire_two_sealed_namespaces(
             host,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
             (0, 1, 0),
         )
@@ -168,9 +160,7 @@ fn acquire_two_sealed_namespaces(
             host,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
             (0, 1, 1),
         )
@@ -375,69 +365,6 @@ fn idle_requires_released_lease_and_local_namespace_fd() {
     assert!(idle(&lease));
 }
 
-impl LiveControllerPool {
-    /// Test only: seed a Ready lease whose resolver names the deleted test
-    /// controller and which has no local-fixture sibling shortcut. Resolving
-    /// another member of the subsystem then reports the controller lost while
-    /// the lease itself can still read live at eviction.
-    pub(crate) fn cache_resolver_lease_for_test(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        path: &std::path::Path,
-    ) -> io::Result<()> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| invalid("fixture path has no parent"))?;
-        let controller = LiveController::deleted_for_test(&self.registry, parent, target)?;
-        let lease = Arc::new(LiveControllerLease {
-            binding: LiveNamespaceBinding {
-                namespace_path: path.to_owned(),
-                transport: target.transport,
-                nqn: target.nqn.clone(),
-                uuid: target.uuid,
-                nsid: target.nsid,
-                bytes: target.bytes,
-                block_size: target.block_size,
-                access: LiveNamespaceAccess::ReadShared,
-            },
-            pin: Arc::new(()),
-            instance: 0,
-            resolver: controller.resolver(),
-            namespaces: Mutex::new(HashMap::new()),
-            local_fixture: false,
-            local_targets: None,
-            controller_lost_override: std::sync::atomic::AtomicU8::new(0),
-        });
-        let mut identity = Identity {
-            target: target.clone(),
-            host_nqn: host_nqn.to_owned(),
-            host_id,
-            access: LiveNamespaceAccess::ReadWrite,
-            serving: false,
-            file: None,
-        };
-        identity.target.nsid = 0;
-        identity.target.uuid = [0; 16];
-        self.state
-            .lock()
-            .map_err(|_| invalid("controller pool poisoned"))?
-            .entries
-            .insert(
-                target.nqn.clone(),
-                Entry::Ready {
-                    identity,
-                    lease,
-                    controller,
-                    usable: true,
-                    last_used: 0,
-                },
-            );
-        Ok(())
-    }
-}
-
 fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> LiveConnectTarget {
     let target = LiveConnectTarget {
         nqn: nqn.into(),
@@ -528,9 +455,7 @@ fn acquire_local_sealed(
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             Instant::now() + PROGRESS_CAP,
             (0, 1, 0),
         )
@@ -604,9 +529,7 @@ fn resource_budget_refuses_before_evicting_a_serving_controller() {
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -621,9 +544,7 @@ fn resource_budget_refuses_before_evicting_a_serving_controller() {
         "nqn.2026-01.test:host",
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
         (0, 1, 0),
     ) {
@@ -679,9 +600,7 @@ fn shutdown_closes_healthy_idle_controllers_despite_a_busy_entry() {
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -751,9 +670,7 @@ fn quarantined_entry_counts_against_the_resource_budget() {
         "nqn.2026-01.test:host",
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("a quarantined controller still consumes the device budget"),
@@ -789,9 +706,7 @@ fn shutdown_idle_each_keeps_busy_controllers_and_disconnects_idle_ones() {
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -826,9 +741,7 @@ fn eviction_defers_a_busy_subsystem_controller_and_retires_it_idle() {
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -1026,9 +939,7 @@ fn eviction_leaves_a_live_controller_cached() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -1066,9 +977,7 @@ fn acquire_types_a_first_connect_loss_as_lost() {
         "nqn.2026-01.test:host",
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("the first connect reports the stopped controller"),
@@ -1097,9 +1006,7 @@ fn acquire_types_a_first_connect_loss_as_lost() {
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .expect("the next acquire connects");
@@ -1146,9 +1053,7 @@ fn a_lost_cached_lease_is_evicted_and_the_next_acquire_reconnects() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("the fixture first connect reports the stopped controller"),
@@ -1168,9 +1073,7 @@ fn a_lost_cached_lease_is_evicted_and_the_next_acquire_reconnects() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .expect("the retry connects a fresh controller");
@@ -1211,9 +1114,7 @@ fn the_next_connect_clears_a_completed_quarantine() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
-        ControllerAdoption::Fresh {
-            owner_incarnation: None,
-        },
+        Some([1; 16]),
         deadline,
         (0, 1, 0),
     ) {
@@ -1248,9 +1149,7 @@ fn the_next_connect_clears_a_completed_quarantine() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Fresh {
-                owner_incarnation: None,
-            },
+            Some([2; 16]),
             deadline,
             (0, 1, 0),
         )
@@ -1276,9 +1175,7 @@ fn the_next_connect_clears_a_completed_quarantine() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("the after-reserve loss must fail the first connect"),
@@ -1297,9 +1194,7 @@ fn the_next_connect_clears_a_completed_quarantine() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     )
     .expect("an Adopt retry clears the completed quarantine");
@@ -1330,9 +1225,7 @@ fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("the definitive rejection must fail the first connect"),
@@ -1366,9 +1259,7 @@ fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .expect("the retry after a definitive rejection connects");
@@ -1415,9 +1306,7 @@ fn ambiguous_connect_rejection_keeps_the_intent_until_the_next_connect() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("the ambiguous rejection must fail the connect"),
@@ -1451,9 +1340,7 @@ fn ambiguous_connect_rejection_keeps_the_intent_until_the_next_connect() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("the injected rejection fails the retry"),
@@ -1506,9 +1393,7 @@ fn late_connect_ends_the_quarantine(late_success: bool) {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
             (0, 1, 0),
         )
@@ -1594,9 +1479,7 @@ fn a_fresh_acquisition_does_not_clear_a_worker_uncertain_quarantine() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
-        ControllerAdoption::Fresh {
-            owner_incarnation: None,
-        },
+        Some([3; 16]),
         deadline,
         (0, 1, 0),
     ) {
@@ -1637,9 +1520,7 @@ fn a_fresh_acquisition_does_not_clear_a_worker_uncertain_quarantine() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
-        ControllerAdoption::Fresh {
-            owner_incarnation: None,
-        },
+        Some([4; 16]),
         Instant::now() + PROGRESS_CAP,
         (0, 1, 0),
     ) {
@@ -1703,9 +1584,7 @@ fn evict_lease_retires_the_failed_lease_even_when_it_reads_live_again() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Fresh {
-                owner_incarnation: None,
-            },
+            Some([5; 16]),
             deadline,
             (0, 1, 0),
         )

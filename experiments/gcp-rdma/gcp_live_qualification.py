@@ -336,9 +336,6 @@ def admit(proof, transport, owner_fabric, coordinator_fabric, owner_control, coo
     for field in ('completed_write_ops', 'completed_write_bytes'):
         if counter(abrupt['end'], field) <= counter(abrupt['start'], field):
             raise ValueError('abrupt child did not complete a live write')
-    for field in ('recovery_read_ops', 'recovery_read_bytes'):
-        if counter(crash_recovery, field) <= 0:
-            raise ValueError('abrupt live recovery read did not complete')
     for field in ('completed_read_ops', 'completed_read_bytes'):
         if counter(after_miss, field) <= counter(recovery, field):
             raise ValueError('live cache miss did not read the namespace')
