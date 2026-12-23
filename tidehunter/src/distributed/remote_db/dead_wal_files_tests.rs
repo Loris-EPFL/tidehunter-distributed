@@ -595,15 +595,23 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
                 "no dead sealed file was retired while writes continued (wrote {written})"
             );
         }
-        // Keep writing past the file that was open at the first retirement.
-        churn(&db, written, 2 * ROUND_WRITES);
-        written += 2 * ROUND_WRITES;
         let highest_at_retirement =
             retired_while_writing.expect("the progress loop ended on a retirement");
-        let files = fixture.wal_files(generation);
+        // Keep writing until a file after the newest one at the first
+        // retirement exists; that one may have been prepared ahead.
+        let files = loop {
+            churn(&db, written, ROUND_WRITES);
+            written += ROUND_WRITES;
+            let files = fixture.wal_files(generation);
+            if files.last().copied() > Some(highest_at_retirement) {
+                break files;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no writes reached a later file (wrote {written})"
+            );
+        };
         assert!(!files.contains(&0), "file 0 still present: {files:?}");
-        // Writes went on into files after the one open at the retirement.
-        assert!(files.last().copied() > Some(highest_at_retirement));
         let stats = fixture.node().file_maintenance_stats();
         assert!(stats.sealed_files >= stats.retired_files && stats.retired_files >= 1);
         assert_eq!(stats.prepared_gate_waits, 0, "{stats:?}");

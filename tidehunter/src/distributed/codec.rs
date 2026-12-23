@@ -448,7 +448,13 @@ impl CompleteBatch {
     ) -> Result<Self, CodecError> {
         check_encoded_len(encoded.len(), limits)?;
         let owned = encoded.as_ref().to_vec().into_boxed_slice();
-        Self::decode_canonical(shape, stream, owned.into(), limits, RecordCrcs::Verify)
+        Self::decode_canonical(
+            Some(shape),
+            stream,
+            owned.into(),
+            limits,
+            RecordCrcs::Verify,
+        )
     }
 
     /// Transfer an exclusively owned input buffer before parsing/hashing. Excess
@@ -462,26 +468,24 @@ impl CompleteBatch {
     ) -> Result<Self, CodecError> {
         check_encoded_len(encoded.len(), limits)?;
         let encoded = encoded.into_boxed_slice().into();
-        Self::decode_canonical(shape, stream, encoded, limits, RecordCrcs::Verify)
+        Self::decode_canonical(Some(shape), stream, encoded, limits, RecordCrcs::Verify)
     }
 
     /// Decode a zero-copy window of an immutable frame that
     /// [`frame::accept`] accepted, which checked every record CRC. The caller
-    /// keeps the owner alive; keys and values stay slices of it.
-    pub(crate) fn from_accepted(
-        shape: &KeyShape,
-        stream: &Stream,
-        encoded: Bytes,
-        limits: BatchLimits,
-    ) -> Result<Self, CodecError> {
+    /// keeps the owner alive; keys and values stay slices of it. No table
+    /// schema and no configured limit applies: a reader that uses the keys
+    /// checks them with [`Self::validate_for`].
+    pub(crate) fn from_accepted(stream: &Stream, encoded: Bytes) -> Result<Self, CodecError> {
+        let limits = BatchLimits::UNBOUNDED;
         check_encoded_len(encoded.len(), limits)?;
-        Self::decode_canonical(shape, stream, encoded, limits, RecordCrcs::Accepted)
+        Self::decode_canonical(None, stream, encoded, limits, RecordCrcs::Accepted)
     }
 
     // Only owned immutable payloads enter this parser. It does not call the
     // native trusted-local parser, whose unchecked input can panic.
     fn decode_canonical(
-        shape: &KeyShape,
+        shape: Option<&KeyShape>,
         stream: &Stream,
         encoded: Bytes,
         limits: BatchLimits,
@@ -523,12 +527,20 @@ impl CompleteBatch {
                 return Err(CodecError::ChecksumMismatch);
             }
             headers.push(RecordHeader { len, crc });
+            // A range batch accepts only tag 6; a point batch only puts and
+            // deletes.
+            let mutation = if kind == Kind::DropCells {
+                drop_cells::parse_native(entry)?
+            } else {
+                parse_native(&encoded.slice(start..start + len as usize))?
+            };
+            if let Some(shape) = shape {
+                validate_mutation(shape, &mutation)?;
+            }
             if kind == Kind::DropCells {
-                // Accepts only tag 6; a point batch rejects it below.
-                mutations.push(drop_cells::decode_native(shape, entry)?);
+                mutations.push(mutation);
                 continue;
             }
-            let mutation = decode_native(shape, &encoded.slice(start..start + len as usize))?;
             let descriptor = describe_mutation(operation_index as u32, offset, &mutation)
                 .ok_or(CodecError::InvalidMutation)?;
             mutations.push(mutation);
@@ -744,6 +756,13 @@ pub fn validate_reference_bounds(reference: &ValueRecordReference) -> Result<(),
 }
 
 fn decode_native(shape: &KeyShape, encoded: &Bytes) -> Result<Mutation, CodecError> {
+    let mutation = parse_native(encoded)?;
+    validate_mutation(shape, &mutation)?;
+    Ok(mutation)
+}
+
+/// The put or delete of a native entry, with no schema check.
+fn parse_native(encoded: &Bytes) -> Result<Mutation, CodecError> {
     let mut native = Cursor::new(encoded);
     let tag = native.u8()?;
     let keyspace = KeySpace(native.u8()?);
@@ -764,7 +783,6 @@ fn decode_native(shape: &KeyShape, encoded: &Bytes) -> Result<Mutation, CodecErr
         // No nested batches, relocations, control records or index entries.
         _ => return Err(CodecError::InvalidMutation),
     };
-    validate_mutation(shape, &mutation)?;
     Ok(mutation)
 }
 

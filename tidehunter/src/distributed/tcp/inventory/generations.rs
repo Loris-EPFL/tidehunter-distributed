@@ -602,6 +602,7 @@ impl NodeInventory {
                 inventory.readers.write().logs.remove(&generation);
                 #[cfg(test)]
                 hold_trim_pause(inventory.trim_detach_pause.take());
+                inventory.fenced_archive_files = None;
                 let detached = inventory.logs.remove(&generation);
                 if detached
                     .as_ref()

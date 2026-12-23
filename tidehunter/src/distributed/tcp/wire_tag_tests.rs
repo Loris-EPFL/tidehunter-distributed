@@ -54,7 +54,7 @@ fn variants<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
 
 #[test]
 fn protocol_44_request_tags_are_frozen() {
-    assert_eq!(PROTOCOL, 55);
+    assert_eq!(PROTOCOL, 56);
     assert_eq!(
         variants::<Request>(),
         [

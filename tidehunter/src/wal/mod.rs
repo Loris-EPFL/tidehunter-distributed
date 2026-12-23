@@ -1335,6 +1335,22 @@ impl Wal {
         File::open(&files.base_path)?.sync_all()
     }
 
+    /// Persist the files from the one holding `offset` on, and the directory.
+    /// For a caller that knows everything below `offset` is already durable, as
+    /// a fence or a seal of an owner stream does: its cost then follows the
+    /// unsynced tail, not the number of files. Returns the files synced.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn persist_registered_files_from(&self, offset: u64) -> io::Result<usize> {
+        let files = self.files.load_full();
+        let mut synced = 0;
+        for file in files.files.range(self.layout.locate_file(offset)..) {
+            file.1.sync_all()?;
+            synced += 1;
+        }
+        File::open(&files.base_path)?.sync_all()?;
+        Ok(synced)
+    }
+
     /// Profile the same conservative barrier without adding clocks to its
     /// unprofiled path. A failing call still contributes its attempted work.
     #[cfg(feature = "experimental-distributed")]
@@ -2422,6 +2438,21 @@ mod tests {
         assert!(reopened.wal_iterator_for_writer(0).is_err());
         assert!(reopened.read(position).unwrap().1.is_none());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(feature = "experimental-distributed")]
+    #[test]
+    fn persist_from_an_offset_syncs_only_that_file_and_later_ones() {
+        let dir = tempdir::TempDir::new("persist-from").unwrap();
+        let layout = index_layout(3, 4096);
+        fill_fragments(dir.path(), &layout, 12, 200);
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let ids = wal.file_ids();
+        assert!(ids.len() >= 3, "{ids:?}");
+        let last = *ids.last().unwrap();
+        let start = layout.wal_file_range(last).start;
+        assert_eq!(wal.persist_registered_files_from(start).unwrap(), 1);
+        assert_eq!(wal.persist_registered_files_from(0).unwrap(), ids.len());
     }
 
     #[cfg(feature = "experimental-distributed")]

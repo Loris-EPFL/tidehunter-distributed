@@ -284,7 +284,8 @@ impl MemberBatch {
     }
 }
 
-/// A whole accepted frame. Batch addresses are in `receipts`.
+/// A whole accepted frame. Batch addresses are in `receipts`. No schema applied:
+/// a reader that uses the keys checks them.
 #[derive(Clone, Debug)]
 pub struct DecodedGroup {
     pub group: CompleteGroup,
@@ -649,20 +650,14 @@ impl PartitionLog {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }
         let bytes = self.read_bytes(file, offset, frame_len)?;
-        let shape = self.shape.load();
-        let group = CompleteGroup::decode(
-            shape.as_ref(),
-            &log_stream(self.config()),
-            offset,
-            bytes,
-            BatchLimits::UNBOUNDED,
-            GroupLimits::UNBOUNDED,
-        )
-        .map_err(|error| match error {
-            // Not a frame: the same verdict as an invalid boundary.
-            GroupError::Frame(_) => StorageError::Invalid(FRAME_BOUNDARY),
-            error => error.into(),
-        })?;
+        let group =
+            CompleteGroup::accept(&log_stream(self.config()), offset, bytes).map_err(|error| {
+                match error {
+                    // Not a frame: the same verdict as an invalid boundary.
+                    GroupError::Frame(_) => StorageError::Invalid(FRAME_BOUNDARY),
+                    error => error.into(),
+                }
+            })?;
         let position = WalPosition::new(offset, frame_len as u32);
         let mut receipts = Vec::with_capacity(group.batches().len());
         for (batch, member) in group.batches().iter().zip(group.batch_offsets()) {
@@ -1327,6 +1322,10 @@ impl PartitionLog {
             replay_decodes: AtomicU64::new(0),
             #[cfg(test)]
             scan_read_bytes: AtomicU64::new(0),
+            #[cfg(test)]
+            listing_scans: AtomicU64::new(0),
+            #[cfg(test)]
+            listing_stats: AtomicU64::new(0),
             frontier: std::sync::OnceLock::new(),
             sync_profile: Mutex::new(StorageWriteProfile::default()),
             persistence: Mutex::new(()),
@@ -1612,8 +1611,9 @@ impl PartitionLog {
             );
         }
         // The frames recovered here are older than every later sync, and the
-        // index will name them: sync every file and the directory now.
-        self.wal.persist_registered_files()?;
+        // index will name them: sync them and the directory now. Everything
+        // below `strict_end` was synced before that end was recorded.
+        self.wal.persist_registered_files_from(strict_end)?;
         // A durable end in a retired file: the scan cannot see its frames, so
         // without this floor it would end below `replay_from` and the
         // coordinator's `require_end` check would refuse the generation for
