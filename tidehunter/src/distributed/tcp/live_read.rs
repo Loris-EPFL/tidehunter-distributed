@@ -498,6 +498,9 @@ pub(crate) struct LiveReadCache {
     grants: Vec<Grant>,
     files: HashMap<(u64, usize), Arc<FileSlot>>,
     pending_retire: Vec<Arc<FileSlot>>,
+    /// Grant id and slot of the last file detached for room: the next search
+    /// starts after it.
+    release_hand: Option<(u64, usize)>,
     /// Ring mode chosen by the owner's live namespaces. All direct rings use
     /// the same completion mode.
     ring_polled: Option<bool>,
@@ -549,6 +552,7 @@ impl LiveReadCache {
             grants: Vec::with_capacity(LIVE_READ_CACHE_CAPACITY),
             files: HashMap::new(),
             pending_retire: Vec::new(),
+            release_hand: None,
             ring_polled: None,
             #[cfg(test)]
             next_resolve_fault: None,
@@ -839,6 +843,7 @@ impl LiveReadCache {
             return false;
         };
         let key = (grant.authority, grant.scope.partition, generation, file);
+        self.release_hand = Some((grant_id, slot_index));
         if let Some(file_slot) = self.files.remove(&(grant_id, slot_index)) {
             if file_slot.begin_retire() {
                 self.owner_pins.detach(key)
@@ -851,15 +856,37 @@ impl LiveReadCache {
         }
     }
 
-    /// The first attached slot with no read in flight, other than `keep`. With
-    /// `spare_used`, a file read since an earlier pass is passed over and its
-    /// flag cleared.
+    /// The first attached slot after `release_hand`, once around, with no read
+    /// in flight and other than `keep`. With `spare_used`, a file read since an
+    /// earlier pass is passed over and its flag cleared.
     fn idle_slot(&self, keep: Option<PinKey>, spare_used: bool) -> Option<(usize, usize)> {
-        for (index, grant) in self.grants.iter().enumerate() {
+        let grants = self.grants.len();
+        if grants == 0 {
+            return None;
+        }
+        let (first, from) = self
+            .release_hand
+            .and_then(|(id, slot)| {
+                let index = self.grants.iter().position(|grant| grant.id == id)?;
+                Some((index, slot + 1))
+            })
+            .unwrap_or((0, 0));
+        // The grant of the hand is searched twice: after it first, up to it last.
+        for step in 0..=grants {
+            let index = (first + step) % grants;
+            let grant = &self.grants[index];
             if grant.outstanding() != 0 {
                 continue;
             }
-            for slot_index in 0..grant.scope.slots.len() {
+            let slots = grant.scope.slots.len();
+            let range = if step == 0 {
+                from.min(slots)..slots
+            } else if step == grants {
+                0..from.min(slots)
+            } else {
+                0..slots
+            };
+            for slot_index in range {
                 if !self.slot_attached(index, slot_index) {
                     continue;
                 }
@@ -1962,7 +1989,9 @@ impl LiveReadCache {
         &mut self,
         client: &mut Client,
         authority: u64,
-        deadline: Instant,
+        // Of each controller connect and each namespace: the whole prefetch
+        // grows with the files.
+        timeout: Duration,
     ) {
         let Some((_, info, count)) = client.live_exports.as_ref() else {
             return;
@@ -1991,7 +2020,7 @@ impl LiveReadCache {
                     name.nsid,
                     name.uuid,
                     LiveNamespaceAccess::ReadShared,
-                    deadline,
+                    Instant::now() + timeout,
                 );
                 continue;
             }
@@ -2027,7 +2056,7 @@ impl LiveReadCache {
                 scope,
                 id,
                 LiveNamespaceAccess::ReadShared,
-                deadline,
+                Instant::now() + timeout,
                 false,
                 false,
             ) {
@@ -2048,7 +2077,8 @@ impl LiveReadCache {
         &mut self,
         client: &mut Client,
         authority: u64,
-        deadline: Instant,
+        // As in `prefetch_current_grants`.
+        timeout: Duration,
     ) -> Result<(), TcpError> {
         let Some(archive) = client.live_archive(authority) else {
             return Ok(());
@@ -2123,7 +2153,7 @@ impl LiveReadCache {
                 scope,
                 id,
                 LiveNamespaceAccess::ReadShared,
-                deadline,
+                Instant::now() + timeout,
                 false,
                 false,
             ) {
@@ -2147,7 +2177,7 @@ impl LiveReadCache {
                             entry.nsid,
                             entry.uuid,
                             LiveNamespaceAccess::ReadShared,
-                            deadline,
+                            Instant::now() + timeout,
                         )
                         .map_err(|error| {
                             if error.kind() == std::io::ErrorKind::TimedOut {

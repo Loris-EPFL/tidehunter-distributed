@@ -878,25 +878,33 @@ impl RemoteDatabaseConfig {
         Ok(())
     }
 
-    /// This configuration with at least `grants` read grants per owner, checked
-    /// against the read memory allowance.
+    /// This configuration with at least `grants` read grants per owner. An
+    /// allowance sized for the configured grants must not stop a database from
+    /// opening, so the value cache gives up what the added grant tables need.
     fn with_read_grants(mut self, grants: usize) -> Result<Self, LocalDbError> {
         if grants > self.read_grants_per_owner {
             self.read_grants_per_owner = grants;
+            let short = self
+                .read_memory_needed()?
+                .saturating_sub(self.read_memory_allowance_bytes);
+            if short != 0 && short <= self.read_cache_bytes {
+                self.read_cache_bytes -= short;
+                eprintln!(
+                    "{grants} read grants per owner do not fit the read memory allowance: the value cache is {short} bytes smaller"
+                );
+            }
             self.validate_read_memory()?;
         }
         Ok(self)
     }
 
-    /// Refuse a ring pool whose read memory does not fit the coordinator read
-    /// memory allowance, so a high concurrency bound fails at open instead of
-    /// over-committing read memory.
-    fn validate_read_memory(&self) -> Result<(), LocalDbError> {
-        let owners = self.endpoints.len();
-        let rings = self.max_pending_reads;
-        // Kernel ring state plus the idle block cache and return channel, both
-        // bounded by READ_RING_RETAIN_BYTES per ring.
-        let ring_bytes = 32 * 1024 + 2 * super::nvmeof::live_io::READ_RING_RETAIN_BYTES;
+    /// Kernel ring state plus the idle block cache and return channel, both
+    /// bounded by `READ_RING_RETAIN_BYTES`, per ring.
+    const READ_RING_CHARGE_BYTES: usize =
+        32 * 1024 + 2 * super::nvmeof::live_io::READ_RING_RETAIN_BYTES;
+
+    /// The coordinator read memory this configuration can use.
+    fn read_memory_needed(&self) -> Result<usize, LocalDbError> {
         let grant_bytes = self
             .read_grants_per_owner
             .saturating_mul(super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES);
@@ -905,15 +913,25 @@ impl RemoteDatabaseConfig {
             .saturating_mul(super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES);
         let owner_bytes = grant_bytes
             .checked_add(owner_pin_bytes)
-            .and_then(|bytes| bytes.checked_mul(owners))
+            .and_then(|bytes| bytes.checked_mul(self.endpoints.len()))
             .ok_or_else(|| LocalDbError::new("read memory charge overflows"))?;
-        let needed = rings
-            .checked_mul(ring_bytes)
+        self.max_pending_reads
+            .checked_mul(Self::READ_RING_CHARGE_BYTES)
             .and_then(|bytes| bytes.checked_add(owner_bytes))
             .and_then(|bytes| bytes.checked_add(self.read_cache_bytes))
             .and_then(|bytes| bytes.checked_add(self.max_pending_read_bytes))
-            .ok_or_else(|| LocalDbError::new("read memory charge overflows"))?;
+            .ok_or_else(|| LocalDbError::new("read memory charge overflows"))
+    }
+
+    /// Refuse a ring pool whose read memory does not fit the coordinator read
+    /// memory allowance, so a high concurrency bound fails at open instead of
+    /// over-committing read memory.
+    fn validate_read_memory(&self) -> Result<(), LocalDbError> {
+        let needed = self.read_memory_needed()?;
         if needed > self.read_memory_allowance_bytes {
+            let owners = self.endpoints.len();
+            let rings = self.max_pending_reads;
+            let ring_bytes = Self::READ_RING_CHARGE_BYTES;
             return Err(LocalDbError::new(format!(
                 "read rings exceed the coordinator read memory allowance: {rings} rings x {ring_bytes} bytes, plus {} read_grants_per_owner x {} bytes and {} owner pins x {} bytes metadata per owner over {owners} owners, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes; raise read_memory_allowance_bytes to at least {needed}",
                 self.read_grants_per_owner,
@@ -2245,6 +2263,11 @@ impl RemoteDatabase {
             pool.raise_capacity(
                 clients.saturating_mul(config.read_grants_per_owner.saturating_add(1)),
             );
+            let archived = reports
+                .iter()
+                .map(|report| report.archive_owner_files)
+                .sum();
+            pending_read::warn_low_fd_limit(archived, reports.len());
         }
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
