@@ -72,11 +72,12 @@ fn a_waiter_over_its_share_is_passed_only_by_other_owners() {
 
 #[test]
 fn a_waiter_held_by_the_limit_is_passed_by_nobody() {
-    let gate = Arc::new(ByteGate::new(2));
+    let gate = Arc::new(ByteGate::new(3));
     let now = Admit::Granted { waited: false };
     assert_eq!(gate.acquire(&[(0, 50)], 100, later()), now);
     let large = waiter(&gate, &[(1, 80)]);
-    let small = waiter(&gate, &[(1, 10)]);
+    // Owner 2 holds nothing and these bytes fit, but the large read is ahead.
+    let small = waiter(&gate, &[(2, 10)]);
     assert_eq!(
         gate.waiting(),
         2,
@@ -86,7 +87,7 @@ fn a_waiter_held_by_the_limit_is_passed_by_nobody() {
     granted(large);
     granted(small);
     gate.release(&[(1, 80)], 100);
-    gate.release(&[(1, 10)], 100);
+    gate.release(&[(2, 10)], 100);
     assert_eq!(gate.used(), 0);
 }
 
