@@ -19,6 +19,7 @@
 //! reads, the iterator and the range drop.
 
 use super::pipeline_tests::Fixture;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::codec::Mutation;
@@ -518,8 +519,7 @@ fn a_mixed_batch_fetches_each_owner_once_for_the_misses_only() {
     let ks = KeySpace(0);
     let db = open(&fixture);
     for cell in 0..4u32 {
-        db.insert(ks, key(cell), vec![cell as u8; 8])
-            .expect("write");
+        on_owner(cell % 2, || db.insert(ks, key(cell), vec![cell as u8; 8])).expect("write");
     }
     db.wait_for_background_threads_to_finish()
         .expect("shut down before the reopen");
