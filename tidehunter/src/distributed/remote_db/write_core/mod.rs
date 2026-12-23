@@ -1,22 +1,17 @@
 //! Bounded caller allocation, per-owner handoff and publication state.
 //!
-//! When parallel publication is disabled, publication is one pass at a time:
-//! the publication actor owns the normal path and an owner worker may run the
-//! same pass inline (`publisher_actor`). Both take one publication lock, so
-//! `PublisherState` has one writer at a time. When it is enabled, harvesters
-//! publish their own frames and the actor is an off-path tracker. Callers
-//! observe the published watermark through `PublishedFloor` and park on it;
-//! cold paths send control requests.
+//! Harvesters publish their own frames. One tracker thread (`publisher_actor`)
+//! owns `PublisherState` and advances the global state. Callers observe the
+//! published watermark through `PublishedFloor` and park on it; cold paths
+//! send control requests.
 //!
 //! Lock order: the fresh-range gate, then key shards in ascending index, then
 //! owner order; release all of them before taking slot data. Admission is never
 //! held with any of these locks or across encoding, owner I/O or index flush.
 //! The publication actor takes a range-gate snapshot and releases it before it
 //! touches any index, owner or slot lock, so the gate can never close a cycle
-//! with the caller's allocate transaction. The publication lock is below the
-//! owner worker's `Client` mutex on the inline path (that worker takes the
-//! publication lock last) and no holder of the publication lock takes a
-//! `Client`, owner-queue or flight lock.
+//! with the caller's allocate transaction. The tracker takes no `Client`,
+//! owner-queue or flight lock.
 
 pub(super) mod allocation;
 pub(crate) mod completion;

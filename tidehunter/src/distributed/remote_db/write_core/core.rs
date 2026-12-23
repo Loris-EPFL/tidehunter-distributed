@@ -315,13 +315,10 @@ pub(in crate::distributed::remote_db) struct TestHooks {
 
 /// Lock order for the final engine: fresh-range gate → ascending key shards →
 /// owner order, release all, then slot data. Admission is never held with these
-/// locks. A publication pass takes the publication lock and no caller
-/// allocation lock: it reads the range gate alone, then releases it before it
-/// touches an index, owner or slot lock. The inline fast path takes the
-/// publication lock after its `Client` mutex; no holder of the publication
-/// lock takes a `Client`, owner-queue or flight lock. Transport I/O, encoding,
-/// index flush, checkpoint persistence and worker joins happen after all
-/// foreground guards are dropped.
+/// locks. A publication takes no caller allocation lock: it reads the range
+/// gate alone, then releases it before it touches an index, owner or slot lock.
+/// Transport I/O, encoding, index flush, checkpoint persistence and worker
+/// joins happen after all foreground guards are dropped.
 pub(in crate::distributed::remote_db) struct WriteCore {
     pub config: RemoteDatabaseConfig,
     /// The caller's outcome, readable and retry deadline, fixed at open from
@@ -342,15 +339,14 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     pub write_timeline: Arc<WriteTimeline>,
     /// The publication actor's owner side: receipt inboxes, the control
-    /// channel and the thread handle. The publisher state lives behind one
-    /// publication lock shared with the owner worker's inline fast path.
+    /// channel and the thread handle. The actor thread owns the publisher
+    /// state.
     pub(in crate::distributed::remote_db) publisher: PublisherHandle,
     /// The published watermark every caller tests before it parks. Stored with
     /// `Release` by the actor after it advanced the index cut, loaded with
     /// `Acquire` by a caller that asks whether its own batch is readable, so a
     /// covering value also makes the cut it named visible. It never regresses:
-    /// every write is a publication pass under the publication lock and its
-    /// value is monotone.
+    /// only the actor advances it, and its value is monotone.
     pub(super) floor: Arc<PublishedFloor>,
     /// The fresh-`DropCells` publication barrier: owner of the deferred
     /// publication suffix and the atomic install of a range's sequence.

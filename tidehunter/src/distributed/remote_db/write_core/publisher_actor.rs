@@ -4,7 +4,7 @@
 //! A harvested frame validates its receipts, checks the range barrier, claims
 //! each sequence (`Durable -> Inserting`), inserts its index rows and releases
 //! the slot (`Inserting -> Published`) with the caller outcome. Writes of one
-//! key may apply in any order: the index keeps the greatest version live. The tracker scans the resolved prefix under the publication lock
+//! key may apply in any order: the index keeps the greatest version live. The tracker scans the resolved prefix
 //! and advances the contiguous prefix, floor, durable cut and checkpoint state;
 //! callers observe the result through [`PublishedFloor`](super::floor::PublishedFloor),
 //! and cold paths (checkpoint capture, relocation freeze, trim, callback
@@ -55,7 +55,6 @@ use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::lock_metrics::ShardedCounter;
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -217,19 +216,15 @@ pub(crate) enum Offered {
 ///
 /// Lock order at the types: a harvester takes only leaf locks (the sequencer
 /// slot guard, one retry-window slot with its index
-/// shards, and the row shards). The tracker holds `state` and takes only leaf
-/// locks relative to it. No holder of `state` may take a `Client` mutex or an
-/// owner-queue/flight
-/// lock; the tracker wakes a worker through a channel `try_send` plus `unpark`,
-/// never through the worker's `Client`.
+/// shards, and the row shards). The publication state belongs to the tracker
+/// thread alone, so it has no lock. The tracker takes no `Client` mutex and no
+/// owner-queue or flight lock; it wakes a worker through a channel `try_send`
+/// plus `unpark`, never through the worker's `Client`.
 pub(in crate::distributed::remote_db) struct PublisherShared {
     pub(super) floor: Arc<PublishedFloor>,
     pub(super) range: Arc<RangeGate>,
-    /// The tracker's publication state, under one lock so one tracker pass
-    /// writes it at a time.
-    state: Mutex<PublisherState>,
     /// The retry window, the same one as `PublisherState.recent`: its slots
-    /// lock one by one, so a publisher pushes without the publication lock.
+    /// lock one by one, so a publisher pushes beside the tracker.
     recent: ReceiptWindow,
     /// The cold fencing snapshot harvesters admit against. The tracker swaps
     /// it on fence/trim changes; harvesters load it lock-free.
@@ -549,11 +544,11 @@ enum ControlWait {
     Closed,
 }
 
-/// The control receiver the actor thread takes at spawn. The publication state
-/// is already in [`PublisherShared`]: a harvester may publish before the actor
-/// thread starts.
+/// What the actor thread takes at spawn. A harvester may publish before the
+/// thread starts: publication reads none of this.
 struct PendingActor {
     inbox: mpsc::Receiver<ControlMsg>,
+    state: PublisherState,
 }
 
 /// The owner's side of the actor. The put path harvests its own frame
@@ -575,7 +570,7 @@ pub(in crate::distributed::remote_db) struct PublisherHandle {
 
 impl PublisherHandle {
     /// Creates the channels and the shared floor, and moves the recovered
-    /// state into the publication lock; the thread starts in [`Self::spawn`],
+    /// state to the pending actor; the thread starts in [`Self::spawn`],
     /// which needs the finished `Arc<WriteCore>` for its weak reference.
     pub(in crate::distributed::remote_db) fn new(
         config: &RemoteDatabaseConfig,
@@ -589,7 +584,7 @@ impl PublisherHandle {
         // `max_pending_batches` published generations uncrossed, at least one.
         let wake_k = (config.max_pending_batches / 4).max(1);
         let (control, inbox) = mpsc::sync_channel(CONTROL_CAPACITY);
-        // The publishers push through this handle without the publication lock.
+        // The publishers push through this handle beside the tracker.
         let recent = state.recent.clone();
         // The cold fencing snapshot starts from the recovered state; the
         // tracker swaps it on fence/trim changes.
@@ -600,7 +595,6 @@ impl PublisherHandle {
         let shared = Arc::new(PublisherShared {
             floor,
             range,
-            state: Mutex::new(state),
             recent,
             epochs,
             counters,
@@ -618,7 +612,7 @@ impl PublisherHandle {
             cold_waiters: AtomicUsize::new(0),
             control_wake: control.clone(),
         });
-        let pending = PendingActor { inbox };
+        let pending = PendingActor { inbox, state };
         Self {
             control,
             shared,
@@ -668,7 +662,7 @@ impl PublisherHandle {
     /// Lock order: the caller may hold its `Client` mutex and the sealer
     /// token; this takes only leaf locks — the sequencer slot guard, one
     /// retry-window slot with its index shards and the row shards — and never
-    /// the publication lock or the owner `Client`. The off-path tracker
+    /// the owner `Client`. The off-path tracker
     /// advances the global prefix, floor and cut on its own
     /// thread.
     pub(in crate::distributed::remote_db) fn publish_one(
@@ -1373,7 +1367,7 @@ impl PublisherHandle {
         };
         let join = thread::Builder::new()
             .name("value-wal-publisher".to_owned())
-            .spawn(move || actor.run(pending.inbox))
+            .spawn(move || actor.run(pending.inbox, pending.state))
             .map_err(LocalDbError::component)?;
         *self
             .running
@@ -1508,13 +1502,12 @@ impl PublisherActor {
     /// The service loop. Every wait is a bounded spin followed by the blocking
     /// receive of the control channel (a coalescing wake), so it is bounded by
     /// the configured timeout and exits on the shutdown flag.
-    fn run(self, control: mpsc::Receiver<ControlMsg>) {
+    fn run(self, control: mpsc::Receiver<ControlMsg>, mut state: PublisherState) {
         // Every way out of this function, panic included, confirms the exit.
         let _exit = ExitGuard(Arc::clone(&self.shared));
         loop {
             if self.shared.shut.load(Ordering::Acquire) {
                 // A stop that reached the flag: drain what is left, then exit.
-                let mut state = self.shared.state.lock();
                 self.drain_and_stop(None, &mut state);
                 break;
             }
@@ -1527,7 +1520,6 @@ impl PublisherActor {
                 // Every control sender dropped: the owner is gone.
                 ControlWait::Closed => break,
             }
-            let mut state = self.shared.state.lock();
             #[cfg(test)]
             self.test_pause();
             while drained.len() < CONTROL_CAPACITY {
@@ -1662,7 +1654,6 @@ impl PublisherActor {
             for reply in capture_replies {
                 let _ = reply.send(capture(&state));
             }
-            drop(state);
         }
         // The owner is gone or stopped: nothing else can be published.
         self.shared.floor.fail();
@@ -1768,8 +1759,7 @@ impl PublisherActor {
         }
     }
 
-    /// Test rendezvous, taken after the wake and under the publication lock,
-    /// before anything is consumed. The hook is one-shot, so the actor runs
+    /// Test rendezvous, taken after the wake, before anything is consumed. The hook is one-shot, so the actor runs
     /// free afterwards.
     #[cfg(test)]
     fn test_pause(&self) {
@@ -1960,7 +1950,7 @@ fn apply_crossed_extent(
 }
 
 /// The off-path tracker's pass over the resolved prefix (parallel
-/// publication), under the publication lock. Scans from `published_next`,
+/// publication). Scans from `published_next`,
 /// bounded by the sequencer capacity: a `Published` sequence is crossed under
 /// its slot guard — the harvester installed its outcome and wrote `pending`
 /// before the Release CAS, and the guard
@@ -2026,7 +2016,7 @@ struct TrackerOutcome {
     credits: usize,
 }
 
-/// One off-path tracker pass, under the publication lock: advance the cursor
+/// One off-path tracker pass: advance the cursor
 /// over the resolved prefix and honor the `DropCells` barrier (release and
 /// publish the deferred suffix, re-arm of the range's own sequence). Bounded:
 /// at most three barrier passes, each bounded by the sequencer capacity.
