@@ -3083,8 +3083,7 @@ pub(super) mod live_fencing {
     fn a_refused_stale_shutdown_releases_no_pin() {
         let temp = tempdir::TempDir::new("live-stale-shutdown").unwrap();
         let (_config, node) = open_live(temp.path());
-        let Response::LiveLeased(_) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        let Response::LiveLeased(_) = extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
         else {
             panic!("expected the first extent")
         };

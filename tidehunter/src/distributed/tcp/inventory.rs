@@ -1425,10 +1425,9 @@ impl NodeInventory {
             .map(|((_, file), (_, binding, _))| (*file, binding.clone()))
             .collect();
         let result = inventory.released(|| {
-            let in_use = protected.iter().filter(|(file, _)| {
-                !log.as_ref()
-                    .is_some_and(|log| log.live_file_passed(*file))
-            });
+            let in_use = protected
+                .iter()
+                .filter(|(file, _)| !log.as_ref().is_some_and(|log| log.live_file_passed(*file)));
             target.drain(in_use.map(|(_, binding)| binding))
         });
         if let Err(error) = result {
