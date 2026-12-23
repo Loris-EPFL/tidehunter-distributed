@@ -2376,7 +2376,6 @@ impl ControlContext {
             match result {
                 Ok((_, true)) => log.live_file_published(),
                 Ok((_, false)) => {}
-                Err(error) if error.is_current_file_cap_exhausted() => {}
                 Err(_) => {
                     log.poison_writer();
                     self.poison_readers();
@@ -2874,9 +2873,6 @@ impl ControlContext {
                     ) {
                         drop(inventory);
                         drop(lifecycle);
-                        if error.is_current_file_cap_exhausted() {
-                            return Err(error);
-                        }
                         log.poison_writer();
                         self.poison_readers();
                         return Err(TcpError::new(format!(
