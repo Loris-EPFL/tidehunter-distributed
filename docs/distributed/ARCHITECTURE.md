@@ -115,10 +115,10 @@ cell's flushed prefix (its frontier is at or below the cut): this is native
 position guard for a cut below the flushed prefix. A
 Sui batch read resolves every key at
 one sampled cut with the same lookup, serves a resident value inline, and
-fetches all misses in one batched owner read per owner while one concurrent wave
-of members fits the pending-read byte credit (`max_pending_read_bytes` minus the
-flight metadata); a wave above it is split, so one call can issue several owner
-reads per owner. A retired member is retried per slot through the scalar path,
+fetches all misses in one batched owner read per owner while the wave's blocks
+fit the read byte gate (see `distributed-read-tuning.md`); a wave above it, or
+one that finds no shared ring free, is split, so one call can issue several
+owner reads per owner. A retired member is retried per slot through the scalar path,
 which re-resolves its key exactly once,
 as native `Db::multi_get`'s per-key `Db::get` does. A keyspace whose index key is
 a reduction of the full key (`KeyIndexing::Reduction`, Sui's digest keyspaces)

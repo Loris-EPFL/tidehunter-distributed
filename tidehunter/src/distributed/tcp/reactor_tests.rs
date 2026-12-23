@@ -261,6 +261,33 @@ fn observe_idle_readiness_wait(client: &mut Client) {
     }
 }
 
+#[test]
+fn owner_sleeps_while_its_worker_runs_a_request() {
+    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let mut client = server.client();
+    client.fence_to(1).unwrap();
+    client.connection_profile(true, true).unwrap();
+    let (entered, release) = server.node.control.pause_next_stream_request();
+    let request = thread::spawn(move || {
+        // The stream is not live: the worker answers with an error.
+        assert!(client.lease_live_extent(1).is_err());
+        client
+    });
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
+    // The request stays on its worker. A session that polls for the reply
+    // yields thousands of times in this window.
+    thread::sleep(Duration::from_millis(100));
+    release.send(()).unwrap();
+    let mut client = request.join().unwrap();
+    let profile = client.connection_profile(true, false).unwrap();
+    assert!(profile.polling.idle_wait_calls != 0);
+    assert!(
+        profile.polling.scheduler_yields < 100,
+        "the owner session polled for its worker: {} yields",
+        profile.polling.scheduler_yields
+    );
+}
+
 fn adaptive_idle_controls_and_shutdown(transport: Transport) {
     let server = Running::with_limits(
         transport,

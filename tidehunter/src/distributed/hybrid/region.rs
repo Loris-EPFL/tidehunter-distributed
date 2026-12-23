@@ -55,22 +55,26 @@ const MAX_CONTROL_REGION_BYTES: u64 = 64 * 1024 * 1024;
 /// position and callback-start tables) may name.
 ///
 /// A stream is one `(owner partition, fencing generation)` pair the database
-/// still references. There is no static cap on the owner count and the retained
-/// generations are bounded only by what is still referenced, so this fixed
-/// number is the failure boundary, not a derived quota. The open's invariant is
-/// `owners × (retained generations + 1) <= 4096`, enforced at the generation
-/// reservation before anything is persisted: 2,047 retained generations per
-/// owner at 2 owners (the retired `max_epochs` limit was 1,024 per database),
-/// 255 at 16 owners (the one regression against that limit; it applies only if
-/// that many generations stay referenced, and each holds at least one unretired
-/// file). Size at the bound: a stored `StreamFront` is 4 + 8 + 8 = 20 B, so the
-/// region part is about 80 KiB, and the in-memory position and callback-start
-/// maps are about 48 B + 24 B per stream, 0.3 MiB: trivial against the 8 GiB
-/// snapshot window. A store refuses a region over the bound and a publication
-/// fails closed; nothing is ever truncated, because dropping a stream would drop
-/// its replay start. At 75 % the open reports pressure (gauge and a priority
-/// relocation request) long before the hard bound.
-pub(crate) const MAX_REGION_STREAMS: usize = 4096;
+/// still references. A generation that holds data stays until relocation has
+/// passed it, so without relocation every open that writes keeps one, and this
+/// fixed number is the failure boundary. The open's invariant is
+/// `owners × (retained generations + 1) <= bound`, enforced at the generation
+/// reservation before anything is persisted: with the production bound of
+/// 65,536, 4,095 retained generations at 16 owners and 2,047 at 32. Size at
+/// that bound: a stored `StreamFront` is 4 + 8 + 8 = 20 B, so the region part
+/// is about 1.3 MiB, and the authority manifest stays below its metadata limit.
+/// A store refuses a region over the bound and a publication fails closed;
+/// nothing is ever truncated, because dropping a stream would drop its replay
+/// start. At 75 % the open warns, raises the pressure gauge and asks for a
+/// priority relocation. Unit tests use a smaller bound, so that opens at the
+/// bound stay fast.
+pub(crate) const MAX_REGION_STREAMS: usize = if cfg!(test) {
+    4096
+} else {
+    PRODUCTION_REGION_STREAMS
+};
+/// [`MAX_REGION_STREAMS`] outside unit tests.
+pub(crate) const PRODUCTION_REGION_STREAMS: usize = 65_536;
 
 /// One owner stream's replay start, persisted with the snapshot.
 ///

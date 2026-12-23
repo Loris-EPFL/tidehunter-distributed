@@ -8,9 +8,9 @@
 //! observe the published watermark through `PublishedFloor` and park on it;
 //! cold paths send control requests.
 //!
-//! Lock order: the fresh-range gate, then owner order; release both before
-//! taking slot data. Admission is never held with either of these locks or
-//! across encoding, owner I/O or index flush.
+//! Lock order: the fresh-range gate, then owner order, then slot data
+//! (allocation takes them nested). Admission is never held with any of these
+//! locks or across encoding, owner I/O or index flush.
 //! The publication actor takes a range-gate snapshot and releases it before it
 //! touches any index, owner or slot lock, so the gate can never close a cycle
 //! with the caller's allocate transaction. The publication lock is below the

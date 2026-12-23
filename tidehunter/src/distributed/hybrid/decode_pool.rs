@@ -39,7 +39,7 @@
 //! per-member decode error, never a panic. The pool is closed and joined with
 //! the reader that owns it.
 
-use super::read::decode_entry_at;
+use super::read::{MemberKey, decode_entry_at};
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::storage::LocalDbError;
 use crate::key_shape::KeySpaceDesc;
@@ -82,10 +82,10 @@ const MAX_WORKERS: usize = 4;
 /// (`Wait`).
 const QUEUED_BATCHES_PER_POOL_SIZE: usize = 2;
 
-/// One member to decode: the index key, the position that must match it, and
-/// the fetched frame.
+/// One member to decode: the key it must carry, the position that must match
+/// it, and the fetched frame.
 pub(super) struct DecodeTask {
-    pub(super) indexed_key: Bytes,
+    pub(super) key: MemberKey<Bytes>,
     pub(super) position: VersionPosition,
     pub(super) frame: Bytes,
 }
@@ -417,7 +417,7 @@ fn run(receiver: mpsc::Receiver<Chunk>) {
 fn decode_tasks(desc: &KeySpaceDesc, tasks: &[DecodeTask]) -> Vec<DecodeOutcome> {
     tasks
         .iter()
-        .map(|task| decode_entry_at(desc, &task.indexed_key, task.position, &task.frame))
+        .map(|task| decode_entry_at(desc, task.key.borrowed(), task.position, &task.frame))
         .collect()
 }
 

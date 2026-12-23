@@ -6,8 +6,8 @@
 //!
 //! - transport readiness: the session socket on TCP, or the provider CQ wait fd
 //!   armed by `fi_trywait` plus the TCP liveness socket on OFI verbs;
-//! - local wakes: an eventfd that the owner's durable-progress completion path
-//!   signals after it publishes the reply, the listener's shutdown eventfd, or the
+//! - local wakes: an eventfd that the owner's control completion path signals
+//!   after it publishes a reply, the listener's shutdown eventfd, or the
 //!   coordinator poller's stop eventfd;
 //! - the nearest existing deadline.
 //!
@@ -75,7 +75,7 @@ impl WakeFd {
     }
 }
 
-/// Wakes the owner session of one durable-progress request after its reply is
+/// Wakes the owner session of one control request after its reply is
 /// published. Owner: the request's `ControlWork`, then its hub `Waiter`. It is
 /// dropped only after `control::deliver` sent the `WorkCompletion` to the bounded
 /// session inbox (or after the reply was abandoned by a panic), so a session that
@@ -549,7 +549,7 @@ impl CompletionWake {
         }
     }
 
-    /// The session's eventfd, allocated at its first durable-progress request.
+    /// The session's eventfd, allocated at its first worker request.
     pub(super) fn fd(&self) -> Option<&WakeFd> {
         self.wake.as_deref()
     }

@@ -42,6 +42,7 @@ use minibytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 pub(crate) use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -67,6 +68,7 @@ pub(crate) use authority_lifecycle::drop_db;
 pub use authority_lifecycle::{AuthorityLifecycle, OwnerControlConfig};
 mod concurrent;
 mod dead_wal_files;
+mod owner_sessions;
 mod r1_events;
 mod relocation;
 pub use concurrent::ConcurrentRemoteDatabase;
@@ -1623,6 +1625,9 @@ pub struct RemoteDatabase {
     /// The one DMA reaper of detached live write queues (W1), joined by
     /// `Drop::drop`.
     resume_reaper: super::tcp::ResumeReaper,
+    /// The sessions of the owner counter reads, opened at the first read and
+    /// dropped by the engine close.
+    stats_sessions: Mutex<Option<owner_sessions::OwnerSessions<Arc<write_core::core::WriteCore>>>>,
     // The shared core joins every worker before this directory lock is dropped.
     _lock: DbLock,
 }
@@ -2330,8 +2335,10 @@ impl RemoteDatabase {
         // stored front resumes there; one without (a generation opened and not
         // yet snapshotted) replays from its start. Batches below the loaded
         // region's cut are read again and dropped by the replay merge.
-        let mut fronts = Vec::new();
         let mut live_streams = Vec::new();
+        // The retained streams that still hold a batch to replay.
+        let mut pending_fronts = Vec::new();
+        let mut pending_streams = Vec::new();
         for (node, partition) in partitions.iter().enumerate() {
             for generation in histories[node].iter().copied() {
                 live_streams.push((*partition, generation));
@@ -2349,7 +2356,20 @@ impl RemoteDatabase {
                             }
                         }
                     };
-                fronts.push(front);
+                // A final tail at the stored front: every batch of the stream
+                // is in the stored index, so no page is asked for it. A tail
+                // below the front means the owner lost bytes the index covers;
+                // the page request then refuses the open.
+                let covered = owner_tails.iter().any(|tail| {
+                    tail.partition == *partition
+                        && tail.generation == generation
+                        && tail.complete
+                        && tail.durable_end == front.replay_from
+                });
+                if !covered {
+                    pending_streams.push((*partition, generation));
+                    pending_fronts.push(front);
+                }
             }
         }
         recovery_stats.stale_region_rows_skipped = u64::try_from(
@@ -2377,8 +2397,8 @@ impl RemoteDatabase {
                 &table,
                 &mut transport,
                 |version| cut_plan.keep(version),
-                &fronts,
-                &live_streams,
+                &pending_fronts,
+                &pending_streams,
             )?
         };
         // Count the replayed suffix in the index's value-byte counter before
@@ -2730,6 +2750,7 @@ impl RemoteDatabase {
             reader,
             lease,
             resume_reaper,
+            stats_sessions: Mutex::new(None),
             _lock: lock,
         };
         // Offline fencing-generation maintenance (L1): no handle escaped, no
@@ -2772,6 +2793,7 @@ impl RemoteDatabase {
             &settings_shape,
             &owner_statuses,
         )?;
+        database.core.table.start_flat_promotion()?;
         if let Some(guard) = &mut live_open_guard {
             guard.disarm();
         }
@@ -2851,11 +2873,11 @@ impl RemoteDatabase {
 
     /// The value of `key` at `cut`, given what the index names for it.
     ///
-    /// The value path takes the *indexed* (reduced) key: it binds the member it
-    /// decodes to that key. A `Reduction` keyspace indexes only a slice of the
-    /// key, so another full key can share the index entry; native's `get` then
-    /// compares the full key, and so does this (`need_check_index_key`), through
-    /// the entry read that returns the member's own key and bypasses the
+    /// `reduced` is the index key of `key`, computed once per read. As native's
+    /// record read, the value path compares the member's full key with `key`. A
+    /// `Reduction` keyspace indexes only a slice of the key, so another full key
+    /// can share the index entry (`need_check_index_key`): it reads through the
+    /// entry read that returns the member's own key and bypasses the
     /// position-keyed reader cache, which would answer for the wrong key.
     ///
     /// `refill` installs a fetched value into the native per-cell LRU, exactly
@@ -2867,13 +2889,13 @@ impl RemoteDatabase {
         &self,
         ks: KeySpace,
         key: &[u8],
+        reduced: Cow<'_, [u8]>,
         cut: BatchVersion,
         resolved: ResolvedValue,
         refill: bool,
     ) -> Result<Option<Bytes>, LocalDbError> {
         let table = &self.core.table;
         let descriptor = table.ks_desc(ks);
-        let reduced = descriptor.reduce_key(key);
         let position = match resolved {
             ResolvedValue::Position(position) => position,
             ResolvedValue::Resident { full_key, value } => {
@@ -2899,7 +2921,7 @@ impl RemoteDatabase {
         }
         let at = reduced.as_ref();
         let reader = &self.reader;
-        let resolve = || table.get_value(ks, key, cut);
+        let resolve = || table.resolve_value(ks, at, cut);
         if descriptor.need_check_index_key() {
             let entry = reader.read_entry_with_resolve(ks, at, position, resolve, false)?;
             let Some((full_key, value)) = entry else {
@@ -2923,7 +2945,7 @@ impl RemoteDatabase {
             }
             return Ok(Some(value));
         }
-        let value = reader.read_with_resolve(ks, at, position, resolve, false)?;
+        let value = reader.read_with_resolve(ks, key, position, resolve, false)?;
         if refill && let Some(value) = &value {
             table.refill_value(
                 ks,
@@ -2956,7 +2978,8 @@ impl RemoteDatabase {
         // relaxed load, with no clock and no shared read-modify-write.
         let timing = self.reader.profile_timing();
         let resolve_started = timing.then(Instant::now);
-        let resolved = self.core.table.get_value(ks, key, cut)?;
+        let reduced = self.core.table.ks_desc(ks).reduce_key(key);
+        let resolved = self.core.table.resolve_value(ks, &reduced, cut)?;
         if let Some(started) = resolve_started {
             self.core
                 .read_resolve_ns
@@ -2966,7 +2989,7 @@ impl RemoteDatabase {
             return Ok(None);
         };
         let fetch_started = timing.then(Instant::now);
-        let value = self.read_value(ks, key, cut, resolved, refill);
+        let value = self.read_value(ks, key, reduced, cut, resolved, refill);
         if let Some(started) = fetch_started {
             self.core
                 .value_read_ns
@@ -2989,7 +3012,8 @@ impl RemoteDatabase {
         self.ensure_healthy()?;
         // Relaxed: diagnostic time only, and only while the read profile is armed.
         let started = self.reader.profile_timing().then(Instant::now);
-        let resolved = self.core.table.get_value(ks, key, cut)?;
+        let reduced = self.core.table.ks_desc(ks).reduce_key(key);
+        let resolved = self.core.table.resolve_value(ks, &reduced, cut)?;
         if let Some(started) = started {
             self.core
                 .read_resolve_ns
@@ -3002,7 +3026,9 @@ impl RemoteDatabase {
             return Ok(true);
         }
         // Native `exists` never refills the LRU: presence is not a value read.
-        Ok(self.read_value(ks, key, cut, resolved, false)?.is_some())
+        Ok(self
+            .read_value(ks, key, reduced, cut, resolved, false)?
+            .is_some())
     }
 
     /// Any number of keys at one cut, fetched in pages of the value reader's
@@ -3016,11 +3042,10 @@ impl RemoteDatabase {
     /// A keyspace whose index key is a reduction of the full key is fetched the
     /// same way: the member's own key binds each slot, a member naming another
     /// full key with the same reduction answers absent, and the page costs one
-    /// owner read per owner while one concurrent wave of members fits the
-    /// pending-read byte credit (`max_pending_read_bytes` minus
-    /// `flight_metadata_bytes`; `pending_read.rs` `member_charge`). A wave above
-    /// the credit is split, so one call can issue several owner reads per owner
-    /// (see [`Self::get_many_with`]). A failed owner page
+    /// owner read per owner while one wave of members fits the read byte gate
+    /// (`pending_read/admission.rs`). A wave above it is split, so one call can
+    /// issue several owner reads per owner (see [`Self::get_many_with`]). A
+    /// failed owner page
     /// re-reads every slot through the scalar path so one bad member fails only
     /// its own slot; the reduced scalar read also verifies the full key. A page
     /// that hit its deadline fails the call.
@@ -3042,8 +3067,8 @@ impl RemoteDatabase {
     /// The batch read of the Sui adapter at the live cut: the keys are resolved
     /// at that one cut, a resident value answers inline, and
     /// every miss is fetched in one batched owner read per owner while one
-    /// concurrent wave of members fits the pending-read byte credit; a wave
-    /// above it is split, so one call can issue several owner reads per owner.
+    /// wave of members fits the read byte gate; a wave above it is split, so one
+    /// call can issue several owner reads per owner.
     /// Native
     /// `multi_get` runs one `Db::get` per key, so a retired member is retried
     /// per slot (see [`Self::get_many_with`]).
@@ -3097,11 +3122,17 @@ impl RemoteDatabase {
             // Allocated on the first position of the page: a page answered
             // entirely from resident values and empty cells touches no owner,
             // and pre-sizing these two vectors would allocate for nothing.
-            let mut rows: Vec<(Bytes, VersionPosition)> = Vec::new();
+            // Each row borrows the key its member must name from the caller:
+            // the full key, or the index key of a reducing keyspace.
+            // `reduced_keys` holds the index key of each row, which only a
+            // hashed keyspace owns.
+            let mut rows: Vec<(&[u8], VersionPosition)> = Vec::new();
+            let mut reduced_keys: Vec<Cow<'_, [u8]>> = Vec::new();
             let mut slots: Vec<usize> = Vec::new();
             for key in page {
                 let key = key.as_ref();
-                match table.get_value(ks, key, cut) {
+                let reduced = descriptor.reduce_key(key);
+                match table.resolve_value(ks, &reduced, cut) {
                     Ok(Some(ResolvedValue::Resident { full_key, value })) => {
                         results.push(Ok((!descriptor.need_check_index_key()
                             || full_key.as_ref() == key)
@@ -3113,7 +3144,7 @@ impl RemoteDatabase {
                             if refill && descriptor.value_cache_size().is_some() {
                                 table.refill_value(
                                     ks,
-                                    Bytes::copy_from_slice(descriptor.reduce_key(key).as_ref()),
+                                    reduced.into_owned().into(),
                                     position,
                                     Bytes::copy_from_slice(key),
                                     value.clone(),
@@ -3124,13 +3155,20 @@ impl RemoteDatabase {
                         }
                         if rows.is_empty() {
                             rows.reserve(page.len());
+                            reduced_keys.reserve(page.len());
                             slots.reserve(page.len());
                         }
                         slots.push(results.len());
-                        rows.push((
-                            Bytes::copy_from_slice(descriptor.reduce_key(key).as_ref()),
-                            position,
-                        ));
+                        let row_key = match &reduced {
+                            // A reducing keyspace's index key is a slice of
+                            // the caller's key.
+                            &Cow::Borrowed(index_key) if descriptor.need_check_index_key() => {
+                                index_key
+                            }
+                            _ => key,
+                        };
+                        reduced_keys.push(reduced);
+                        rows.push((row_key, position));
                         results.push(Ok(None));
                     }
                     Ok(None) => results.push(Ok(None)),
@@ -3153,11 +3191,13 @@ impl RemoteDatabase {
                         results[slots[index]] = Err(waited());
                     } else {
                         rows.swap(kept, index);
+                        reduced_keys.swap(kept, index);
                         slots.swap(kept, index);
                         kept += 1;
                     }
                 }
                 rows.truncate(kept);
+                reduced_keys.truncate(kept);
                 slots.truncate(kept);
             }
             if rows.is_empty() {
@@ -3189,7 +3229,7 @@ impl RemoteDatabase {
                         if refill {
                             table.refill_value(
                                 ks,
-                                reduced.clone(),
+                                Bytes::copy_from_slice(reduced),
                                 *position,
                                 full_key,
                                 value.clone(),
@@ -3201,17 +3241,22 @@ impl RemoteDatabase {
             } else {
                 self.reader.read_many(ks, &rows).map(|values| {
                     let refill = refill && descriptor.value_cache_size().is_some();
-                    for ((slot, (reduced, position)), value) in
-                        slots.iter().copied().zip(&rows).zip(values)
+                    for (((slot, reduced), (full, position)), value) in slots
+                        .iter()
+                        .copied()
+                        .zip(reduced_keys.drain(..))
+                        .zip(&rows)
+                        .zip(values)
                     {
                         if refill && let Some(value) = &value {
-                            table.refill_value(
-                                ks,
-                                reduced.clone(),
-                                *position,
-                                Bytes::copy_from_slice(keys[slot].as_ref()),
-                                value.clone(),
-                            );
+                            let full = Bytes::copy_from_slice(full);
+                            let reduced = match reduced {
+                                Cow::Owned(hashed) => hashed.into(),
+                                // Fixed and variable-length keys are their
+                                // own index key.
+                                Cow::Borrowed(_) => full.clone(),
+                            };
+                            table.refill_value(ks, reduced, *position, full, value.clone());
                         }
                         results[slot] = Ok(value);
                     }
@@ -3233,7 +3278,9 @@ impl RemoteDatabase {
                     }
                 }
                 Err(_) => {
-                    for (slot, (_, position)) in slots.iter().copied().zip(&rows) {
+                    for ((slot, reduced), (_, position)) in
+                        slots.iter().copied().zip(&reduced_keys).zip(&rows)
+                    {
                         if !late.is_empty()
                             && waits_on_late(*position).is_some_and(|node| late.contains(&node))
                         {
@@ -3243,6 +3290,7 @@ impl RemoteDatabase {
                         results[slot] = self.read_value(
                             ks,
                             keys[slot].as_ref(),
+                            Cow::Borrowed(reduced),
                             cut,
                             ResolvedValue::Position(*position),
                             refill,
@@ -3281,13 +3329,14 @@ impl RemoteDatabase {
         self.ensure_healthy()?;
         let cut = self.core.table.live_cut();
         let started = Instant::now();
-        let resolved = self.core.table.get_value(ks, key, cut)?;
+        let reduced = self.core.table.ks_desc(ks).reduce_key(key);
+        let resolved = self.core.table.resolve_value(ks, &reduced, cut)?;
         let index_ns = elapsed(started);
         let hits = self.reader.cache_hits();
         let started = Instant::now();
         let remote = matches!(resolved, Some(ResolvedValue::Position(_)));
         let value = match resolved {
-            Some(resolved) => self.read_value(ks, key, cut, resolved, true)?,
+            Some(resolved) => self.read_value(ks, key, reduced, cut, resolved, true)?,
             None => None,
         };
         self.ensure_healthy()?;
@@ -3452,8 +3501,7 @@ impl RemoteDatabase {
     }
     pub fn storage_stats(&self) -> Result<PartitionStats, LocalDbError> {
         let mut total = PartitionStats::default();
-        for owner in self.owner_storage_stats() {
-            let (_, stats) = owner?;
+        for (_, stats) in self.storage_stats_by_partition()? {
             total.appended_groups += stats.appended_groups;
             total.persistence_barriers += stats.persistence_barriers;
             total.namespace_syncs += stats.namespace_syncs;
@@ -3465,7 +3513,6 @@ impl RemoteDatabase {
             total.live_frontier_installs += stats.live_frontier_installs;
             total.live_frontier_bytes += stats.live_frontier_bytes;
             total.live_frontier_deferred += stats.live_frontier_deferred;
-            total.read_persist_requests += stats.read_persist_requests;
             total.deferred_retirements += stats.deferred_retirements;
             total.registered_records += stats.registered_records;
             total.reference_metadata_bytes += stats.reference_metadata_bytes;
@@ -3475,18 +3522,31 @@ impl RemoteDatabase {
 
     /// Owner persistence counters of each owner, in endpoint order.
     pub fn storage_stats_by_partition(&self) -> Result<Vec<(u32, PartitionStats)>, LocalDbError> {
-        self.owner_storage_stats().collect()
-    }
-
-    fn owner_storage_stats(
-        &self,
-    ) -> impl Iterator<Item = Result<(u32, PartitionStats), LocalDbError>> + '_ {
-        self.core
+        // Sessions of their own: a counter read never waits for the frames and
+        // adoptions in flight on the write workers. The set is taken out, so no
+        // lock is held during the requests; a concurrent read opens its own.
+        let kept = self.stats_sessions.lock().take();
+        let mut sessions =
+            kept.unwrap_or_else(|| owner_sessions::OwnerSessions::new(Arc::clone(&self.core)));
+        let read = self
+            .core
             .config
             .endpoints
             .iter()
-            .zip(&self.core.clients)
-            .map(|(endpoint, client)| Ok((endpoint.partition, receive(client.stats()?)?)))
+            .enumerate()
+            .map(|(node, endpoint)| {
+                let stats = sessions.get(node)?.stats();
+                match stats {
+                    Ok(stats) => Ok((endpoint.partition, stats)),
+                    Err(error) => {
+                        sessions.close(node);
+                        Err(LocalDbError::component(error))
+                    }
+                }
+            })
+            .collect();
+        let _replaced = self.stats_sessions.lock().replace(sessions);
+        read
     }
     pub fn shutdown(&self) -> Result<(), LocalDbError> {
         // Renewals run through the Seal; see `close_engine`.
@@ -3498,8 +3558,8 @@ impl Drop for RemoteDatabase {
     fn drop(&mut self) {
         let _ = self.shutdown();
         // The clients that hand queues over live in `core`, which drops after
-        // this function, so the reaper stops on its flag rather than on a
-        // closed channel. A queue already received is drained first.
+        // this function, so the reaper stops on its stop message rather than on
+        // a closed channel. Queues already sent are drained first.
         self.resume_reaper.finish();
     }
 }
@@ -3696,7 +3756,6 @@ impl StreamControls {
 
 enum Command {
     QueueReady,
-    Stats(Reply<PartitionStats>),
     Seal(u64, Reply<()>),
     ArmProfile(usize, Reply<()>),
     OwnerTimelineArm(usize, Reply<()>),
@@ -3771,6 +3830,13 @@ impl ControlHandle {
         &self,
         operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,
     ) -> Result<T, LocalDbError> {
+        receive(self.start_control(operation)?)
+    }
+    /// Queues the control; the caller receives its reply later.
+    fn start_control<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,
+    ) -> Result<Pending<T>, LocalDbError> {
         let (reply, pending) = mpsc::sync_channel(1);
         let command = Command::Control(Box::new(move |client| {
             let _ = reply.send(operation(client).map_err(LocalDbError::component));
@@ -3780,7 +3846,7 @@ impl ControlHandle {
             .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
             .send(command)?;
         self.wake_worker()?;
-        receive(pending)
+        Ok(pending)
     }
     fn control_until<T: Send + 'static>(
         &self,
@@ -4010,12 +4076,14 @@ impl ClientWorker {
         }
         let sequence = batch.version().sequence;
         let (owner_sequence, _) = self.queue.reserve(|| sequence);
-        if self.queue.ready(owner_sequence, sequence, batch, false) {
-            self.sender
+        match self.queue.ready(owner_sequence, sequence, batch, false) {
+            Some(tidehunter_sync_core::wake::WaitAt::Thread) => self
+                .sender
                 .as_ref()
                 .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
-                .unpark_worker();
-            signal_worker_wake(&self.worker_wake)?;
+                .unpark_worker(),
+            Some(tidehunter_sync_core::wake::WaitAt::Io) => signal_worker_wake(&self.worker_wake)?,
+            None => {}
         }
         Ok(())
     }
@@ -4058,11 +4126,6 @@ impl ClientWorker {
             }
         }
         Ok(receiver)
-    }
-    fn stats(&self) -> Result<Pending<PartitionStats>, LocalDbError> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.send(Command::Stats(tx))?;
-        Ok(rx)
     }
     fn arm_profile(&self, limit: usize) -> Result<(), LocalDbError> {
         let (tx, rx) = mpsc::sync_channel(1);

@@ -1187,12 +1187,18 @@ impl Client {
         }
         Ok(())
     }
-    pub(super) fn pause_session_poll(&mut self, polling: &mut ActivePoll) {
+    pub(super) fn pause_session_poll(&mut self, polling: &mut ActivePoll) -> Result<(), TcpError> {
+        if let Some((id, _)) = self.reactor.control
+            && self.park_reply(id)?
+        {
+            return Ok(());
+        }
         polling.pause(
             self.polling,
             self.stream.is_fabric(),
             self.reactor.progressed,
         );
+        Ok(())
     }
     fn progress_correlated(&mut self) -> Result<(), TcpError> {
         self.progress_correlated_at(Instant::now())
@@ -1316,7 +1322,7 @@ impl Client {
             if self.take_control().is_some() {
                 return Ok(());
             }
-            if !self.park_progress(id)? {
+            if !self.park_reply(id)? {
                 polling.pause(
                     self.polling,
                     self.stream.is_fabric(),
@@ -1398,7 +1404,7 @@ impl Client {
                     response => Ok(response),
                 };
             }
-            if !self.park_progress(id)? {
+            if !self.park_reply(id)? {
                 polling.pause(
                     self.polling,
                     self.stream.is_fabric(),
@@ -1603,7 +1609,7 @@ pub(super) fn serve_session(
     stream.attach_owner_transport(&node.control_context.transport);
     let result = (|| {
         while !shutdown.is_stopped() && !node.is_closed() {
-            progress.begin_sweep()?;
+            progress.begin_sweep(limits.polling)?;
             let now = Instant::now();
             let sweep_gap = if let Some(profile) = diagnostics.as_mut() {
                 profile.polling.progress_sweeps += 1;
@@ -2033,8 +2039,8 @@ pub(super) fn serve_session(
                     // Correlated refusal before admission; the session stays open.
                     queue_response(&mut pending, id, Response::Error(reason.into()))?;
                 } else {
-                    let notify = progress.notify(&request)?;
-                    let is_progress = notify.is_some();
+                    let is_progress = matches!(request, Request::DurableProgress { .. });
+                    let notify = progress.notify(limits.polling, &request)?;
                     let work = control::ControlWork {
                         id,
                         session: session_id,
@@ -2106,18 +2112,17 @@ pub(super) fn serve_session(
             if progressed {
                 idle_since = Instant::now();
             }
-            let quiet = held_request.is_none()
-                && controls.is_empty()
-                && adoptions.is_empty()
-                && workers == 1;
+            let quiet = held_request.is_none() && controls.is_empty() && adoptions.is_empty();
             if progress.park(
                 &mut stream,
                 progressed,
                 quiet,
+                workers,
+                limits.polling,
                 &pending,
                 diagnostics.as_mut(),
             )? {
-                // The durable-progress lane waited on readiness.
+                // Waited for a worker's reply or the peer.
             } else {
                 match stream.idle_wait(
                     limits,
