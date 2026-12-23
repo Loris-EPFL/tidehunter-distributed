@@ -1382,7 +1382,9 @@ impl LiveNamespaceResolver {
         }
     }
     /// The indexed disk of `nsid`, if its attributes still name the expected
-    /// namespace. A stale entry is dropped and the caller scans.
+    /// namespace. A stale entry is dropped and the caller scans. The disk's
+    /// link to this controller is not checked again: the UUID names the
+    /// exported file, and the open verifies the device.
     fn indexed_disk(&self, nsid: u32, uuid: [u8; 16]) -> io::Result<Option<(PathBuf, String)>> {
         let known = self.disk_index()?.by_nsid.get(&nsid).cloned();
         let Some((name, p)) = known else {
