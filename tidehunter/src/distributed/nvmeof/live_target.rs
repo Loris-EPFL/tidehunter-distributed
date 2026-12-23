@@ -21,7 +21,7 @@ use crate::distributed::tcp::host_identity::NQN_PREFIX;
 use crate::lock::DbLock;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
@@ -41,6 +41,10 @@ mod retirement;
 mod teardown;
 
 const CONFIGFS: &str = "/sys/kernel/config/nvmet";
+/// Threads that wait side by side in `in_parallel`.
+const TARGET_WORKERS: usize = 8;
+/// Name prefix of a sealed marker that is staged and not yet named.
+const PENDING_MARKER: &str = ".pending-";
 /// One random 16-byte registry identity, written once when the state
 /// directory is created and never rewritten.
 const TARGET_ID: &str = "target-id";
@@ -159,6 +163,8 @@ pub struct LiveTargetManager {
     sealed_inode: u64,
     exports: Vec<Export>,
     pins: HashMap<(String, u32), File>,
+    /// Subsystems whose port links are gone and whose teardown is pending.
+    unpublished: BTreeSet<String>,
     poisoned: bool,
     fixture: bool,
     stats: LiveTargetStats,
@@ -500,6 +506,19 @@ impl LiveTargetManager {
             return Err(invalid("invalid sealed marker directory"));
         }
         let sealed_directory = open_sealed_directory(&sealed_path, fixture)?;
+        // Markers a dead process staged and never named.
+        for entry in fs::read_dir(&sealed_path)
+            .map_err(|e| path_error("read sealed marker directory", &sealed_path, e))?
+        {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .as_bytes()
+                .starts_with(PENDING_MARKER.as_bytes())
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
         let mut manager = Self {
             configfs,
             config,
@@ -510,6 +529,7 @@ impl LiveTargetManager {
             sealed_device: sealed_meta.dev(),
             sealed_inode: sealed_meta.ino(),
             exports: Vec::new(),
+            unpublished: BTreeSet::new(),
             pins: HashMap::new(),
             poisoned: false,
             fixture,
@@ -670,7 +690,7 @@ impl LiveTargetManager {
         self.configfs_step()?;
         // Only the write-protection marker is a fixture-created attribute;
         // every other attribute must already exist, as in configfs.
-        let mut file = if self.fixture
+        if self.fixture
             && relative
                 .file_name()
                 .is_some_and(|name| name == "write_protect")
@@ -678,24 +698,13 @@ impl LiveTargetManager {
             OpenOptions::new()
                 .write(true)
                 .create(true)
-                .truncate(true)
+                .truncate(false)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&path)
-                .map_err(|e| path_error("open target attribute for write", &path, e))?
-        } else {
-            OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&path)
-                .map_err(|e| path_error("open target attribute for write", &path, e))?
-        };
-        file.write_all(value.as_bytes())
-            .map_err(|e| path_error("write target attribute", &path, e))?;
-        if attribute(&path)? != value {
-            return Err(invalid("configfs attribute readback mismatch"));
+                .map_err(|e| path_error("create target attribute", &path, e))?;
         }
-        Ok(())
+        write_attribute(&path, value)
     }
     fn setup(&mut self) -> io::Result<()> {
         let host = PathBuf::from("hosts").join(&self.config.host_nqn);
@@ -803,6 +812,7 @@ impl LiveTargetManager {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
         }
+        self.revoke_unpublished_file(file.device, file.inode)?;
         if let Some(export) = self
             .exports
             .iter()
@@ -853,12 +863,6 @@ impl LiveTargetManager {
             self.create_dir(&sub)?;
             self.put(&sub.join("attr_allow_any_host"), "0")?;
         }
-        if readonly {
-            // A sealed file joins an existing subsystem only after the public
-            // host and port can no longer reach it.
-            self.remove_link_if_present(&public_link)?;
-            self.remove_link_if_present(&host_link)?;
-        }
         let binding = LiveTargetBinding {
             nqn: nqn.to_owned(),
             uuid: id,
@@ -887,35 +891,16 @@ impl LiveTargetManager {
             return Err(invalid("pinned WAL changed"));
         }
         self.put(&ns.join("enable"), "1")?;
-        if !readonly {
-            // Publish only after the namespace exists, so a client can never
-            // connect to a subsystem with zero or partial namespaces.
-            let host = PathBuf::from("hosts").join(&self.config.host_nqn);
-            self.link_if_absent(&host_link, &host)?;
-            self.link_if_absent(&public_link, &sub)?;
-        }
         if readonly {
-            let private_host = PathBuf::from("hosts").join(self.commissioning_host());
-            self.link_if_absent(
-                &sub.join("allowed_hosts").join(self.commissioning_host()),
-                &private_host,
-            )?;
-            let private_link = PathBuf::from("ports")
-                .join(self.config.commissioning_port_id.to_string())
-                .join("subsystems")
-                .join(nqn);
-            self.link_if_absent(&private_link, &sub)?;
-            if !self.fixture {
-                self.commission(&[&binding])?;
-                self.stats.readonly_commission_successes =
-                    self.stats.readonly_commission_successes.saturating_add(1);
-            }
-            self.remove_link(&private_link)?;
-            self.remove_link(&sub.join("allowed_hosts").join(self.commissioning_host()))?;
-            let host = PathBuf::from("hosts").join(&self.config.host_nqn);
-            self.create_link(&host_link, &host)?;
-            self.create_link(&public_link, &sub)?;
+            // No later export of this file is writable.
+            self.write_sealed(&file)?;
+            self.sealed_directory.sync_all()?;
         }
+        // Publish only after the namespace exists, so a client can never
+        // connect to a subsystem with zero or partial namespaces.
+        let host = PathBuf::from("hosts").join(&self.config.host_nqn);
+        self.link_if_absent(&host_link, &host)?;
+        self.link_if_absent(&public_link, &sub)?;
         self.exports.push(Export {
             binding: binding.clone(),
             file,
@@ -926,10 +911,11 @@ impl LiveTargetManager {
         Ok(binding)
     }
 
-    /// Export one non-empty read-only archive shard. Every namespace is
-    /// created and enabled under the private commissioning link, the whole
-    /// group is write-protected and read back through one commissioning
-    /// controller, and only then is the shard linked to the public port once.
+    /// Export one non-empty archive shard of sealed files: every namespace is
+    /// created and enabled while no host or port reaches the subsystem, which
+    /// `publish_archive_shard` then links once. The namespaces are not
+    /// write-protected, as single-node does not protect its old files: the
+    /// coordinator opens them read-only, and each file gets its sealed marker.
     pub fn export_archive_shard(
         &mut self,
         nqn: &str,
@@ -975,14 +961,6 @@ impl LiveTargetManager {
         }
         self.create_dir(&sub)?;
         self.put(&sub.join("attr_allow_any_host"), "0")?;
-        let private_host = PathBuf::from("hosts").join(self.commissioning_host());
-        let private_host_link = sub.join("allowed_hosts").join(self.commissioning_host());
-        let private_link = PathBuf::from("ports")
-            .join(self.config.commissioning_port_id.to_string())
-            .join("subsystems")
-            .join(nqn);
-        self.link_if_absent(&private_host_link, &private_host)?;
-        self.link_if_absent(&private_link, &sub)?;
         let mut bindings = Vec::with_capacity(items.len());
         let mut files = Vec::with_capacity(items.len());
         let mut pins = Vec::with_capacity(items.len());
@@ -1032,30 +1010,6 @@ impl LiveTargetManager {
             files.push(file.clone());
             pins.push(((name.nqn.clone(), name.nsid), pin));
         }
-        let fixture_attribute = {
-            #[cfg(test)]
-            {
-                self.fixture && self.commissioning_double.is_none()
-            }
-            #[cfg(not(test))]
-            {
-                self.fixture
-            }
-        };
-        if fixture_attribute {
-            for binding in &bindings {
-                let ns = sub.join(format!("namespaces/{}", binding.nsid));
-                self.put(&ns.join("write_protect"), "1")?;
-                if attribute(&self.full(&ns.join("write_protect"))?)? != "1" {
-                    return Err(invalid("archive namespace write-protect readback differs"));
-                }
-            }
-        } else {
-            let refs: Vec<&LiveTargetBinding> = bindings.iter().collect();
-            self.commission(&refs)?;
-            self.stats.readonly_commission_successes =
-                self.stats.readonly_commission_successes.saturating_add(1);
-        }
         self.write_sealed_all(&files)?;
         self.sealed_directory.sync_all()?;
         for (binding, file) in bindings.iter().zip(files) {
@@ -1101,16 +1055,6 @@ impl LiveTargetManager {
                 "archive shard namespace count differs",
             ));
         }
-        let fixture_attribute = {
-            #[cfg(test)]
-            {
-                self.fixture && self.commissioning_double.is_none()
-            }
-            #[cfg(not(test))]
-            {
-                self.fixture
-            }
-        };
         let mut bindings = Vec::with_capacity(items.len());
         for (name, file) in items {
             if name.nqn != nqn {
@@ -1135,12 +1079,6 @@ impl LiveTargetManager {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "archive shard namespace identity differs",
-                ));
-            }
-            if fixture_attribute && attribute(&ns_full.join("write_protect"))? != "1" {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "archive shard namespace is not read-only",
                 ));
             }
             let export = self
@@ -1420,8 +1358,8 @@ impl LiveTargetManager {
     pub fn revoke(&mut self, binding: &LiveTargetBinding) -> io::Result<()> {
         self.revoke_all(&[binding])
     }
-    /// Publish one fully staged archive shard: remove its private commissioning
-    /// links and add the public host and port links once.
+    /// Publish one fully staged archive shard: add the public host and port
+    /// links once.
     pub fn publish_archive_shard(&mut self, nqn: &str) -> io::Result<()> {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
@@ -1430,13 +1368,6 @@ impl LiveTargetManager {
         if fs::symlink_metadata(self.full(&sub)?).is_err() {
             return Err(invalid("archive subsystem is not staged"));
         }
-        let private_host_link = sub.join("allowed_hosts").join(self.commissioning_host());
-        let private_link = PathBuf::from("ports")
-            .join(self.config.commissioning_port_id.to_string())
-            .join("subsystems")
-            .join(nqn);
-        self.remove_link_if_present(&private_link)?;
-        self.remove_link_if_present(&private_host_link)?;
         let host = PathBuf::from("hosts").join(&self.config.host_nqn);
         let host_link = sub.join("allowed_hosts").join(&self.config.host_nqn);
         let public_link = PathBuf::from("ports")
@@ -1495,15 +1426,10 @@ impl LiveTargetManager {
         result
     }
 
-    /// Revoke every export whose subsystem is not in `keep_nqns`. Used after a
-    /// new read-only archive is verified to disable all old incarnation
-    /// subsystems in one catalog pass. Scans the owned configfs scope so a
-    /// partial or orphaned subsystem is removed even when its export entry is
-    /// absent.
-    pub fn revoke_except_subsystems(&mut self, keep_nqns: &[String]) -> io::Result<()> {
-        if self.poisoned {
-            return Err(invalid("target manager is quarantined"));
-        }
+    /// The owned subsystems not in `keep_nqns`, found by scanning the configfs
+    /// scope, so a partial or orphaned subsystem is named even when no export
+    /// entry knows it.
+    pub fn owned_subsystem_nqns_except(&self, keep_nqns: &[String]) -> io::Result<Vec<String>> {
         let prefix = format!("{}sub-", self.scope);
         let subsystems = self.configfs.join("subsystems");
         let mut owned = Vec::new();
@@ -1517,41 +1443,23 @@ impl LiveTargetManager {
                 owned.push(name.to_string_lossy().into_owned());
             }
         }
-        for nqn in &owned {
-            self.teardown_owned_subsystem(nqn)?;
-        }
-        self.exports
-            .retain(|export| keep_nqns.iter().any(|nqn| nqn == &export.binding.nqn));
-        self.pins
-            .retain(|(nqn, _), _| keep_nqns.iter().any(|keep| keep == nqn));
-        Ok(())
+        Ok(owned)
     }
 
     /// Owned archive shard subsystem NQNs currently present in configfs.
     pub fn owned_archive_subsystem_nqns(&self) -> io::Result<Vec<String>> {
         let prefix = format!("{}sub-arch-", self.scope);
-        let subsystems = self.configfs.join("subsystems");
-        let mut owned = Vec::new();
-        for entry in configfs_entries(&subsystems)? {
-            let name = entry.file_name();
-            if name.as_bytes().starts_with(prefix.as_bytes()) {
-                owned.push(name.to_string_lossy().into_owned());
-            }
-        }
+        let mut owned = self.owned_subsystem_nqns_except(&[])?;
+        owned.retain(|nqn| nqn.starts_with(&prefix));
         Ok(owned)
     }
 
-    /// Remove the public and commissioning port links of the named owned
-    /// subsystems so no new controller can attach. The namespaces stay
-    /// enabled until `revoke_archive_subsystems` tears them down.
+    /// Remove the port links of the named owned subsystems: nvmet deletes every
+    /// controller attached through them (`nvmet_port_del_ctrls`), and no new
+    /// one can attach. The namespaces stay enabled until `teardown_step`
+    /// removes them.
     pub fn unpublish_subsystems(&mut self, nqns: &[String]) -> io::Result<()> {
-        if self.poisoned {
-            return Err(invalid("target manager is quarantined"));
-        }
-        let prefix = format!("{}sub-arch-", self.scope);
-        if nqns.iter().any(|nqn| !nqn.starts_with(&prefix)) {
-            return Err(invalid("unpublish requires archive shard NQNs"));
-        }
+        self.check_owned(nqns)?;
         for nqn in nqns {
             for port in [self.config.port_id, self.config.commissioning_port_id] {
                 self.remove_link_if_present(
@@ -1561,38 +1469,53 @@ impl LiveTargetManager {
                         .join(nqn),
                 )?;
             }
+            self.unpublished.insert(nqn.clone());
         }
         Ok(())
     }
 
-    /// Tear down the named owned archive subsystems and drop their exports
-    /// and pins. Idempotent: a missing subsystem is skipped. Only archive
-    /// shard NQNs of this scope are accepted.
-    pub fn revoke_archive_subsystems(&mut self, nqns: &[String]) -> io::Result<()> {
+    /// Tear down the named owned subsystems and drop their exports and pins.
+    /// Idempotent: a missing subsystem is skipped.
+    pub fn revoke_subsystems(&mut self, nqns: &[String]) -> io::Result<()> {
+        self.teardown_step(nqns, usize::MAX).map(drop)
+    }
+
+    /// `revoke_subsystems` for at most `limit` namespaces, so a caller can
+    /// release the lifecycle gate between steps. Returns whether all the named
+    /// subsystems are gone.
+    pub fn teardown_step(&mut self, nqns: &[String], limit: usize) -> io::Result<bool> {
+        self.check_owned(nqns)?;
+        let mut budget = limit;
+        for nqn in nqns {
+            let sub = PathBuf::from("subsystems").join(nqn);
+            if fs::symlink_metadata(self.full(&sub)?).is_ok()
+                && !self.teardown_owned_subsystem(nqn, &mut budget)?
+            {
+                return Ok(false);
+            }
+            self.exports.retain(|export| export.binding.nqn != *nqn);
+            self.pins.retain(|(owner, _), _| owner != nqn);
+            self.unpublished.remove(nqn);
+        }
+        Ok(true)
+    }
+
+    fn check_owned(&self, nqns: &[String]) -> io::Result<()> {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
         }
-        let prefix = format!("{}sub-arch-", self.scope);
+        let prefix = format!("{}sub-", self.scope);
         if nqns.iter().any(|nqn| !nqn.starts_with(&prefix)) {
-            return Err(invalid("deferred teardown requires archive shard NQNs"));
+            return Err(invalid("subsystem belongs to another owner"));
         }
-        for nqn in nqns {
-            let sub = PathBuf::from("subsystems").join(nqn);
-            if fs::symlink_metadata(self.full(&sub)?).is_ok() {
-                self.teardown_owned_subsystem(nqn)?;
-            }
-        }
-        self.exports
-            .retain(|export| !nqns.iter().any(|nqn| nqn == &export.binding.nqn));
-        self.pins
-            .retain(|(nqn, _), _| !nqns.iter().any(|keep| keep == nqn));
         Ok(())
     }
 
     /// Disable and remove one owned subsystem in the configfs order: unlink
-    /// its port links, disable and remove every namespace, remove its
-    /// allowed-host links, then remove the subsystem directory.
-    fn teardown_owned_subsystem(&mut self, nqn: &str) -> io::Result<()> {
+    /// its port links, disable and remove its namespaces, remove its
+    /// allowed-host links, then remove the subsystem directory. It takes at
+    /// most `budget` namespaces and returns whether the subsystem is gone.
+    fn teardown_owned_subsystem(&mut self, nqn: &str, budget: &mut usize) -> io::Result<bool> {
         let sub = PathBuf::from("subsystems").join(nqn);
         for port in [self.config.port_id, self.config.commissioning_port_id] {
             self.remove_link_if_present(
@@ -1602,46 +1525,34 @@ impl LiveTargetManager {
                     .join(nqn),
             )?;
         }
-        let mut sealed = false;
         let ns_root = sub.join("namespaces");
-        for entry in configfs_entries(&self.full(&ns_root)?)? {
+        let entries = configfs_entries(&self.full(&ns_root)?)?;
+        let complete = entries.len() <= *budget;
+        let mut enabled = Vec::new();
+        let mut removed = Vec::new();
+        for entry in entries.into_iter().take(*budget) {
             let ns_name = entry.file_name();
             let ns = ns_root.join(&ns_name);
-            let enable = optional_attribute(&self.full(&ns)?.join("enable"))?;
-            if enable.as_deref() == Some("1") {
-                let nsid = ns_name.to_str().and_then(|name| name.parse::<u32>().ok());
-                if let Some(nsid) = nsid
-                    && let Some(export) = self
-                        .exports
-                        .iter()
-                        .find(|export| export.binding.nqn == nqn && export.binding.nsid == nsid)
-                {
-                    let ns_full = self.full(&ns)?;
-                    if attribute(&ns_full.join("device_uuid"))? != uuid(export.binding.uuid)
-                        || attribute(&ns_full.join("device_path"))?
-                            != export
-                                .file
-                                .path
-                                .to_str()
-                                .ok_or_else(|| invalid("invalid WAL path"))?
-                    {
-                        return Err(invalid("namespace identity changed"));
-                    }
-                    self.write_sealed(&export.file)?;
-                    sealed = true;
-                } else {
-                    let path = optional_attribute(&self.full(&ns)?.join("device_path"))?
-                        .ok_or_else(|| invalid("enabled namespace has no device path"))?;
-                    if path.is_empty() || self.sealed_file(Path::new(&path))?.is_none() {
-                        return Err(invalid("enabled namespace has no sealed marker"));
-                    }
-                }
-                self.put(&ns.join("enable"), "0")?;
+            let nsid = ns_name.to_str().and_then(|name| name.parse::<u32>().ok());
+            if self.seal_enabled_namespace(nqn, &ns, nsid)? {
+                self.configfs_step()?;
+                enabled.push(self.full(&ns.join("enable"))?);
             }
-            self.remove_dir(&ns)?;
+            removed.push((ns, nsid));
         }
-        if sealed {
+        *budget -= removed.len();
+        in_parallel(&enabled, |enable| write_attribute(enable, "0"))?;
+        for (ns, nsid) in removed {
+            self.remove_dir(&ns)?;
+            if let Some(nsid) = nsid {
+                self.forget_export(nqn, nsid);
+            }
+        }
+        if !enabled.is_empty() {
             self.sealed_directory.sync_all()?;
+        }
+        if !complete {
+            return Ok(false);
         }
         let allowed = sub.join("allowed_hosts");
         for entry in configfs_entries(&self.full(&allowed)?)? {
@@ -1649,6 +1560,76 @@ impl LiveTargetManager {
         }
         if fs::symlink_metadata(self.full(&sub)?).is_ok() {
             self.remove_dir(&sub)?;
+        }
+        Ok(true)
+    }
+
+    /// Before an enabled namespace is removed: its attributes must match the
+    /// export, and its file gets a sealed marker; one this process did not
+    /// export must have a marker already. Returns whether it is enabled. The
+    /// file itself may be unlinked already.
+    fn seal_enabled_namespace(&self, nqn: &str, ns: &Path, nsid: Option<u32>) -> io::Result<bool> {
+        let ns_full = self.full(ns)?;
+        if optional_attribute(&ns_full.join("enable"))?.as_deref() != Some("1") {
+            return Ok(false);
+        }
+        if let Some(export) = self
+            .exports
+            .iter()
+            .find(|export| export.binding.nqn == nqn && Some(export.binding.nsid) == nsid)
+        {
+            if attribute(&ns_full.join("device_uuid"))? != uuid(export.binding.uuid)
+                || attribute(&ns_full.join("device_path"))?
+                    != export
+                        .file
+                        .path
+                        .to_str()
+                        .ok_or_else(|| invalid("invalid WAL path"))?
+            {
+                return Err(invalid("namespace identity changed"));
+            }
+            self.write_sealed(&export.file)?;
+        } else {
+            let path = optional_attribute(&ns_full.join("device_path"))?
+                .ok_or_else(|| invalid("enabled namespace has no device path"))?;
+            if path.is_empty() || self.sealed_file(Path::new(&path))?.is_none() {
+                return Err(invalid("enabled namespace has no sealed marker"));
+            }
+        }
+        Ok(true)
+    }
+
+    fn forget_export(&mut self, nqn: &str, nsid: u32) {
+        self.exports
+            .retain(|export| export.binding.nqn != nqn || export.binding.nsid != nsid);
+        self.pins.remove(&(nqn.to_owned(), nsid));
+    }
+
+    /// Remove the exports of one WAL inode that wait in an unpublished
+    /// subsystem ahead of the deferred teardown: the file is about to be
+    /// exported again or is unlinked. The teardown removes the subsystem.
+    fn revoke_unpublished_file(&mut self, device: u64, inode: u64) -> io::Result<()> {
+        let waiting: Vec<(String, u32)> = self
+            .exports
+            .iter()
+            .filter(|export| {
+                (export.file.device, export.file.inode) == (device, inode)
+                    && self.unpublished.contains(&export.binding.nqn)
+            })
+            .map(|export| (export.binding.nqn.clone(), export.binding.nsid))
+            .collect();
+        for (nqn, nsid) in waiting {
+            let ns = PathBuf::from("subsystems")
+                .join(&nqn)
+                .join(format!("namespaces/{nsid}"));
+            if fs::symlink_metadata(self.full(&ns)?).is_ok() {
+                if self.seal_enabled_namespace(&nqn, &ns, Some(nsid))? {
+                    self.put(&ns.join("enable"), "0")?;
+                    self.sealed_directory.sync_all()?;
+                }
+                self.remove_dir(&ns)?;
+            }
+            self.forget_export(&nqn, nsid);
         }
         Ok(())
     }
@@ -1900,9 +1881,10 @@ impl LiveTargetManager {
         result
     }
 
-    /// `write_sealed` for many files with one filesystem sync, not one per
-    /// marker. The sync also writes back other dirty data of that filesystem.
-    /// The caller syncs the marker directory afterwards.
+    /// `write_sealed` for many files: their contents are synced side by side,
+    /// so concurrent syncs share journal commits, and no other data of the
+    /// filesystem is waited for. The caller syncs the marker directory
+    /// afterwards.
     fn write_sealed_all<'a>(
         &self,
         identities: impl IntoIterator<Item = &'a LiveFileIdentity>,
@@ -1916,7 +1898,7 @@ impl LiveTargetManager {
                 }
                 Ok(())
             })
-            .and_then(|()| sync_staged(&self.sealed_directory, &staged))
+            .and_then(|()| in_parallel(&staged, |(temp, _)| File::open(temp)?.sync_all()))
             // A marker gets its name only once its content is durable.
             .and_then(|()| {
                 staged
@@ -1952,7 +1934,7 @@ impl LiveTargetManager {
             .config
             .state_dir
             .join("sealed")
-            .join(format!(".pending-{}", uuid(random_id()?)));
+            .join(format!("{PENDING_MARKER}{}", uuid(random_id()?)));
         let data =
             serde_json::to_vec(identity).map_err(|_| invalid("cannot encode sealed WAL marker"))?;
         if data.len() + 4 > 65536 {
@@ -1982,6 +1964,7 @@ impl LiveTargetManager {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
         }
+        self.revoke_unpublished_file(file.device, file.inode)?;
         if self
             .exports
             .iter()
@@ -2212,28 +2195,45 @@ fn publish_marker(temp: &Path, destination: &Path) -> io::Result<()> {
     fs::remove_file(temp)
 }
 
-/// Makes the content of every staged marker durable with one call.
-#[cfg(target_os = "linux")]
-fn sync_staged(directory: &File, staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
-    if staged.is_empty() {
-        return Ok(());
+/// Writes one existing configfs attribute and reads it back.
+fn write_attribute(path: &Path, value: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| path_error("open target attribute for write", path, e))?;
+    file.write_all(value.as_bytes())
+        .map_err(|e| path_error("write target attribute", path, e))?;
+    if attribute(path)? != value {
+        return Err(invalid("configfs attribute readback mismatch"));
     }
-    // SAFETY: syncfs takes only a descriptor and reads no memory of this
-    // process; `directory` keeps that descriptor open for the call.
-    if unsafe { libc::syncfs(directory.as_raw_fd()) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    Ok(())
 }
 
-/// Makes the content of every staged marker durable, one file at a time where
-/// there is no `syncfs`.
-#[cfg(not(target_os = "linux"))]
-fn sync_staged(_: &File, staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
-    staged
-        .iter()
-        .try_for_each(|(temp, _)| File::open(temp)?.sync_all())
+/// Runs `work` on every item with up to [`TARGET_WORKERS`] threads, for
+/// operations that mostly wait: a namespace disable waits an RCU grace period,
+/// which concurrent disables share (nvmet releases the subsystem lock first),
+/// and concurrent file syncs share journal commits.
+fn in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) -> io::Result<()> + Sync) -> io::Result<()> {
+    if items.len() <= 1 {
+        return items.iter().try_for_each(work);
+    }
+    let work = &work;
+    std::thread::scope(|scope| {
+        let workers = items
+            .chunks(items.len().div_ceil(TARGET_WORKERS))
+            .map(|chunk| {
+                std::thread::Builder::new()
+                    .name("target-worker".into())
+                    .spawn_scoped(scope, move || chunk.iter().try_for_each(work))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        workers.into_iter().try_for_each(|worker| {
+            worker
+                .join()
+                .unwrap_or_else(|_| Err(invalid("target worker panicked")))
+        })
+    })
 }
 
 fn open_sealed_directory(path: &Path, fixture: bool) -> io::Result<File> {

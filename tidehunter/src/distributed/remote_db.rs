@@ -1976,6 +1976,11 @@ impl RemoteDatabase {
                 plan.geometry.io_queues, plan.geometry.queue_size, plan.geometry.poll_queues,
             );
         }
+        let controller_end = archive_plans.first().map_or(u64::MAX, |plan| {
+            plan.writer_subsystems
+                .saturating_mul(super::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
+                .saturating_mul(config.storage.wal_file_bytes)
+        });
         // A grant caches one subsystem: each archive shard, and each current
         // shard this generation can grow to. `read_grants_per_owner` is a
         // wish; a database that needs more gets it, within the allowance.
@@ -2491,6 +2496,7 @@ impl RemoteDatabase {
             clients: workers,
             reads,
             read_cache,
+            controller_end,
             write_profile,
             write_timeline,
             live_pool,

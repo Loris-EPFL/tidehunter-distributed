@@ -7,6 +7,7 @@ use super::owner_queue::OwnerQueue;
 use super::publisher_actor::ColdWaiterGuard;
 use super::range::DropScope;
 use super::sequencer::{Resolution, SlotPublication};
+use super::stream_room::Full;
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::reference_directory::ReferenceDirectory;
@@ -48,6 +49,16 @@ impl Planned<'_> {
             batches: 1,
             records: self.validated.mutations().len(),
             bytes: self.bytes,
+        }
+    }
+
+    /// The admission charge of this plan's version.
+    fn charge(&self) -> WriteGrant {
+        WriteGrant {
+            requests: 1,
+            bytes: self.bytes,
+            slots: 1,
+            owner: Some(self.owner_charge()),
         }
     }
 }
@@ -515,18 +526,24 @@ impl WriteCore {
     /// (relocation copies, cell drops) free space and keep a smaller reserve.
     fn owner_with_room(&self, owner: usize, cold: bool) -> Result<usize, LocalDbError> {
         let owners = self.clients.len();
+        let mut hit = Full::Bytes;
         (0..owners)
             .map(|step| (owner + step) % owners)
             .find(|&candidate| {
                 // Relaxed: a hint; the reserve covers a stale read.
                 let end = self.clients[candidate].granted_end.load(Ordering::Relaxed);
-                !self.room.full(candidate, end, cold)
+                match self.room.full(candidate, end, cold) {
+                    Some(limit) => {
+                        hit = limit;
+                        false
+                    }
+                    None => true,
+                }
             })
             .ok_or_else(|| {
                 let full = LocalDbError::with_kind(
                     std::io::ErrorKind::StorageFull,
-                    "every owner WAL stream is full; relocation frees files, a reopen starts \
-                     new streams",
+                    self.room.full_error(hit),
                 );
                 // A refused copy ends the relocation pass; it must not stop
                 // the database, which still serves reads.
@@ -722,7 +739,7 @@ impl WriteCore {
             // short allocate transaction and installs the barrier before it
             // releases, so no higher batch with a row in the dropped cells can
             // publish ahead of it. Order:
-            // range gate → owner order → slot; it never takes Admission while
+            // range gate → owner order; it never takes Admission while
             // holding the gate, and the publication actor takes the gate alone,
             // never while it holds an index, owner or slot lock.
             let mut range_allocation = drop_cells.then(|| self.range.allocate());
@@ -738,26 +755,10 @@ impl WriteCore {
                     return Ok(AllocationResult::RangeBusy);
                 }
                 for plan in plans.iter_mut() {
-                    let mut charge = WriteGrant {
-                        requests: 1,
-                        bytes: plan.bytes,
-                        slots: 1,
-                        owner: Some(plan.owner_charge()),
-                    };
-                    queued._credit.hand_to_slot(&charge);
-                    // The ring slot returns at the prefix crossing.
-                    charge.slots = 0;
+                    queued._credit.hand_to_slot(&plan.charge());
                     let (owner_sequence, sequence) = owners
-                        .reserve(plan.owner, || {
-                            self.sequencer
-                                .allocate(self.config.storage.database, self.epoch)
-                        })
+                        .reserve(plan.owner, || self.sequencer.draw())
                         .ok_or_else(|| LocalDbError::new("allocation lost its locked owner"))?;
-                    #[cfg(test)]
-                    assert!(
-                        !std::mem::take(&mut self.test_hooks.lock().panic_in_allocation),
-                        "injected allocation panic"
-                    );
                     if first_allocated.get().is_none() {
                         first_allocated.set(Some(BatchVersion {
                             epoch: self.epoch,
@@ -765,7 +766,6 @@ impl WriteCore {
                         }));
                     }
                     queued.owned.push(sequence);
-                    self.sequencer.slot(sequence).data.lock().charge = charge;
                     plan.allocation = Some(Allocation {
                         sequence,
                         owner_sequence,
@@ -798,6 +798,33 @@ impl WriteCore {
                 Ok(AllocationResult::Allocated)
             });
             drop(range_allocation);
+            // Outside the owner order: a drawn sequence owns its slot and its
+            // queue entry. Run whatever `allocated` says, so no drawn sequence
+            // stays without a slot.
+            for plan in plans.iter() {
+                let Some(allocation) = &plan.allocation else {
+                    continue;
+                };
+                // The ring slot returns at the prefix crossing.
+                let charge = WriteGrant {
+                    slots: 0,
+                    ..plan.charge()
+                };
+                self.sequencer.initialise(
+                    allocation.sequence,
+                    self.config.storage.database,
+                    self.epoch,
+                    charge,
+                );
+                self.clients[plan.owner]
+                    .queue
+                    .announce(allocation.owner_sequence);
+            }
+            #[cfg(test)]
+            assert!(
+                !std::mem::take(&mut self.test_hooks.lock().panic_in_allocation),
+                "injected allocation panic"
+            );
             self.write_timeline.block_finished(
                 WriteBlockStage::Allocate,
                 block_started,

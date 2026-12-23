@@ -246,17 +246,22 @@ fn verify_access_policy(
     host_readonly: bool,
     identify_readonly: bool,
 ) -> io::Result<()> {
-    if access == LiveNamespaceAccess::ReadShared {
-        return Ok(());
+    match access {
+        LiveNamespaceAccess::ReadShared => Ok(()),
+        // The host block device refuses writes itself (`BLKROSET`); a sealed
+        // file's export need not be write-protected on the target.
+        LiveNamespaceAccess::ReadOnly if !host_readonly => {
+            Err(invalid("namespace access mismatch"))
+        }
+        LiveNamespaceAccess::ReadOnly => Ok(()),
+        LiveNamespaceAccess::ReadWrite if host_readonly => {
+            Err(invalid("namespace access mismatch"))
+        }
+        LiveNamespaceAccess::ReadWrite if identify_readonly => {
+            Err(invalid("target write protection mismatch"))
+        }
+        LiveNamespaceAccess::ReadWrite => Ok(()),
     }
-    let expected_ro = access == LiveNamespaceAccess::ReadOnly;
-    if host_readonly != expected_ro {
-        return Err(invalid("namespace access mismatch"));
-    }
-    if identify_readonly != expected_ro {
-        return Err(invalid("target write protection mismatch"));
-    }
-    Ok(())
 }
 
 impl LiveNamespace {

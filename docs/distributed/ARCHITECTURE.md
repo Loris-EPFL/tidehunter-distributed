@@ -85,11 +85,10 @@ at 80 % (`remote_db/write_core/stream_room.rs`). When no owner has room, the
 write is refused with `StorageFull` before it gets a version. Relocation
 frees files; a reopen starts new streams.
 
-Today, over RDMA the writer also keeps one controller per 1,024 files until the
-next open; past the MR/QP budget the connect at a file switch fails the
-database ([read tuning](../distributed-read-tuning.md), section 5).
-
-> Open: PR #623 (pending) refuses such a write with `StorageFull` instead.
+Over RDMA the writer also keeps one controller per 1,024 files until the next
+open. An owner's stream ends where its share of the controller budget does; a
+write that no owner has room for is refused with `StorageFull`
+([read tuning](../distributed-read-tuning.md), section 5).
 
 ### 2.3 Frame layout
 
@@ -154,7 +153,6 @@ member CRC-32 and the address in an owner stream (`hybrid/position.rs`,
 Admission and ring sizing: [read tuning](../distributed-read-tuning.md).
 
 > Open: row size 24 bytes.
-> Open: archive open without kernel write protection.
 
 ### 4.1 Visibility
 
@@ -189,8 +187,9 @@ sync poisons the stream (`storage/file_seal.rs`).
   transport mode is refused; rebuild all processes together. Request and
   response tags are frozen (`tcp/wire_tag_tests.rs`).
 - Every control request has one deadline: the data timeout, or at least 34.5 s
-  for lifecycle requests (`tcp.rs` `Request::timeout`, `LIFECYCLE_TIMEOUT`). A
-  session setup ends at its caller's deadline. No retry extends a deadline.
+  for lifecycle requests (`tcp.rs` `Request::timeout`, `LIFECYCLE_TIMEOUT`);
+  `OpenLiveArchive` gets 30 s more per archive shard. A session setup ends at
+  its caller's deadline. No retry extends a deadline.
 
 ### Coordinator lease: one writer
 
@@ -207,9 +206,23 @@ The owner write-protects and drains only the files of the old epoch that are
 still in use. A drain disables and re-enables each namespace, so every write
 the target had accepted ends before recovery reads
 (`tcp/inventory.rs` `fence_live_targets`, `nvmeof/live_target.rs` `drain`).
-Files the allocator already passed only get their sealed marker, all with one
-file-system sync. The fence request waits 34.5 s; on timeout the owner goes on
-with the fence.
+Files the allocator already passed only get their sealed marker; the markers
+are synced side by side, then their directory once. The fence request waits
+34.5 s; on timeout the owner goes on with the fence.
+
+### Archive open
+
+The owner exports every retained sealed file under new NQNs, up to 1024 per
+shard, and links each shard once. It does not write-protect them: single-node
+does not protect its old WAL files either, and the protection cost tens of
+milliseconds per file. The software guards stay: the coordinator opens a sealed
+file read-only and sets its host block device read-only (`BLKROSET`), each file
+has its sealed marker, so no later export of it is writable, and the old
+epoch's requests fail the epoch check. The old epoch's subsystems lose their
+port links before `ArchiveReady`, at which the target deletes their controllers
+(`nvmet_port_del_ctrls`); a background thread then disables and removes their
+namespaces, 64 per hold of the lifecycle gate. A file that is deleted or
+exported again meanwhile is revoked first (`nvmeof/live_target.rs`).
 
 ## 7. Lifecycle
 

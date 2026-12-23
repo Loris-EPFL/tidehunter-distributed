@@ -178,6 +178,8 @@ pub(in crate::distributed::remote_db) struct OpenState {
     pub partition_indexes: HashMap<u32, usize, PositionHashBuilder>,
     pub reads: Arc<ReadService>,
     pub read_cache: Arc<ReadCache>,
+    /// Stream bytes per owner that the RDMA controller budget can serve.
+    pub controller_end: u64,
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     pub write_timeline: Arc<WriteTimeline>,
     pub clients: Vec<super::super::ClientWorker>,
@@ -288,8 +290,8 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub retirement_unstable_inventory: bool,
 }
 
-/// Lock order for the final engine: fresh-range gate → owner order → slot data,
-/// taken nested at allocation. Admission is never held with these locks. A
+/// Lock order for the final engine: fresh-range gate → owner order, then slot
+/// data with neither held. Admission is never held with these locks. A
 /// publication takes no caller allocation lock: it reads the range gate alone,
 /// then releases it before it touches an index, owner or slot lock. Transport
 /// I/O, encoding, index flush, checkpoint persistence and worker joins happen
@@ -404,6 +406,7 @@ impl WriteCore {
             open.config.storage.wal_file_bytes,
             (open.config.max_pending_bytes as u64 + open.config.storage.fragment_bytes)
                 .saturating_mul(4),
+            open.controller_end,
         );
         // The actor re-stores this on every advance; a reopen starts from the
         // recovered frontier (an empty epoch 0 before any publication).

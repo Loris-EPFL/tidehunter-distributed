@@ -162,25 +162,20 @@ impl ArchiveBudget {
         write_geometry: LiveQueueGeometry,
         archive_shards: u64,
         archive_geometry: LiveQueueGeometry,
-        old_attached: u64,
-        old_geometry: LiveQueueGeometry,
     ) -> Result<(), ControllerBudgetExhausted> {
         let (write_mr, write_qp) = controller_resources(write_geometry);
         let (archive_mr, archive_qp) = controller_resources(archive_geometry);
-        let (old_mr, old_qp) = controller_resources(old_geometry);
         let reconn_mr = write_mr.max(archive_mr);
         let reconn_qp = write_qp.max(archive_qp);
         let used_mr = current_shards
             .saturating_add(1)
             .saturating_mul(write_mr)
             .saturating_add(archive_shards.saturating_mul(archive_mr))
-            .saturating_add(old_attached.saturating_mul(old_mr))
             .saturating_add(reconn_mr);
         let used_qp = current_shards
             .saturating_add(1)
             .saturating_mul(write_qp)
             .saturating_add(archive_shards.saturating_mul(archive_qp))
-            .saturating_add(old_attached.saturating_mul(old_qp))
             .saturating_add(reconn_qp);
         let max_mr = self.max_mr.saturating_sub(self.reserve_mr);
         let max_qp = self.max_qp.saturating_sub(self.reserve_qp);

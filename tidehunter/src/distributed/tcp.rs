@@ -179,6 +179,10 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// (payload change in place).
 /// 48 removes `lease_next` from AdoptLiveExtent and the successor lease from
 /// its reply (payloads change in place).
+/// 49 removes the old attached controllers from the Fence report and the
+/// read-only commissioning counter from the live target statistics (payloads
+/// change in place). An owner no longer write-protects its archive exports,
+/// which an older coordinator refuses.
 /// 51 replaces persistence groups with log frames: batch bytes, receipts and
 /// the adoption proof, a running CRC-32 over frame CRCs (payloads change in
 /// place).
@@ -343,6 +347,10 @@ pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
 /// (`delete_keep_alive_tmo`). This timeout does not stop a drain: the request
 /// fails and the owner goes on with the fence.
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_millis(34_500);
+/// What `OpenLiveArchive` gets on top of `LIFECYCLE_TIMEOUT` for each archive
+/// shard it asks for (up to 1024 files), about 30 ms per file. A request to an
+/// owner that makes no progress still ends with a timeout error.
+const ARCHIVE_SHARD_BUDGET: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TcpLimits {
@@ -1128,9 +1136,15 @@ impl Request {
                 return data_timeout
                     .saturating_add(archive_retirement_wait::capped_wait(*max_wait_ms));
             }
+            // The owner exports every retained file before it replies.
+            Self::OpenLiveArchive { archive_shards, .. } => {
+                return data_timeout.max(
+                    LIFECYCLE_TIMEOUT
+                        .saturating_add(ARCHIVE_SHARD_BUDGET.saturating_mul(*archive_shards)),
+                );
+            }
             Self::ShutdownLiveTarget { .. }
             | Self::OpenLiveExports { .. }
-            | Self::OpenLiveArchive { .. }
             | Self::LiveArchiveMapPage { .. }
             | Self::RetireArchiveFiles { .. }
             | Self::LiveArchiveRetirementStatus { .. }

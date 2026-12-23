@@ -56,9 +56,7 @@ open `E+1` archives them.
 2. write-protect every old-epoch writable namespace and verify read-only;
 3. return a prepare report with `F_archive_owner` (retained sealed live files
    of older generations), the current-generation controller/shard count and
-   write geometry, owner NIC limits `(max_mr, max_qp)`, and residual
-   `old_attached_controllers` with per-geometry counts or a conservative
-   `max(write, archive)` geometry charge.
+   write geometry, and owner NIC limits `(max_mr, max_qp)`.
 
 Old subsystems are not swept by `FenceTo(E)`: they remain write-protected
 until `OpenLiveArchive` has staged and verified every archive shard privately,
@@ -267,11 +265,11 @@ the kernel chooses it.
 
 Let `C_mr(io,poll,qs)` and `C_qp(io,poll)` be role-specific constants:
 initiator constants for coordinator bounds and recorded target constants for
-owner bounds. Reserves are `R_mr = 0`, `R_qp = 1`. Let `old_owner` be residual
-old attached controllers with its reported geometry (or the conservative
-`max(write, archive)` geometry). The per-owner reserve is one extra current
-shard at `(io_w, poll_w, qs_w)`, never CPU queues. A reconnect reserve of one
-largest-geometry controller is also required:
+owner bounds. Reserves are `R_mr = 0`, `R_qp = 1`. The per-owner reserve is one
+extra current shard at `(io_w, poll_w, qs_w)`, never CPU queues. Controllers of
+earlier generations are not charged: the coordinator retires its intents before
+the plan, and the owner disables their subsystems before any new connect. A
+reconnect reserve of one largest-geometry controller is also required:
 
 ```text
 R_reconn_mr = max(C_mr(io_w,poll_w,qs_w), C_mr(io_a,poll_a,qs_a))
@@ -283,12 +281,10 @@ Per-owner validation (role = target owner):
 ```text
 (C_current_owner + 1) * C_mr_target(io_w,poll_w,qs_w)
   + A_owner * C_mr_target(io_a,poll_a,qs_a)
-  + old_owner * C_mr_target(old_geom_owner)
   + R_reconn_mr_target <= max_mr_owner
 
 (C_current_owner + 1) * C_qp_target(io_w,poll_w)
   + A_owner * C_qp_target(io_a,poll_a)
-  + old_owner * C_qp_target(old_geom_owner)
   + R_reconn_qp_target <= max_qp_owner - R_qp
 ```
 
@@ -297,12 +293,10 @@ Coordinator validation (role = initiator):
 ```text
 sum_owners (C_current_owner + 1) * C_mr_init(io_w,poll_w,qs_w)
   + A_total * C_mr_init(io_a,poll_a,qs_a)
-  + sum_owners old_owner * C_mr_init(old_geom_owner)
   + R_reconn_mr_init <= max_mr_coord
 
 sum_owners (C_current_owner + 1) * C_qp_init(io_w,poll_w)
   + A_total * C_qp_init(io_a,poll_a)
-  + sum_owners old_owner * C_qp_init(old_geom_owner)
   + R_reconn_qp_init <= max_qp_coord - R_qp
 ```
 

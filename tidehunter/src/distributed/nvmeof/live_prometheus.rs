@@ -885,7 +885,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
     let mut fences = 0u64;
     let mut seconds = 0u64;
     let mut exposed = 0u64;
-    let mut readonly = 0u64;
     let mut write_protect = 0u64;
     let mut write_protect_seconds = 0u64;
     let mut errors = 0u64;
@@ -902,7 +901,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         write_protect = write_protect.saturating_add(target.write_protect_successes);
         write_protect_seconds = write_protect_seconds.saturating_add(target.write_protect_time_ns);
         exposed = exposed.saturating_add(target.namespaces_exposed);
-        readonly = readonly.saturating_add(target.readonly_commission_successes);
         errors = errors.saturating_add(target.errors);
     }
     values.extend([
@@ -953,12 +951,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             write_protect_seconds,
             false,
             "Time spent in successful namespace write protections",
-        ),
-        (
-            "target_readonly_commission_total",
-            readonly,
-            false,
-            "Successful read-only commissions at latest target snapshots",
         ),
         (
             "target_fence_total",

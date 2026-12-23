@@ -20,6 +20,7 @@ impl LiveTargetManager {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
         }
+        self.revoke_unpublished_file(device, inode)?;
         if self.exports.iter().any(|export| {
             export.file.path == wal_path
                 || (export.file.device, export.file.inode) == (device, inode)

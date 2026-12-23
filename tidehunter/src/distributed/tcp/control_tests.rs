@@ -3358,13 +3358,23 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
             .iter()
             .all(|shard| shard.nqn.contains("sub-arch-"))
     );
+    for port in [42, 43] {
+        assert!(
+            !temp
+                .path()
+                .join(format!("configfs/ports/{port}/subsystems/{old_nqn}"))
+                .exists(),
+            "old subsystem must lose its port links before ArchiveReady"
+        );
+    }
+    node.join_archive_revoker_for_test().unwrap();
     assert!(
         !temp
             .path()
             .join("configfs/subsystems")
             .join(&old_nqn)
             .exists(),
-        "old subsystem must be disabled before ArchiveReady"
+        "the deferred teardown must remove the old subsystem"
     );
     let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
         &node,
@@ -3718,7 +3728,7 @@ fn staging_failure_does_not_quarantine_the_owner() {
     ));
     node.join_archive_stager_for_test();
     let staged = staged_archive_nqns(&node);
-    node.with_live_target(|target| target.revoke_archive_subsystems(&staged).unwrap());
+    node.with_live_target(|target| target.revoke_subsystems(&staged).unwrap());
     node.with_live_target(|target| {
         target.set_configfs_hook(Box::new(|_| {
             Err(io::Error::other("injected staging failure"))
@@ -4119,10 +4129,6 @@ fn fence_on_a_non_live_owner_reports_zero_controllers() {
         "a non-live stream has no current controllers"
     );
     assert_eq!(
-        report.old_attached_controllers, 0,
-        "a non-live owner has no old attached controllers"
-    );
-    assert_eq!(
         report.archive_owner_files, 0,
         "a fresh non-live owner has no retained sealed files"
     );
@@ -4163,7 +4169,6 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
     );
     assert_eq!(report.max_mr, 16383, "recorded irdma0 MR limit");
     assert_eq!(report.max_qp, 2044, "recorded irdma0 QP limit");
-    assert_eq!(report.old_attached_controllers, 1, "one old subsystem");
     assert_eq!(
         report.current_write_geometry, None,
         "no write geometry was reported before the first archive open"
@@ -4211,11 +4216,6 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         .filter(|((binding_epoch, _), _, _)| *binding_epoch < 3)
         .map(|(_, binding, _)| binding.nqn)
         .collect();
-    assert_eq!(
-        report.old_attached_controllers,
-        u32::try_from(old_nqns.len()).unwrap(),
-        "the report counts every old-incarnation subsystem still bound"
-    );
     assert!(
         ready
             .archive_shards
@@ -4466,7 +4466,10 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         let counter = count.clone();
         node.with_live_target(|target| {
             target.set_configfs_hook(Box::new(move |_| {
-                counter.fetch_add(1, Ordering::Relaxed);
+                // The deferred teardown runs after the reply.
+                if thread::current().name() != Some("archive-revoker") {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 Ok(())
             }))
         });
@@ -4538,6 +4541,9 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         let mut crashed = false;
         node.with_live_target(|target| {
             target.set_configfs_hook(Box::new(move |_| {
+                if thread::current().name() == Some("archive-revoker") {
+                    return Ok(());
+                }
                 if crashed {
                     return Err(io::Error::other("configfs mutation after injected crash"));
                 }

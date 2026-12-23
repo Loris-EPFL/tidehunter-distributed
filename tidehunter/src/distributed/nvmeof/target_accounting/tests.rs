@@ -50,10 +50,9 @@ fn archive_budget_accepts_the_worked_example_and_refuses_overflow() {
         poll_queues: 0,
     };
     // Five owners are validated per owner: one current shard, one extra
-    // current reserve, one archive shard, one old attached controller and the
-    // reconnect reserve.
+    // current reserve, one archive shard and the reconnect reserve.
     budget
-        .validate_archive(1, write, 1, archive, 1, write)
+        .validate_archive(1, write, 1, archive)
         .expect("the worked example fits the irdma0 budget");
     let tight = ArchiveBudget {
         max_mr: 1000,
@@ -62,7 +61,7 @@ fn archive_budget_accepts_the_worked_example_and_refuses_overflow() {
         reserve_qp: 1,
     };
     let error = tight
-        .validate_archive(1, write, 1, archive, 1, write)
+        .validate_archive(1, write, 1, archive)
         .expect_err("a tight budget must refuse the archive");
     assert_eq!(error.geometry, archive);
     assert_eq!(
@@ -87,21 +86,21 @@ fn archive_budget_refuses_a_third_current_shard_before_archive_creation() {
         queue_size: 128,
         poll_queues: 0,
     };
-    // Two current shards plus the extra reserve, one archive shard, one old
-    // attached controller and the reconnect reserve fit a 3500-MR budget;
-    // three current shards plus the extra reserve exceed it.
+    // Two current shards plus the extra reserve, one archive shard and the
+    // reconnect reserve fit a 3000-MR budget; three current shards plus the
+    // extra reserve exceed it.
     let tight = ArchiveBudget {
-        max_mr: 3500,
+        max_mr: 3000,
         max_qp: 100,
         reserve_mr: 0,
         reserve_qp: 1,
     };
     tight
-        .validate_archive(2, write, 1, archive, 1, write)
+        .validate_archive(2, write, 1, archive)
         .expect("two current shards fit");
     let error = tight
-        .validate_archive(3, write, 1, archive, 1, write)
+        .validate_archive(3, write, 1, archive)
         .expect_err("three current shards must be refused");
-    assert_eq!(error.max_mr, 3500);
+    assert_eq!(error.max_mr, 3000);
     assert!(error.used_mr > error.max_mr, "{error}");
 }
