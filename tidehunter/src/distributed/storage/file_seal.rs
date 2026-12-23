@@ -2,13 +2,15 @@
 //!
 //! A seal proves that the allocator permanently passed the file, that no open,
 //! preleased or reserved extent owns it, and that every byte is a complete
-//! validated 4 KiB group or a validated skip marker plus zeros. The writable
+//! validated group or a validated skip marker plus zeros. Adoption checked
+//! each frame (its CRCs, stream and sequence order) and the extent close each
+//! tail, so the seal reads nothing. The writable
 //! target namespace stays installed so live values in the file stay readable;
 //! the owner refuses any new grant inside a sealed file. A seal never proves
 //! that the file is unreachable.
 //!
 //! The seal also proves durability, because the owner root needs it: the
-//! file's bytes and name are synced (`fdatasync` of the scanned inode plus a
+//! file's bytes and name are synced (`fdatasync` of the file's inode plus a
 //! directory sync, with no lock held) BEFORE the one root install that records
 //! the seal and `synced_end >= seal.end`. A root that names a seal over bytes
 //! that are still only in the page cache is the state `validate_root_sets`
@@ -29,8 +31,8 @@
 //! watermark. A file that is not yet sealable (busy, still open, not yet
 //! passed) is not an error and retries on the next kick.
 //!
-//! Steps: capture under `state` (no I/O) -> whole-file scan with no lock ->
-//! file and directory sync with no lock -> `persistence` -> recheck under
+//! Steps: capture under `state` (no I/O) -> file and directory sync with no
+//! lock -> `persistence` -> recheck under
 //! `state` -> one root install (seal + `synced_end`) with `state` released ->
 //! publish. Seals are installed in ascending file order.
 use super::file_retirement::CommitStep;
@@ -132,13 +134,6 @@ struct SealCandidate {
     file: File,
 }
 
-/// First and last batch sequence of one file, in file order.
-#[derive(Clone, Copy)]
-struct SealSequences {
-    first: u64,
-    last: u64,
-}
-
 impl PartitionLog {
     /// Seal up to `SEALS_PER_KICK` passed files in ascending order. Returns
     /// how many were sealed; zero when the next file is not ready. Never waits
@@ -150,9 +145,8 @@ impl PartitionLog {
             let Some(candidate) = self.capture_sealable_file()? else {
                 break;
             };
-            let sequences = self.validate_file_seal(&candidate)?;
             self.sync_sealed_file(&candidate)?;
-            if !self.install_file_seal(&candidate, sequences)? {
+            if !self.install_file_seal(&candidate)? {
                 break;
             }
             sealed += 1;
@@ -248,125 +242,19 @@ impl PartitionLog {
         Self::passed_and_unowned(&self.state.lock(), file, size)
     }
 
-    /// Scan the pinned inode from its first byte to its end. Every fragment
-    /// must be complete live groups, then at most one validated skip marker
-    /// plus zeros reaching the fragment end. Batch sequences must strictly
-    /// ascend in file order (design §3 step 3); returns the first and last.
-    /// The file is past the allocator and no extent owns it, so every frame in
-    /// it was completed: an invalid frame, a repeated or backward sequence, or
-    /// an unexplained hole is corruption, and the stream is poisoned. An I/O
-    /// error is only "not sealed".
-    fn validate_file_seal(
-        &self,
-        candidate: &SealCandidate,
-    ) -> Result<Option<SealSequences>, StorageError> {
-        let config = self.config();
-        let mut sequences: Option<SealSequences> = None;
-        let mut fragment = candidate.start;
-        while fragment < candidate.end {
-            let fragment_end = fragment
-                .checked_add(config.fragment_bytes)
-                .ok_or(StorageError::Capacity)?;
-            let mut cursor = fragment;
-            while cursor < fragment_end {
-                let header = self
-                    .frame_header(&candidate.file, cursor)
-                    .map_err(|error| self.seal_scan_failure(error))?;
-                if header == [0xff; 8] {
-                    self.validate_skip_suffix(&candidate.file, cursor, fragment_end)
-                        .map_err(|error| self.seal_scan_failure(error))?;
-                    break;
-                }
-                // A packed extent ends at an exact frame end; zeros pad the
-                // rest of its last page and the marker sits at the next page
-                // boundary (design §15.4). The whole sealed file is certified,
-                // so the fragment itself is the proof bound; a torn page or an
-                // unproven tail is corruption this seal must refuse.
-                if let Some(crossed) = self
-                    .packed_tail_crossing(
-                        &candidate.file,
-                        cursor,
-                        &header,
-                        fragment_end,
-                        fragment_end,
-                        None,
-                    )
-                    .map_err(|error| self.seal_scan_failure(error))?
-                {
-                    cursor = crossed;
-                    continue;
-                }
-                let decoded = self
-                    .decode_group_from_file(&candidate.file, cursor)
-                    .map_err(|error| self.seal_scan_failure(error))?;
-                if !crate::distributed::group::packed::frame_geometry_is_valid(
-                    cursor,
-                    decoded.position.frame_len(),
-                    &decoded.group.encoded()[8..12],
-                ) {
-                    return Err(self.seal_scan_failure(StorageError::Invalid(
-                        "invalid live frame geometry below the durable position",
-                    )));
-                }
-                for batch in decoded.group.batches() {
-                    if batch.version().epoch != config.inventory.epoch {
-                        return Err(self.seal_scan_failure(StorageError::Invalid(
-                            "live frame from another fencing generation",
-                        )));
-                    }
-                    let sequence = batch.version().sequence;
-                    sequences = match sequences {
-                        None => Some(SealSequences {
-                            first: sequence,
-                            last: sequence,
-                        }),
-                        Some(seen) if sequence > seen.last => Some(SealSequences {
-                            last: sequence,
-                            ..seen
-                        }),
-                        Some(_) => {
-                            return Err(self.seal_scan_failure(StorageError::Invalid(
-                                "live batch sequences do not strictly ascend in the file",
-                            )));
-                        }
-                    };
-                }
-                cursor = decoded.frame_end;
-            }
-            fragment = fragment_end;
-        }
-        Ok(sequences)
-    }
-
-    /// Classify a scan failure. Bytes below the installed position root are
-    /// certified, so anything but a real I/O error is corruption.
-    fn seal_scan_failure(&self, error: StorageError) -> StorageError {
-        let io_only = matches!(&error, StorageError::Io(io)
-            if io.kind() != io::ErrorKind::UnexpectedEof);
-        if !io_only {
-            self.state.lock().poison = Some(WriterPoison::Fatal);
-        }
-        error
-    }
-
     /// Recheck and persist one seal. Returns false when the stream moved on
     /// (another seal, a fence or a seal of the stream) and nothing changed.
-    /// Sequences also ascend across files: the immediately preceding file's
-    /// seal, while it is still recorded, must end below this file's first.
-    fn install_file_seal(
-        &self,
-        candidate: &SealCandidate,
-        sequences: Option<SealSequences>,
-    ) -> Result<bool, StorageError> {
+    fn install_file_seal(&self, candidate: &SealCandidate) -> Result<bool, StorageError> {
         let size = self.config().wal_file_bytes;
         // The path must still name the scanned inode (owner-only directory).
         if self.observe_wal_inode(candidate.start)? != Some(candidate.identity) {
             return Err(StorageError::Invalid(
-                "WAL path changed during the file seal scan",
+                "WAL path changed before the file seal",
             ));
         }
         let _persistence = self.persistence.lock();
-        let current = {
+        // A passed file takes no more frames, so its last sequence is final.
+        let (current, last_batch_sequence) = {
             let state = self.state.lock();
             let Some(current) = state.wal_root.clone() else {
                 return Ok(false);
@@ -376,25 +264,9 @@ impl PartitionLog {
             {
                 return Ok(false);
             }
-            current
+            let last = state.file_last_sequences.get(&candidate.start).copied();
+            (current, last)
         };
-        let previous = candidate
-            .start
-            .checked_sub(size)
-            .and_then(|start| {
-                current
-                    .sealed_files
-                    .binary_search_by_key(&start, |seal| seal.start)
-                    .ok()
-            })
-            .and_then(|index| current.sealed_files[index].last_batch_sequence);
-        if let (Some(previous), Some(sequences)) = (previous, sequences)
-            && sequences.first <= previous
-        {
-            return Err(self.seal_scan_failure(StorageError::Invalid(
-                "live batch sequences do not ascend across sealed files",
-            )));
-        }
         let mut root = WalRoot::clone(&current);
         root.generation = root
             .generation
@@ -410,13 +282,17 @@ impl PartitionLog {
             device: candidate.identity.device,
             inode: candidate.identity.inode,
             root_generation: root.generation,
-            last_batch_sequence: sequences.map(|sequences| sequences.last),
+            last_batch_sequence,
         });
         self.commit_root(root, CommitStep::Seal)?;
+        self.state
+            .lock()
+            .file_last_sequences
+            .remove(&candidate.start);
         Ok(true)
     }
 
-    /// Makes the scanned file's bytes and name durable before any root may name
+    /// Makes the file's bytes and name durable before any root may name
     /// its seal. No lock is held, so no put, lease or grant waits on it.
     ///
     /// A failed sync poisons the stream and returns the cause as

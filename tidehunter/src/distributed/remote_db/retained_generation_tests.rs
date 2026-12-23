@@ -840,7 +840,19 @@ fn a_crash_at_every_snapshot_boundary_never_leaves_an_older_row_above_its_end() 
         let fixture = fixture_eager();
         let db = open(&fixture);
         let first = epoch(&db);
-        fill(&db);
+        let ks = fill(&db);
+        // Generation 1 ends above its last stored row, so that a store of
+        // generation 2 has something to advance: a store, more writes, then a
+        // close without the shutdown store.
+        let core = db.remote_for_test().write_core();
+        core.flush_index().expect("store generation 1's row");
+        for sequence in 0..EXTRA {
+            let mut batch = db.write_batch();
+            batch.write(ks, key(sequence), vec![(sequence % 251) as u8; VALUE]);
+            batch.commit().expect("write above the row");
+        }
+        core.flush_durable().expect("certify");
+        core.test_hooks.lock().skip_shutdown_checkpoint = true;
         db.wait_for_background_threads_to_finish().unwrap();
 
         let db = open(&fixture);

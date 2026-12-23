@@ -6,6 +6,31 @@ use std::path::PathBuf;
 
 const PAGE: u64 = 4096;
 
+/// `config` whose batch limit takes a batch that fills a page.
+fn page_config(mut config: PartitionConfig) -> PartitionConfig {
+    config.batch_limits.max_encoded_bytes = PAGE as usize - 8;
+    config
+}
+
+/// Append one frame of exactly a page at sequence `n`.
+fn append_page_frame(log: &PartitionLog, config: &PartitionConfig, n: u64) -> AppendedBatch {
+    let version = version(config, n);
+    let item = CompleteBatch::new(
+        &shape(),
+        BatchId::of_version(config.inventory.database, version),
+        version,
+        vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: b"key1"[..].into(),
+            // Frame header, batch header, record header and put entry.
+            value: vec![n as u8; PAGE as usize - 8 - 12 - 8 - 8].into(),
+        }],
+        config.batch_limits,
+    )
+    .unwrap();
+    append_live_batch(log, config, item)
+}
+
 /// `frames` one-page live frames and an owner process exit without a sync.
 fn crashed(
     config: &PartitionConfig,
@@ -15,7 +40,7 @@ fn crashed(
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
     let receipts = (0..frames)
-        .map(|n| append_live_fixture(&log, config, n))
+        .map(|n| append_page_frame(&log, config, n))
         .collect();
     assert_eq!(log.appended_frontier(), frames * PAGE, "fixture frame size");
     (temp, path, receipts)
@@ -59,7 +84,7 @@ fn replayed_from(log: &PartitionLog, from: u64) -> usize {
 
 #[test]
 fn a_fence_scan_reads_only_from_the_start_and_a_sealed_stream_nothing() {
-    let config = live_multi_frame_config();
+    let config = page_config(live_multi_frame_config());
     let (_temp, path, receipts) = crashed(&config, 8);
     let start = 5 * PAGE;
 
@@ -96,7 +121,7 @@ fn a_fence_scan_reads_only_from_the_start_and_a_sealed_stream_nothing() {
 
 #[test]
 fn a_bad_frame_above_the_start_refuses_the_seal_only_below_the_synced_end() {
-    let config = live_multi_frame_config();
+    let config = page_config(live_multi_frame_config());
     let (_temp, path, _) = crashed(&config, 8);
     damage(&path, &config, 5);
 
@@ -113,7 +138,7 @@ fn a_bad_frame_above_the_start_refuses_the_seal_only_below_the_synced_end() {
 
 #[test]
 fn a_bad_frame_below_the_start_does_not_end_the_stream() {
-    let config = live_multi_frame_config();
+    let config = page_config(live_multi_frame_config());
     let (_temp, path, _) = crashed(&config, 8);
     damage(&path, &config, 1);
 
@@ -124,7 +149,7 @@ fn a_bad_frame_below_the_start_does_not_end_the_stream() {
 
 #[test]
 fn a_start_inside_a_frame_scans_from_that_frame() {
-    let config = live_multi_frame_config();
+    let config = page_config(live_multi_frame_config());
     let (_temp, path, _) = crashed(&config, 8);
 
     let recovered = recover(&path, &config, 4 * PAGE + 64, 4 * PAGE + 64).unwrap();
@@ -134,7 +159,7 @@ fn a_start_inside_a_frame_scans_from_that_frame() {
 
 #[test]
 fn a_lost_file_below_the_start_refuses_recovery() {
-    let config = live_config();
+    let config = page_config(live_config());
     assert_eq!(config.wal_file_bytes, 2 * PAGE, "two frames per file");
     let (_temp, path, _) = crashed(&config, 6);
     let first = crate::wal::position::WalFileId::from_u64(0);

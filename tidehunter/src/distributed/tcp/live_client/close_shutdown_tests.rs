@@ -77,13 +77,15 @@ fn reused_rollover_queue_marks_the_successor_bound_and_writes_its_marker() {
         "a successor extent that reuses the bound queue is bound"
     );
     let cursor = current.cursor();
-    assert!(cursor < current.lease.extent.end);
+    // The frames end inside a block; the marker starts the next one.
+    let marker_at = crate::distributed::group::packed::page_ceil(cursor);
+    assert!(marker_at < current.lease.extent.end);
     let path = current.lease.extent.segment.path.clone();
     let bytes = current.lease.extent.segment.bytes;
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
     let file = std::fs::File::open(path).unwrap();
     let mut marker = [0u8; 8];
-    std::os::unix::fs::FileExt::read_exact_at(&file, &mut marker, cursor % bytes).unwrap();
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut marker, marker_at % bytes).unwrap();
     assert_eq!(
         &marker,
         crate::crc::CrcFrame::skip_marker().as_ref(),

@@ -85,8 +85,6 @@ store syncs its value WAL.
 
 A directory with a `commit-<partition>.log` ledger is refused at open.
 
-> Open: log frame format, part 2.
-
 ## Failures
 
 | Failure | Result |

@@ -4,7 +4,7 @@ use super::super::{
 };
 use super::completion::{AppendCompletion, DrainStop, GroupCompletion, WorkerAccounting};
 use super::owner_queue::{HeadStop, OwnerQueue};
-use crate::distributed::group::{CompleteGroup, FrameBatches, GROUP_HEADER_LEN};
+use crate::distributed::group::{CompleteGroup, FrameBatches};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -85,7 +85,7 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
     let outstanding_bytes = accounting.bytes.load(Ordering::Relaxed);
     let limits = policy.storage.group_limits;
     let mut count = 0;
-    let mut payload = GROUP_HEADER_LEN;
+    let mut payload = 0usize;
     let mut records = 0usize;
     let mut charge = 64usize;
     let mut batches = FrameBatches::new();

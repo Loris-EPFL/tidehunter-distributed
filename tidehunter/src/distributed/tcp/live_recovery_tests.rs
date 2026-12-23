@@ -1,32 +1,12 @@
 //! Frame checks of one live recovery page.
 
-use super::{RecoveryControl, RecoveryStage, exact_frame_payload, expired_message, wave_done};
-use crate::crc::CrcFrame;
+use super::{RecoveryControl, RecoveryStage, expired_message, wave_done};
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
 use crate::distributed::tcp::TcpError;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[test]
-fn recovery_rejects_corrupt_or_nonexact_inner_frames() {
-    let frame = CrcFrame::new(&vec![1, 2, 3]);
-    let bytes = frame.as_ref();
-    assert_eq!(exact_frame_payload(bytes).unwrap(), &[1, 2, 3]);
-    let mut corrupt = bytes.to_vec();
-    corrupt[8] ^= 1;
-    assert!(exact_frame_payload(&corrupt).is_err());
-    assert!(exact_frame_payload(&bytes[..bytes.len() - 1]).is_err());
-    let mut trailing = bytes.to_vec();
-    trailing.push(0);
-    assert!(exact_frame_payload(&trailing).is_err());
-}
-
-/// A short read or an `EIO`/`EBADF` on a controller the probe says is live is
-/// a media or namespace verdict: it must stay fatal. The same class retries
-/// only after the error path proved the controller is gone. This one predicate
-/// is shared by the recovery page read and the live read lane, so a class the
-/// lane must resume can never diverge from what recovery retries.
 #[test]
 fn recovery_retries_a_lost_controller_but_never_a_live_read_verdict() {
     let short = io::Error::new(io::ErrorKind::UnexpectedEof, "short namespace read");

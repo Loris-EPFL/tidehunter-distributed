@@ -602,8 +602,10 @@ Q1_MIXES = (
 )
 BATCH_SIZES = (32, 256)
 # Frame-packing arm: a distributed-only A/B of the block layout (off) against
-# packed exact-length frames. Native has no such setting, so the native twin of
-# the Off cell is the comparison and the pack cell gets no twin of its own.
+# packed exact-length frames. The engine has only the packed layout now, so this
+# A/B cannot be measured again; its cells stay for the sealed evidence. Native
+# has no such setting, so the native twin of the Off cell is the comparison and
+# the pack cell gets no twin of its own.
 PACK_ARM = "pack"
 PACK_SIZES = (64, 1024)
 PACK_OWNERS = (1, 5)

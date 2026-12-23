@@ -33,9 +33,25 @@ fn keyspace(shape: &KeyShape) -> KeySpace {
 }
 
 /// A position at `batch`/`operation_index` naming `address` with `crc`.
-fn position(epoch: u64, sequence: u64, address: u64, crc: u32) -> VersionPosition {
-    VersionPosition::from_parts(BatchVersion { epoch, sequence }, 0, address, 64, 0, crc)
+fn position(epoch: u64, sequence: u64, address: u64) -> VersionPosition {
+    VersionPosition::from_parts(BatchVersion { epoch, sequence }, 0, address, 64, 0)
         .expect("valid test position")
+}
+
+/// A position naming exactly `frame`, as the index names a record.
+fn position_of(frame: &[u8]) -> VersionPosition {
+    let len = u32::try_from(frame.len()).expect("a test frame fits a position");
+    VersionPosition::from_parts(
+        BatchVersion {
+            epoch: 1,
+            sequence: 1,
+        },
+        0,
+        4096,
+        len,
+        0,
+    )
+    .expect("valid test position")
 }
 
 /// One member frame `[length][crc][entry]` holding a put of `key`/`value`.
@@ -76,7 +92,7 @@ fn a_member_delete_of_the_requested_key_is_a_tombstone() {
     let shape = shape();
     let ks = keyspace(&shape);
     let frame = tombstone_frame(&shape, b"key-a");
-    let position = position(1, 1, 4096, payload_crc(&frame));
+    let position = position_of(&frame);
     assert_eq!(
         decode_member_entry(&shape, ks, b"key-a", position, &frame).unwrap(),
         None
@@ -92,7 +108,7 @@ fn a_member_delete_of_another_key_is_rejected_not_reported_as_a_tombstone() {
     let shape = shape();
     let ks = keyspace(&shape);
     let frame = tombstone_frame(&shape, b"key-z");
-    let position = position(1, 1, 4096, payload_crc(&frame));
+    let position = position_of(&frame);
     let error = decode_member_entry(&shape, ks, b"key-a", position, &frame).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(
@@ -106,12 +122,6 @@ fn a_member_delete_of_another_key_is_rejected_not_reported_as_a_tombstone() {
 /// member whose file is gone.
 fn retired() -> LocalDbError {
     LocalDbError::with_kind(io::ErrorKind::NotFound, "member file is gone")
-}
-
-/// The CRC a publisher stores in the position for `frame`: the native member
-/// entry, which is everything after the member's own 8-byte header.
-fn payload_crc(frame: &[u8]) -> u32 {
-    crc32fast::hash(&frame[MEMBER_HEADER_LEN..])
 }
 
 #[test]
@@ -223,7 +233,7 @@ fn a_second_attempt_deadline_keeps_its_kind_and_is_not_an_eviction() {
 fn a_corruption_failure_is_never_retried() {
     // The real constructor, not a literal: the marker is the kind `member_error`
     // sets, so this test fails if a member check ever loses it.
-    let position = position(1, 1, 4096, 17);
+    let position = position(1, 1, 4096);
     let mut attempts = 0;
     let error = retry_once(
         Err::<u32, _>(super::member_error(position, "member payload CRC mismatch")),
@@ -331,7 +341,7 @@ fn a_poisoned_engine_fails_closed_without_a_second_attempt() {
 fn a_second_attempt_that_fails_a_member_check_is_not_an_eviction() {
     // The re-resolved address holds the wrong bytes: that is corruption at the
     // new address, not an eviction, so it is reported as a member failure.
-    let position = position(1, 2, 8192, 23);
+    let position = position(1, 2, 8192);
     let mut attempts = 0;
     let error = retry_once(
         Err::<u32, _>(retired()),
@@ -408,7 +418,7 @@ fn a_dropped_entry_re_resolves_to_not_found() {
 fn a_relocated_position_hits_the_same_cache_entry() {
     let shape = shape();
     let ks = keyspace(&shape);
-    let original = position(1, 4, 4096, 17);
+    let original = position(1, 4, 4096);
     let relocated = original
         .moved_to(1, 8192, 64)
         .expect("valid relocated position");
@@ -432,7 +442,7 @@ fn a_valid_member_decodes_to_its_value() {
     let ks = keyspace(&shape);
     let key = b"key-b";
     let frame = member_frame(&shape, key, b"value-b");
-    let position = position(1, 1, 4096, payload_crc(&frame));
+    let position = position_of(&frame);
     assert_eq!(
         decode_member(&shape, ks, key, position, &frame).unwrap(),
         Some(Bytes::from_static(b"value-b"))
@@ -447,7 +457,7 @@ fn the_entry_decoder_returns_the_members_full_key_with_its_value() {
     let ks = keyspace(&shape);
     let key = b"key-b";
     let frame = member_frame(&shape, key, b"value-b");
-    let position = position(1, 1, 4096, payload_crc(&frame));
+    let position = position_of(&frame);
     assert_eq!(
         decode_member_entry(&shape, ks, key, position, &frame).unwrap(),
         Some((Bytes::copy_from_slice(key), Bytes::from_static(b"value-b")))
@@ -478,7 +488,7 @@ fn a_reduced_keyspace_member_binds_by_the_reduced_key_and_returns_the_full_key()
     let ks = keyspace(&shape);
     let full = b"abcdWXYZ";
     let frame = member_frame(&shape, full, b"value");
-    let position = position(1, 1, 4096, payload_crc(&frame));
+    let position = position_of(&frame);
     assert_eq!(
         decode_member_entry(&shape, ks, b"abcd", position, &frame).unwrap(),
         Some((Bytes::copy_from_slice(full), Bytes::from_static(b"value")))
@@ -490,7 +500,7 @@ fn a_reduced_keyspace_member_with_another_reduced_key_is_rejected() {
     let shape = reduced_shape();
     let ks = keyspace(&shape);
     let frame = member_frame(&shape, b"zzzzWXYZ", b"value");
-    let position = position(1, 1, 4096, payload_crc(&frame));
+    let position = position_of(&frame);
     let error = decode_member_entry(&shape, ks, b"abcd", position, &frame).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(
@@ -532,7 +542,7 @@ fn a_hashed_keyspace_scan_returns_the_members_full_key() {
         "the index key is a hash"
     );
     let frame = member_frame(&shape, full, b"value");
-    let position = position(1, 1, 4096, payload_crc(&frame));
+    let position = position_of(&frame);
     assert_eq!(
         decode_member_entry(&shape, ks, &indexed, position, &frame).unwrap(),
         Some((Bytes::copy_from_slice(full), Bytes::from_static(b"value")))
@@ -546,7 +556,7 @@ fn a_hashed_keyspace_read_binds_the_full_key() {
     let shape = hashed_shape();
     let ks = keyspace(&shape);
     let frame = member_frame(&shape, b"abcdWXYZ", b"value");
-    let position = position(1, 1, 4096, payload_crc(&frame));
+    let position = position_of(&frame);
     assert_eq!(
         decode_member(&shape, ks, b"abcdWXYZ", position, &frame).unwrap(),
         Some(Bytes::from_static(b"value"))
@@ -562,7 +572,7 @@ fn two_full_keys_under_one_reduced_key_are_told_apart() {
     let shape = reduced_shape();
     let ks = keyspace(&shape);
     let frame = member_frame(&shape, b"abcdWXYZ", b"value");
-    let position = position(1, 1, 4096, payload_crc(&frame));
+    let position = position_of(&frame);
     assert_eq!(
         decode_member(&shape, ks, b"abcdWXYZ", position, &frame).unwrap(),
         Some(Bytes::from_static(b"value"))
@@ -579,16 +589,58 @@ fn a_crc_flip_in_a_member_fails_the_read() {
     let ks = keyspace(&shape);
     let key = b"key-b";
     let frame = member_frame(&shape, key, b"value-b");
-    let position = position(1, 1, 4096, payload_crc(&frame));
+    let position = position_of(&frame);
     let mut flipped = frame.to_vec();
     *flipped.last_mut().unwrap() ^= 1;
     let error =
         decode_member(&shape, ks, key, position, &Bytes::copy_from_slice(&flipped)).unwrap_err();
     assert!(
-        error.message().contains("member payload CRC mismatch"),
+        error.message().contains("member record CRC mismatch"),
         "unexpected message: {}",
         error.message()
     );
+}
+
+/// A late zeroed page holds no record: the length in its header cannot match
+/// the position, for a get and for a read that holds only the index key.
+#[test]
+fn a_zeroed_record_is_refused_by_a_get_and_an_entry_read() {
+    let shape = shape();
+    let ks = keyspace(&shape);
+    let frame = Bytes::from(vec![0u8; member_frame(&shape, b"key-b", b"value-b").len()]);
+    let position = position_of(&frame);
+    for error in [
+        decode_member(&shape, ks, b"key-b", position, &frame).unwrap_err(),
+        decode_member_entry(&shape, ks, b"key-b", position, &frame).unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(
+            error.message().contains("length disagrees"),
+            "unexpected message: {}",
+            error.message()
+        );
+    }
+}
+
+/// A record that is whole and self-consistent but of another length than the
+/// position names: only the position's length can refuse it.
+#[test]
+fn a_record_of_another_length_than_the_position_names_is_refused() {
+    let shape = shape();
+    let ks = keyspace(&shape);
+    let frame = member_frame(&shape, b"key-b", b"value-b");
+    let position = position_of(&member_frame(&shape, b"key-b", b"a-longer-value"));
+    for error in [
+        decode_member(&shape, ks, b"key-b", position, &frame).unwrap_err(),
+        decode_member_entry(&shape, ks, b"key-b", position, &frame).unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(
+            error.message().contains("length disagrees"),
+            "unexpected message: {}",
+            error.message()
+        );
+    }
 }
 
 #[test]
@@ -598,10 +650,10 @@ fn a_swapped_member_fails_even_when_its_crc_is_self_consistent() {
     let key = b"key-b";
     // The owner now holds another member at this address, with a valid frame.
     let other = member_frame(&shape, b"key-c", b"value-c");
-    // Even a position whose CRC matches those bytes must fail: the native
-    // decoder binds the entry's key to the key the index asked for, so a
-    // substituted member cannot be served as this key's value.
-    let position = position(1, 1, 4096, payload_crc(&other));
+    // Its CRC matches its bytes, but the native decoder binds the entry's key
+    // to the key the index asked for, so a substituted member cannot be served
+    // as this key's value.
+    let position = position_of(&other);
     let error = decode_member(&shape, ks, key, position, &other).unwrap_err();
     assert!(
         !error.message().is_empty(),
@@ -618,13 +670,13 @@ fn a_member_whose_length_header_disagrees_is_rejected_before_decoding() {
     // Declare one more payload byte than the frame carries.
     let declared = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) + 1;
     frame[0..4].copy_from_slice(&declared.to_be_bytes());
-    let position = position(1, 1, 4096, crc32fast::hash(&frame[MEMBER_HEADER_LEN..]));
+    let position = position_of(&frame);
     let error =
         decode_member(&shape, ks, key, position, &Bytes::copy_from_slice(&frame)).unwrap_err();
     assert!(
         error
             .message()
-            .contains("member frame length disagrees with its header"),
+            .contains("member frame length disagrees with its position or header"),
         "unexpected message: {}",
         error.message()
     );
@@ -634,7 +686,7 @@ fn a_member_whose_length_header_disagrees_is_rejected_before_decoding() {
 fn a_truncated_member_is_rejected_before_decoding() {
     let shape = shape();
     let ks = keyspace(&shape);
-    let position = position(1, 1, 4096, 0);
+    let position = position(1, 1, 4096);
     let error =
         decode_member(&shape, ks, b"key-b", position, &Bytes::from_static(&[0; 4])).unwrap_err();
     assert!(
@@ -644,12 +696,11 @@ fn a_truncated_member_is_rejected_before_decoding() {
     );
 }
 
-/// A member frame around raw entry bytes, with the length header and the payload
-/// CRC a coordinator would have indexed for them.
+/// A record around raw entry bytes, with its length and CRC.
 fn raw_member_frame(payload: &[u8]) -> Bytes {
     let mut frame = Vec::with_capacity(MEMBER_HEADER_LEN + payload.len());
     frame.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
-    frame.extend_from_slice(&0u32.to_be_bytes());
+    frame.extend_from_slice(&crc32fast::hash(payload).to_be_bytes());
     frame.extend_from_slice(payload);
     Bytes::copy_from_slice(&frame)
 }
@@ -718,7 +769,7 @@ fn a_crc_valid_entry_that_is_not_a_put_or_delete_is_invalid_data() {
     ];
     for (name, payload, expected) in cases {
         let frame = raw_member_frame(&payload);
-        let position = position(1, 1, 4096, crc32fast::hash(&payload));
+        let position = position_of(&frame);
         let error = decode_member_entry(&shape, ks, b"key-a", position, &frame).expect_err(name);
         assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{name}");
         assert!(
@@ -741,7 +792,7 @@ fn a_decoded_member_shares_the_fetched_allocation() {
     let shape = shape();
     let ks = keyspace(&shape);
     let frame = member_frame(&shape, b"key-b", b"value-b");
-    let position = position(1, 1, 4096, payload_crc(&frame));
+    let position = position_of(&frame);
     let (_, value) = decode_member_entry(&shape, ks, b"key-b", position, &frame)
         .unwrap()
         .unwrap();

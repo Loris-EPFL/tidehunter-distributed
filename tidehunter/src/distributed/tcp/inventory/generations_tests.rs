@@ -442,17 +442,25 @@ fn trim_live_gap(next_fragment: bool) {
         .0;
     let shape = crate::key_shape::KeyShape::from_yaml(&config.shape_yaml).unwrap();
     let item = batch(&config, 1, 1);
-    let group = CompleteGroup::new_live(
+    let group = CompleteGroup::new(
         &shape,
         vec![item.clone()],
         config.partition.batch_limits,
         config.partition.group_limits,
     )
     .unwrap();
-    let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
-    let mut corrupt = frame.clone();
-    corrupt[100] ^= 1;
-    let later = if next_fragment { 16 * 1024 } else { 4096 };
+    let later: u64 = if next_fragment { 16 * 1024 } else { 4096 };
+    let mut stream = crate::distributed::storage::log_stream(&config.partition);
+    stream.epoch = 1;
+    let frame_at = |offset| {
+        LiveGroupDescriptor::from_group(&group, &stream, offset)
+            .unwrap()
+            .1
+    };
+    let frame = frame_at(later);
+    // A frame at offset 0 whose CRC word is damaged.
+    let mut corrupt = frame_at(0);
+    corrupt[4] ^= 1;
     let file = fs::OpenOptions::new()
         .write(true)
         .open(&extent.segment.path)

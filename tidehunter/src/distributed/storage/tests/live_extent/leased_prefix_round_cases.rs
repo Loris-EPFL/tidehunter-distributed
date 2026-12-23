@@ -7,7 +7,7 @@ fn leased_round_publishes_the_contiguous_prefix_under_one_state_acquisition() {
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
     for sequence in 0..4 {
-        let (_, frame) = encoded(&config, vec![batch(&config, sequence)]);
+        let (_, frame) = encoded(&config, vec![batch(&config, sequence)], end);
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }
@@ -35,12 +35,14 @@ fn leased_crc_failure_mid_round_keeps_only_the_validated_prefix() {
     let (_temp, config, log) = fixture();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
+    let mut valid_end = 0;
     for sequence in 0..3 {
-        let (_, mut frame) = encoded(&config, vec![batch(&config, sequence)]);
+        let (_, mut frame) = encoded(&config, vec![batch(&config, sequence)], end);
         if sequence == 2 {
             // Damage one payload byte. The boundary probe cannot attest this
             // frame's CRC, so the round must stop before it.
             frame[100] ^= 1;
+            valid_end = end;
         }
         write(&extent, end, &frame);
         end += frame.len() as u64;
@@ -59,7 +61,7 @@ fn leased_crc_failure_mid_round_keeps_only_the_validated_prefix() {
     );
     assert_eq!(
         log.appended_frontier(),
-        8192,
+        valid_end,
         "the cursor advances only through the contiguous validated prefix"
     );
     assert!(
@@ -69,7 +71,7 @@ fn leased_crc_failure_mid_round_keeps_only_the_validated_prefix() {
         ),
         "a declared corrupt frame fences further writes"
     );
-    assert_eq!(log.persist_appended().unwrap(), 8192);
+    assert_eq!(log.persist_appended().unwrap(), valid_end);
 }
 
 #[test]
@@ -77,24 +79,26 @@ fn leased_partial_round_stops_at_a_torn_frame_and_stays_retryable() {
     let (_temp, config, log) = fixture();
     let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, first) = encoded(&config, vec![batch(&config, 0)]);
-    let (_, second) = encoded(&config, vec![batch(&config, 1)]);
+    let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
+    let first_end = first.len() as u64;
+    let (_, second) = encoded(&config, vec![batch(&config, 1)], first_end);
+    let end = first_end + second.len() as u64;
     write(&extent, 0, &first);
-    write(&extent, 4096, &second[..100]);
+    write(&extent, first_end, &second[..100]);
     // The opportunistic scan sees a torn tail below the extent end and adopts
     // only the complete frame. The prefix holds: the next round retries.
     log.self_adopt_live_extent().unwrap();
     assert_eq!(log.receipt_count(), 1, "only the complete frame is adopted");
-    assert_eq!(log.appended_frontier(), 4096);
+    assert_eq!(log.appended_frontier(), first_end);
     assert!(
         log.state.lock().poison.is_none(),
         "a torn tail below a declared frontier is not a writer fault"
     );
-    write(&extent, 4096, &second);
+    write(&extent, first_end, &second);
     log.self_adopt_live_extent().unwrap();
     assert_eq!(log.receipt_count(), 2, "the retried frame is adopted");
-    assert_eq!(log.appended_frontier(), 8192);
-    assert_eq!(frontier.appended(), 8192);
+    assert_eq!(log.appended_frontier(), end);
+    assert_eq!(frontier.appended(), end);
 }
 
 #[test]
@@ -103,18 +107,19 @@ fn leased_adoption_during_an_unlocked_close_is_refused_and_publishes_nothing() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
+    let adopted = frame.len() as u64;
     write(&extent, 0, &frame);
-    log.adopt_live_extent(authority(&config), extent.token, 4096, false)
+    log.adopt_live_extent(authority(&config), extent.token, adopted, false)
         .unwrap();
     // A zero skip marker finishes the extent after the adopted frontier, so the
     // concurrent close below is a legal close at the adopted frontier.
-    skip(&extent, 4096);
+    skip(&extent, adopted);
     let (entered, resume) = log.pause_live(LivePausePoint::CloseSuffix);
     let closer = log.clone();
     let token = extent.token;
     let auth = authority(&config);
-    let close = std::thread::spawn(move || closer.adopt_live_extent(auth, token, 4096, true));
+    let close = std::thread::spawn(move || closer.adopt_live_extent(auth, token, adopted, true));
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     // The extent is closing but its unlocked suffix scan has not finished. An
     // adoption that would publish past the close frontier is refused with the
@@ -127,12 +132,12 @@ fn leased_adoption_during_an_unlocked_close_is_refused_and_publishes_nothing() {
         "an adoption past a closing frontier is refused, not applied"
     );
     assert_eq!(log.receipt_count(), 1);
-    assert_eq!(log.appended_frontier(), 4096);
+    assert_eq!(log.appended_frontier(), adopted);
     assert!(log.state.lock().poison.is_none());
     resume.send(()).unwrap();
     let closed = close.join().unwrap().unwrap().0;
     assert!(closed.closed);
-    assert_eq!(closed.adopted_end, 4096);
+    assert_eq!(closed.adopted_end, adopted);
     assert_eq!(log.receipt_count(), 1);
     // Once the close is durable, a stale adoption of that extent is a typed
     // refusal; it can never publish into a retired extent.
@@ -151,13 +156,14 @@ fn leased_position_proof_completes_while_an_adoption_round_validates() {
     let log = Arc::new(log);
     log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
+    let through = frame.len() as u64;
     write(&extent, 0, &frame);
     let (entered, resume) = log.pause_live(LivePausePoint::ValidatedBeforePublish);
     let adopter = log.clone();
     let token = extent.token;
     let auth = authority(&config);
-    let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, 4096, false));
+    let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, through, false));
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     // The adoption holds its round gate but no state lock while it validates.
     // A checkpoint position proof therefore completes without waiting for it.
@@ -169,7 +175,7 @@ fn leased_position_proof_completes_while_an_adoption_round_validates() {
     );
     resume.send(()).unwrap();
     assert_eq!(adopt.join().unwrap().unwrap().0.receipt_count, 1);
-    assert_durable_position_covers(&log, 4096);
+    assert_durable_position_covers(&log, through);
 }
 
 fn assert_durable_position_covers(log: &PartitionLog, through: u64) {
@@ -187,7 +193,7 @@ fn adopted_prefix_probe_answers_above_a_held_round_gate() {
     let (_temp, config, log) = fixture();
     let log = std::sync::Arc::new(log);
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, first) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
     write(&extent, 0, &first);
     let first_end = first.len() as u64;
     let adopted = log
@@ -197,7 +203,7 @@ fn adopted_prefix_probe_answers_above_a_held_round_gate() {
     assert_eq!(adopted.adopted_end, first_end);
     // A second frame gives a background round work. The pause lands after that
     // round took the extent gate and while it validates the frame.
-    let (_, second) = encoded(&config, vec![batch(&config, 1)]);
+    let (_, second) = encoded(&config, vec![batch(&config, 1)], first_end);
     write(&extent, first_end, &second);
     let end = first_end + second.len() as u64;
     let (entered, resume) = log.pause_live(LivePausePoint::ValidateUnlocked);

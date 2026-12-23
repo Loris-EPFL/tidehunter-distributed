@@ -2,16 +2,10 @@
 //!
 //! A break of the coordinator's connection to one owner WAL, while that owner
 //! process keeps running and its coordinator lease stays valid, reconnects the
-//! control session, asks the owner how far each open extent is adopted, and
-//! rewrites only the frames the owner did not adopt as identical bytes at
-//! identical offsets. Every other failure still fail-stops.
-//!
-//! The rewrite is safe because this coordinator is the only writer of the
-//! extent's byte range: the payload is a fixed-offset overwrite of whole
-//! aligned blocks, and the owner's adoption frontier is prefix-monotone, so a
-//! repeat below it is a no-op and a repeat above it is the first execution.
-//! The receipt digest the owner recomputes during adoption then proves that the
-//! rewritten bytes were identical (design W1, sections 4 and 5).
+//! control session and asks the owner how far each open extent is adopted. A
+//! data-queue break resumes only when every page write completed, so nothing is
+//! rewritten: a rewrite that is lost in turn could land over a later frame of
+//! its page. Every other failure still fail-stops.
 //!
 //! Bounds: one reconnect after the first break (`MAX_RESUME_ATTEMPTS`), at most
 //! three resumes without an adopted frame between them
@@ -44,11 +38,8 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-use super::super::LiveLeased;
-use super::{
-    LiveWriteQueue, PendingAdoption, PendingClose, PendingTarget, RetainedBytes, RetainedFrame,
-};
-use crate::distributed::nvmeof::live_io::{LiveIoError, LiveIoResult};
+use super::{LiveWriteQueue, PendingAdoption, PendingClose, PendingTarget};
+use crate::distributed::nvmeof::live_io::LiveIoError;
 
 use super::super::{
     Client, TcpError, is_lost_io_errno, is_transient_break, is_transient_errno, wall_clock_ms,
@@ -77,7 +68,6 @@ enum ResumeStep {
     Probe = 3,
     Data = 4,
     Declare = 5,
-    Reopen = 6,
     Bound = 7,
 }
 
@@ -88,7 +78,6 @@ impl ResumeStep {
             Self::Probe => "probe",
             Self::Data => "data",
             Self::Declare => "declare",
-            Self::Reopen => "reopen",
             Self::Bound => "bound",
         }
     }
@@ -104,14 +93,15 @@ fn millis(duration: Duration) -> u64 {
 }
 
 /// Which side of the write path lost its transport. It decides one thing: a
-/// data-queue break detaches the queue and rewrites the retained suffix, while
-/// a session break keeps the live queue and only reconnects the control session.
+/// data-queue break detaches the queue and resumes only when every write
+/// completed, while a session break keeps the live queue and only reconnects
+/// the control session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BreakKind {
     /// The control session is unusable; the NVMe-oF queue may still progress.
     Session,
     /// The NVMe-oF queue lost its controller, so no CQE of a submitted frame
-    /// can be trusted and the unadopted suffix must be rewritten.
+    /// can be trusted.
     Data,
 }
 
@@ -229,23 +219,6 @@ impl Client {
         }
     }
 
-    /// Classify a queue error at the boundary, before its kind is lost: a lost
-    /// controller is a transient break, a rejected or unknown write is not.
-    pub(crate) fn io_error(&self, error: LiveIoError) -> TcpError {
-        let lost = self
-            .live_writer
-            .as_ref()
-            .is_some_and(|writer| writer.pinned_controller_lost(&error));
-        classify_io_error(error, self.latest_write_errno(), lost)
-    }
-
-    /// Errno of the latest completed namespace write, if that write failed.
-    pub(crate) fn latest_write_errno(&self) -> Option<i32> {
-        self.live_writer
-            .as_ref()
-            .and_then(|writer| writer.io.last_write_errno())
-    }
-
     /// Resume the leased write path after a transient break (W1).
     ///
     /// Decision rule (D25): the same owner incarnation, a valid unexpired
@@ -254,11 +227,11 @@ impl Client {
     /// application reopens it. A shutdown close resumes while it still holds the
     /// writer; only after the drain took the writer is there nothing to resume.
     ///
-    /// A data break of the packed layout is not resumed. Writes the lost queue
-    /// admitted may still land, and nothing drains them: a page image among them
-    /// is older than the rewritten page and would erase a confirmed frame
-    /// appended to it. The block layout writes each frame once, so its rewrite
-    /// is identical. [`Self::resume_after_open_break`] is the one exception.
+    /// A data break with writes outstanding is not resumed. Writes the lost
+    /// queue admitted may still land, and nothing drains them: a page image
+    /// among them is older than a rewrite of its page and would erase a
+    /// confirmed frame appended to it. [`Self::resume_after_open_break`] is the
+    /// one exception.
     ///
     /// The fail-stop needs no drain. A page has one image in flight and its
     /// buffer only appends, so a late image is the newest one and holds every
@@ -285,14 +258,14 @@ impl Client {
         // error sets it again, and a success leaves it clear, so a stale flag
         // can never suppress a later legitimate resume.
         self.live_leased.resume_failed = false;
-        if kind == BreakKind::Data && self.frame_packing.is_pack() && !settled {
+        if kind == BreakKind::Data && !settled {
             self.live_leased.resume_failed = true;
             self.record_resume_refused();
             return Err(self.join_original_break(TcpError::with_kind(
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "owner {}: the write queue broke with writes that may still land, \
-                     which the packed layout cannot rewrite; reopen required",
+                     which cannot be rewritten; reopen required",
                     self.expected.partition
                 ),
             )));
@@ -335,7 +308,6 @@ impl Client {
             self.live_leased.resume_steps = 0;
             self.live_leased.resume_attempt = 0;
             self.live_leased.attempt_steps.clear();
-            self.live_leased.lapse_at = None;
             self.live_leased.close_reprobes = 0;
         }
         let result = self.resume_episode(kind, ceiling);
@@ -595,16 +567,6 @@ impl Client {
         self.resume_step(ResumeStep::Declare, ceiling, started, declaration)?;
         #[cfg(test)]
         self.after_resume_step();
-        // Step 6: a detached queue left the settled flights without a device to
-        // report on. Reopen one so their release, and the covering flush the
-        // synchronous tier needs, run on a live namespace.
-        if kind == BreakKind::Data {
-            let started = Instant::now();
-            let reopened = self.reopen_detached_queue(ceiling);
-            self.resume_step(ResumeStep::Reopen, ceiling, started, reopened)?;
-        }
-        #[cfg(test)]
-        self.after_resume_step();
         // Step 7: the lease is the authority on the right to write, and the
         // budget is the bound the caller was promised: neither may have lapsed
         // while the last exchange ran.
@@ -687,25 +649,18 @@ impl Client {
         )
     }
 
-    /// The data step: rebuild the dead queue and rewrite the retained suffix,
-    /// or keep a live queue and give its outstanding work one more window.
+    /// The data step: drop the dead queue, or keep a live queue and give its
+    /// outstanding work one more window.
     fn resume_data_step(&mut self, kind: BreakKind, ceiling: Instant) -> Result<(), TcpError> {
         match kind {
             BreakKind::Data => {
                 self.detach_live_queue()?;
                 // A cached lease and its namespace are the ones that just
-                // failed. Evict them before any open, so the rewrite reconnects
-                // through the registry instead of reusing the dead controller.
+                // failed. Evict them before any open, so it reconnects through
+                // the registry instead of reusing the dead controller.
                 self.evict_lost_controllers(ceiling)?;
-                // The packed layout retains nothing: it comes here only with
-                // every write completed, and a rewrite that is lost in turn
-                // could land over a later frame of its page.
-                let frames = self.rewrite_retained(ceiling)?;
-                if let Some(counters) = &self.live_counters
-                    && frames != 0
-                {
-                    counters.record_resume_rewrite(frames);
-                }
+                // It comes here only with every write completed, so there is
+                // nothing to rewrite.
                 Ok(())
             }
             BreakKind::Session => {
@@ -726,10 +681,6 @@ impl Client {
         };
         if *after == self.live_leased.resume_steps {
             validity.lapse_for_test();
-            self.live_leased.lapse_at = Some((
-                self.live_leased.resume_attempt,
-                self.live_leased.resume_steps,
-            ));
         }
     }
 
@@ -824,32 +775,6 @@ impl Client {
         self.timeout = previous.min(remaining);
         let result = step(self);
         self.timeout = previous;
-        result
-    }
-
-    /// Open a queue on `leased`, with the controller and namespace deadlines
-    /// derived from the episode budget. The shared open derives both from
-    /// `connect_timeout_ms`, so that value is capped for the call.
-    pub(super) fn open_queue_within(
-        &mut self,
-        leased: &LiveLeased,
-        deadline: Instant,
-    ) -> Result<(), TcpError> {
-        let remaining = self.remaining_resume(deadline)?;
-        let capped_ms = u64::try_from(remaining.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let previous = self
-            .live_config
-            .as_ref()
-            .map(|config| config.connect_timeout_ms);
-        if let Some(config) = self.live_config.as_mut() {
-            config.connect_timeout_ms = config.connect_timeout_ms.min(capped_ms);
-        }
-        let result = self.open_leased_queue_with(leased, None);
-        if let (Some(config), Some(previous)) = (self.live_config.as_mut(), previous) {
-            config.connect_timeout_ms = previous;
-        }
         result
     }
 
@@ -1154,212 +1079,6 @@ impl Client {
         Ok(())
     }
 
-    /// Rewrite every retained frame one command at a time, in submission order,
-    /// which is ascending within each extent. Sequential order keeps a torn
-    /// frame at the tail: a first failure below a valid second frame leaves a
-    /// hole recovery stops at.
-    fn rewrite_retained(&mut self, deadline: Instant) -> Result<u64, TcpError> {
-        let retained = std::mem::take(&mut self.live_leased.retained);
-        let mut kept = std::collections::VecDeque::with_capacity(retained.len());
-        let mut rewritten = 0u64;
-        let mut result = Ok(());
-        for frame in retained {
-            if result.is_ok() {
-                result = self.rewrite_frame(&frame, deadline);
-                if result.is_ok() {
-                    rewritten += 1;
-                    // A marker block needs no second resend once its rewrite is
-                    // on disk; the owner validates it at close.
-                    if matches!(frame.payload, RetainedBytes::Skip) {
-                        self.live_leased.retained_bytes = self
-                            .live_leased
-                            .retained_bytes
-                            .saturating_sub(frame.payload.byte_len());
-                        continue;
-                    }
-                }
-            }
-            // Every other frame stays for the next resume or adoption prune,
-            // including the frames after a failed rewrite.
-            kept.push_back(frame);
-        }
-        self.live_leased.retained = kept;
-        result.map(|()| rewritten)
-    }
-
-    fn rewrite_frame(&mut self, frame: &RetainedFrame, ceiling: Instant) -> Result<(), TcpError> {
-        // One frame is one round trip: the live bound bounds the sequence, so a
-        // long rewrite never outlives the lease it started under.
-        self.remaining_resume(ceiling)?;
-        let deadline = self.resume_bound(ceiling);
-        let Some(extent) = self.retained_extent(frame.token) else {
-            return Err(TcpError::new(
-                "live resume retained a frame of an extent that is no longer open",
-            ));
-        };
-        if self.token_closed_at_owner(frame.token) {
-            return Err(TcpError::new(
-                "live resume cannot rewrite a frame of a closed extent",
-            ));
-        }
-        if !self
-            .live_writer
-            .as_ref()
-            .is_some_and(|writer| writer.matches(&extent.binding))
-        {
-            if self.live_writer.is_some() {
-                self.detach_live_queue()?;
-            }
-            self.open_queue_within(&extent, deadline)?;
-        }
-        let config = self
-            .live_config
-            .as_ref()
-            .ok_or_else(|| TcpError::new("live configuration missing"))?;
-        let frame_deadline = deadline.min(
-            Instant::now()
-                .checked_add(Duration::from_millis(config.io_timeout_ms))
-                .unwrap_or(deadline),
-        );
-        let (id, rewrite_len) = match &frame.payload {
-            RetainedBytes::Frame(group) => {
-                let id = self.next_live_io_id()?;
-                let offset = frame.start % extent.extent.segment.bytes;
-                self.write_frame(
-                    super::FrameWrite {
-                        id,
-                        offset,
-                        len: group.len(),
-                        deadline: frame_deadline,
-                    },
-                    &mut super::FrameSeal::Retained(group),
-                    false,
-                    None,
-                )?;
-                (id, group.len())
-            }
-            RetainedBytes::Skip => {
-                #[cfg(test)]
-                if std::mem::take(&mut self.live_leased.fail_marker_rewrite_once) {
-                    return Err(TcpError::with_kind(
-                        io::ErrorKind::ConnectionAborted,
-                        "injected marker rewrite break",
-                    ));
-                }
-                let id = self.next_live_io_id()?;
-                let offset = frame.start % extent.extent.segment.bytes;
-                self.write_frame(
-                    super::FrameWrite {
-                        id,
-                        offset,
-                        len: crate::distributed::group::LIVE_BLOCK_SIZE,
-                        deadline: frame_deadline,
-                    },
-                    &mut super::FrameSeal::Skip { lead: &[] },
-                    false,
-                    None,
-                )?;
-                (id, crate::distributed::group::LIVE_BLOCK_SIZE)
-            }
-        };
-        #[cfg(not(test))]
-        let _ = rewrite_len;
-        #[cfg(test)]
-        self.live_leased.rewrites.push(super::ResumeRewrite {
-            token: frame.token,
-            start: frame.start,
-            len: rewrite_len,
-            id,
-        });
-        // A test can lapse the lease between two frames of one rewrite, which is
-        // the only boundary where the per-frame check is the next guard.
-        #[cfg(test)]
-        if let Some((after, validity)) = self.live_leased.lapse_lease_after_rewrite.as_ref()
-            && self.live_leased.rewrites.len() == usize::try_from(*after).unwrap_or(usize::MAX)
-        {
-            validity.lapse_for_test();
-        }
-        self.harvest_rewrite(id, frame_deadline)?;
-        if matches!(frame.payload, RetainedBytes::Skip) {
-            for slot in self.live_leased.slots.iter_mut() {
-                if slot.token == frame.token && slot.frame_len == 0 {
-                    slot.completed = true;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The grant that still owns `token`. Cloned so the client stays mutable
-    /// while the queue is rebound; an extent open is a cold path.
-    fn retained_extent(&self, token: [u8; 16]) -> Option<LiveLeased> {
-        [
-            self.live_leased.current.as_ref(),
-            self.live_leased.closing.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|extent| extent.lease.extent.token == token)
-        .map(|extent| extent.lease.clone())
-    }
-
-    fn token_closed_at_owner(&self, token: [u8; 16]) -> bool {
-        [
-            self.live_leased.current.as_ref(),
-            self.live_leased.closing.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|extent| extent.lease.extent.token == token && extent.closed_at_owner)
-    }
-
-    /// Harvest the CQE of one rewritten frame before the next is submitted.
-    fn harvest_rewrite(&mut self, id: u64, deadline: Instant) -> Result<(), TcpError> {
-        loop {
-            let Some(writer) = self.live_writer.as_mut() else {
-                return Err(TcpError::new("live queue missing after a rewrite"));
-            };
-            // A local sink: the client's completion vector belongs to the
-            // flight progress path, and a rewrite must not disturb it.
-            let mut completions = Vec::new();
-            if let Err(error) = writer.io.progress_into(&mut completions) {
-                return Err(self.io_error(error));
-            }
-            if let Some(completion) = completions.into_iter().find(|entry| entry.id == id) {
-                return match completion.result {
-                    Ok(LiveIoResult::Written) => Ok(()),
-                    Ok(_) => Err(TcpError::new(
-                        "live write resume rewrite completed without a write",
-                    )),
-                    Err(error) => Err(self.io_error(error)),
-                };
-            }
-            if Instant::now() >= deadline {
-                return Err(TcpError::with_kind(
-                    io::ErrorKind::TimedOut,
-                    "live write resume rewrite deadline expired",
-                ));
-            }
-            let Some(writer) = self.live_writer.as_mut() else {
-                return Err(TcpError::new("live queue missing after a rewrite"));
-            };
-            let wait = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(1));
-            writer.io.wait(wait).map_err(|error| self.io_error(error))?;
-        }
-    }
-
-    fn next_live_io_id(&mut self) -> Result<u64, TcpError> {
-        let id = self
-            .live_leased
-            .next_flight_id
-            .checked_add(1)
-            .ok_or_else(|| TcpError::new("leased flight ID exhausted"))?;
-        self.live_leased.next_flight_id = id;
-        Ok(id)
-    }
-
     /// A kept queue keeps its deadlines: the break consumed the budget the
     /// frame was granted, so the outstanding work gets one more window. This is
     /// the caller-visible cost of a resume (at most `2 x io_timeout_ms`).
@@ -1406,6 +1125,13 @@ impl Client {
         complete: bool,
         deadline: Instant,
     ) -> Result<(), TcpError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.live_leased.fail_declare_once) {
+            return Err(TcpError::with_kind(
+                io::ErrorKind::ConnectionAborted,
+                "injected declaration break",
+            ));
+        }
         for target in [PendingTarget::Closing, PendingTarget::Current] {
             // A skip still needs the budget: the settlement below runs on the
             // proof this step would have refreshed.
@@ -1683,40 +1409,6 @@ impl Client {
                 "a preleased extent cannot be closed by this resume",
             )),
         }
-    }
-
-    /// Bind a live queue when a detached one left flights behind. The release
-    /// path and the covering flush of the synchronous tier both need a live
-    /// namespace; the next submission's `ensure_leased_queue` would open the
-    /// same queue one turn later, but the release must not wait for it.
-    ///
-    /// A rewrite opens the queue of the extent it last wrote, which is the
-    /// closing extent when the current one had no retained frame. The queue
-    /// then owns no DMA, so it is drained and rebound rather than detached.
-    fn reopen_detached_queue(&mut self, deadline: Instant) -> Result<(), TcpError> {
-        if self.live_leased.slots.is_empty() {
-            return Ok(());
-        }
-        let Some(leased) = self
-            .live_leased
-            .current
-            .as_ref()
-            .or(self.live_leased.closing.as_ref())
-            .map(|extent| extent.lease.clone())
-        else {
-            return Ok(());
-        };
-        if self
-            .live_writer
-            .as_ref()
-            .is_some_and(|writer| writer.matches(&leased.binding))
-        {
-            return Ok(());
-        }
-        if self.live_writer.is_some() {
-            self.drain_live_queue()?;
-        }
-        self.open_queue_within(&leased, deadline)
     }
 }
 

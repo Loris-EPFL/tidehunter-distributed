@@ -185,8 +185,9 @@ pub(crate) struct RelocationReport {
     pub callbacks: Vec<CallbackRecord>,
     /// Survivors copied to the serving generation and re-pointed.
     pub copied_survivors: u64,
-    /// Survivors whose bytes failed the indexed CRC. They keep their old
-    /// position and their stream's start does not advance this pass.
+    /// Survivors whose record failed its checks, or whose copy differed from
+    /// it. They keep their old position and their stream's start does not
+    /// advance this pass.
     pub rejected_survivors: u64,
     /// The scan cut `Q` this pass copied against.
     pub scan_cut: BatchVersion,
@@ -873,7 +874,7 @@ impl ConcurrentRemoteDatabase {
         let locations = self.write_core().table.locations();
         let resolved_targets = RelocationTargets::resolve(locations, targets);
         let mut chunk: Vec<RelocatedValue> = Vec::new();
-        let mut expected: Vec<(Bytes, VersionPosition)> = Vec::new();
+        let mut expected: Vec<(Bytes, VersionPosition, u32)> = Vec::new();
         let mut bytes = 0usize;
         let mut copied = 0u64;
         // Below its own stream's target only: offsets of other streams are
@@ -899,7 +900,7 @@ impl ConcurrentRemoteDatabase {
             }
             // One read per owner for the page. A failed page is read again
             // row by row, so only a failing row is rejected.
-            let members: Vec<_> = match self.value_reader().read_many_entries(keyspace, &page) {
+            let members: Vec<_> = match self.value_reader().read_source_records(keyspace, &page) {
                 Ok(members) => members.into_iter().map(Ok).collect(),
                 Err(_) => {
                     let mut members = Vec::with_capacity(page.len());
@@ -909,7 +910,7 @@ impl ConcurrentRemoteDatabase {
                         if cancel.load(Ordering::Relaxed) {
                             return Err(cancelled());
                         }
-                        members.push(self.value_reader().read_indexed(
+                        members.push(self.value_reader().read_source_record(
                             descriptor,
                             reduced_key,
                             *position,
@@ -919,11 +920,10 @@ impl ConcurrentRemoteDatabase {
                 }
             };
             for ((reduced_key, position), member) in page.drain(..).zip(members) {
-                // A survivor whose bytes do not verify against the indexed CRC
-                // is not copied: the entry keeps its old position, the
-                // rejection is counted, and its stream's start will not
-                // advance this pass.
-                let member = match member {
+                // A survivor whose record does not verify is not copied: the
+                // entry keeps its old position, the rejection is counted, and
+                // its stream's start will not advance this pass.
+                let (member, source_crc) = match member {
                     Ok(member) => member,
                     Err(_) => {
                         *rejected += 1;
@@ -946,7 +946,7 @@ impl ConcurrentRemoteDatabase {
                 };
                 bytes = bytes.saturating_add(value.len());
                 chunk.push((key, value, position.batch()));
-                expected.push((reduced_key, position));
+                expected.push((reduced_key, position, source_crc));
                 if bytes >= limit {
                     copied += self.flush_relocated(
                         keyspace,
@@ -993,13 +993,21 @@ impl ConcurrentRemoteDatabase {
         keyspace: KeySpace,
         cell: &CellId,
         chunk: &mut Vec<RelocatedValue>,
-        expected: &mut Vec<(Bytes, VersionPosition)>,
+        expected: &mut Vec<(Bytes, VersionPosition, u32)>,
         targets: &[(u32, u64, u64)],
         rejected: &mut u64,
         blocked: &mut BTreeSet<(u32, u64)>,
     ) -> Result<u64, LocalDbError> {
         if chunk.is_empty() {
             return Ok(0);
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.write_core().test_hooks.lock().relocation_damage_copy)
+            && let Some((_, value, _)) = chunk.first_mut()
+        {
+            let mut damaged = value.to_vec();
+            damaged[0] ^= 0xFF;
+            *value = damaged.into();
         }
         let (members, copied_through) =
             self.write_relocated_batch(keyspace, cell, chunk.as_slice())?;
@@ -1019,7 +1027,7 @@ impl ConcurrentRemoteDatabase {
                 .relocation_copy_pause
                 .take();
             if let Some((entered, resume)) = pause {
-                let _ = entered.try_send((keyspace, expected.first().map(|(key, _)| key.clone())));
+                let _ = entered.try_send((keyspace, expected.first().map(|(key, ..)| key.clone())));
                 let _ = resume.recv();
             }
         }
@@ -1033,12 +1041,12 @@ impl ConcurrentRemoteDatabase {
         // The reverse stream lookup is once per distinct (partition, generation)
         // in the chunk, not once per member.
         let mut last_stream: Option<(u32, u64, u32)> = None;
-        for ((key, expected_position), member) in expected.drain(..).zip(members) {
-            // The owner's CRC verifies the transfer. It is never stored: a
-            // write that differs from the indexed bytes is rejected, keeps its
-            // old position and withdraws its stream's target, so a later read
-            // can never succeed on corrupted bytes.
-            if member.payload_crc != expected_position.payload_crc() {
+        for ((key, expected_position, source_crc), member) in expected.drain(..).zip(members) {
+            // The copy must carry the record the source read verified, else
+            // damage between that read and the encode of the copy would become
+            // a valid record. A copy that differs is rejected: its entry keeps
+            // the old position and its stream's target is withdrawn.
+            if member.payload_crc != source_crc {
                 *rejected += 1;
                 let entry = locations
                     .resolve(expected_position.location_id())
@@ -1252,9 +1260,8 @@ impl ConcurrentRemoteDatabase {
     }
 
     /// The member value of one exact position through the native decode
-    /// helper. The scan's `payload_crc` covers the bytes the owner just read,
-    /// so a corrupt frame fails here and never reaches a copy; the copy ladder
-    /// re-points from the index view, whose own CRC is the authority.
+    /// helper, which checks the record's CRC and length, so a corrupt record
+    /// fails here; the copy ladder re-points from the index view.
     fn relocation_member(
         &self,
         descriptor: &crate::key_shape::KeySpaceDesc,

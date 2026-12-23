@@ -10,9 +10,7 @@ use crate::distributed::codec::RecordKind;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::types::{
-    BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor,
-};
+use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
 use crate::index::index_format::{HEADER_SIZE, IndexFormat};
 use crate::index::index_table::IndexTable;
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
@@ -47,18 +45,15 @@ fn version(sequence: u64) -> BatchVersion {
     BatchVersion { epoch: 1, sequence }
 }
 
-/// Offset of the fixture member inside its batch payload (the descriptor's
-/// `offset`, which excludes the outer native CRC header).
+/// Offset of the fixture member inside its batch (the descriptor's `offset`).
 const DESCRIPTOR_OFFSET: u32 = 8;
-/// Native CRC frame header in front of every batch payload.
-const CRC_HEADER: u64 = 8;
 
 /// Where `VersionPosition::member` puts the member frame of a batch at
 /// `batch_offset`: the address a read fetches, not the batch address. The
 /// literal layout is pinned by `the_fixture_member_address_is_the_member_frame`
 /// and `position/tests.rs`.
 fn member_offset(batch_offset: u64) -> u64 {
-    batch_offset + CRC_HEADER + u64::from(DESCRIPTOR_OFFSET)
+    batch_offset + u64::from(DESCRIPTOR_OFFSET)
 }
 
 fn position(sequence: u64, offset: u64) -> VersionPosition {
@@ -81,9 +76,7 @@ fn position(sequence: u64, offset: u64) -> VersionPosition {
             key_len: 4,
             value_offset: 14,
             value_len: 2,
-            checksum: MemberChecksum(0),
         },
-        crc32fast::hash(b"value"),
     )
     .expect("valid test position")
 }
@@ -610,16 +603,12 @@ fn a_forced_pass_whose_cut_moved_is_an_ordinary_store() {
 }
 
 /// Layout pin for the fixture: the stored address is the member frame, i.e. the
-/// batch offset plus the native CRC header plus the descriptor offset, never the
-/// batch address (EFFECTIVE §1).
+/// batch offset plus the descriptor offset, never the batch address (EFFECTIVE
+/// §1).
 #[test]
 fn the_fixture_member_address_is_the_member_frame() {
     let member = position(3, 128);
-    assert_eq!(
-        member.offset(),
-        144,
-        "128 + 8 (CRC header) + 8 (descriptor)"
-    );
+    assert_eq!(member.offset(), 136, "128 + 8 (descriptor)");
     assert_eq!(
         member.len(),
         24,
@@ -994,9 +983,9 @@ fn a_relocation_view_shows_a_flat_entry_above_q_and_apply_repoints_only_what_it_
 // 2-byte `[type][keyspace]` prefix, to the index decoder. Every test below
 // writes through the loader's real index WAL writer (`Loader::flush`).
 
-/// A position whose operation index and payload CRC differ per entry, so a
-/// loaded row proves those fields survive the 48-byte encoding.
-fn varied(sequence: u64, offset: u64, operation_index: u32, payload_crc: u32) -> VersionPosition {
+/// A position whose operation index differs per entry, so a loaded row proves
+/// the fields survive the encoding.
+fn varied(sequence: u64, offset: u64, operation_index: u32) -> VersionPosition {
     VersionPosition::member(
         version(sequence),
         0,
@@ -1016,9 +1005,7 @@ fn varied(sequence: u64, offset: u64, operation_index: u32, payload_crc: u32) ->
             key_len: 4,
             value_offset: 14,
             value_len: 2,
-            checksum: MemberChecksum(0),
         },
-        payload_crc,
     )
     .expect("valid varied position")
 }
@@ -1036,7 +1023,6 @@ fn assert_rows(table: &IndexTable<VersionPosition>, expected: &[(Bytes, VersionP
             expected.operation_index(),
             "{key:?}"
         );
-        assert_eq!(loaded.payload_crc(), expected.payload_crc(), "{key:?}");
         assert_eq!(loaded.location_id(), expected.location_id(), "{key:?}");
         assert_eq!(loaded.offset(), expected.offset(), "{key:?}");
         assert_eq!(loaded.len(), expected.len(), "{key:?}");
@@ -1089,7 +1075,6 @@ fn a_flushed_cell_loads_back_through_the_real_index_wal_and_agrees_with_the_read
                     10 + u64::from(key) + 100 * index as u64,
                     1_000 * u64::from(key) + 100_000 * index as u64,
                     u32::from(key) * 7,
-                    crc32fast::hash(&[key; 3]),
                 );
                 let key = Bytes::copy_from_slice(&[key; 4]);
                 data.insert(key.clone(), written);
@@ -1394,7 +1379,7 @@ fn a_flushed_blob_carries_the_v5_tag_and_load_strips_it() {
     let ks = desc.id();
     let mut data = IndexTable::<VersionPosition>::default();
     let key = Bytes::copy_from_slice(&[7; 4]);
-    let written = varied(11, 1_000, 3, 0x1234_5678);
+    let written = varied(11, 1_000, 3);
     data.insert(key.clone(), written);
     let at = table.loader().flush(ks, &data).expect("flush");
     let (_, frame) = table.loader().index_wal().read(at).expect("raw frame");
@@ -1403,8 +1388,8 @@ fn a_flushed_blob_carries_the_v5_tag_and_load_strips_it() {
         ..WalEntry::INDEX_PREFIX_SIZE + crate::distributed::hybrid::loader::BLOB_TAG_LEN];
     assert_eq!(
         tag,
-        blob_tag_bytes(5, u16::try_from(VersionPosition::LENGTH).expect("len"), 0).as_slice(),
-        "the blob carries the V5 tag after the WAL entry prefix"
+        blob_tag_bytes(6, u16::try_from(VersionPosition::LENGTH).expect("len"), 0).as_slice(),
+        "the blob carries the format tag after the WAL entry prefix"
     );
     let loaded = table.loader().load(desc, at).expect("load strips the tag");
     assert_rows(&loaded, &[(key, written)]);
@@ -1418,10 +1403,7 @@ fn an_untagged_or_v4_blob_is_refused_by_load() {
     let desc = table.shape().iter_ks().next().expect("keyspace");
     let ks = desc.id();
     let mut data = IndexTable::<VersionPosition>::default();
-    data.insert(
-        Bytes::copy_from_slice(&[7; 4]),
-        varied(11, 1_000, 3, 0x1234_5678),
-    );
+    data.insert(Bytes::copy_from_slice(&[7; 4]), varied(11, 1_000, 3));
     let body = desc.index_format().serialize_index(&data, desc);
     let at = write_raw_index_blob(&table, ks, body);
 
@@ -1435,7 +1417,7 @@ fn an_untagged_or_v4_blob_is_refused_by_load() {
         "{load_error}"
     );
     assert!(
-        load_error.to_string().contains("no V5 format tag"),
+        load_error.to_string().contains("no format tag"),
         "{load_error}"
     );
 }
@@ -1461,10 +1443,7 @@ fn lookup_and_scan_readers_start_at_the_blob_body() {
         let ks = desc.id();
         let loader = table.loader();
         let mut data = IndexTable::<VersionPosition>::default();
-        data.insert(
-            Bytes::copy_from_slice(&[7; 4]),
-            varied(11, 1_000, 3, 0x1234_5678),
-        );
+        data.insert(Bytes::copy_from_slice(&[7; 4]), varied(11, 1_000, 3));
         let at = loader.flush(ks, &data).expect("tagged blob");
         // Move the index writer past the mmap window so the readers take the
         // syscall path.
@@ -1530,18 +1509,15 @@ fn a_wrong_format_or_position_length_tag_is_refused() {
     let desc = table.shape().iter_ks().next().expect("keyspace");
     let ks = desc.id();
     let mut data = IndexTable::<VersionPosition>::default();
-    data.insert(
-        Bytes::copy_from_slice(&[7; 4]),
-        varied(11, 1_000, 3, 0x1234_5678),
-    );
+    data.insert(Bytes::copy_from_slice(&[7; 4]), varied(11, 1_000, 3));
     let body = desc.index_format().serialize_index(&data, desc);
 
     let good_len = u16::try_from(VersionPosition::LENGTH).expect("position length");
     let wrong_len = good_len + 1;
     let cases: Vec<(u32, u16, u16, String)> = vec![
         (4, good_len, 0, "format tag is 4".to_owned()),
-        (5, wrong_len, 0, format!("position length is {wrong_len}")),
-        (5, good_len, 1, "reserved bytes are nonzero".to_owned()),
+        (6, wrong_len, 0, format!("position length is {wrong_len}")),
+        (6, good_len, 1, "reserved bytes are nonzero".to_owned()),
     ];
     for (format, position_len, reserved, needle) in cases {
         let mut tagged = blob_tag_bytes(format, position_len, reserved);

@@ -10,7 +10,7 @@
 //! [`model`] runs random interleavings against an oracle; the tests here pin the
 //! orders that matter one by one.
 
-use super::{CRC_HEADER, DESCRIPTOR_OFFSET, version};
+use super::{DESCRIPTOR_OFFSET, version};
 use crate::distributed::codec::RecordKind;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
@@ -18,9 +18,7 @@ use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::table::{
     HybridTable, PublishedMutation, RelocationApply, ResolvedValue,
 };
-use crate::distributed::types::{
-    BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor,
-};
+use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
 use crate::failpoints::FailPoint;
 use crate::index::index_format::IndexIterCaches;
 use crate::index::levels::IndexLevels;
@@ -43,7 +41,7 @@ fn batch_offset(sequence: u64, operation_index: u32) -> u64 {
 
 /// The member address the index holds for that batch offset.
 fn member_address(batch_offset: u64) -> u64 {
-    batch_offset + CRC_HEADER + u64::from(DESCRIPTOR_OFFSET)
+    batch_offset + u64::from(DESCRIPTOR_OFFSET)
 }
 
 fn at(sequence: u64, operation_index: u32) -> VersionPosition {
@@ -66,9 +64,7 @@ fn at(sequence: u64, operation_index: u32) -> VersionPosition {
             key_len: 4,
             value_offset: 14,
             value_len: 2,
-            checksum: MemberChecksum(0),
         },
-        crc32fast::hash(b"value"),
     )
     .expect("valid test position")
 }

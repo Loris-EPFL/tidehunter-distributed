@@ -61,10 +61,13 @@ fn batch(sequence: u64) -> CompleteBatch {
     };
     CompleteBatch::new(
         &shape(),
-        BatchId {
-            database: [7; 16],
-            operation: (sequence as u128).to_be_bytes(),
-        },
+        BatchId::of_version(
+            [7; 16],
+            BatchVersion {
+                epoch: EPOCH,
+                sequence,
+            },
+        ),
         BatchVersion {
             epoch: EPOCH,
             sequence,
@@ -151,7 +154,6 @@ fn publish_refuses_a_receipt_of_another_batch_before_touching_the_index() {
 /// them, so a reader never observes half of a batch.
 #[test]
 fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
-    use crate::crc::CrcFrame;
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::table::HybridTable;
@@ -169,10 +171,13 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
     };
     let batch = CompleteBatch::new(
         &plain,
-        BatchId {
-            database: [7; 16],
-            operation: [9; 16],
-        },
+        BatchId::of_version(
+            [7; 16],
+            BatchVersion {
+                epoch: EPOCH,
+                sequence: 0,
+            },
+        ),
         BatchVersion {
             epoch: EPOCH,
             sequence: 0,
@@ -258,15 +263,9 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
         assert_eq!(found.operation_index(), operation);
         assert_eq!(
             found.offset(),
-            address.offset
-                + CrcFrame::CRC_HEADER_LENGTH as u64
-                + u64::from(reference.descriptor.offset)
+            address.offset + u64::from(reference.descriptor.offset)
         );
         assert_eq!(found.len(), reference.descriptor.len);
-        // A reader checks this CRC over the member's native entry.
-        let entry = reference.descriptor.offset as usize;
-        let payload = &batch.encoded()[entry + 8..entry + reference.descriptor.len as usize];
-        assert_eq!(found.payload_crc(), crc32fast::hash(payload));
     }
 }
 

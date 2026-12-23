@@ -26,8 +26,7 @@ use std::fmt;
 /// Publish one complete batch into the coordinator's native index: insert
 /// every member at its version-carrying position, or apply a `DropCells`
 /// range at this version. One call per batch, so no reader observes a
-/// partially inserted batch. The per-member payload CRCs were computed at
-/// encode time, so this path does no O(value) work under the lock.
+/// partially inserted batch. This path does no O(value) work under the lock.
 ///
 /// The batch is one this process validated and encoded; untrusted bytes must
 /// pass `CompleteBatch::decode` first.
@@ -45,10 +44,7 @@ pub(crate) fn publish(
     // The receipt must name this batch and this version: anything else is a
     // substitution.
     let version = batch.version();
-    if receipt.id() != batch.id()
-        || receipt.version() != version
-        || receipt.digest() != batch.digest()
-    {
+    if receipt.id() != batch.id() || receipt.version() != version {
         return Err(NativePublicationError::ReceiptMismatch);
     }
     // Every flush and promotion cut is at most the applied prefix, so a
@@ -90,9 +86,8 @@ pub(crate) fn publish(
 
 /// The index rows one complete batch inserts, in batch order. Every position
 /// is derived from the trusted durable receipt: the member frame the read path
-/// fetches (`batch offset + batch CRC header + descriptor offset`) and the
-/// CRC-32 of its payload computed at encode time, which a reader verifies
-/// without the `BatchId` that the member's identity checksum needs.
+/// fetches (`batch offset + descriptor offset`) and the
+/// CRC-32 of its entry, as its record header carries it.
 fn published_members<'a, E>(
     members: &mut SmallVec<[PublishedMutation<'a>; 16]>,
     batch: &'a CompleteBatch,
@@ -114,9 +109,6 @@ fn published_members<'a, E>(
             .record_reference(address, index)
             .map_err(NativePublicationError::Codec)?;
         let descriptor = reference.descriptor;
-        let payload_crc = batch
-            .member_payload_crc(&descriptor)
-            .ok_or(NativePublicationError::InvalidRouting)?;
         let key = mutation
             .point_key()
             .ok_or(NativePublicationError::InvalidRouting)?;
@@ -130,7 +122,6 @@ fn published_members<'a, E>(
                 address,
                 descriptor.operation_index,
                 descriptor,
-                payload_crc,
             )
             .map_err(NativePublicationError::Position)?,
             value: match mutation {

@@ -34,7 +34,8 @@
 //! device only through the submission that follows. An assembly dropped before
 //! its seal therefore leaves no byte at any WAL position (design I5).
 
-use crate::distributed::group::{LiveFrame, live_member_block_len, member_block_crc};
+use crate::distributed::frame::Stream;
+use crate::distributed::group::{LiveFrame, live_member_block_len};
 use crate::distributed::tcp::TcpError;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 #[cfg(test)]
@@ -77,7 +78,6 @@ fn lane_count() -> usize {
 
 // The member header is one 4-byte length and one 4-byte CRC; the frame header
 // constant names the same eight bytes, and `fill_block` splits the block there.
-const _: () = assert!(crate::distributed::group::FRAME_HEADER_LEN == 8);
 
 /// One member copy: its stage generation, its member index, its destination
 /// payload offset and the block it fills.
@@ -88,7 +88,6 @@ struct LaneJob {
     /// encoding and its zero padding.
     block: Vec<u8>,
     encoded: minibytes::Bytes,
-    encoded_crc: Option<u32>,
 }
 
 /// One filled block on its way back to the ordering thread.
@@ -288,7 +287,6 @@ impl LeasedLanes {
                 member: index as u16,
                 block,
                 encoded: batch.encoded().clone(),
-                encoded_crc: batch.encoded_crc(),
             };
             match self.lanes[lane].jobs.try_send(job) {
                 Ok(()) => {
@@ -296,8 +294,7 @@ impl LeasedLanes {
                     assembly.lane_jobs += 1;
                 }
                 Err(TrySendError::Full(job)) | Err(TrySendError::Disconnected(job)) => {
-                    assembly.blocks[index] =
-                        Some(fill_block(job.block, &job.encoded, job.encoded_crc));
+                    assembly.blocks[index] = Some(fill_block(job.block, &job.encoded));
                     assembly.inline_jobs += 1;
                 }
             }
@@ -319,34 +316,37 @@ impl LeasedLanes {
         &mut self,
         group: &LiveFrame,
         assembly: &mut FrameAssembly,
+        stream: &Stream,
+        offset: u64,
         frame: &mut [u8],
     ) -> Result<(), TcpError> {
         if !assembly.lane {
-            return group.encode_into(frame).map_err(TcpError::component);
+            return group
+                .encode_into(stream, offset, frame)
+                .map_err(TcpError::component);
         }
         self.drain_returned(assembly);
         if assembly.pending != 0 || assembly.blocks.iter().any(Option::is_none) {
             // A lane that missed this frame's turn: encode here, and let its
             // late block be recycled by a later seal.
-            return group.encode_into(frame).map_err(TcpError::component);
+            return group
+                .encode_into(stream, offset, frame)
+                .map_err(TcpError::component);
         }
         #[cfg(test)]
         {
             assembly.used_blocks = true;
         }
-        let mut offset = crate::distributed::group::GROUP_HEADER_LEN;
-        for block in assembly.blocks.iter().flatten() {
-            let end = offset + block.len();
-            let dst = frame
-                .get_mut(
-                    crate::distributed::group::FRAME_HEADER_LEN + offset
-                        ..crate::distributed::group::FRAME_HEADER_LEN + end,
-                )
-                .ok_or_else(|| TcpError::new("leased copy block exceeds its frame"))?;
-            dst.copy_from_slice(block);
-            offset = end;
+        for (block, at) in assembly.blocks.iter().flatten().zip(group.batch_offsets()) {
+            let at = at as usize;
+            frame
+                .get_mut(at..at + block.len())
+                .ok_or_else(|| TcpError::new("leased copy block exceeds its frame"))?
+                .copy_from_slice(block);
         }
-        group.seal_prefilled(frame).map_err(TcpError::component)
+        group
+            .seal_prefilled(stream, offset, frame)
+            .map_err(TcpError::component)
     }
 
     /// Return a sealed assembly's blocks to the pool. Call only after the frame
@@ -467,14 +467,12 @@ impl Drop for LeasedLanes {
     }
 }
 
-/// Fill one member block: its 4-byte length, its CRC and its encoding, then
-/// zero its padding. Runs on a lane, or inline when the lane could not take it.
-fn fill_block(mut block: Vec<u8>, encoded: &[u8], carried_crc: Option<u32>) -> Vec<u8> {
-    let (header, body) = block.split_at_mut(crate::distributed::group::FRAME_HEADER_LEN);
-    header[..4].copy_from_slice(&(encoded.len() as u32).to_be_bytes());
-    header[4..].copy_from_slice(&member_block_crc(encoded, carried_crc).to_be_bytes());
-    body[..encoded.len()].copy_from_slice(encoded);
-    body[encoded.len()..].fill(0);
+/// Fill one member block: the batch and its zero padding. Runs on a lane, or
+/// inline when the lane could not take it.
+fn fill_block(mut block: Vec<u8>, encoded: &[u8]) -> Vec<u8> {
+    let (body, padding) = block.split_at_mut(encoded.len());
+    body.copy_from_slice(encoded);
+    padding.fill(0);
     block
 }
 
@@ -488,7 +486,7 @@ impl LeasedLanes {
 
 fn lane_loop(jobs: Receiver<LaneJob>, ready: SyncSender<LaneDone>) {
     while let Ok(job) = jobs.recv() {
-        let block = fill_block(job.block, &job.encoded, job.encoded_crc);
+        let block = fill_block(job.block, &job.encoded);
         if ready
             .send(LaneDone {
                 stage: job.stage,

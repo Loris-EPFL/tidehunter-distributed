@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 pub struct LiveRecoveryEntry {
     pub receipt: DurableBatch,
+    /// The batch header's kind and record count word, as the owner accepted it.
+    pub kind_count: [u8; 4],
     pub segment: LiveWalSegment,
     pub binding: LiveTargetBinding,
     pub offset: u64,
@@ -810,6 +812,7 @@ impl Client {
                     }
                     entries.push(LiveRecoveryEntry {
                         receipt: entry.receipt.durable(),
+                        kind_count: entry.kind_count,
                         segment: entry.segment,
                         binding: entry.binding,
                         offset: entry.offset,

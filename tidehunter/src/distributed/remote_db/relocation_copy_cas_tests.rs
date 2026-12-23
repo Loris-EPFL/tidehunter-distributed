@@ -2,7 +2,8 @@
 //! its re-point keeps the newer position; the pass installs no stale copy.
 
 use super::copy_durable_pass_tests::{
-    KIB, VALUE, WAIT, fill, fixture_with_batch_bytes, newest_cut, open, shape,
+    KIB, SURVIVORS, VALUE, WAIT, fill, fill_value, fixture_with_batch_bytes, key, newest_cut, open,
+    shape,
 };
 use super::*;
 use crate::distributed::sui::Db;
@@ -19,6 +20,38 @@ fn position(db: &Db, ks: KeySpace, key: &[u8]) -> (u64, u64) {
         .resolve_address(table.locations())
         .expect("the indexed position resolves");
     (address.segment_generation, address.offset)
+}
+
+/// Damage between the verified source read and the encode of the copy would
+/// make a valid record of wrong bytes: the copy is rejected and every
+/// survivor keeps its value.
+#[test]
+fn a_copy_that_differs_from_its_source_record_is_not_installed() {
+    let fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    let db = open(&fixture);
+    let ks = fill(&db);
+    db.remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .relocation_damage_copy = true;
+    let report = db
+        .remote_for_test()
+        .relocation_pass(false, &AtomicBool::new(false))
+        .expect("relocation pass");
+    assert_eq!(report.rejected_survivors, 1, "{report:?}");
+    for sequence in 0..SURVIVORS {
+        let value = db
+            .get(ks, &key(sequence))
+            .expect("read after the pass")
+            .expect("the survivor is indexed");
+        assert_eq!(
+            value.as_ref(),
+            fill_value(sequence).as_slice(),
+            "{sequence}"
+        );
+    }
+    db.wait_for_background_threads_to_finish().unwrap();
 }
 
 /// A survivor rewritten while the pass is parked between its copy and its

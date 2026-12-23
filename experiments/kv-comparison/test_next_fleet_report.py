@@ -11,23 +11,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-import matched_settings
 import next_fleet_report as report
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures/rehearsal-95321acc.tar.xz"
 READ_CELL = "REH-NXW1-paper-next-w1-4096"
-
-
-def drop_removed_settings(root):
-    """Remove the config keys the fixture's engine had and the settings table no
-    longer lists."""
-    for path in root.rglob("*.json"):
-        document = json.loads(path.read_text())
-        config = isinstance(document, dict) and document.get("remote_database_config")
-        if config:
-            for key in set(config) - set(matched_settings.REMOTE_CONFIG_FIELDS):
-                del config[key]
-            path.write_text(json.dumps(document))
 
 
 class ReportTest(unittest.TestCase):
@@ -37,7 +24,6 @@ class ReportTest(unittest.TestCase):
         cls.evidence = Path(cls.temp.name)
         with tarfile.open(FIXTURE) as bundle:
             bundle.extractall(cls.evidence, filter="data")
-        drop_removed_settings(cls.evidence / "round")
         cls.manifest = json.loads((cls.evidence / "manifest.json").read_text())
         cls.receipts = [json.loads(path.read_text())
                         for path in cls.evidence.glob("*.build.json")]

@@ -810,7 +810,6 @@ impl PublisherHandle {
         let version = receipt.version();
         if core.sequencer.generation(sequence) != Some(sequence)
             || data.id != receipt.id()
-            || data.digest != Some(receipt.digest())
             || data.publication.is_none()
             || data.receipt.is_some()
         {

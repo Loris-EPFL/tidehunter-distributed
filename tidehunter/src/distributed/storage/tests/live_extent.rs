@@ -34,83 +34,44 @@ fn fixture_in_partition(partition: u32) -> (tempdir::TempDir, PartitionConfig, P
     (temp, config, log)
 }
 
-fn encoded(config: &PartitionConfig, items: Vec<CompleteBatch>) -> (CompleteGroup, Vec<u8>) {
+/// The frame of `items` at log offset `offset` of this stream.
+fn encoded(
+    config: &PartitionConfig,
+    items: Vec<CompleteBatch>,
+    offset: u64,
+) -> (CompleteGroup, Vec<u8>) {
     let group =
-        CompleteGroup::new_live(&shape(), items, config.batch_limits, config.group_limits).unwrap();
-    let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+        CompleteGroup::new(&shape(), items, config.batch_limits, config.group_limits).unwrap();
+    let (_, frame) = LiveGroupDescriptor::from_group(&group, &log_stream(config), offset).unwrap();
     (group, frame)
 }
 
-/// The adoption chain after `group`'s receipts, from the chain before them.
-fn chain(previous: u32, group: &CompleteGroup, receipts: &[AppendedBatch]) -> u32 {
-    receipts
-        .iter()
-        .zip(group.batch_offsets())
-        .fold(previous, |chain, (receipt, offset)| {
-            extend_live_receipt_digest(chain, *receipt, group.batch_crc(*offset))
-        })
+fn frame_crc(frame: &[u8]) -> u32 {
+    u32::from_be_bytes(frame[4..8].try_into().unwrap())
+}
+
+/// The adoption chain after `frame`, from the chain before it.
+fn chain(previous: u32, frame: &[u8]) -> u32 {
+    extend_live_receipt_digest(previous, frame_crc(frame))
 }
 
 #[test]
-fn the_adoption_chain_notices_order_changed_fields_and_a_missing_batch() {
+fn the_adoption_chain_notices_order_a_changed_frame_and_a_missing_one() {
     let (_temp, config, _log) = fixture();
-    let [a, b] = [0, 1].map(|n| {
-        let (group, frame) = encoded(&config, vec![batch(&config, n)]);
-        let receipt = expected(&config, &group, n * 4096, frame.len())[0];
-        (receipt, group.batch_crc(group.batch_offsets()[0]))
-    });
-    let chain_of = |batches: &[(AppendedBatch, u32)]| {
-        batches.iter().fold(0, |chain, &(receipt, crc)| {
-            extend_live_receipt_digest(chain, receipt, crc)
-        })
+    let (_, a) = encoded(&config, vec![batch(&config, 0)], 0);
+    let (_, b) = encoded(&config, vec![batch(&config, 1)], a.len() as u64);
+    let [a, b] = [frame_crc(&a), frame_crc(&b)];
+    let chain_of = |crcs: &[u32]| {
+        crcs.iter()
+            .fold(0, |chain, &crc| extend_live_receipt_digest(chain, crc))
     };
     let proof = chain_of(&[a, b]);
-    let (receipt, crc) = b;
-    let mut version = receipt.version();
-    version.sequence += 1;
-    let mut address = receipt.address();
-    address.offset += 8;
-    let changed = [
+    for (name, crcs) in [
         ("swapped", vec![b, a]),
         ("missing", vec![a]),
-        (
-            "version",
-            vec![
-                a,
-                (
-                    AppendedBatch::from_parts(
-                        receipt.id(),
-                        version,
-                        receipt.digest(),
-                        receipt.address(),
-                    ),
-                    crc,
-                ),
-            ],
-        ),
-        (
-            "address",
-            vec![
-                a,
-                (
-                    AppendedBatch::from_parts(
-                        receipt.id(),
-                        receipt.version(),
-                        receipt.digest(),
-                        address,
-                    ),
-                    crc,
-                ),
-            ],
-        ),
-        ("crc", vec![a, (receipt, crc ^ 1)]),
-    ];
-    for (name, batches) in changed {
-        assert_ne!(
-            chain_of(&batches),
-            proof,
-            "{name} batch list kept the chain"
-        );
+        ("changed", vec![a, b ^ 1]),
+    ] {
+        assert_ne!(chain_of(&crcs), proof, "{name} frame list kept the chain");
     }
 }
 
@@ -123,10 +84,14 @@ fn write(extent: &LiveWriteExtent, offset: u64, bytes: &[u8]) {
         .unwrap();
 }
 
+/// The extent close marker after the frames ending at `offset`, where the
+/// coordinator writes it.
 fn skip(extent: &LiveWriteExtent, offset: u64) {
-    let mut block = [0; 4096];
-    block[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());
-    write(extent, offset, &block);
+    write(
+        extent,
+        tail_marker_offset(offset, extent.end),
+        CrcFrame::skip_marker().as_ref(),
+    );
 }
 
 fn expected(
@@ -155,7 +120,7 @@ fn close_for_preparation(
     extent: &LiveWriteExtent,
     sequence: u64,
 ) {
-    let (_, frame) = encoded(config, vec![batch(config, sequence)]);
+    let (_, frame) = encoded(config, vec![batch(config, sequence)], extent.start);
     write(extent, extent.start, &frame);
     skip(extent, extent.start + frame.len() as u64);
     log.adopt_live_extent(
@@ -179,7 +144,7 @@ fn prepared_boundary() -> (
     close_for_preparation(&log, &config, &first, 0);
     let current = log.lease_live_extent(authority(&config)).unwrap().0;
     assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
-    let (_, frame) = encoded(&config, vec![batch(&config, 1)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 1)], current.start);
     write(&current, current.start, &frame);
     log.adopt_live_extent(
         authority(&config),
@@ -191,25 +156,30 @@ fn prepared_boundary() -> (
     (temp, config, Arc::new(log), current)
 }
 
-/// Two fragments: v0 and v1 then a skip marker at 8192 in fragment 0, v2 at the start
+/// Two fragments: v0 and v1 then a skip marker at 4096 in fragment 0, v2 at the start
 /// of fragment 1. With `damaged`, unsynced bytes inside v1 stop the scan there and
 /// recovery probes fragment 1. Returns the stream path and fragment 1's start.
 fn two_fragment_stream(damaged: bool) -> (tempdir::TempDir, PartitionConfig, u64) {
     let (temp, config, log) = fixture();
     let first = log.lease_live_extent(authority(&config)).unwrap().0;
+    let mut end = 0;
+    let mut second_frame = 0;
     for n in 0..2 {
-        let (_, frame) = encoded(&config, vec![batch(&config, n)]);
-        write(&first, n * 4096, &frame);
+        let (_, frame) = encoded(&config, vec![batch(&config, n)], end);
+        write(&first, end, &frame);
+        second_frame = end;
+        end += frame.len() as u64;
     }
-    skip(&first, 8192);
-    log.adopt_live_extent(authority(&config), first.token, 8192, true)
+    skip(&first, end);
+    log.adopt_live_extent(authority(&config), first.token, end, true)
         .unwrap();
     let second = log.lease_live_extent(authority(&config)).unwrap().0;
     assert_eq!(second.start, config.fragment_bytes);
-    let (_, frame) = encoded(&config, vec![batch(&config, 2)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 2)], second.start);
     write(&second, second.start, &frame);
     if damaged {
-        write(&first, 4096 + 100, &[0x5a; 16]);
+        // Inside v1's first record.
+        write(&first, second_frame + 40, &[0x5a; 16]);
     }
     drop(log);
     (temp, config, second.start)
@@ -282,7 +252,7 @@ fn cold_record(
     extent: &LiveWriteExtent,
     sequence: u64,
 ) -> (ValueRecordReference, Vec<u8>) {
-    let (group, frame) = encoded(config, vec![batch(config, sequence)]);
+    let (group, frame) = encoded(config, vec![batch(config, sequence)], extent.start);
     write(extent, extent.start, &frame);
     let receipt = expected(config, &group, extent.start, frame.len())[0];
     (
@@ -317,7 +287,7 @@ fn owner_events_trace_preparation_and_position_proof_in_order() {
     assert_eq!(dropped, 0);
     let before = before.len();
     assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 0)], extent.start);
     write(&extent, extent.start, &frame);
     let through = extent.start + frame.len() as u64;
     assert!(log.persist_wal_through(through).unwrap() >= through);
@@ -779,7 +749,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
         let log = Arc::new(log);
         log.attach_frontier(&DurabilityConfig::default()).unwrap();
         let first = log.lease_live_extent(authority(&config)).unwrap().0;
-        let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
+        let (group, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
         log.adopt_live_extent(authority(&config), first.token, frame.len() as u64, false)
             .unwrap();
@@ -811,7 +781,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
                 )
                 .unwrap();
                 let current = log.lease_live_extent(authority(&config)).unwrap().0;
-                let (group, bytes) = encoded(&config, vec![batch(&config, 1)]);
+                let (group, bytes) = encoded(&config, vec![batch(&config, 1)], current.start);
                 write(&current, current.start, &bytes);
                 acknowledged_end = current.start + bytes.len() as u64;
                 skip(&current, acknowledged_end);
@@ -847,12 +817,12 @@ fn prepared_file_crash_cuts_recover_acknowledged_state() {
                 assert_eq!(next.end, config.wal_file_bytes + config.fragment_bytes);
                 assert_eq!(log.synced_frontier(), 0);
                 // Preserve only a frame prefix and leave the unwritten body
-                // zero. Force a bad CRC for this exact torn body so rejection
-                // does not depend on the checksum of omitted bytes.
-                let (_, bytes) = encoded(&config, vec![batch(&config, 2)]);
+                // zero. Force a bad CRC so rejection does not depend on the
+                // checksum of omitted bytes.
+                let (_, bytes) = encoded(&config, vec![batch(&config, 2)], next.start);
                 let mut torn = vec![0; bytes.len()];
-                torn[..128].copy_from_slice(&bytes[..128]);
-                let crc = crc32fast::hash(&torn[8..]) ^ 1;
+                torn[..64].copy_from_slice(&bytes[..64]);
+                let crc = frame_crc(&bytes) ^ 1;
                 torn[4..8].copy_from_slice(&crc.to_be_bytes());
                 write(&next, next.start, &torn);
                 paused_sync = Some((resume, sync));
@@ -982,50 +952,42 @@ fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
     )
     .unwrap();
     let mut receipts = Vec::new();
-    let mut crcs = Vec::new();
+    let mut ends = Vec::new();
+    let mut digest = 0;
+    let mut end = extent.start;
     for n in 0..3 {
-        let (group, frame) = encoded(&config, vec![batch(&config, n)]);
-        write(&extent, extent.start + n * 4096, &frame);
+        let (group, frame) = encoded(&config, vec![batch(&config, n)], end);
+        write(&extent, end, &frame);
         let actual = append_live_fixture(&reserved, &config, n);
-        assert_eq!(
-            expected(&config, &group, extent.start + n * 4096, frame.len()),
-            vec![actual]
-        );
+        assert_eq!(expected(&config, &group, end, frame.len()), vec![actual]);
         receipts.push(actual);
-        crcs.push(group.batch_crc(group.batch_offsets()[0]));
+        digest = chain(digest, &frame);
+        end += frame.len() as u64;
+        ends.push((end, digest));
     }
     let (first, profile) = log
-        .adopt_live_extent(authority(&config), extent.token, 4096, false)
+        .adopt_live_extent(authority(&config), extent.token, ends[0].0, false)
         .unwrap();
     assert_eq!(profile.frames, 1);
     assert!(profile.adopt_ns > 0);
     assert_eq!((profile.close_scan_ns, profile.close_scan_bytes), (0, 0));
     assert_eq!(first.receipt_count, 1);
-    assert_eq!(
-        first.receipt_digest,
-        extend_live_receipt_digest(0, receipts[0], crcs[0])
-    );
+    assert_eq!(first.receipt_digest, ends[0].1);
     let (second, profile) = log
-        .adopt_live_extent(authority(&config), extent.token, 12288, false)
+        .adopt_live_extent(authority(&config), extent.token, end, false)
         .unwrap();
     assert_eq!(profile.frames, 2);
-    let digest = receipts
-        .iter()
-        .zip(&crcs)
-        .fold(0, |digest, (receipt, &crc)| {
-            extend_live_receipt_digest(digest, *receipt, crc)
-        });
     assert_eq!(second.receipt_count, 3);
     assert_eq!(second.receipt_digest, digest);
     assert_eq!(log.receipt_page(0, 3).unwrap(), receipts);
     assert_eq!(
-        log.adopt_live_extent(authority(&config), extent.token, 12288, false)
+        log.adopt_live_extent(authority(&config), extent.token, end, false)
             .unwrap()
             .0,
         second
     );
     assert_eq!(
-        log.adopt_live_extent(authority(&config), extent.token, 4096, false)
+        log.adopt_live_extent(authority(&config), extent.token, ends[0].0, false)
             .unwrap()
             .0,
         second

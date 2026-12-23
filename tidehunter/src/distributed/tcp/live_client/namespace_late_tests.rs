@@ -18,7 +18,6 @@ use crate::distributed::nvmeof::live_connect::{
 };
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
-use crate::distributed::remote_db::FramePacking;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::io;
@@ -29,7 +28,6 @@ use std::time::{Duration, Instant};
 fn writer(fixture: &Fixture) -> Client {
     let mut client = fixture.writer();
     client.leased_test_resume(true);
-    client.set_frame_packing(FramePacking::Pack);
     let config = client.live_config.as_mut().expect("a configured writer");
     config.io_timeout_ms = 60_000;
     config.connect_timeout_ms = 5_000;

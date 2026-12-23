@@ -52,7 +52,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// `[len u32][checksum u32]` in front of every member frame of a batch payload.
+/// `[len u32][entry CRC u32]` in front of every member frame of a batch payload.
 /// `RecordDescriptor::offset` points at it, so the member's own bytes start
 /// `MEMBER_HEADER_LEN` later. Mirrors the codec's private constant of the same
 /// name; the two must change together.
@@ -732,12 +732,6 @@ impl BatchCursor {
             .ok_or(ReplaySourceError::InvalidPage(
                 "member index outside the batch mutations",
             ))?;
-        let payload_crc =
-            self.batch
-                .member_payload_crc(descriptor)
-                .ok_or(ReplaySourceError::InvalidPage(
-                    "member frame outside the batch payload",
-                ))?;
         let operation_index = u32::try_from(index).map_err(|_| {
             ReplaySourceError::InvalidPage("member index exceeds the position encoding")
         })?;
@@ -761,7 +755,6 @@ impl BatchCursor {
             self.address,
             operation_index,
             *descriptor,
-            payload_crc,
         )
         .map_err(ReplaySourceError::Position)?;
         self.next_member += 1;

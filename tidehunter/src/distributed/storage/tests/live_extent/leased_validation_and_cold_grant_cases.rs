@@ -24,7 +24,11 @@ fn leased_round_byte_cap_and_oversized_frame_bound_validation_work() {
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let mut end = 0;
         for (sequence, size) in sizes.into_iter().enumerate() {
-            let (_, frame) = encoded(&config, vec![sized_batch(&config, sequence as u64, size)]);
+            let (_, frame) = encoded(
+                &config,
+                vec![sized_batch(&config, sequence as u64, size)],
+                end,
+            );
             write(&extent, end, &frame);
             end += frame.len() as u64;
         }
@@ -45,13 +49,14 @@ fn leased_validation_keeps_abandoned_reservation_recovery_exclusive() {
     let (temp, config, log) = fixture();
     let log = Arc::new(log);
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
+    let through = frame.len() as u64;
     write(&extent, 0, &frame);
     let (entered, resume) = log.pause_live(LivePausePoint::ValidatedBeforePublish);
     let adopter = log.clone();
     let token = extent.token;
     let auth = authority(&config);
-    let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, 4096, false));
+    let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, through, false));
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(
         PartitionLog::recover_live_sealed(&temp.path().join("stream"), &config, metrics(), || Ok(
@@ -73,7 +78,11 @@ fn leased_read_waits_for_validated_prefix_publication() {
     let mut end = 0;
     let mut reference = None;
     for sequence in 0..2 {
-        let (group, frame) = encoded(&config, vec![sized_batch(&config, sequence, 600 * 1024)]);
+        let (group, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence, 600 * 1024)],
+            end,
+        );
         let receipt = expected(&config, &group, end, frame.len())[0];
         reference = Some(
             group.batches()[0]
@@ -123,17 +132,16 @@ fn leased_seal_self_adoption_adopts_and_syncs_every_frame() {
         .unwrap(),
     );
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let mut end = 0;
     for sequence in 0..4 {
-        write(
-            &extent,
-            sequence * 4096,
-            &encoded(&config, vec![batch(&config, sequence)]).1,
-        );
+        let (_, frame) = encoded(&config, vec![batch(&config, sequence)], end);
+        write(&extent, end, &frame);
+        end += frame.len() as u64;
     }
     log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
     assert_eq!(log.receipt_count(), 4);
-    assert_eq!(log.appended_frontier(), extent.end);
-    assert_eq!(log.synced_frontier(), extent.end);
+    assert_eq!(log.appended_frontier(), end);
+    assert_eq!(log.synced_frontier(), end);
     assert!(log.state.lock().sealed);
     assert!(log.state.lock().poison.is_none());
 }
@@ -150,10 +158,10 @@ fn leased_many_small_frames_respect_the_round_frame_budget() {
         let (group, frame) = encoded(
             &config,
             vec![sized_batch(&config, sequence as u64, 64 * 1024)],
+            end,
         );
-        let appended = expected(&config, &group, end, frame.len());
-        digest = chain(digest, &group, &appended);
-        receipts.extend(appended);
+        digest = chain(digest, &frame);
+        receipts.extend(expected(&config, &group, end, frame.len()));
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }
@@ -338,19 +346,6 @@ fn cold_grant_rejects_foreign_exact_membership_and_torn_native_frames() {
     let (reference, frame) = cold_record(&config, &extent, 0);
     let mut invalid = Vec::new();
     let mut changed = reference;
-    changed.batch_digest.0[0] ^= 1;
-    let mut member = vec![0; reference.descriptor.len as usize];
-    File::open(&extent.segment.path)
-        .unwrap()
-        .read_exact_at(
-            &mut member,
-            reference.batch_address.offset + 8 + u64::from(reference.descriptor.offset),
-        )
-        .unwrap();
-    // Scalar checksums do not authenticate the complete-batch digest.
-    assert!(CompleteBatch::decode_record(&shape(), &changed, member.into()).is_ok());
-    invalid.push(changed);
-    let mut changed = reference;
     changed.batch_id.operation[0] ^= 1;
     invalid.push(changed);
     let mut changed = reference;
@@ -377,7 +372,7 @@ fn cold_grant_rejects_foreign_exact_membership_and_torn_native_frames() {
     }
     // Preserve the scalar bytes/checksum but tear a different part of the full
     // native batch: self-consistent scalar verification is not membership.
-    let scalar_start = reference.batch_address.offset + 8 + u64::from(reference.descriptor.offset);
+    let scalar_start = reference.batch_address.offset + u64::from(reference.descriptor.offset);
     assert!(scalar_start > reference.batch_address.offset + 8);
     write(&extent, reference.batch_address.offset + 8, &[0xff]);
     assert!(log.resolve_live_record(&reference).is_err());
@@ -461,7 +456,7 @@ fn cold_grant_rechecks_promotion_and_retains_pin_through_retirement() {
         .0;
     let (_, bytes) = cold_record(&config, &first, 0);
     skip(&first, first.start + bytes.len() as u64);
-    let (reference, _) = cold_record(&config, &next, 1);
+    let (reference, next_frame) = cold_record(&config, &next, 1);
     let (entered, resume) = log.pause_live(LivePausePoint::ColdReadBeforePin);
     let reader = log.clone();
     let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
@@ -473,8 +468,13 @@ fn cold_grant_rechecks_promotion_and_retains_pin_through_retirement() {
         true,
     )
     .unwrap();
-    log.adopt_live_extent(authority(&config), next.token, next.start + 4096, false)
-        .unwrap();
+    log.adopt_live_extent(
+        authority(&config),
+        next.token,
+        next.start + next_frame.len() as u64,
+        false,
+    )
+    .unwrap();
     resume.send(()).unwrap();
     let lease = read.join().unwrap().unwrap();
     log.seal_live_epoch(authority(&config), || Ok(())).unwrap();

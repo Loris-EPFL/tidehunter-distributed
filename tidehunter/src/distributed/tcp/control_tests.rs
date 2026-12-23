@@ -742,6 +742,28 @@ pub(super) mod live_fencing {
         crate::key_shape::KeyShape::from_yaml(&node.inventory.lock().config.shape_yaml).unwrap()
     }
 
+    /// The live frame of `batch` at log offset `offset`. The frame CRC names
+    /// the offset and the log of the batch's epoch.
+    pub(in crate::distributed::tcp::control) fn live_frame(
+        node: &StorageNode,
+        config: &NodeConfig,
+        batch: crate::distributed::codec::CompleteBatch,
+        offset: u64,
+    ) -> Vec<u8> {
+        let mut stream = crate::distributed::storage::log_stream(&config.partition);
+        stream.epoch = batch.version().epoch;
+        let group = CompleteGroup::new(
+            &append_shape(node),
+            vec![batch],
+            config.partition.batch_limits,
+            config.partition.group_limits,
+        )
+        .unwrap();
+        LiveGroupDescriptor::from_group(&group, &stream, offset)
+            .unwrap()
+            .1
+    }
+
     // Exercise the actual WAL/control lifecycle with the existing journal-only
     // target fixture. This is not evidence of kernel namespace I/O drain.
     pub(in crate::distributed::tcp::control) fn open_live(
@@ -1235,14 +1257,6 @@ pub(super) mod live_fencing {
         let temp = tempdir::TempDir::new("permanent-pin").unwrap();
         let (config, node) = open_live(temp.path());
         let batch = batch(&config, 1, 0);
-        let group = CompleteGroup::new_live(
-            &append_shape(&node),
-            vec![batch.clone()],
-            config.partition.batch_limits,
-            config.partition.group_limits,
-        )
-        .unwrap();
-        let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
         let log = node.inventory.lock().active(1).unwrap();
         let (preparing, resume) =
             log.pause_live(crate::distributed::storage::LivePausePoint::PrepareBeforePublish);
@@ -1252,6 +1266,7 @@ pub(super) mod live_fencing {
             panic!("expected lease")
         };
         preparing.recv_timeout(PROGRESS_CAP).unwrap();
+        let frame = live_frame(&node, &config, batch.clone(), leased.extent.start);
         fs::OpenOptions::new()
             .write(true)
             .open(&leased.extent.segment.path)
@@ -1266,7 +1281,9 @@ pub(super) mod live_fencing {
             .unwrap()
             .write_all_at(
                 &skip,
-                (leased.extent.start + frame.len() as u64) % leased.extent.segment.bytes,
+                crate::distributed::group::packed::page_ceil(
+                    leased.extent.start + frame.len() as u64,
+                ) % leased.extent.segment.bytes,
             )
             .unwrap();
         extent_exchange(
@@ -1494,14 +1511,7 @@ pub(super) mod live_fencing {
             else {
                 panic!("expected leased extent")
             };
-            let group = CompleteGroup::new_live(
-                &append_shape(&node),
-                vec![batch(&config, 1, 0)],
-                config.partition.batch_limits,
-                config.partition.group_limits,
-            )
-            .unwrap();
-            let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+            let frame = live_frame(&node, &config, batch(&config, 1, 0), leased.extent.start);
             fs::OpenOptions::new()
                 .write(true)
                 .open(&leased.extent.segment.path)
@@ -1853,14 +1863,7 @@ pub(super) mod live_fencing {
         offset: u64,
     ) -> Receipt {
         let epoch = leased.extent.segment.epoch;
-        let group = CompleteGroup::new_live(
-            &append_shape(node),
-            vec![batch(config, epoch, sequence)],
-            config.partition.batch_limits,
-            config.partition.group_limits,
-        )
-        .unwrap();
-        let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+        let frame = live_frame(node, config, batch(config, epoch, sequence), offset);
         fs::OpenOptions::new()
             .write(true)
             .open(&leased.extent.segment.path)
@@ -1883,7 +1886,6 @@ pub(super) mod live_fencing {
         Receipt {
             id: appended.id(),
             version: appended.version(),
-            digest: appended.digest(),
             address: appended.address(),
         }
     }
@@ -1946,14 +1948,12 @@ pub(super) mod live_fencing {
             panic!("expected leased extent")
         };
         for sequence in 0..extents {
-            let group = CompleteGroup::new_live(
-                &append_shape(node),
-                vec![batch(config, 1, sequence as u64)],
-                config.partition.batch_limits,
-                config.partition.group_limits,
-            )
-            .unwrap();
-            let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+            let frame = live_frame(
+                node,
+                config,
+                batch(config, 1, sequence as u64),
+                leased.extent.start,
+            );
             let file = fs::OpenOptions::new()
                 .write(true)
                 .open(&leased.extent.segment.path)
@@ -1962,8 +1962,11 @@ pub(super) mod live_fencing {
             file.write_all_at(&frame, offset).unwrap();
             let mut skip = [0; 4096];
             skip[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
-            file.write_all_at(&skip, offset + frame.len() as u64)
-                .unwrap();
+            file.write_all_at(
+                &skip,
+                crate::distributed::group::packed::page_ceil(offset + frame.len() as u64),
+            )
+            .unwrap();
             let Response::LiveAdopted(_) = extent_exchange(
                 node,
                 Request::AdoptLiveExtent {
@@ -2029,7 +2032,7 @@ pub(super) mod live_fencing {
             .unwrap()
             .read_exact_at(&mut bytes, entry.offset)
             .unwrap();
-        assert_eq!(&bytes[8..], batch(config, 1, sequence).encoded().as_ref());
+        assert_eq!(&bytes[..], batch(config, 1, sequence).encoded().as_ref());
         page
     }
 
@@ -2211,6 +2214,8 @@ pub(super) mod live_fencing {
         let temp = tempdir::TempDir::new("packed-history-page").unwrap();
         let (config, node) = open_live(temp.path());
         let shape = append_shape(&node);
+        let mut stream = crate::distributed::storage::log_stream(&config.partition);
+        stream.epoch = 1;
         let mut sequence = 0u64;
         let mut end = 0;
         let mut leased = lease(&node, 1);
@@ -2218,14 +2223,16 @@ pub(super) mod live_fencing {
             let mut page = vec![0u8; 4096];
             let mut fill = 0usize;
             for _ in 0..2 {
-                let frame = LiveFrame::new_exact(
+                let frame = LiveFrame::new(
                     &shape,
                     vec![batch(&config, 1, sequence)],
                     config.partition.batch_limits,
                     config.partition.group_limits,
                 )
                 .unwrap();
-                frame.encode_into_at(&mut page, fill).unwrap();
+                frame
+                    .encode_into_at(&stream, leased.extent.start, &mut page, fill)
+                    .unwrap();
                 fill += frame.len();
                 sequence += 1;
             }
@@ -2434,7 +2441,9 @@ pub(super) mod live_fencing {
             }
             // A later real completion proves the no-op/rejected fences did not
             // stop the old frontier. Its next control must still be able to sync.
-            let second = adopt_leased_frame(&node, &config, &leased, 1, leased.extent.start + 4096);
+            let first_end =
+                (first.address.offset + u64::from(first.address.len)).next_multiple_of(8);
+            let second = adopt_leased_frame(&node, &config, &leased, 1, first_end);
             let Response::Status(StatusReply::Database(status)) = fence(&node, 2).unwrap() else {
                 panic!("expected fenced status")
             };
@@ -2575,14 +2584,7 @@ pub(super) mod live_fencing {
                 leased.extent.end - leased.extent.start,
                 config.partition.fragment_bytes
             );
-            let group = CompleteGroup::new_live(
-                &append_shape(&node),
-                vec![batch(&config, 1, 0)],
-                config.partition.batch_limits,
-                config.partition.group_limits,
-            )
-            .unwrap();
-            let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+            let frame = live_frame(&node, &config, batch(&config, 1, 0), leased.extent.start);
             fs::OpenOptions::new()
                 .write(true)
                 .open(&leased.extent.segment.path)
@@ -2621,7 +2623,10 @@ pub(super) mod live_fencing {
                 .write(true)
                 .open(&leased.extent.segment.path)
                 .unwrap()
-                .write_all_at(&skip, frame.len() as u64)
+                .write_all_at(
+                    &skip,
+                    crate::distributed::group::packed::page_ceil(frame.len() as u64),
+                )
                 .unwrap();
             let request = Request::AdoptLiveExtent {
                 epoch: 1,
@@ -2659,22 +2664,17 @@ pub(super) mod live_fencing {
             .write(true)
             .open(&leased.extent.segment.path)
             .unwrap();
+        let mut end = 0;
         for sequence in 0..3 {
-            let group = CompleteGroup::new_live(
-                &append_shape(&node),
-                vec![batch(&config, 1, sequence)],
-                config.partition.batch_limits,
-                config.partition.group_limits,
-            )
-            .unwrap();
-            let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
-            file.write_all_at(&frame, sequence * 4096).unwrap();
+            let frame = live_frame(&node, &config, batch(&config, 1, sequence), end);
+            file.write_all_at(&frame, end).unwrap();
+            end += frame.len() as u64;
             let Response::LiveAdopted(reply) = extent_exchange(
                 &node,
                 Request::AdoptLiveExtent {
                     epoch: 1,
                     token: leased.extent.token,
-                    through: (sequence + 1) * 4096,
+                    through: end,
                     close: false,
                 },
             ) else {
@@ -2688,14 +2688,15 @@ pub(super) mod live_fencing {
         }
         let mut marker = [0; 4096];
         marker[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
-        file.write_all_at(&marker, 3 * 4096).unwrap();
+        file.write_all_at(&marker, crate::distributed::group::packed::page_ceil(end))
+            .unwrap();
         let (entered, resume) = log.pause_next_persist();
         let Response::LiveAdopted(closed) = extent_exchange(
             &node,
             Request::AdoptLiveExtent {
                 epoch: 1,
                 token: leased.extent.token,
-                through: 3 * 4096,
+                through: end,
                 close: true,
             },
         ) else {
@@ -2707,7 +2708,7 @@ pub(super) mod live_fencing {
         assert_eq!(log.stats().persistence_barriers, 0);
         resume.send(()).unwrap();
         frontier
-            .wait_flush(3 * 4096, Some(Instant::now() + PROGRESS_CAP))
+            .wait_flush(end, Some(Instant::now() + PROGRESS_CAP))
             .unwrap();
         assert_eq!(frontier.stats().flush_requests, 1);
         assert_eq!(log.stats().persistence_barriers, 1);
@@ -2759,14 +2760,7 @@ pub(super) mod live_fencing {
             else {
                 panic!("expected leased extent")
             };
-            let group = CompleteGroup::new_live(
-                &append_shape(&node),
-                vec![batch(&config, 1, 0)],
-                config.partition.batch_limits,
-                config.partition.group_limits,
-            )
-            .unwrap();
-            let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+            let frame = live_frame(&node, &config, batch(&config, 1, 0), leased.extent.start);
             fs::OpenOptions::new()
                 .write(true)
                 .open(&leased.extent.segment.path)
@@ -2886,14 +2880,7 @@ pub(super) mod live_fencing {
         else {
             panic!("expected first extent")
         };
-        let group = CompleteGroup::new_live(
-            &append_shape(&node),
-            vec![batch(&config, 1, 0)],
-            config.partition.batch_limits,
-            config.partition.group_limits,
-        )
-        .unwrap();
-        let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+        let frame = live_frame(&node, &config, batch(&config, 1, 0), old.extent.start);
         fs::OpenOptions::new()
             .write(true)
             .open(&old.extent.segment.path)
@@ -3010,25 +2997,19 @@ pub(super) mod live_fencing {
         };
         let error = receive(&second_result, 102).response.err().unwrap();
         assert!(error.to_string().contains("live extent already open"));
-        let group = CompleteGroup::new_live(
-            &append_shape(&node),
-            vec![batch(&config, 1, 0)],
-            config.partition.batch_limits,
-            config.partition.group_limits,
-        )
-        .unwrap();
-        let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+        let frame = live_frame(&node, &config, batch(&config, 1, 0), first.extent.start);
         let file = fs::OpenOptions::new()
             .write(true)
             .open(&first.extent.segment.path)
             .unwrap();
         file.write_all_at(&frame, first.extent.start % first.extent.segment.bytes)
             .unwrap();
+        let first_end = first.extent.start + frame.len() as u64;
         let mut marker = [0; 4096];
         marker[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
         file.write_all_at(
             &marker,
-            (first.extent.start + 4096) % first.extent.segment.bytes,
+            crate::distributed::group::packed::page_ceil(first_end) % first.extent.segment.bytes,
         )
         .unwrap();
         let Response::LiveAdopted(_) = extent_exchange(
@@ -3036,7 +3017,7 @@ pub(super) mod live_fencing {
             Request::AdoptLiveExtent {
                 epoch: 1,
                 token: first.extent.token,
-                through: first.extent.start + 4096,
+                through: first_end,
                 close: true,
             },
         ) else {
@@ -3051,14 +3032,7 @@ pub(super) mod live_fencing {
         // Acquire observes any terminal failure published by either worker.
         assert!(!node.control_context.poison_pending.load(Ordering::Acquire));
         assert!(node.status().unwrap().healthy);
-        let group = CompleteGroup::new_live(
-            &append_shape(&node),
-            vec![batch(&config, 1, 1)],
-            config.partition.batch_limits,
-            config.partition.group_limits,
-        )
-        .unwrap();
-        let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+        let frame = live_frame(&node, &config, batch(&config, 1, 1), next.extent.start);
         fs::OpenOptions::new()
             .write(true)
             .open(&next.extent.segment.path)
@@ -3070,7 +3044,7 @@ pub(super) mod live_fencing {
             Request::AdoptLiveExtent {
                 epoch: 1,
                 token: next.extent.token,
-                through: next.extent.start + 4096,
+                through: next.extent.start + frame.len() as u64,
                 close: false,
             },
         ) else {
@@ -3125,14 +3099,7 @@ pub(super) mod live_fencing {
             else {
                 panic!("expected the first extent")
             };
-            let group = CompleteGroup::new_live(
-                &append_shape(&node),
-                vec![batch(&config, 1, 0)],
-                config.partition.batch_limits,
-                config.partition.group_limits,
-            )
-            .unwrap();
-            let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+            let frame = live_frame(&node, &config, batch(&config, 1, 0), leased.extent.start);
             let file = fs::OpenOptions::new()
                 .write(true)
                 .open(&leased.extent.segment.path)
@@ -3290,17 +3257,11 @@ pub(super) mod live_fencing {
             .write(true)
             .open(&segment.path)
             .unwrap();
+        let mut end = start;
         for sequence in 0..3 {
-            let group = CompleteGroup::new_live(
-                &append_shape(&node),
-                vec![batch(&config, 1, sequence)],
-                config.partition.batch_limits,
-                config.partition.group_limits,
-            )
-            .unwrap();
-            let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
-            file.write_all_at(&frame, (start + sequence * 4096) % segment.bytes)
-                .unwrap();
+            let frame = live_frame(&node, &config, batch(&config, 1, sequence), end);
+            file.write_all_at(&frame, end % segment.bytes).unwrap();
+            end += frame.len() as u64;
         }
         // Real file data sync models the synchronous target's completed writes,
         // not a hardware FUA qualification or an owner frontier barrier.
@@ -3316,7 +3277,7 @@ pub(super) mod live_fencing {
             .unwrap()
             .unwrap();
         assert_eq!(recovered.receipt_count(), 3);
-        assert_eq!(recovered.synced_frontier(), start + 3 * 4096);
+        assert_eq!(recovered.synced_frontier(), end);
         for (sequence, receipt) in recovered
             .receipt_page(0, 3)
             .unwrap()
@@ -3346,7 +3307,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 51);
+    assert_eq!(PROTOCOL, 53);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }

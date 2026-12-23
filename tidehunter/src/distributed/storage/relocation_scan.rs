@@ -11,12 +11,9 @@
 //!
 //! The position is an owner-side full-address DTO ([`OwnerPosition`]): the
 //! owner has no location table, so it carries `(partition, generation)`
-//! directly and the coordinator translates it at the boundary. Its
-//! `payload_crc` here is the CRC-32 of the member payload the owner just read
-//! (after the member's `[len u32][checksum u32]` header): it only verifies
-//! that transfer. It is never stored. The copy ladder re-points positions
-//! taken from the index view and reuses their `payload_crc`, so a corrupt
-//! survivor can never launder a matching CRC into the index.
+//! directly and the coordinator translates it at the boundary. The copy ladder
+//! re-points positions taken from the index view and compares each copy with
+//! the CRC of the record it verified.
 //!
 //! The scan reads only bytes the owner already adopted (`end` at or below the
 //! adopted end), so it never races a leased write; a corrupt group below that
@@ -142,18 +139,11 @@ impl PartitionLog {
                         .record_descriptors()
                         .get(index)
                         .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
-                    // The position's CRC verifies this transfer only: the copy
-                    // ladder reuses the indexed `payload_crc`, so no CRC read
-                    // from owner bytes ever reaches the index.
-                    let payload_crc = batch
-                        .member_payload_crc(descriptor)
-                        .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
                     let address = OwnerPosition::member_address(receipt.address(), *descriptor)
                         .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
                     let position = OwnerPosition {
                         batch: batch.version(),
                         operation_index: descriptor.operation_index,
-                        payload_crc,
                         address,
                     };
                     puts.push(RelocationPut {

@@ -37,6 +37,10 @@ fn lose_wal_bytes_above(fixture: &Fixture, owner: usize, epoch: u64, synced: u64
 /// far below a fragment: no close, no new WAL file, so after the first lease
 /// only a store or an explicit flush syncs the owner.
 fn wide_fixture(owners: usize) -> Fixture {
+    wide_fixture_with_batch_limit(owners, 2048)
+}
+
+fn wide_fixture_with_batch_limit(owners: usize, max_encoded_bytes: usize) -> Fixture {
     Fixture::new_with_root(
         tempdir::TempDir::new("durable-cut").unwrap(),
         owners,
@@ -44,6 +48,7 @@ fn wide_fixture(owners: usize) -> Fixture {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
+            config.storage.batch_limits.max_encoded_bytes = max_encoded_bytes;
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
         },
@@ -1593,8 +1598,7 @@ fn wait_frames_written(db: &RemoteDatabase, owner: usize, before: u64, frames: u
 /// loses the front frame: recovery keeps the contiguous valid prefix only.
 #[test]
 fn confirmed_frame_above_a_missing_held_frame_is_not_recovered() {
-    let mut fixture = wide_fixture(2);
-    fixture.config.frame_packing = Some(FramePacking::Off);
+    let mut fixture = wide_fixture_with_batch_limit(2, 4088);
     let mut db = fixture.open();
     let epoch = db.epoch();
     let (_hold, reaped) = {
@@ -1602,7 +1606,17 @@ fn confirmed_frame_above_a_missing_held_frame_is_not_recovered() {
         let hold = client.leased_test_hold(HeldWrite::Frame(0));
         (hold, client.leased_test_reaped_writes())
     };
-    on_owner(0, || db.submit(vec![put(10, 1)])).unwrap();
+    // The held frame fills its page exactly (8 frame, 12 batch, 8 record and 8
+    // entry header bytes), so the later frames start in pages of their own.
+    let page_value = 4096 - 8 - 12 - 8 - 8;
+    on_owner(0, || {
+        db.submit(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: 10u32.to_be_bytes().to_vec().into(),
+            value: vec![1; page_value].into(),
+        }])
+    })
+    .unwrap();
     assert!(
         wait_frames_written(&db, 0, reaped, 1),
         "the held front frame must reach the owner WAL"

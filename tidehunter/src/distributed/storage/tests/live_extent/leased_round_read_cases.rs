@@ -27,7 +27,11 @@ fn adopt_frames(sizes: &[usize]) -> LiveTestAdoption {
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
     for (sequence, &size) in sizes.iter().enumerate() {
-        let (_, frame) = encoded(&config, vec![sized_batch(&config, sequence as u64, size)]);
+        let (_, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence as u64, size)],
+            end,
+        );
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }
@@ -74,9 +78,9 @@ fn a_backlog_of_small_frames_is_not_read_again_by_every_round() {
 fn a_torn_last_frame_keeps_the_frames_before_it() {
     let (_temp, config, log) = fixture();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, first) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
     write(&extent, 0, &first);
-    let (_, second) = encoded(&config, vec![batch(&config, 1)]);
+    let (_, second) = encoded(&config, vec![batch(&config, 1)], first.len() as u64);
     // The header and the first bytes of the body reached the file.
     write(&extent, first.len() as u64, &second[..32]);
     assert!(matches!(
@@ -100,14 +104,16 @@ fn a_declared_end_inside_a_page_bounds_the_round_read() {
     let mut ends = Vec::new();
     let mut fill = 0;
     for sequence in 0..3 {
-        let frame = LiveFrame::new_exact(
+        let frame = LiveFrame::new(
             &shape(),
             vec![batch(&config, sequence)],
             config.batch_limits,
             config.group_limits,
         )
         .unwrap();
-        frame.encode_into_at(&mut page, fill).unwrap();
+        frame
+            .encode_into_at(&log_stream(&config), 0, &mut page, fill)
+            .unwrap();
         fill += frame.len();
         ends.push(fill as u64);
     }

@@ -86,20 +86,22 @@ fn path() -> (tempdir::TempDir, PathBuf) {
 
 #[test]
 fn an_older_hybrid_region_version_is_refused_with_the_load_again_error() {
-    let (_dir, path) = path();
-    let mut bytes = super::SENTINEL.to_le_bytes().to_vec();
-    bytes.extend_from_slice(&6u32.to_le_bytes());
-    bytes.resize(super::HEADER_LEN, 0);
-    fs::write(&path, bytes).expect("write an old region header");
-    let error = HybridRegionStore::open(path, &shape()).expect_err("version 6 is refused");
-    assert!(
-        error.message().contains("has version 6")
-            && error
-                .message()
-                .contains("an older hybrid format is refused without migration")
-            && error.message().contains("load the database again"),
-        "{error}"
-    );
+    for version in [6u32, 7, 8] {
+        let (_dir, path) = path();
+        let mut bytes = super::SENTINEL.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.resize(super::HEADER_LEN, 0);
+        fs::write(&path, bytes).expect("write an old region header");
+        let error = HybridRegionStore::open(path, &shape()).expect_err("refused");
+        assert!(
+            error.message().contains(&format!("has version {version}"))
+                && error
+                    .message()
+                    .contains("an older hybrid format is refused without migration")
+                && error.message().contains("load the database again"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -147,7 +149,7 @@ fn native_v3_is_refused_with_a_named_error() {
     let error = HybridRegionStore::read(&path).expect_err("must refuse V3");
     let message = error.to_string();
     assert!(message.contains("version 3"), "{message}");
-    assert!(message.contains("requires version 8"), "{message}");
+    assert!(message.contains("requires version 9"), "{message}");
 }
 
 #[test]
@@ -161,7 +163,7 @@ fn newer_versions_are_refused() {
     fs::write(&path, bytes).expect("write");
 
     let error = HybridRegionStore::read(&path).expect_err("must refuse newer");
-    assert!(error.to_string().contains("version 8"), "{error}");
+    assert!(error.to_string().contains("requires version 9"), "{error}");
 }
 
 #[test]
@@ -528,7 +530,7 @@ fn a_v4_region_is_refused_without_modifying_the_file() {
     let error = HybridRegionStore::read(&path).expect_err("V4 must be refused");
     let message = error.to_string();
     assert!(message.contains("version 4"), "{message}");
-    assert!(message.contains("requires version 8"), "{message}");
+    assert!(message.contains("requires version 9"), "{message}");
     assert_eq!(
         fs::read(&path).expect("the file is still there"),
         bytes,
@@ -549,7 +551,7 @@ fn a_v5_hybrid_region_is_refused_without_migration() {
     assert!(message.contains("version 5"), "{message}");
     assert!(message.contains("older hybrid format"), "{message}");
     assert!(message.contains("load the database again"), "{message}");
-    assert!(message.contains("requires version 8"), "{message}");
+    assert!(message.contains("requires version 9"), "{message}");
     assert_eq!(
         fs::read(&path).expect("the file is still there"),
         bytes,

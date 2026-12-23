@@ -276,6 +276,9 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub expire_next_write_deadline: bool,
     /// Sends the keyspace and first reduced key, then parks before re-point.
     pub relocation_copy_pause: Option<RelocationCopyPause>,
+    /// Test-only: damage the first value of the next relocation chunk after its
+    /// source read verified it.
+    pub relocation_damage_copy: bool,
     /// Parks the shutdown snapshot: sends on the first, waits on the second.
     pub checkpoint_pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     /// Fails the shutdown snapshot before it stores anything.

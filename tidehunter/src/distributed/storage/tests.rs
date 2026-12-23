@@ -34,13 +34,9 @@ fn config(partitions: Vec<u32>, partition: u32) -> PartitionConfig {
     }
 }
 
+/// The id of the batch with sequence `number` in this configuration's epoch.
 fn id_for(config: &PartitionConfig, number: u64) -> BatchId {
-    let mut operation = [0; 16];
-    operation[..8].copy_from_slice(&number.to_be_bytes());
-    BatchId {
-        database: config.inventory.database,
-        operation,
-    }
+    BatchId::of_version(config.inventory.database, version(config, number))
 }
 
 fn batch(config: &PartitionConfig, n: u64) -> CompleteBatch {
@@ -119,9 +115,8 @@ fn live_fixture_extent(
         Some((extent, end)) if end + span <= extent.end => (extent, end),
         Some((extent, end)) => {
             if end < extent.end {
-                let mut block = [0; 4096];
-                block[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());
-                write_live_fixture(&extent, end, &block);
+                let marker = tail_marker_offset(end, extent.end);
+                write_live_fixture(&extent, marker, CrcFrame::skip_marker().as_ref());
             }
             log.adopt_live_extent(authority(config), extent.token, end, true)
                 .unwrap();
@@ -150,20 +145,43 @@ fn write_live_fixture(
         .unwrap();
 }
 
+/// Where the coordinator writes the tail marker of an extent whose frames end
+/// at `end < extent_end`: at the next page boundary, or right after the frames
+/// when they end in the extent's last page.
+fn tail_marker_offset(end: u64, extent_end: u64) -> u64 {
+    let page = crate::distributed::group::packed::page_ceil(end);
+    if page < extent_end { page } else { end }
+}
+
+/// End of the single-batch frame that holds `receipt`'s batch.
+fn frame_end(receipt: AppendedBatch) -> u64 {
+    let address = receipt.address();
+    (address.offset + u64::from(address.len)).next_multiple_of(8)
+}
+
 /// Write one single-batch live frame on the leased route and adopt it, closing
 /// the extent when the frame fills it. Returns the adopted receipt.
 fn append_live_fixture(log: &PartitionLog, config: &PartitionConfig, n: u64) -> AppendedBatch {
+    append_live_batch(log, config, batch(config, n))
+}
+
+/// [`append_live_fixture`] for a caller-built batch.
+fn append_live_batch(
+    log: &PartitionLog,
+    config: &PartitionConfig,
+    item: CompleteBatch,
+) -> AppendedBatch {
     use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
-    let group = CompleteGroup::new_live(
+    let group = CompleteGroup::new(
         &shape(),
-        vec![batch(config, n)],
+        vec![item],
         config.batch_limits,
         config.group_limits,
     )
     .unwrap();
-    let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
-    let span = (frame.len() as u64).div_ceil(4096) * 4096;
+    let span = group.len() as u64;
     let (extent, offset) = live_fixture_extent(log, config, span);
+    let (_, frame) = LiveGroupDescriptor::from_group(&group, &log_stream(config), offset).unwrap();
     write_live_fixture(&extent, offset, &frame);
     let through = offset + span;
     log.adopt_live_extent(
@@ -177,9 +195,9 @@ fn append_live_fixture(log: &PartitionLog, config: &PartitionConfig, n: u64) -> 
     log.receipt_page(count - 1, 1).unwrap()[0]
 }
 
-/// A frame whose outer CRC the writer recomputed over corrupted member bytes
-/// must still fail adoption: the member checks are the authority, and nothing
-/// is published for a corrupted frame.
+/// The frame CRC covers headers, not entry bytes. A corrupted entry must still
+/// fail adoption through its record CRC, and nothing is published for the
+/// frame.
 #[test]
 fn live_adoption_rejects_member_corruption_behind_a_valid_outer_crc() {
     use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
@@ -187,27 +205,22 @@ fn live_adoption_rejects_member_corruption_behind_a_valid_outer_crc() {
     let config = live_config();
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    let group = CompleteGroup::new_live(
+    let group = CompleteGroup::new(
         &shape(),
         vec![batch(&config, 0)],
         config.batch_limits,
         config.group_limits,
     )
     .unwrap();
-    let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
-    let mut corrupted = frame.clone();
-    // Payload layout from the member offset: 8-byte inner CRC header, the
-    // 96-byte batch header, the 8-byte member header and the native put
-    // header (tag, keyspace, key length, 4-byte key). The next byte is the
-    // first value byte of the only member.
-    let member = group.batch_offsets()[0] as usize;
-    let value_byte = 8 + member + 8 + 96 + 8 + 8;
-    corrupted[value_byte] ^= 0x80;
-    // Repair the outer group CRC so only the inner member checks can reject it.
-    let crc = crc32fast::hash(&corrupted[8..]);
-    corrupted[4..8].copy_from_slice(&crc.to_be_bytes());
-    let span = (corrupted.len() as u64).div_ceil(4096) * 4096;
+    let span = group.len() as u64;
     let (extent, offset) = live_fixture_extent(&log, &config, span);
+    let (_, mut corrupted) =
+        LiveGroupDescriptor::from_group(&group, &log_stream(&config), offset).unwrap();
+    // The only batch: 12-byte batch header, 8-byte record header, then the put
+    // entry header (tag, keyspace, key length, 4-byte key). The next byte is
+    // the first value byte.
+    let value_byte = group.batch_offsets()[0] as usize + 12 + 8 + 8;
+    corrupted[value_byte] ^= 0x80;
     write_live_fixture(&extent, offset, &corrupted);
     let through = offset + span;
     let error = match log.adopt_live_extent(
@@ -245,14 +258,15 @@ fn concurrent_decode_keeps_one_shape_snapshot_across_adoption() {
         )
         .unwrap(),
     );
-    let group = CompleteGroup::new_live(
+    let group = CompleteGroup::new(
         &initial,
         vec![batch(&config, 0)],
         config.batch_limits,
         config.group_limits,
     )
     .unwrap();
-    let (_, frame_bytes) = LiveGroupDescriptor::from_group(&group).unwrap();
+    let (_, frame_bytes) =
+        LiveGroupDescriptor::from_group(&group, &log_stream(&config), 0).unwrap();
     let frame = Bytes::from(frame_bytes);
     let stop = Arc::new(AtomicBool::new(false));
     let (started_tx, started_rx) = mpsc::channel();
@@ -263,9 +277,9 @@ fn concurrent_decode_keeps_one_shape_snapshot_across_adoption() {
         let mut decoded = 0;
         loop {
             let decoded_group = worker
-                .decode_live_frame(&frame_worker)
+                .decode_live_frame(0, &frame_worker)
                 .expect("a whole old-shape frame decodes during adoption");
-            assert_eq!(decoded_group.batches().len(), 1);
+            assert_eq!(decoded_group.group.batches().len(), 1);
             decoded += 1;
             if decoded == 1 {
                 started_tx.send(()).unwrap();
@@ -297,33 +311,27 @@ fn live_adoption_decode_keeps_members_inside_the_read_owner() {
         metrics(),
     )
     .unwrap();
-    let group = CompleteGroup::new_live(
+    let group = CompleteGroup::new(
         &shape(),
         vec![batch(&config, 0)],
         config.batch_limits,
         config.group_limits,
     )
     .unwrap();
-    let (_, frame_bytes) = LiveGroupDescriptor::from_group(&group).unwrap();
+    let (_, frame_bytes) =
+        LiveGroupDescriptor::from_group(&group, &log_stream(&config), 0).unwrap();
     let frame = Bytes::from(frame_bytes);
-    let decoded = log.decode_live_frame(&frame).unwrap();
-    assert!(
-        frame.range_of_slice(decoded.encoded().as_ref()).is_some(),
-        "the group payload must share the frame read owner"
-    );
-    for batch in decoded.batches() {
+    let decoded = log.decode_live_frame(0, &frame).unwrap();
+    for batch in decoded.group.batches() {
         assert!(
-            decoded
-                .encoded()
-                .range_of_slice(batch.encoded().as_ref())
-                .is_some(),
-            "each member must slice the group payload instead of copying it"
+            frame.range_of_slice(batch.encoded().as_ref()).is_some(),
+            "each batch must slice the frame instead of copying it"
         );
     }
 }
 
-/// Live geometry whose fragment holds several 4 KiB frames, so the syncer can
-/// defer the root within a fragment.
+/// Live geometry whose fragment holds several frames, so the syncer can defer
+/// the root within a fragment.
 fn live_multi_frame_config() -> PartitionConfig {
     let mut config = live_config();
     config.fragment_bytes = 64 * 1024;
@@ -383,6 +391,7 @@ fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
             log.attach_frontier(&DurabilityConfig::default()).unwrap();
             let appended = append_live_fixture(&log, &config, 0);
             log.sync_for_frontier().unwrap();
+            let end = log.appended_frontier();
             // Abrupt: no flush, fence or shutdown barrier runs before the drop.
             drop(log);
             let mut durable_state = None;
@@ -406,15 +415,15 @@ fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
                     );
                     assert_eq!(recovered.lookup(appended.id()).unwrap(), Some(appended));
                 }
-                assert_eq!(recovered.persist_appended().unwrap(), 4096);
+                assert_eq!(recovered.persist_appended().unwrap(), end);
                 let progress = recovered.durable_progress();
-                assert_eq!((progress.appended_end, progress.synced_end), (4096, 4096));
+                assert_eq!((progress.appended_end, progress.synced_end), (end, end));
                 assert_eq!(
                     recovered.read_batch(appended).unwrap().encoded(),
                     batch(&config, 0).encoded()
                 );
                 let state = read_metadata::<SealedEnd>(&path.join(SEAL)).unwrap();
-                assert_eq!(state.physical_end, 4096);
+                assert_eq!(state.physical_end, end);
                 assert_eq!(*durable_state.get_or_insert_with(|| state.clone()), state);
             }
         }
@@ -652,21 +661,9 @@ fn live_recovery_fails_on_acknowledged_corruption_even_skip_header() {
         let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
         let receipt = append_live_fixture(&log, &config, 0);
         // This first frame of a fresh log sits at file offset 0 (the corruption
-        // offsets below rely on it); its receipt names the only member, at
-        // frame offset + 8-byte outer frame header + member offset.
-        let group = CompleteGroup::new_live(
-            &shape(),
-            vec![batch(&config, 0)],
-            config.batch_limits,
-            config.group_limits,
-        )
-        .unwrap();
-        let frame_offset = 0;
-        let member_offset = group.batch_offsets()[0];
-        assert_eq!(
-            receipt.address().offset,
-            frame_offset + 8 + u64::from(member_offset)
-        );
+        // offsets below rely on it); its receipt names the only batch, after
+        // the 8-byte frame header.
+        assert_eq!(receipt.address().offset, 8);
         log.persist_many(&[receipt]).unwrap();
         let start = ScanStart {
             replay_from: 0,
@@ -707,7 +704,7 @@ fn a_persist_covers_its_capture_not_a_later_append() {
     resume.send(()).unwrap();
     let durable = writer.join().unwrap().unwrap();
     assert_eq!(durable.appended(), first);
-    assert_eq!(log.durable_progress().synced_end, 4096);
+    assert_eq!(log.durable_progress().synced_end, frame_end(first));
     assert!(matches!(
         log.validate_durable_receipt(DurableBatch(later)),
         Err(StorageError::NeedsPersistence)
@@ -925,7 +922,7 @@ fn namespace_sync_is_amortized_only_for_the_exact_wal_file() {
     let log = PartitionLog::create(&path, config.clone(), &shape(), metrics()).unwrap();
     let mut files = BTreeSet::new();
     let mut receipts = Vec::new();
-    for n in 0..12 {
+    for n in 0..40 {
         let receipt = log
             .append_complete_batch(authority(&config), &batch(&config, n))
             .unwrap();
@@ -945,7 +942,7 @@ fn namespace_sync_is_amortized_only_for_the_exact_wal_file() {
     let recovered = PartitionLog::recover_sealed(&path, &config, metrics()).unwrap();
     assert_eq!(recovered.receipt_page(0, 256).unwrap(), receipts);
     assert!(recovered.state.lock().namespace_synced_file.is_none());
-    assert_eq!(recovered.persist_many(&receipts).unwrap().len(), 12);
+    assert_eq!(recovered.persist_many(&receipts).unwrap().len(), 40);
     assert_eq!(recovered.stats().namespace_syncs, 0);
 }
 
@@ -1078,7 +1075,7 @@ fn one_captured_cohort_syncs_every_touched_wal_file() {
     )
     .unwrap();
     let mut receipts = Vec::new();
-    for number in 0..12 {
+    for number in 0..40 {
         let receipt = log
             .append_complete_batch(authority(&config), &batch(&config, number))
             .unwrap();
@@ -1187,7 +1184,7 @@ fn scalar_read_checks_membership_and_refuses_a_damaged_batch() {
             );
             assert!(
                 log.wal
-                    .read_record_payload_range(parent, 0..parent.frame_len(), policy)
+                    .read_record_payload_range(parent, 0..parent.frame_len() + 1, policy)
                     .is_err()
             );
             assert!(
@@ -1244,7 +1241,6 @@ fn scalar_read_checks_membership_and_refuses_a_damaged_batch() {
     file.write_all_at(
         &[99],
         receipt.address.offset
-            + 8
             + u64::from(sibling.descriptor.offset)
             + u64::from(sibling.descriptor.value_offset),
     )
@@ -1351,7 +1347,7 @@ fn native_wal_values_survive_multiple_files_and_sealed_reopen() {
     let config = config(vec![3], 3);
     let path = temp.path().join("stream");
     let log = PartitionLog::create(&path, config.clone(), &shape(), metrics()).unwrap();
-    let receipts: Vec<_> = (0..12)
+    let receipts: Vec<_> = (0..40)
         .map(|n| {
             let receipt = log
                 .append_complete_batch(authority(&config), &batch(&config, n))
@@ -1371,7 +1367,7 @@ fn native_wal_values_survive_multiple_files_and_sealed_reopen() {
     }
     log.seal_epoch(authority(&config)).unwrap();
     assert!(matches!(
-        log.append_complete_batch(authority(&config), &batch(&config, 20)),
+        log.append_complete_batch(authority(&config), &batch(&config, 40)),
         Err(StorageError::Sealed)
     ));
     drop(log);
@@ -1383,7 +1379,7 @@ fn native_wal_values_survive_multiple_files_and_sealed_reopen() {
         );
     }
     assert!(matches!(
-        reopened.append_complete_batch(authority(&config), &batch(&config, 20)),
+        reopened.append_complete_batch(authority(&config), &batch(&config, 40)),
         Err(StorageError::Sealed)
     ));
 }
@@ -1409,33 +1405,6 @@ fn retries_are_idempotent_and_conflicts_reject_before_authority() {
             .unwrap(),
         receipt
     );
-    let conflicting = CompleteBatch::new(
-        &shape(),
-        first.id(),
-        first.version(),
-        vec![Mutation::Delete {
-            keyspace: KeySpace(0),
-            key: b"key1"[..].into(),
-        }],
-        config.batch_limits,
-    )
-    .unwrap();
-    assert!(matches!(
-        log.append_complete_batch(authority(&config), &conflicting),
-        Err(StorageError::IdentityConflict)
-    ));
-    let duplicate_version = CompleteBatch::new(
-        &shape(),
-        id_for(&config, 4),
-        first.version(),
-        first.mutations().to_vec(),
-        config.batch_limits,
-    )
-    .unwrap();
-    assert!(matches!(
-        log.append_complete_batch(authority(&config), &duplicate_version),
-        Err(StorageError::VersionConflict)
-    ));
     assert!(matches!(
         log.append_complete_batch(RequestAuthority { epoch: 4 }, &first),
         Err(StorageError::Fenced)

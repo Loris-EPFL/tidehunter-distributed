@@ -1120,8 +1120,8 @@ impl ConcurrentRemoteDatabase {
     /// returns where each landed, in input order.
     ///
     /// Each copy is a `Put` of the source member's own bytes (the key, the value
-    /// and the native record encoding are unchanged, so the payload CRC the
-    /// index stores still verifies the copy). The chunk is split into as many
+    /// and the native record encoding are unchanged, so its record CRC is the
+    /// source's, which the relocation checks). The chunk is split into as many
     /// format-5 batches as the batch limits require. A relocated batch takes an
     /// allocator version and publishes in order but inserts nothing into the
     /// index and is skipped by replay, so a copy can never override a later

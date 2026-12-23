@@ -10,12 +10,16 @@ fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
     let mut digest = 0;
     let mut receipts = Vec::new();
     for (sequence, size) in [5000, 64, 14000, 64, 5000].into_iter().enumerate() {
-        let (group, frame) = encoded(&config, vec![sized_batch(&config, sequence as u64, size)]);
+        let (group, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence as u64, size)],
+            end,
+        );
         let receipt = expected(&config, &group, end, frame.len())[0];
         write(&extent, end, &frame);
         end += frame.len() as u64;
         high_water = high_water.max(frame.len());
-        digest = chain(digest, &group, &[receipt]);
+        digest = chain(digest, &frame);
         receipts.push(receipt);
         let adopted = log
             .adopt_live_extent(authority(&config), extent.token, end, false)
@@ -38,9 +42,13 @@ fn leased_split_block_reads_reject_short_declarations_and_corrupt_suffixes() {
     for defect in ["short", "torn", "value", "padding"] {
         let (_temp, config, log) = split_block_fixture();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-        let (first, prefix) = encoded(&config, vec![sized_batch(&config, 0, 64)]);
+        let (first, prefix) = encoded(&config, vec![sized_batch(&config, 0, 64)], extent.start);
         write(&extent, extent.start, &prefix);
-        let (_, mut suffix) = encoded(&config, vec![sized_batch(&config, 1, 5000)]);
+        let (_, mut suffix) = encoded(
+            &config,
+            vec![sized_batch(&config, 1, 5000)],
+            extent.start + prefix.len() as u64,
+        );
         assert!(suffix.len() > 4096);
         let end = prefix.len() as u64 + suffix.len() as u64;
         match defect {
@@ -138,7 +146,7 @@ fn close_promotes_preleased_extent() {
 fn leased_recovery_with_empty_preleased_extent_keeps_all_frames() {
     let (temp, config, log) = fixture();
     let first = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
     write(&first, first.start, &frame);
     log.persist_appended().unwrap();
     log.prelease_live_extent(authority(&config), first.token)
@@ -150,7 +158,7 @@ fn leased_recovery_with_empty_preleased_extent_keeps_all_frames() {
         })
         .unwrap();
     assert_eq!(recovered.receipt_count(), 1);
-    assert_eq!(recovered.appended_frontier(), 4096);
+    assert_eq!(recovered.appended_frontier(), frame.len() as u64);
     let receipt = recovered.receipt_page(0, 1).unwrap()[0];
     assert_eq!(
         recovered.read_batch(receipt).unwrap().mutations(),
@@ -167,12 +175,12 @@ fn leased_recovery_after_crash_between_skip_marker_and_first_frame_of_next_exten
             .prelease_live_extent(authority(&config), first.token)
             .unwrap()
             .0;
-        let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+        let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
         log.persist_appended().unwrap();
-        skip(&first, first.start + 4096);
+        skip(&first, first.start + frame.len() as u64);
         if next_written {
-            let (_, frame) = encoded(&config, vec![batch(&config, 1)]);
+            let (_, frame) = encoded(&config, vec![batch(&config, 1)], next.start);
             write(&next, next.start, &frame);
         }
         // No close metadata is needed: these are also the bytes at a crash
@@ -208,14 +216,14 @@ fn seal_with_open_and_preleased_extents_adopts_across_the_skip_marker() {
         .prelease_live_extent(authority(&config), first.token)
         .unwrap()
         .0;
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
     write(&first, first.start, &frame);
-    skip(&first, first.start + 4096);
-    let (_, frame) = encoded(&config, vec![batch(&config, 1)]);
+    skip(&first, first.start + frame.len() as u64);
+    let (_, frame) = encoded(&config, vec![batch(&config, 1)], next.start);
     write(&next, next.start, &frame);
     log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
     assert_eq!(log.receipt_count(), 2);
-    assert_eq!(log.synced_frontier(), next.start + 4096);
+    assert_eq!(log.synced_frontier(), next.start + frame.len() as u64);
     assert!(log.state.lock().next_live_extent.is_none());
     let receipts = log.receipt_page(0, 16).unwrap();
     drop(log);
@@ -238,7 +246,7 @@ fn seal_after_a_retired_syncer_adopts_a_written_unadopted_frame() {
     let (temp, config, log) = fixture();
     let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 0)], extent.start);
     write(&extent, extent.start, &frame);
     // inventory::seal_epoch retires the syncer before seal_live_epoch, so the
     // frontier is already stopping when the seal drains the unadopted frame.
@@ -272,7 +280,7 @@ fn seal_fails_when_its_persist_cannot_cover_an_adopted_frame() {
     let (temp, config, log) = fixture();
     let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 0)], extent.start);
     write(&extent, extent.start, &frame);
     frontier.stop();
     log.fail_next_appended_persist();
@@ -307,10 +315,10 @@ fn seal_rejects_live_frames_beyond_a_torn_extent_tail() {
         .prelease_live_extent(authority(&config), first.token)
         .unwrap()
         .0;
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
     write(&first, first.start, &frame);
     // No valid skip bridges the unwritten old tail into the next frame.
-    let (_, frame) = encoded(&config, vec![batch(&config, 1)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 1)], next.start);
     write(&next, next.start, &frame);
     assert!(matches!(
         log.seal_live_epoch(authority(&config), || Ok(())),
@@ -332,11 +340,13 @@ fn owner_read_of_preleased_extent_frame_while_old_extent_closes() {
             .prelease_live_extent(authority(&config), first.token)
             .unwrap()
             .0;
-        let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+        let (_, frame) = encoded(&config, vec![batch(&config, 0)], first.start);
         write(&first, first.start, &frame);
-        skip(&first, first.start + frame.len() as u64);
-        let (group, frame) = encoded(&config, vec![batch(&config, 1)]);
+        let first_end = first.start + frame.len() as u64;
+        skip(&first, first_end);
+        let (group, frame) = encoded(&config, vec![batch(&config, 1)], next.start);
         write(&next, next.start, &frame);
+        let next_end = next.start + frame.len() as u64;
         let receipt = expected(&config, &group, next.start, frame.len())[0];
         let reference = group.batches()[0]
             .record_reference(receipt.address(), 0)
@@ -345,7 +355,7 @@ fn owner_read_of_preleased_extent_frame_while_old_extent_closes() {
         let closer = log.clone();
         let auth = authority(&config);
         let close = std::thread::spawn(move || {
-            closer.adopt_live_extent(auth, first.token, first.start + 4096, true)
+            closer.adopt_live_extent(auth, first.token, first_end, true)
         });
         entered.recv_timeout(PROGRESS_CAP).unwrap();
         assert!(log.state.lock().open_live_extent.as_ref().unwrap().closing);
@@ -373,7 +383,7 @@ fn owner_read_of_preleased_extent_frame_while_old_extent_closes() {
         ));
         resume.send(()).unwrap();
         close.join().unwrap().unwrap();
-        log.adopt_live_extent(authority(&config), next.token, next.start + 4096, false)
+        log.adopt_live_extent(authority(&config), next.token, next_end, false)
             .unwrap();
         log.persist_appended().unwrap();
         assert_eq!(
@@ -391,15 +401,16 @@ fn position_crash_cuts_with_interleaved_adoption_recover() {
         let log = Arc::new(log);
         log.attach_frontier(&DurabilityConfig::default()).unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-        let (first, bytes) = encoded(&config, vec![batch(&config, 0)]);
+        let (first, bytes) = encoded(&config, vec![batch(&config, 0)], 0);
+        let cut = bytes.len() as u64;
         write(&extent, 0, &bytes);
         log.self_adopt_live_extent().unwrap();
-        let (second, bytes) = encoded(&config, vec![batch(&config, 1)]);
-        write(&extent, 4096, &bytes);
+        let (second, bytes) = encoded(&config, vec![batch(&config, 1)], cut);
+        write(&extent, cut, &bytes);
 
         let (entered, release) = log.pause_live(LivePausePoint::PositionBeforeData);
         let proof_log = log.clone();
-        let proof = std::thread::spawn(move || proof_log.persist_wal_through(4096));
+        let proof = std::thread::spawn(move || proof_log.persist_wal_through(cut));
         entered.recv_timeout(PROGRESS_CAP).unwrap();
         // Adoption moves beyond the captured cut while the proof has no lock.
         let adopted = log.self_adopt_live_extent();
@@ -416,8 +427,8 @@ fn position_crash_cuts_with_interleaved_adoption_recover() {
             || Ok(()),
         )
         .unwrap();
-        for (n, group, offset) in [(0, first, 0), (1, second, 4096)] {
-            let receipt = expected(&config, &group, offset, 4096)[0];
+        for (n, group, offset) in [(0, first, 0), (1, second, cut)] {
+            let receipt = expected(&config, &group, offset, bytes.len())[0];
             let reference = group.batches()[0]
                 .record_reference(receipt.address(), 0)
                 .unwrap();
@@ -436,7 +447,7 @@ fn position_proof_covers_completed_leased_bytes_before_owner_adoption() {
         let log = Arc::new(log);
         log.attach_frontier(&DurabilityConfig::default()).unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-        let (group, bytes) = encoded(&config, vec![batch(&config, 0)]);
+        let (group, bytes) = encoded(&config, vec![batch(&config, 0)], 0);
         write(&extent, 0, &bytes);
         let through = bytes.len() as u64;
 
@@ -482,11 +493,11 @@ fn position_root_does_not_authorize_an_above_cut_read() {
     let log = Arc::new(log);
     log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, first) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, first) = encoded(&config, vec![batch(&config, 0)], 0);
     write(&extent, 0, &first);
     let cut = first.len() as u64;
     assert_eq!(log.persist_wal_through(cut).unwrap(), cut);
-    let (second, bytes) = encoded(&config, vec![batch(&config, 1)]);
+    let (second, bytes) = encoded(&config, vec![batch(&config, 1)], cut);
     write(&extent, cut, &bytes);
     let receipt = expected(&config, &second, cut, bytes.len())[0];
     assert!(receipt.address().offset + u64::from(receipt.address().len) > cut);
@@ -518,12 +529,17 @@ fn position_root_does_not_authorize_an_above_cut_read() {
 fn leased_prelease_completes_and_opportunistic_scan_waits_during_validation() {
     let (_temp, config, log) = adoption_fixture();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, frame) = encoded(&config, vec![sized_batch(&config, 0, 600 * 1024)]);
+    let (_, frame) = encoded(&config, vec![sized_batch(&config, 0, 600 * 1024)], 0);
     write(&extent, 0, &frame);
     write(
         &extent,
         frame.len() as u64,
-        &encoded(&config, vec![sized_batch(&config, 1, 600 * 1024)]).1,
+        &encoded(
+            &config,
+            vec![sized_batch(&config, 1, 600 * 1024)],
+            frame.len() as u64,
+        )
+        .1,
     );
     let through = 2 * frame.len() as u64;
     let (entered, resume) = log.pause_live(LivePausePoint::ValidateUnlocked);
@@ -586,7 +602,11 @@ fn leased_round_publication_matches_frame_by_frame_authority() {
     let mut receipts = Vec::new();
     let mut serial_summary = None;
     for sequence in 0..12 {
-        let (group, frame) = encoded(&config, vec![sized_batch(&config, sequence, 64 * 1024)]);
+        let (group, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence, 64 * 1024)],
+            end,
+        );
         receipts.extend(expected(&config, &group, end, frame.len()));
         write(&extent, end, &frame);
         write(&other, end, &frame);
@@ -628,7 +648,7 @@ fn leased_round_publication_matches_frame_by_frame_authority() {
 
 #[test]
 fn leased_round_validation_publishes_only_the_prefix_before_corruption() {
-    for digest_defect in [false, true] {
+    for entry_defect in [false, true] {
         for opportunistic in [false, true] {
             let (_temp, config, log) = adoption_fixture();
             let extent = log.lease_live_extent(authority(&config)).unwrap().0;
@@ -638,26 +658,22 @@ fn leased_round_validation_publishes_only_the_prefix_before_corruption() {
             let mut digest = 0;
             // Frame 7 fails after seven valid frames of the same round.
             for sequence in 0..12 {
-                let (group, mut frame) =
-                    encoded(&config, vec![sized_batch(&config, sequence, 64 * 1024)]);
+                let (group, mut frame) = encoded(
+                    &config,
+                    vec![sized_batch(&config, sequence, 64 * 1024)],
+                    end,
+                );
                 if sequence < 7 {
-                    let receipts = expected(&config, &group, end, frame.len());
-                    digest = chain(digest, &group, &receipts);
-                    prefix.extend(receipts);
+                    digest = chain(digest, &frame);
+                    prefix.extend(expected(&config, &group, end, frame.len()));
                 }
                 if sequence == 7 {
                     corrupt_start = end;
-                    if digest_defect {
-                        let member = 8 + group.batch_offsets()[0] as usize;
-                        let len = u32::from_be_bytes(frame[member..member + 4].try_into().unwrap())
-                            as usize;
-                        // Change only the stored batch digest, then repair both
-                        // enclosing CRCs so failure must reach digest validation.
-                        frame[member + 8 + crate::distributed::codec::HEADER_LEN - 1] ^= 1;
-                        let crc = crc32fast::hash(&frame[member + 8..member + 8 + len]);
-                        frame[member + 4..member + 8].copy_from_slice(&crc.to_be_bytes());
-                        let crc = crc32fast::hash(&frame[8..]);
-                        frame[4..8].copy_from_slice(&crc.to_be_bytes());
+                    if entry_defect {
+                        // A value byte of the first record: the frame CRC does
+                        // not cover entry bytes, so only the record CRC can
+                        // reject it. Batch header 12, record header 8.
+                        frame[group.batch_offsets()[0] as usize + 12 + 8 + 32] ^= 1;
                     } else {
                         frame[4] ^= 1;
                     }
@@ -719,7 +735,11 @@ fn leased_concurrent_declared_adopters_share_one_round_and_publish_once() {
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
     for sequence in 0..4 {
-        let (_, frame) = encoded(&config, vec![sized_batch(&config, sequence, 600 * 1024)]);
+        let (_, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence, 600 * 1024)],
+            end,
+        );
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }
@@ -758,10 +778,11 @@ fn leased_close_during_validation_discards_the_stale_round() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+    let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
+    let adopted = frame.len() as u64;
     write(&extent, 0, &frame);
-    skip(&extent, 4096);
-    log.adopt_live_extent(authority(&config), extent.token, 4096, false)
+    skip(&extent, adopted);
+    log.adopt_live_extent(authority(&config), extent.token, adopted, false)
         .unwrap();
     let (entered, resume) = log.pause_live(LivePausePoint::ValidatedBeforePublish);
     let adopter = log.clone();
@@ -774,7 +795,7 @@ fn leased_close_during_validation_discards_the_stale_round() {
     let close = std::thread::spawn(move || {
         closer.close_live_extent(
             token,
-            4096,
+            adopted,
             &mut crate::distributed::tcp::AdoptProfile::default(),
         )
     });
@@ -804,18 +825,17 @@ fn leased_seal_during_validation_discards_the_stale_round() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let mut end = 0;
     for sequence in 0..2 {
-        write(
-            &extent,
-            sequence * 4096,
-            &encoded(&config, vec![batch(&config, sequence)]).1,
-        );
+        let (_, frame) = encoded(&config, vec![batch(&config, sequence)], end);
+        write(&extent, end, &frame);
+        end += frame.len() as u64;
     }
     let (entered, resume) = log.pause_live(LivePausePoint::ValidatedBeforePublish);
     let adopter = log.clone();
     let token = extent.token;
     let auth = authority(&config);
-    let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, 8192, false));
+    let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, end, false));
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     let (sealing, resume_seal) = log.pause_live(LivePausePoint::ScanSnapshot);
     let sealer = log.clone();
@@ -845,7 +865,11 @@ fn leased_crash_after_validation_before_publication_recovers_acknowledged_bytes(
     let mut end = 0;
     let mut receipts = Vec::new();
     for sequence in 0..3 {
-        let (group, frame) = encoded(&config, vec![sized_batch(&config, sequence, 600 * 1024)]);
+        let (group, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence, 600 * 1024)],
+            end,
+        );
         receipts.extend(expected(&config, &group, end, frame.len()));
         write(&extent, end, &frame);
         end += frame.len() as u64;

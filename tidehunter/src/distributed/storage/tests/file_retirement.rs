@@ -45,21 +45,25 @@ fn fill(log: &PartitionLog, config: &PartitionConfig, first: u64, extents: u64) 
     let mut end = 0;
     for n in first..first + extents {
         let extent = log.lease_live_extent(authority(config)).unwrap().0;
-        let group = CompleteGroup::new_live(
+        let group = CompleteGroup::new(
             &shape(),
             vec![batch(config, n)],
             config.batch_limits,
             config.group_limits,
         )
         .unwrap();
-        let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+        let (_, frame) =
+            LiveGroupDescriptor::from_group(&group, &log_stream(config), extent.start).unwrap();
         let bytes = extent.segment.bytes;
         write_at(&extent.segment.path, extent.start % bytes, &frame);
-        let mut skip = [0; 4096];
-        skip[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());
-        let marker = extent.start + frame.len() as u64;
-        write_at(&extent.segment.path, marker % bytes, &skip);
-        log.adopt_live_extent(authority(config), extent.token, marker, true)
+        let through = extent.start + frame.len() as u64;
+        let marker = crate::distributed::group::packed::page_ceil(through);
+        write_at(
+            &extent.segment.path,
+            marker % bytes,
+            CrcFrame::skip_marker().as_ref(),
+        );
+        log.adopt_live_extent(authority(config), extent.token, through, true)
             .unwrap();
         end = extent.end;
     }

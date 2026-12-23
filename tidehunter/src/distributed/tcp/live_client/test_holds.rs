@@ -17,8 +17,6 @@ pub(crate) enum HeldWrite {
     /// write that carries part of it. A packed frame that starts in a page
     /// still in flight is first carried by the write of the pages after it.
     Frame(u64),
-    /// The next extent tail marker write.
-    Marker,
     /// Every frame, page and marker write from now on.
     Every,
 }
@@ -67,7 +65,6 @@ enum Target {
         ordinal: u64,
         bytes: Option<Range<u64>>,
     },
-    Marker,
     Every,
 }
 
@@ -86,7 +83,6 @@ impl TestHolds {
                 ordinal: self.frames_sealed + ahead,
                 bytes: None,
             },
-            HeldWrite::Marker => Target::Marker,
             HeldWrite::Every => Target::Every,
         };
         let matched = Arc::new(AtomicBool::new(false));
@@ -136,7 +132,6 @@ impl TestHolds {
                             written.start < bytes.end && bytes.start < written.end
                         })
                 }
-                Target::Marker => marker && armed.ids.is_empty(),
                 Target::Every => true,
             };
             if wanted {

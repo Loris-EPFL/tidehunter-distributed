@@ -243,17 +243,8 @@ fn register_reconnect_target(pool: &LiveControllerPool, fixture: &Fixture, file_
 
 fn position(batch: &CompleteBatch, batch_address: PhysicalValueAddress) -> VersionPosition {
     let descriptor = batch.record_descriptors()[0];
-    let entry = &batch.encoded()
-        [descriptor.offset as usize + 8..(descriptor.offset + descriptor.len) as usize];
-    VersionPosition::member(
-        batch.version(),
-        0,
-        batch_address,
-        0,
-        descriptor,
-        crc32fast::hash(entry),
-    )
-    .expect("valid position")
+    VersionPosition::member(batch.version(), 0, batch_address, 0, descriptor)
+        .expect("valid position")
 }
 
 fn member_frame(batch: &CompleteBatch, position: &VersionPosition) -> Bytes {

@@ -9,8 +9,8 @@
 //! §15 and §16).
 //!
 //! Adoption and recovery parse frames by exact length and stop at the first
-//! shape-invalid frame ([`frame_len_is_valid`]). The caller applies the outer
-//! CRC and group decode, which stop the same walk at the first integrity
+//! shape-invalid frame ([`frame_len_is_valid`]). The caller applies frame
+//! acceptance and batch decode, which stop the same walk at the first integrity
 //! failure. Zero bytes are not a frame (`len == 0` fails the `>= 24` bound), so
 //! the unwritten tail of a page terminates the walk exactly as the block
 //! layout's zero padding did.
@@ -28,8 +28,8 @@ mod tests;
 /// NVMe-oF namespace accepts.
 pub(crate) const PACKED_PAGE_BYTES: u64 = crate::distributed::group::LIVE_BLOCK_SIZE as u64;
 
-/// Smallest frame: the 8-byte outer CRC header and the 16-byte group header.
-pub(crate) const PACKED_MIN_FRAME_BYTES: u64 = 24;
+/// Smallest frame: its 8-byte header and one batch of one 2-byte entry, padded.
+pub(crate) const PACKED_MIN_FRAME_BYTES: u64 = 32;
 
 /// The lowest page boundary at or below `offset`.
 pub(crate) fn page_floor(offset: u64) -> u64 {
@@ -74,20 +74,6 @@ pub(crate) fn frame_len_is_valid(
 /// therefore gate this on a live stream.
 pub(crate) fn packed_tail_skip(cursor: u64, header: &[u8]) -> Option<u64> {
     (!cursor.is_multiple_of(PACKED_PAGE_BYTES) && header == [0u8; 8]).then(|| page_ceil(cursor))
-}
-
-/// Whether a decoded frame's header matches the geometry its physical start and
-/// length claim. Version 3 is the block layout (page-aligned start, page-multiple
-/// length); version 2 is the packed exact layout (8-aligned start and length).
-pub(crate) fn frame_geometry_is_valid(start: u64, len: usize, header: &[u8]) -> bool {
-    let len = len as u64;
-    if header == [0, 3, 0, 12] {
-        start.is_multiple_of(PACKED_PAGE_BYTES) && len.is_multiple_of(PACKED_PAGE_BYTES)
-    } else if header == [0, 2, 0, 0] {
-        start.is_multiple_of(8) && len.is_multiple_of(8) && len >= PACKED_MIN_FRAME_BYTES
-    } else {
-        false
-    }
 }
 
 /// One frame the scan accepted, as a physical offset and exact length.
