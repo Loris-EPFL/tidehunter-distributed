@@ -1,6 +1,6 @@
 //! Frozen owner-protocol wire tags. Bincode encodes an enum variant as its
-//! declaration index, so the ordered variant list below *is* the tag table of
-//! protocol 47. Changing it requires a protocol bump.
+//! declaration index, so the ordered variant list below *is* the tag table.
+//! Changing it requires a protocol bump.
 
 use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, TcpError, WireError, wire_codec};
 use bincode::Options;

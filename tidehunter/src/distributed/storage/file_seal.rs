@@ -231,10 +231,8 @@ impl PartitionLog {
     }
 
     /// Whether no write can still be under way for `file`, whether or not its
-    /// seal ran yet. A late copy of a completed write (a resume rewrite on a
-    /// new connection) carries the same bytes; the packed layout, where it would
-    /// not, stops instead of rewriting. A command the kernel fails over to
-    /// another path of a multipath device is no such rewrite: an older packed
+    /// seal ran yet. A resume rewrites no frame. A command the kernel fails over
+    /// to another path of a multipath device is still a risk: an older packed
     /// page image held by a dead controller can land after a newer one, during
     /// normal running as here.
     pub(crate) fn live_file_passed(&self, file: u64) -> bool {

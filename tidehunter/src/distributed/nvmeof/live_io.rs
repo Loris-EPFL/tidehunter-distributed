@@ -386,10 +386,10 @@ struct Operation {
 /// replay stops at the torn tail, exactly as for any other unacknowledged frame.
 ///
 /// An abandoned queue never starts a write command: after `begin_shutdown`,
-/// the reaper drains the detached queue while a resume rewrites the retained
-/// bytes on a new queue, so a late write page could overwrite bytes the new
-/// queue already wrote. A write CQE observed after shutdown is therefore
-/// terminal and reports the existing unknown-write verdict.
+/// the reaper drains the detached queue while a new queue may write the same
+/// page with more frames, so a late page write could drop them. A write CQE
+/// observed after shutdown is therefore terminal and reports the existing
+/// unknown-write verdict.
 const RETRY_PAGE: usize = 4096;
 
 #[derive(Clone, Copy)]

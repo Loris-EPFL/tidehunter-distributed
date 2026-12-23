@@ -442,7 +442,7 @@ An optional `RunConfig.measurement_completion_gate` uses the same shape and mark
 
 Native scalar `put`/`delete` samples time the existing `WalWriter::write` append and `LargeTable` index application separately through benchmark-only entry points; those entry points preserve the native write algorithm and add clocks only on selected operations. A configured Value-WAL barrier has a separate existing file/namespace persistence profile; page-cache mode reports that barrier as not applicable. Native batch writes are explicitly excluded from native append/index stage sampling.
 
-TCP/EFA adapters arm the existing append-owner connection profiler dynamically at the measurement boundary. Their cap is per append-owning connection; the artifact reports expected/captured connections, sampled requests, transport/client/server scopes and owner append/persistence scopes. A zero sample count or incomplete profile remains visibly unavailable. The legacy receive-frame clock is not collected under multiplexing; zero is not a measured receive cost. Client, transport and owner timers can overlap and are not additive shares of API latency. These clocked samples are bounded diagnostic evidence, not per-operation percentiles, physical device I/O, or a representative latency distribution. The artifact records unsupported stages and phase/selection policy explicitly.
+TCP adapters arm the control connection profiler at the measurement boundary. It samples the stream requests of each connection, such as extent leases and adoption; data writes go over NVMe-oF and are not in it. The cap is per connection; the artifact reports expected/captured connections, sampled requests and transport/client/server scopes. A zero sample count or incomplete profile remains visibly unavailable. The legacy receive-frame clock is not collected under multiplexing; zero is not a measured receive cost. Client, transport and owner timers can overlap and are not additive shares of API latency. These clocked samples are bounded diagnostic evidence, not per-operation percentiles, physical device I/O, or a representative latency distribution. The artifact records unsupported stages and phase/selection policy explicitly.
 
 For `tidehunter_live_nvmeof`, the nonzero limit enables an existing fixed-space
 counter window; it does not select a first-N prefix. The arm snapshot is taken
@@ -458,27 +458,11 @@ or stage percentiles. See [live timing interpretation](../../experiments/nvmeof/
 
 Distributed evidence also includes an optional `coordinator_interval`. It holds whitelisted monotone coordinator counters. The first snapshot comes immediately after the profile arm. The last snapshot comes **after the completion gate**, before profile finalization drains or sends control requests. The interval is the difference of the two. Its legacy `measurement_boundary_cumulative_delta` scope name does not imply an exact measured-request window: background completions during gate observation can enter this delta. It is separate from sampled owner-prefix clocks and subtracts values already charged at arm time. These cumulative stage-clock deltas are not wall time or per-request durations; overlapping stages must not be added as disjoint fractions. Missing or decreased counters are reported as unavailable rather than zero-filled.
 
-The native-index hybrid removes the write-side checkpoint diagnostic ring together with the Exact
-index. The keys `write_checkpoint_diagnostics_available`,
-`coordinator_checkpoint_diagnostics_available` and the
-`write_checkpoint_diagnostic_*` counters no longer exist. The Exact
-foreground-checkpoint pressure pair `write_foreground_checkpoint_ns` and
-`write_foreground_checkpoint_count` is gone with the same index: the hybrid has
-no foreground checkpoint phase to charge. `campaign_exporter.py`
-and `cloud_campaign.py` no longer admit those counter names in
-`coordinator_interval`. Evidence from the archive branch that carries them
-fails the exporter validation: analyze it with the tooling of that branch. A
-snapshot pass of the native index has its own native metrics.
+Connection, transport and owner counters are separate populations. Use each
+component's own count when interpreting its accumulated clocks. None of these
+totals is a per-operation stage latency percentile.
 
-Connection/transport counters and owner append samples are not interchangeable
-populations. The local functional run recorded 1280 sampled append requests
-(256 per five owner connections) but 1299 client requests. Use each component's
-own count, not the owner sample count, when interpreting its accumulated clocks.
-The 4096 logical measured writes are a third count; append grouping can coalesce
-multiple logical batches into one RPC. None of these totals is a per-operation
-stage latency percentile.
-
-Cloud Markdown reports now show write-stage sums and their own denominators, including mixed append/checkpoint-control exchanges, owner file syncs and separately scoped coordinator pressure/checkpoint phases. Missing observations are not zero-filled. The adapter omits legacy unattributable receive/send/header/body clock fields from its exported stage samples and lists them as unsupported; the peer wire format is unchanged. The unconditional `cq_poll_gap_max_ns` includes idle periods, whereas `cq_max_poll_gap_ns` covers pending local TX only; neither measures outstanding-RPC response delay or physical wire RTT. The current first-N policy has no join to individual slow API rows. Diagnostic arming drains an older checkpoint before measurement, so these runs are not isolated measurements of timer overhead versus unprofiled cases.
+Cloud Markdown reports show write-stage sums with their own denominators. Missing observations are not zero-filled. The adapter omits legacy unattributable receive/send/header/body clock fields from its exported stage samples and lists them as unsupported. The unconditional `cq_poll_gap_max_ns` includes idle periods, whereas `cq_max_poll_gap_ns` covers pending local TX only; neither measures outstanding-RPC response delay or physical wire RTT. The current first-N policy has no join to individual slow API rows. Arming drains admitted writes before measurement, so these runs are not isolated measurements of timer overhead versus unprofiled cases.
 
 
 ## Request-linked write timelines

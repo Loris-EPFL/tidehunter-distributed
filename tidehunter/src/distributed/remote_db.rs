@@ -3220,12 +3220,12 @@ impl RemoteDatabase {
     pub fn authority_write_stats(&self) -> AuthorityWriteStats {
         self.core.authority_write_stats()
     }
-    /// Arm fresh bounded append and checkpoint profiles after warm-up.
-    /// Finish any pre-existing checkpoint before resetting the phase counters.
+    /// Arm a fresh bounded write profile after warm-up, once the admitted
+    /// writes have drained.
     pub fn arm_write_profile(&self, limit: usize) -> Result<(), LocalDbError> {
         self.core.arm_write_profile(limit)
     }
-    /// Capture partial opt-in append profiles after all admitted writes have drained.
+    /// Capture partial opt-in write profiles after all admitted writes have drained.
     /// With a zero limit, this returns without issuing any diagnostic RPC.
     pub fn finish_write_profile(&self) -> Result<(), LocalDbError> {
         self.core.finish_write_profile()

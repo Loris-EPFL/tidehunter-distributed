@@ -26,10 +26,10 @@ index and writes the owner WAL files directly over NVMe-oF. Paths are under
 ## 2. Write path
 
 1. **Check and choose the owner.** The calling thread draws two candidate
-   owners. A single write takes the one with fewer unfinished batches; a window
-   of several batches takes the first. If that owner's stream is full, the next
-   owner with room takes the batch (`remote_db/write_core/write.rs`
-   `candidate_owners`, `less_loaded_owner`, `owner_with_room`).
+   owners and takes the one with fewer unfinished batches. If that owner's
+   stream is full, the next owner with room takes the batch
+   (`remote_db/write_core/write.rs` `candidate_owners`, `less_loaded_owner`,
+   `owner_with_room`).
 2. **Admit.** The write takes its share of the pending limits: requests, bytes
    and version slots, in total and per owner (section 2.1).
 3. **Allocate and encode.** The batch gets the next version
@@ -97,14 +97,18 @@ records as the single-node WAL writes them (length, CRC-32, entry).
   offset and every header, so a frame from another log or place fails. Each
   entry is covered by its record CRC alone.
 - `frame::accept` is the only test of a frame, for every reader.
-- A batch must fit one frame and a frame one WAL fragment (`group.rs`). The
-  coordinator sends no frame above 64 MiB (`tcp.rs` `HARD_FRAME_LIMIT`).
+- A batch must fit one frame and a frame one WAL fragment (`group.rs`). Batches
+  share a frame up to one page write of 16 MiB; a larger batch goes alone
+  (`tcp/live_client/write_accounting.rs`).
 - Frames are always packed: they follow each other at their exact length,
   8-byte aligned. The device unit is the 4 KiB page; a page write starts at the
   page boundary and repeats every byte below its fill point
   (`group/packed.rs`).
 
-> Open: values up to 1 GiB (the batch limit).
+The Sui deployment takes batches up to 128 MiB plus headers, so every value
+single-node takes with its default fragment
+(`experiments/sui-checkpoint/deployment.py`). Raised limits reach just under
+1 GiB, where the batch format ends (`codec.rs` `BatchLimits`).
 
 ### 2.4 Connection breaks
 
@@ -115,7 +119,7 @@ it.
 
 | Break | Result |
 |---|---|
-| Control session lost, or a write deadline passed | Resumed: the coordinator reconnects, asks how far each extent is adopted and rewrites only the rest |
+| Control session lost, or a write deadline passed | Resumed: the coordinator reconnects and asks how far each extent is adopted. No frame is written again |
 | Data queue could not be opened, no write outstanding | Resumed |
 | Data path lost under an open write queue (a failed or cancelled device write, or a lost controller, which reads share) | The database stops: a late older page image could erase a confirmed frame. Reopen |
 
@@ -143,7 +147,7 @@ and the address in an owner stream (`hybrid/position.rs`, 24 bytes on disk).
 Values come from:
 
 1. the per-cell value cache (`value_cache_size`), which holds the latest value
-   of a key;
+   of a key; a read from the owner fills it, as single-node;
 2. the coordinator read cache (`read_cache_bytes`, default 8 MiB,
    `remote_db/read_cache.rs`);
 3. one read from the owner over NVMe-oF, on the calling thread's own
@@ -160,6 +164,10 @@ Values come from:
 - A read that finds its value retired resolves the key once more
   (`hybrid/read.rs`); a read at a held checkpoint can then answer absent.
 - A multi-key read resolves and reads pages of 256 keys.
+- An iterator reads the index at every step, as single-node, so it sees what is
+  committed then. It fetches values in pages of up to 256 entries or 1 MiB,
+  whichever comes first, and reads the next page only when the caller reaches
+  it (`sui/iter.rs`).
 
 Admission and ring sizing: [read tuning](../distributed-read-tuning.md).
 
@@ -180,12 +188,17 @@ The coordinator loads the control region (version 9, `hybrid/region.rs`). It
 names, for each owner stream, where replay starts and the end the owner had
 reported synced. The fence sends both to the owner, which scans an unsealed
 stream from the fragment of the replay start and seals it; a sealed stream is
-not read (`storage/wal_replay.rs`). The coordinator reads the streams, merges
-them by version and applies whole batches above the region cut
-(`hybrid/replay.rs`). Recovery keeps the exact prefix of the version order up
-to the first missing batch and drops every batch above it, also confirmed
-ones (`remote_db/durable_cut.rs`). The dropped ends are recorded in
-`durable-cut.v1`, so a dropped batch never returns.
+not read (`storage/wal_replay.rs`). For replay the owner sends each batch
+member without its value: the index needs only keys and positions
+(`codec/replay.rs`). The coordinator merges the streams by version and applies
+whole batches above the region cut (`hybrid/replay.rs`). Recovery keeps the
+exact prefix of the version order up to the first missing batch and drops every
+batch above it, also confirmed ones (`remote_db/durable_cut.rs`). The dropped
+ends are recorded in `durable-cut.v1`, so a dropped batch never returns.
+
+A scan that finds a valid frame above a missing one recovers up to the hole,
+drops the frames above it and logs a warning. The hole does not block later
+trims of the stream (`storage/wal_replay.rs`).
 
 A stored index whose head lies above the recovered end is refused at open
 (`remote_db.rs`).
@@ -199,17 +212,16 @@ and the extent close each tail. The owner syncs the file and its directory,
 then records the seal; a failed sync poisons the stream
 (`storage/file_seal.rs`).
 
-> Open: replay of keys and positions.
-
 ## 6. Control plane
 
 - The wire protocol has one number (`tcp.rs` `PROTOCOL`). A peer with another protocol or
   transport mode is refused; rebuild all processes together. Request and
   response tags are frozen (`tcp/wire_tag_tests.rs`).
 - Every control request has one deadline: the data timeout, or at least 34.5 s
-  for lifecycle requests (`tcp.rs` `Request::timeout`, `LIFECYCLE_TIMEOUT`);
-  `OpenLiveArchive` gets 30 s more per archive shard. A session setup ends at
-  its caller's deadline. No retry extends a deadline.
+  for lifecycle requests (`tcp.rs` `Request::timeout`, `LIFECYCLE_TIMEOUT`).
+  `Fence` gets 1 s more for every 100 MiB of WAL the owner reports not yet
+  synced, and `OpenLiveArchive` 30 s more per archive shard. A session setup
+  ends at its caller's deadline. No retry extends a deadline.
 
 ### Coordinator lease: one writer
 
@@ -227,8 +239,9 @@ still in use. A drain disables and re-enables each namespace, so every write
 the target had accepted ends before recovery reads
 (`tcp/inventory.rs` `fence_live_targets`, `nvmeof/live_target.rs` `drain`).
 Files the allocator already passed only get their sealed marker; the markers
-are synced side by side, then their directory once. The fence request waits
-34.5 s; on timeout the owner goes on with the fence.
+are synced side by side, then their directory once. The fence also writes back
+the unsynced tail of the stream it seals. If the request times out, the owner
+goes on with the fence.
 
 ### Archive open
 
@@ -269,20 +282,7 @@ holds one global lock over every enable and disable, so threads do not shorten
 those.
 
 The open waits `LIFECYCLE_TIMEOUT` plus 30 s for each archive shard (`tcp.rs`
-`ARCHIVE_SHARD_BUDGET`). Kernel target costs for one subsystem of 256 files,
-total time divided by 256, NVMe/TCP over loopback on a CI runner (run
-51267020458, `nvmeof/kernel_write_protect_tests.rs`
-`measure_per_namespace_operation_costs`):
-
-| Operation | ms per file |
-|---|---|
-| Export each file, then one connect | 1.26 |
-| One connect and scan of the subsystem | 2.05 |
-| Write-protect by Set Features | 0.55 |
-| Disable and enable, host attached (drain) | 6.76 |
-| Sealed marker write and fsync, one by one | 1.70 |
-| Remove the exports | 9.21 |
-| One disconnect of the subsystem | 18.81 |
+`ARCHIVE_SHARD_BUDGET`).
 
 ## 7. Lifecycle
 
@@ -311,6 +311,9 @@ would exceed it is refused before anything changes. At 75 % the gauge
 Relocation uses native `WalBased` rules on the owner WALs and never blocks
 writes; one pass runs at a time per database (`remote_db/relocation.rs`).
 
+- A pass first waits until the batches up to its cut are synced on the owners;
+  if they are not in time, it is deferred. Up to 16 batches of copies are in
+  flight.
 - A pass copies the live values below its target, at most
   `relocation_max_reclaim_pct` (default 5 %) of each owner's span, in stripes
   of `relocation_stripe_bytes` (default 64 GiB) (`hybrid/config.rs`).
@@ -348,6 +351,8 @@ Gauges: `retained_streams`, `retained_stream_pressure`,
   gate, then the inventory (`tcp/control.rs`).
 - Queues are bounded: owner control commands, durable-progress waiters, the
   durable-cut inbox and each read-control mailbox.
+- An owner lists retired stream files outside the inventory lock and without
+  an owner-wide flush, so a listing does not stall writes (`tcp/control.rs`).
 - Locks count their acquisitions and waits only while a write or read profile
   is armed (`tidehunter/src/lock_metrics.rs`).
 

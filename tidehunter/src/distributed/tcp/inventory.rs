@@ -978,7 +978,7 @@ impl NodeInventory {
         let log = self.active(epoch)?;
         let files = match log.live_file_count() {
             Ok(files) => files,
-            // A TCP-only/non-live stream has no live controllers.
+            // A stream without a live export has no controllers.
             Err(StorageError::Invalid("not a live WAL stream")) => return Ok(0),
             Err(error) => return Err(TcpError::component(error)),
         };

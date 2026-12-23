@@ -1,6 +1,6 @@
-//! Coordinator side of the coordinator lease (protocol 37): one renewer
-//! thread per owner, and the lock-free validity stamp that every leased write
-//! checks before it submits.
+//! Coordinator side of the coordinator lease: one renewer thread per owner, and
+//! the lock-free validity stamp that every leased write checks before it
+//! submits.
 //!
 //! A renewer owns a dedicated session to its owner and never shares the write
 //! worker's client, so a renewal can never wait behind a leased frame. It

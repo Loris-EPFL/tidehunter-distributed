@@ -1,6 +1,6 @@
 //! The owner side of the coordinator lease: the time-bounded right to write
 //! this database, renewed by the one coordinator that fenced the current
-//! authority epoch (protocol 37).
+//! authority epoch.
 //!
 //! A lease grant is memory work: the cell takes no I/O and never holds its
 //! lock across a configfs, file or controller call. The reactor decodes a

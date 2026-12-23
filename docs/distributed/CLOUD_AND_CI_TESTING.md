@@ -309,28 +309,11 @@ cargo tree --locked --offline \
   -p typed-store --features tidehunter --depth 1
 ```
 
-The current Sui `typed-store` manifest pins `Loris-EPFL/tidehunter-distributed`
-at `6dffd324294670ac2e4cb5403ca8c774ef960423`; it does not use a sibling path.
 The native `tidehunter` feature alone does not select remote shard storage.
 Remote storage needs `sharded-wal` and its exact namespace configuration.
 The checkpoint builder stages an explicit local-engine override in owned source
 copies and records the resolved revisions. Do not alter the Cloud installation's
 manifests or lockfiles merely to make a checkout layout fit.
-
-#### Distributed Sui cache-metrics cardinality
-
-In `sui/crates/typed-store/src/tidehunter_util.rs`, `AdapterCollector` registers
-gauges only for declared canonical keyspaces, while the cache snapshot contains
-all 256 possible keyspace IDs. Collection bounds the borrowed counter slice to
-the registered gauge count before `zip_debug_eq`; unused IDs are not an error.
-This preserves the gauge labels, counter values and equality check. It adds no
-lock or allocation and changes no storage, durability or cache policy.
-
-Local validation passed 34 Tidehunter-enabled `typed-store` library tests.
-A temporary exercise ran the production loop with 0, 1, 57 and 256 registered
-keyspaces over two successive snapshots and checked all exported series/values.
-The exercise source was removed. These checks are not a new checkpoint replay
-or RDMA validation; the existing AWS campaign used the pre-fix Sui revision.
 
 Save and republish the environment, then start a new task. Existing tasks retain
 their old environment. The copied install script requires validation in that
@@ -355,10 +338,8 @@ Benchmarks use run-owned data directories and retain result artifacts; they do
 not delete a shared `/opt/sui/db` dataset. A cancelled correctness job is safe to
 replace with a newer revision; cancellation is not a cluster termination policy.
 
-The dispatch choice `random_access` was removed because the inherited workflow
-never executed it; its unchanged standalone program hardcodes a shared path and
-generates 2 TB. The supported manual choices are `all`, `read_window`, `index`
-and `benchmark`. Read-window now executes its existing bounded in-memory program.
+The supported manual choices are `all`, `read_window`, `index` and `benchmark`.
+`read_window` runs a bounded in-memory program.
 The large index/general datasets remain manual-only and require adequate space.
 
 References: [GitHub self-hosted runner security](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)
@@ -366,14 +347,9 @@ and [environment approval controls](https://docs.github.com/en/actions/reference
 
 ## Preserve local and cloud validation
 
-The historical Sui replay campaign record is
-[`experiments/sui-checkpoint/README.md`](../../experiments/sui-checkpoint/README.md)
-(archived material; only the README remains). The cloud campaign lives in
-[`experiments/gcp-rdma`](../../experiments/gcp-rdma/)
+The cloud campaign lives in [`experiments/gcp-rdma`](../../experiments/gcp-rdma/)
 ([minimum access](GCP_RDMA_MINIMUM_ACCESS.md)), activated only through the
-protected `bench/gcp-rdma` branch with `GCP_BENCH_ENABLED=true`. Local replay
-and the cloud campaign need no archived middleware repository. Historical
-bundles retain their original source layouts.
+protected `bench/gcp-rdma` branch with `GCP_BENCH_ENABLED=true`.
 
 For the next explicitly authorized hardware campaign:
 
@@ -395,100 +371,3 @@ The correctness profiles above do not launch cloud resources or change the
 runtime transport, wire protocol or WAL format. Scoped guidance is in
 `.github/AGENTS.md`; the pre-existing root guidance is retained.
 
-## Historical record: local verification of CI setup before middleware retirement
-
-The two sections below are pre-refactor validation records. The AWS EFA
-benchmark workflow and `experiments/aws-sharded-wal` they name are removed
-designs (tag `archive/multi-design-*`); the counts remain as history.
-
-## Local verification of CI setup before middleware retirement
-
-The setup and shared profiles were exercised on the shared-SSD laptop, with
-Rust 1.90, two Cargo build jobs and two Rust test threads. A fresh owned prefix
-was built from the checksum-verified upstream libfabric release; it contained
-TCP/RXM only, not EFA. Existing system libraries and the old local prefix were
-not replaced. Python SDK dependencies used an isolated environment; the apt
-installation branch was not executed on the laptop.
-
-| Executed suite | Result |
-|---|---|
-| Formatting and default/distributed/fabric strict Clippy | Passed |
-| Native engine unit suite | 383 passed, 6 ignored; existing doctest ignored |
-| Distributed engine unit suite | 775 passed, 7 ignored; existing doctest ignored |
-| Fabric crate unit suite | 43 passed, 1 ignored |
-| Engine with fabric features | 775 passed, 13 ignored |
-| Default fabric integration | Missing-provider rejection passed; 8 explicitly ignored cases |
-| Explicit software-provider/direct/TLS cases | 14 selected cases passed |
-| Offline AWS harness | 197 passed, 3 skipped: two opt-in systemd cases and one optional MCP-SDK case |
-| Sui harness/analysis | 80 passed |
-| Existing concurrency program, reduced local workload | 2,048 operations, 25 restarts, 9 control-region rebuilds; both keyspace audits passed |
-
-Counts are per feature/suite invocation, not a sum of unique tests. The reduced
-concurrency run does not claim the full default CI stress workload, relocation
-coverage or distributed performance. No observed swap was present in the before/
-after host snapshots; those snapshots are not a continuous memory trace.
-
-Failure-path checks also rejected an invalid requested prefix, zero selected
-tests, real-systemd opt-in in the offline profile, and real-EFA discovery against
-the software-only installation. Ambient unrelated library paths were retained
-while resolving the prepared libfabric. The actual benchmark preparation/cleanup
-shell steps preserved result files and unrelated data, and did not execute an
-input containing shell substitution text.
-
-Expanded lint coverage exposed an inherited benchmark parity-check lint; it now
-uses `is_multiple_of(2)` with unchanged behavior. The upstream libfabric 2.6.0
-configure script printed a `unary operator expected` warning in its disabled-verbs
-probe; configuration, build and the exercised software suites succeeded. That
-upstream warning remains visible rather than being suppressed.
-
-Both pre-existing root `AGENTS.md` hashes were unchanged. The workflow YAML and
-shell/runner syntax and admission conditions were checked locally; `actionlint`
-was not installed. No live GitHub job, Codex Cloud task, large native benchmark,
-real Sui replay or AWS hardware campaign was launched in this validation. Publish
-the current source and environment before claiming a successful Cloud/Actions run.
-No installed project skill files were available to update; this guide and the
-scoped agent guidance describe the new build/test requirements.
-
-## Middleware retirement verification
-
-The active checkpoint harness now owns `checkpoint_support.py`; preparation,
-build admission, local replay and AWS source admission require it as an ordinary
-hash-bound engine source. Only the Sui and active-engine source trees are admitted.
-The `--legacy-tools` option, external helper inventory and middleware imports are
-removed. Historical bundles are unchanged and retain their matching frozen runners;
-they must not be relabeled or passed off as new self-contained builds.
-
-The legacy checkout was renamed to `project:archive/middleware-legacy/`, preserving
-HEAD `1969983bdd1244ef940686da824f48c35442b72f`, its branch, complete dirty state
-and all 443 tracked/nonignored source checksums. The candidate directory moved to
-`project:archive/middleware-fabric-candidate/`. Both retained their directory inode
-identities in same-filesystem renames; no source, Git history or benchmark data was
-deleted. The fork's root guidance changed only its paper location to `../papers/`.
-
-The active portable fixture is
-`project:checkpoint-fixtures/sui-genesis-1775/fixture/`. Its export archive hash
-and all 1,305 input-file checksums were verified. All three configurations load
-through the extracted helper with relative DB paths, embedded genesis and the
-retained 0..1775 metadata. The original fixture stays unchanged in the archive.
-
-| Executed retirement check | Result |
-|---|---|
-| Offline AWS harness | 199 passed, 3 skipped: two opt-in systemd cases and one optional MCP-SDK case |
-| Sui checkpoint/support/analysis harness | 102 passed |
-| Software-provider/direct/TLS cases | 14 selected cases passed against independent libfabric 2.6.0 |
-| Actual preparation CLI with temporary minimal workspaces | All three offline Cargo metadata invocations completed; only Sui/engine sources archived; changed frozen helper rejected |
-
-Software libfabric was prepared under
-`${XDG_CACHE_HOME:-$HOME/.cache}/tidehunter/libfabric-2.6.0`, outside the archived
-repositories. The checks ran after both old top-level directories were absent.
-No permanent probe scripts or temporary workspace copies remain. This verifies
-tooling independence, not a rebuilt full Sui node, real checkpoint replay,
-hardware EFA performance or a live AWS campaign. No commit or push was performed.
-
-## Removed: AWS benchmark branch
-
-The protected `bench/aws-efa` branch, its workflow, budget ledger and
-one-time account setup described the removed AWS EFA campaign. They are
-archived at tag `archive/multi-design-*`. The current cloud campaign is GCP
-only: [`experiments/gcp-rdma`](../../experiments/gcp-rdma/) and
-[GCP RDMA minimum access](GCP_RDMA_MINIMUM_ACCESS.md).

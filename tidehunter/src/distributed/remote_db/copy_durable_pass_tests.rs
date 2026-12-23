@@ -376,8 +376,8 @@ fn a_nudge_wakes_a_parked_poller() {
 /// cancel ends the wait and the pass stores no region, adopts no start and
 /// retires nothing. After the owner syncs, the next pass completes.
 ///
-/// The live root is caught up first, so a root-only barrier cannot take the hold
-/// before the copies are appended. At the park the test asserts that the copies
+/// The owner is synced first, so no earlier sync can take the hold before the
+/// copies are appended. At the park the test asserts that the copies
 /// advanced the appended end and are still unsynced, so the park is on a persist
 /// of them.
 ///

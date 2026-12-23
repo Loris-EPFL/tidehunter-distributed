@@ -755,8 +755,8 @@ struct Extent {
     acknowledged: LeasedPrefix,
     reserved: LeasedPrefix,
     adopted: LeasedPrefix,
-    /// A resume closed this extent at the owner while its rewritten slots
-    /// still wait in the release deque. The slots are kept against this extent
+    /// A resume closed this extent at the owner while its slots still wait in
+    /// the release deque. The slots are kept against this extent
     /// until released; the owner already promoted the successor, so its frames
     /// can be declared without another close.
     closed_at_owner: bool,
@@ -1504,8 +1504,8 @@ pub(super) struct LeasedWriter {
     resume_consecutive: u32,
     /// A probe resume kept the surviving queue and granted the outstanding
     /// work one more window, and no CQE has arrived since. A deadline that
-    /// expires while it is set proves the queue does not progress, so the next
-    /// resume detaches and rewrites instead of probing again (design 7.3).
+    /// expires while it is set proves the queue does not progress: a data
+    /// break, which stops the database (design 7.3).
     probe_unhealed: bool,
     /// The last failure of this client came from a resume that refused or
     /// failed, so the worker names that stage instead of the operation's own.
@@ -2256,8 +2256,8 @@ impl super::Client {
         Ok(())
     }
 
-    /// Record that the owner closed a closing extent while its rewritten slots
-    /// still wait in the release deque. The closed summary proves every slot's
+    /// Record that the owner closed a closing extent while its slots still wait
+    /// in the release deque. The closed summary proves every slot's
     /// bytes, including the tail marker, so settle its slots now.
     fn mark_closing_closed_at_owner(&mut self, token: [u8; 16]) {
         let cursor = self.live_leased.closing.as_ref().map(Extent::cursor);
@@ -2948,8 +2948,8 @@ impl super::Client {
     }
 
     /// Resume one leased queue open that reported a transient break. The queue
-    /// is not bound and no frame of this call is on the device yet; the resume
-    /// rewrites any earlier unadopted suffix identically before the open retry.
+    /// is not bound, no frame of this call is on the device yet and every
+    /// earlier write has completed, so the resume writes nothing again.
     fn resume_leased_queue_open(
         &mut self,
         error: super::TcpError,
@@ -3288,8 +3288,8 @@ impl super::Client {
                 Err(error) => {
                     if attempt < resume::MAX_RESUME_ATTEMPTS && self.break_kind(&error).is_some() {
                         attempt += 1;
-                        // A failed submission lost the queue itself, so this
-                        // resume rewrites rather than probing.
+                        // A failed submission lost the queue itself: a data
+                        // break, which stops the database (`resume.rs`).
                         self.live_leased.probe_unhealed = false;
                         self.record_original_break(BreakKind::Data, "submit_frame", &error);
                         self.resume_after_break(BreakKind::Data)?;
@@ -3668,7 +3668,7 @@ impl super::Client {
                     resumes += 1;
                     // A kept queue is a probe of the owner's health: if its
                     // window passes without a CQE the next expiry reports a
-                    // data break and only the rewrite remains (design 7.3).
+                    // data break, which stops the database (design 7.3).
                     self.live_leased.probe_unhealed = kind == BreakKind::Session;
                     self.record_original_break(kind, "progress_flights", &error);
                     self.resume_after_break(kind)?;
@@ -3697,8 +3697,8 @@ impl super::Client {
             // A wake CQE can remain here: the ring poll fires on producer and
             // writes even with no frame in flight. It can make one
             // wait return immediately; the next non-empty pass reaps it. A
-            // page write can outlive every slot it covers (a resume rewrote
-            // those bytes), and its own CQE still has to be harvested.
+            // page write can outlive every slot it covers, and its own CQE
+            // still has to be harvested.
             return Ok(());
         }
         // The pre-harvest probe and the trailing probes take separate samples:
@@ -3720,9 +3720,8 @@ impl super::Client {
             // A deadline is a probe, not a verdict: the owner may be overloaded,
             // so the first one keeps the queue and grants one more window. An
             // expiry while `probe_unhealed` is set means that window passed
-            // without a single CQE, so the queue does not progress and only a
-            // detach-and-rewrite can tell a dead link from an overloaded owner
-            // (design 7.3). The data class makes the resume do exactly that.
+            // without a single CQE, so the queue does not progress: the data
+            // class stops the database (design 7.3).
             return Err(if self.live_leased.probe_unhealed {
                 super::TcpError::with_kind(
                     std::io::ErrorKind::ConnectionAborted,
@@ -4165,10 +4164,11 @@ impl super::Client {
                     Ok(()) => {}
                     Err(error) => match self.break_kind(&error) {
                         // A lost queue cannot deliver the CQE the wait asks
-                        // for; the resume rewrites the unadopted suffix.
+                        // for: a data break stops the database.
                         Some(kind) => {
                             // A kept queue is a probe; its window decides
-                            // whether the next break rewrites (design 7.3).
+                            // whether the next break is a data break (design
+                            // 7.3).
                             self.live_leased.probe_unhealed = kind == BreakKind::Session;
                             self.record_original_break(kind, "drain_flights", &error);
                             self.resume_after_break(kind)?;

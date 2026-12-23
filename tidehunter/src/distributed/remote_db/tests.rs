@@ -1107,8 +1107,8 @@ fn native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled() {
         db.durable_cut_stats().persisted_next > version.sequence,
         "the store waited until the batch was synced: {stored:?}"
     );
-    // The owner reports its synced prefix through the strict live root: the
-    // durable cut can cover the batch only after the root covers it.
+    // The durable cut can cover the batch only after the owner reports it
+    // synced.
     assert!(
         log.durable_progress().synced_end >= acknowledged_end,
         "the owner's synced prefix must cover the synced batch"

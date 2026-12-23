@@ -31,8 +31,12 @@ peer cannot connect to each other. See the
 [distributed comparison protocol](docs/distributed/KV_COMPARISON_PROTOCOL.md)
 for evidence and benchmark-label requirements.
 
-The control protocol is number 59. A peer with another protocol number or
-transport mode is refused, so rebuild all participants together. See the
+RDMA needs a network card whose Linux drivers serve both the NVMe/RDMA host and
+the NVMe/RDMA target. It has run on Intel irdma cards on Google Cloud. AWS EFA
+cannot serve NVMe/RDMA; use NVMe/TCP there.
+
+All processes must run the same control protocol and transport mode, so rebuild
+all of them together. See the
 [distributed architecture](docs/distributed/ARCHITECTURE.md).
 
 ### Guarantees compared with single-node
@@ -50,7 +54,7 @@ coordinator. The goal is the single-node contract.
 | Flush makes every earlier write durable | Same | |
 | What a crash can lose | **Weaker**: as single-node, recovery stops at the first missing write and drops returned writes after it; but the gap is wider: an earlier write can still be in flight to another owner, so even a coordinator crash alone can lose a returned write. A returned flush protects everything before it | Writes reach several owners over the network |
 | An error from a write | **Weaker**: a timed-out write can still be applied | The write runs on other machines |
-| Largest batch | **Weaker**: one frame, within the configured batch and group limits (at most 64 MiB) | Single-node bounds a batch by one WAL fragment (`frag_size`) |
+| Largest value and batch | Same with the Sui deployment's limits: up to 128 MiB, everything single-node takes with its default fragment. Raised limits reach just under 1 GiB. **Weaker** beyond that | One batch is one frame in one owner WAL; single-node bounds a batch by one WAL fragment (`frag_size`) |
 | Availability | **Weaker**: a failed owner stops the database until reopen; owners hold no copies | More machines, no replication |
 | One writer at a time | Same, by a lease instead of a file lock | |
 | Loss of power on the coordinator host | **Stronger**: returned writes stay in the owners' page caches, subject to the crash row above | The data is on other machines |
@@ -146,7 +150,6 @@ Rarer but still useful metrics that can indicate internal issues:
 * `large_table_contention` reports time in microseconds spent waiting to acquire the large table mutex. If the value is too large, this can indicate an insufficient number of large table shards, or that operations or keys are not being uniformly distributed across shards.
 * `wal_write_wait` indicates user write operations are blocked because no writable fragments are allocated. This metric should be 0 during normal operation.
 * `skip_stale_update` indicates the application performed concurrent updates of the same key and Tidehunter had to resolve a conflict: the write with the higher WAL position is the live value, and the other write is kept only as the value seen by checkpoints taken between the two. No write is dropped. This is not an issue in general, but if this metric is too large, the application can benefit from optimizations that avoid concurrent overwrites of the same key.
-* `flush_backpressure_count` indicates that some writes are stalled because of too many in-flight index flushes. This should be 0 during normal operation. If this metric is non-zero, this can significantly drive up tail latencies. This can be caused by an incorrectly selected `KeyType`. On very powerful machines, `max_flush_pending` might need to be increased. Setting `max_flush_pending` to 0 disables this backpressure mechanism. 
 
 # Advanced concepts
 

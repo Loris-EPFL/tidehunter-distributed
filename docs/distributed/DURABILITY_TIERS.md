@@ -79,8 +79,9 @@ missing or invalid one. A frame in the owner WAL is recovered even if its writer
 got an error, if nothing before it is missing. A defect below the required end,
 the largest of the root's synced end, the replay start and the region's synced
 end, fails the open: synced data is lost (`storage/wal_replay.rs`). Recovery
-syncs the files it keeps before it seals the stream, as native's next region
-store syncs its value WAL.
+syncs what it keeps above the end already recorded as synced, and the
+directory, before it seals the stream, as native's next region store syncs its
+value WAL.
 
 Recovery also refuses a missing file between two present ones. This relies on
 the filesystem persisting directory entries in order, as ext4 and XFS are
