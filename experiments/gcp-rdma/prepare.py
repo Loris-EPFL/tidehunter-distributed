@@ -126,22 +126,7 @@ def remove_build_container(name, owner):
         raise RuntimeError(f'build container cleanup failed: {removed.stderr}')
 
 
-# Limits of a build container on the shared desktop, passed by `--desktop-limits`.
-# The systemd scope of run-slot.sh holds only the docker client, not the daemon's
-# container cgroup, so docker itself gets the bounds.
-DESKTOP_CONTAINER_LIMITS = (
-    "--memory", "16g",
-    "--memory-swap", "16g",
-    "--cpuset-cpus", "0-4,6-12,16-20,22-28",
-    "--cpu-shares", "2",
-    "--device-read-bps", "/dev/nvme0n1:20mb",
-    "--device-write-bps", "/dev/nvme0n1:20mb",
-    "--device-read-iops", "/dev/nvme0n1:300",
-    "--device-write-iops", "/dev/nvme0n1:300",
-)
-
-
-def container_build(engine, output, image_name, timeout, deadline, with_valkey, *, focused=False, focused_valkey=False, admission_options=False, paper_client=False, desktop_limits=False):
+def container_build(engine, output, image_name, timeout, deadline, with_valkey, *, focused=False, focused_valkey=False, admission_options=False, paper_client=False):
     image = cloud_package.command(['docker', 'image', 'inspect', '--format', '{{.Id}}', image_name])
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
         raise ValueError('Docker did not resolve the build image to an immutable image ID')
@@ -153,7 +138,6 @@ def container_build(engine, output, image_name, timeout, deadline, with_valkey, 
     expiry = int(time.time() + deadline - time.monotonic() - 1200)
     cloud_package.dump(output / 'build-container-owner.json', {'name': name, 'owner': owner, 'deadline_epoch': expiry})
     argv = ['docker', 'run', '--rm', '--name', name, '--label', 'io.tidehunter.gcp-build.owner=' + owner,
-            *(DESKTOP_CONTAINER_LIMITS if desktop_limits else ()),
             '--user', f'{os.getuid()}:{os.getgid()}',
             '--mount', f'type=bind,src={engine},dst={engine},readonly',
             '--mount', f'type=bind,src={output},dst={output}',
@@ -203,7 +187,7 @@ def wants_paper_client(spec, paper_client=None):
 
 def prepare(engine, output, revision, deadline_seconds, spec_path=None, build_container=None,
             manual_allow_dirty=False, nvmet_fix_prefix=None, paper_client=None, sui_tool=None,
-            sui_tool_native=None, desktop_limits=False):
+            sui_tool_native=None):
     engine = Path(engine).resolve(strict=True)
     if engine != ROOT:
         raise ValueError('preparer must execute from the selected engine checkout')
@@ -277,10 +261,8 @@ def prepare(engine, output, revision, deadline_seconds, spec_path=None, build_co
     if remaining <= 0:
         raise TimeoutError('no build and qualification reserve remains')
     if build_container:
-        # seal.sh replaces `container_build` and takes no desktop limits.
-        limits = {'desktop_limits': True} if desktop_limits else {}
         container_build(engine, output, build_container, remaining, deadline, valkey_source is not None,
-                        **profile_args, **build_args, **limits)
+                        **profile_args, **build_args)
     else:
         cloud_package.build(snapshot, build, fdb, timeout=remaining, valkey_source=valkey_source,
                             **profile_args, **build_args)
@@ -398,9 +380,6 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--revision', required=True)
     parser.add_argument('--build-container', help='local Rocky 9 build image; builds the package and Valkey inside it')
-    parser.add_argument('--desktop-limits', action='store_true',
-                        help='required for a container build on the shared desktop (20 MB/s, 300 IOPS); '
-                             'start the command through ~/th/run-slot.sh')
     parser.add_argument('--deadline', type=int, default=10800)
     parser.add_argument('--spec', type=Path)
     parser.add_argument('--sui-tool', type=Path,
@@ -416,11 +395,6 @@ def main():
     parser.add_argument('--manual-allow-dirty', action='store_true',
                         help='allow a frozen dirty checkout only for the reviewed manual KV campaign')
     args = parser.parse_args()
-    # `~/th/run-slot.sh` marks the shared desktop; it sets TH_SLOT_HELD for its job.
-    if args.build_container and (Path.home() / 'th/run-slot.sh').is_file() and not args.desktop_limits:
-        parser.error('a container build on the shared desktop requires --desktop-limits')
-    if args.desktop_limits and not (args.build_container and os.environ.get('TH_SLOT_HELD') == '1'):
-        parser.error('--desktop-limits requires --build-container and a start through ~/th/run-slot.sh')
     if args.manual_allow_dirty and args.admit_transfer:
         parser.error('--manual-allow-dirty is only for manual KV preparation')
     if args.nvmet_fix_prefix and args.admit_transfer:
@@ -431,7 +405,7 @@ def main():
         result = prepare(args.engine, args.output, args.revision, args.deadline, args.spec,
                          args.build_container, manual_allow_dirty=args.manual_allow_dirty,
                          nvmet_fix_prefix=args.nvmet_fix_prefix, sui_tool=args.sui_tool,
-                         sui_tool_native=args.sui_tool_native, desktop_limits=args.desktop_limits)
+                         sui_tool_native=args.sui_tool_native)
     print(json.dumps(result, sort_keys=True))
 
 
