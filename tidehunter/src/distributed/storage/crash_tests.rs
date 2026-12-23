@@ -50,33 +50,27 @@ fn batch(config: &PartitionConfig, operation: u64, sequence: u64) -> CompleteBat
         operation: [0; 16],
     };
     id.operation[..8].copy_from_slice(&operation.to_be_bytes());
-    for suffix in 0..=255 {
-        id.operation[15] = suffix;
-        if config.inventory.partition_for(id).unwrap() == config.partition {
-            return CompleteBatch::new(
-                &shape(),
-                id,
-                BatchVersion {
-                    epoch: config.inventory.epoch,
-                    sequence,
-                },
-                vec![
-                    Mutation::Put {
-                        keyspace: KeySpace(0),
-                        key: b"key1"[..].into(),
-                        value: vec![operation as u8; 64].into(),
-                    },
-                    Mutation::Delete {
-                        keyspace: KeySpace(0),
-                        key: b"key2"[..].into(),
-                    },
-                ],
-                config.batch_limits,
-            )
-            .unwrap();
-        }
-    }
-    panic!("test identity could not be placed");
+    CompleteBatch::new(
+        &shape(),
+        id,
+        BatchVersion {
+            epoch: config.inventory.epoch,
+            sequence,
+        },
+        vec![
+            Mutation::Put {
+                keyspace: KeySpace(0),
+                key: b"key1"[..].into(),
+                value: vec![operation as u8; 64].into(),
+            },
+            Mutation::Delete {
+                keyspace: KeySpace(0),
+                key: b"key2"[..].into(),
+            },
+        ],
+        config.batch_limits,
+    )
+    .unwrap()
 }
 
 fn wal_file(path: &Path, config: &PartitionConfig, offset: u64) -> File {

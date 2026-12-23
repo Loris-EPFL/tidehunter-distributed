@@ -5,6 +5,7 @@
 //! every record the test asserts is accounted for by counted sheds.
 use super::super::pending_read::ReadTraceSnapshot;
 use super::super::pipeline_tests::Fixture;
+use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
 
 fn put(key: u32, value: u8) -> Mutation {
@@ -47,12 +48,8 @@ fn traced_bulk_call_preserves_caller_and_member_identity() {
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let original = fixture.open();
-    original
-        .write_batch(fixture.operation(0, 0), vec![put(0, 7)])
-        .unwrap();
-    original
-        .write_batch(fixture.operation(1, 1), vec![put(1, 8)])
-        .unwrap();
+    on_owner(0, || original.write_batch(vec![put(0, 7)])).unwrap();
+    on_owner(1, || original.write_batch(vec![put(1, 8)])).unwrap();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     db.set_read_profile_limit(1);
     let trace = db.begin_read_trace(123, 3).unwrap();
@@ -129,9 +126,7 @@ fn traced_bulk_call_failure_marks_the_call_as_error() {
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let original = fixture.open();
-    original
-        .write_batch(fixture.operation(0, 0), vec![put(0, 7)])
-        .unwrap();
+    on_owner(0, || original.write_batch(vec![put(0, 7)])).unwrap();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     db.set_read_profile_limit(1);
     let trace = db.begin_read_trace(124, 1).unwrap();

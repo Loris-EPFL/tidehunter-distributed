@@ -108,6 +108,8 @@ pub(super) struct ControlContext {
     /// `inventory`, held across lifecycle and live target syncs.
     pub(super) lifecycle: inventory::LifecycleGate,
     pub(super) readers: Arc<parking_lot::RwLock<inventory::ReaderAuthority>>,
+    /// The active stream as the inventory publishes it; see [`Self::active_log`].
+    pub(super) active: inventory::ActiveStream,
     /// A lifecycle drop sets this under the live-control and lifecycle gates.
     /// Session sweeps acquire it; a queued fence rechecks under those gates.
     pub(super) closed: AtomicBool,
@@ -210,9 +212,9 @@ pub(super) struct ControlWork {
     pub(super) submitted: Option<Instant>,
     pub(super) charge: usize,
     pub(super) completed: mpsc::SyncSender<reactor::WorkCompletion>,
-    /// Durable-progress requests only: wakes the session once the reply is
-    /// published. Drops after `complete`/`deliver` on every path of `run`, or
-    /// moves into the parked hub waiter.
+    /// Wakes the session once the reply is published. Drops after
+    /// `complete`/`deliver` on every path of `run`, or moves into the parked
+    /// hub waiter. `None` for a submission that has no session.
     pub(super) progress: Option<super::progress_wait::CompletionNotify>,
 }
 
@@ -402,12 +404,11 @@ impl Shared {
         {
             return;
         }
-        // `active` also rejects a stale or sealed authority and an unhealthy
+        // `active_log` rejects a stale or sealed authority and an unhealthy
         // inventory, so a poisoned or closing owner is skipped cleanly. The
         // log handle is taken first: `trigger_file_preparation` takes the
         // preparer registry (a leaf lock) and must not run under the inventory.
-        let log = self.context.inventory.lock().active(epoch);
-        if let Ok(log) = log {
+        if let Ok(log) = self.context.active_log(epoch) {
             self.trigger_file_preparation(&log);
         }
     }
@@ -1476,7 +1477,7 @@ fn run(shared: &Shared) {
                     shared.context.coordinator_lease.check_writable(epoch)?;
                     #[cfg(test)]
                     let prelog_started = Instant::now();
-                    let log = shared.context.inventory.lock().active(epoch)?;
+                    let log = shared.context.active_log(epoch)?;
                     #[cfg(test)]
                     let prelog_inventory_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     #[cfg(test)]
@@ -1899,6 +1900,20 @@ pub(super) fn deliver(
 }
 
 impl ControlContext {
+    /// The active log of `epoch`. A published stream is read without the
+    /// inventory lock; every other case takes it and gets its error.
+    pub(super) fn active_log(
+        &self,
+        epoch: u64,
+    ) -> Result<Arc<super::super::storage::PartitionLog>, TcpError> {
+        if !self.terminal.load(Ordering::Acquire)
+            && let Some(active) = self.active.load().as_deref()
+            && active.0 == epoch
+        {
+            return Ok(Arc::clone(&active.1));
+        }
+        self.inventory.lock().active(epoch)
+    }
     /// Queue the deferred teardown of superseded archive shards. Does not
     /// join earlier workers, so ArchiveReady is never delayed by a previous
     /// teardown. A spawn failure keeps the NQNs for the next retirement retry.
@@ -2389,7 +2404,7 @@ impl ControlContext {
     ) -> Result<LiveLeased, TcpError> {
         #[cfg(test)]
         let lookup_started = Instant::now();
-        let log = self.inventory.lock().active(epoch)?;
+        let log = self.active_log(epoch)?;
         #[cfg(test)]
         let lookup_inventory_wait_ns =
             lookup_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -2545,7 +2560,7 @@ impl ControlContext {
                 through,
                 close,
             } => {
-                let log = self.inventory.lock().active(epoch)?;
+                let log = self.active_log(epoch)?;
                 let (adoption, profile) = log
                     .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
                     .map_err(|error| {
@@ -2606,7 +2621,7 @@ impl ControlContext {
                         "unknown live epoch pin; outcome may be unknown",
                     ))
                 };
-                (result, !inventory.healthy)
+                (result, !inventory.healthy())
             };
             if failed {
                 self.poison_readers();
@@ -2803,7 +2818,12 @@ impl ControlContext {
                 // place, once per file: no list is materialized.
                 let file_bytes = log.config().wal_file_bytes;
                 for file in 0..count {
-                    if log.is_pending_file_retirement(file * file_bytes) {
+                    // An exported file needs no new export and no file stat.
+                    if inventory
+                        .live_bindings
+                        .contains_key(&(authority_epoch, file))
+                        || log.is_pending_file_retirement(file * file_bytes)
+                    {
                         continue;
                     }
                     let segment = match log.live_segment(file) {
@@ -2942,7 +2962,7 @@ impl ControlContext {
                     for decoded in page.groups {
                         for receipt in decoded.receipts {
                             plans.push(
-                                log.resolve_live_batch(receipt)
+                                log.lease_replayed_batch(receipt, decoded.frame_end)
                                     .map_err(TcpError::component)?,
                             );
                             receipts.push(Receipt {

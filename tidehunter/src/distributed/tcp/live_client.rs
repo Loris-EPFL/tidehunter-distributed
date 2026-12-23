@@ -408,7 +408,7 @@ pub(crate) struct LiveWriteQueue {
 }
 
 struct FailedWriteAccounting {
-    before: crate::distributed::nvmeof::live_io::LiveIoStats,
+    before: crate::distributed::nvmeof::live_io::WriteStats,
     counters: std::sync::Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>,
 }
 
@@ -443,7 +443,7 @@ impl LiveWriteQueue {
         let Some(accounting) = self.failed_accounting.take() else {
             return;
         };
-        let after = self.io.stats();
+        let after = self.io.write_stats();
         accounting.counters.record_write_eio(
             after
                 .write_eio_retries
@@ -691,13 +691,16 @@ impl SlotRing {
         self.slots[index].as_mut()
     }
 
-    /// Remove the release-order front. The caller has already proven it
-    /// durable and committed.
-    fn pop_front(&mut self) -> Option<Slot> {
-        let index = usize::try_from(self.release_seq % self.slots.len() as u64).ok()?;
-        let slot = self.slots[index].take()?;
-        self.release_seq = self.release_seq.checked_add(1)?;
-        Some(slot)
+    /// Drop the release-order front where it lies, so the frame's record is not
+    /// moved out. The caller has already proven it durable and committed.
+    fn drop_front(&mut self) {
+        if self.is_empty() {
+            return;
+        }
+        if let Ok(index) = usize::try_from(self.release_seq % self.slots.len() as u64) {
+            self.slots[index] = None;
+            self.release_seq += 1;
+        }
     }
 
     fn iter(&self) -> impl Iterator<Item = &Slot> {
@@ -2607,7 +2610,7 @@ impl super::Client {
             self.progress_session()?;
             self.harvest_leased_adoption()?;
             if self.live_leased.pending.is_some() {
-                self.pause_session_poll(&mut polling);
+                self.pause_session_poll(&mut polling)?;
             }
         }
         Ok(())
@@ -2637,7 +2640,7 @@ impl super::Client {
             if self.live_leased.closing.is_some()
                 || (require_next && self.live_leased.next.is_none())
             {
-                self.pause_session_poll(&mut polling);
+                self.pause_session_poll(&mut polling)?;
             }
         }
         Ok(())
@@ -3382,7 +3385,7 @@ impl super::Client {
             if let Some(errno) = std::mem::take(&mut self.live_leased.next_submit_result) {
                 writer.io.override_submit_result(errno);
             }
-            writer.io.stats()
+            writer.io.write_stats()
         };
         // The admission failure below classifies with the same probe as a
         // completion. Borrow the lease field instead of the queue: a disjoint
@@ -3882,27 +3885,26 @@ impl super::Client {
         let before = writer
             .failed_accounting
             .as_ref()
-            .map_or_else(|| writer.io.stats(), |accounting| accounting.before);
+            .map_or_else(|| writer.io.write_stats(), |accounting| accounting.before);
         self.live_leased.completions.clear();
         let progress = writer.io.progress_into(&mut self.live_leased.completions);
+        let after = writer.io.write_stats();
         // Publish a rewrite that spanned this pass now. The failed CQE of the
         // first pass delivers no completion, so a per-pass statistics delta
         // would lose the increment; the queue's own baseline cannot.
-        if let Some(counters) = &self.live_counters {
-            let stats = writer.io.stats();
-            if stats.write_eio_retries != writer.write_eio_published.0
-                || stats.write_eio_exhausted != writer.write_eio_published.1
-            {
-                counters.record_write_eio(
-                    stats
-                        .write_eio_retries
-                        .saturating_sub(writer.write_eio_published.0),
-                    stats
-                        .write_eio_exhausted
-                        .saturating_sub(writer.write_eio_published.1),
-                );
-                writer.write_eio_published = (stats.write_eio_retries, stats.write_eio_exhausted);
-            }
+        if let Some(counters) = &self.live_counters
+            && (after.write_eio_retries != writer.write_eio_published.0
+                || after.write_eio_exhausted != writer.write_eio_published.1)
+        {
+            counters.record_write_eio(
+                after
+                    .write_eio_retries
+                    .saturating_sub(writer.write_eio_published.0),
+                after
+                    .write_eio_exhausted
+                    .saturating_sub(writer.write_eio_published.1),
+            );
+            writer.write_eio_published = (after.write_eio_retries, after.write_eio_exhausted);
         }
         if let Err(error) = progress {
             if let Some(counters) = &self.live_counters {
@@ -3913,7 +3915,6 @@ impl super::Client {
             let lost = writer.pinned_controller_lost(&error);
             return Err(resume::classify_io_error(error, errno, lost));
         }
-        let after = writer.io.stats();
         // The latest completed write's errno, read once under the queue borrow:
         // a lost controller is transient, a rejected or short write is not.
         let write_errno = writer.io.last_write_errno();
@@ -4236,47 +4237,37 @@ impl super::Client {
             if !front.released {
                 break;
             }
-            let front_start = front.start;
-            let token = front.token;
             let Some(extent) = extent_mut(
                 &mut self.live_leased.current,
                 &mut self.live_leased.closing,
-                token,
+                front.token,
             ) else {
                 break;
             };
-            if extent.written_end != front_start {
+            if extent.written_end != front.start {
                 break;
             }
-            let Some(slot) = self.live_leased.slots.pop_front() else {
-                break;
-            };
-            let extent = extent_mut(
-                &mut self.live_leased.current,
-                &mut self.live_leased.closing,
-                slot.token,
-            )
-            .ok_or_else(|| super::TcpError::new("released slot names no open extent"))?;
-            // Prefix order within one grant: the pop loop is the only owner
-            // of written_end, and it stops at the first incomplete front.
-            extent.written_end = slot.end;
-            extent.acknowledged = slot.prefix;
-            if slot.frame_len == 0 {
-                popped_skips.push(slot.token);
+            // Prefix order within one grant: this loop is the only owner of
+            // written_end, and it stops at the first incomplete front.
+            extent.written_end = front.end;
+            extent.acknowledged = front.prefix;
+            if front.frame_len == 0 {
+                popped_skips.push(front.token);
             } else if let Some(popped_at) = popped_at
                 && let Some(tail) = self.live_leased.leased_tail.as_mut()
             {
-                if let Some(completed_at) = tail.completed.remove(&slot.id) {
+                if let Some(completed_at) = tail.completed.remove(&front.id) {
                     let elapsed = popped_at
                         .saturating_duration_since(completed_at)
                         .as_nanos()
                         .min(u64::MAX as u128) as u64;
                     tail.histogram.record(elapsed);
-                } else if slot.submitted_at < tail.armed_at {
+                } else if front.submitted_at < tail.armed_at {
                     tail.histogram.pre_arm_frames_skipped =
                         tail.histogram.pre_arm_frames_skipped.saturating_add(1);
                 }
             }
+            self.live_leased.slots.drop_front();
         }
         for token in popped_skips {
             Self::drop_retained_skip_in(&mut self.live_leased, token);
