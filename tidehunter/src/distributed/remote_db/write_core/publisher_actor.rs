@@ -17,9 +17,9 @@
 //! |---|---|---|---|
 //! | `control` | cold callers and harvester wakes → tracker | `CONTROL_CAPACITY` | the caller waits with its deadline (`send_control`); `Wake` is coalescing |
 //!
-//! Waiting: the tracker spins on `try_recv` for at most
-//! `PUBLICATION_ACTOR_SPIN_BUDGET` before it blocks on `control`, so a
-//! wake that arrives just after a pass does not pay the park-to-wake latency.
+//! Waiting: the tracker parks on `control`: first for the linger window, then
+//! indefinitely (`wait_control`). No caller waits on the tracker for its own
+//! write, so it does not spin.
 //!
 //! Shutdown: `ControlMsg::Stop` waits a bounded time for in-flight harvesters,
 //! crosses the resolved prefix once, fails the floor so a leftover waiter
@@ -67,29 +67,9 @@ use tidehunter_sync_core::CacheLine;
 /// behind a burst; the producer waits with its own deadline instead of growing
 /// this queue.
 const CONTROL_CAPACITY: usize = 64;
-/// Spin budget before the actor blocks on its control channel.
-///
-/// The actor is busy only 16.0/19.2/19.4 us per pass (21% of one core), yet a
-/// receipt message waited 69.6/83.8/78.2 us from hand-off to watermark at c16
-/// 64 B native. That difference is the park-to-wake latency, not queueing, so
-/// a message that lands inside this window is cheaper to take by spinning than
-/// to park for. The budget equals the measured pass cost, so one empty spin
-/// spends at most the CPU of the pass it would have run and every later
-/// arrival still blocks.
-const PUBLICATION_ACTOR_SPIN_BUDGET: Duration = Duration::from_micros(20);
-/// Spin iterations between two clock reads of the spin budget, borrowed from
-/// `LEASED_WAIT_SPIN_CHUNK` in `tcp/live_client.rs`. That loop's basis (one
-/// `spin_loop` of a few nanoseconds, one `Instant::now` of 12 ns) does not
-/// cover this loop: each iteration also calls `mpsc::try_recv`, which takes
-/// the channel's atomics and costs tens of nanoseconds. The overshoot past the
-/// 20 us budget for this loop is therefore not measured here; one clock read
-/// per 64 iterations keeps it to a few microseconds and spends far less than
-/// the park-to-wake latency the spin is there to avoid.
-const PUBLICATION_ACTOR_SPIN_CHUNK: u32 = 64;
-
 /// The tracker's park state, published in an atomic so a harvester can wake a
 /// tracker that is parked indefinitely exactly once. `LINGERING`: the tracker
-/// is spinning or in a timed linger park, where a publish is caught by the
+/// is running or in a timed linger park, where a publish is caught by the
 /// linger timeout or the backlog/cold wakes. `PARKED_INDEFINITELY`: the tracker
 /// blocked on `recv()` after a linger window with no new publication.
 const PARK_STATE_LINGERING: usize = 0;
@@ -534,12 +514,11 @@ fn outcome_from_slot(data: &SlotData, version: BatchVersion) -> Result<BatchVers
     }
 }
 
-/// What the actor's pre-park wait returned.
+/// What the actor's wait returned.
 enum ControlWait {
-    /// A control message, taken by the spin or by the blocking receive.
+    /// A control message, or the synthetic wake of a publication that landed
+    /// while the actor committed to its park.
     Message(ControlMsg),
-    /// The owner set the shutdown flag during the spin.
-    Shutdown,
     /// Every control sender dropped.
     Closed,
 }
@@ -1514,9 +1493,6 @@ impl PublisherActor {
             let mut drained: SmallVec<[ControlMsg; 8]> = SmallVec::new();
             match self.wait_control(&control) {
                 ControlWait::Message(message) => drained.push(message),
-                // The shutdown flag is checked again at the loop top, which
-                // runs the drain-and-stop path.
-                ControlWait::Shutdown => continue,
                 // Every control sender dropped: the owner is gone.
                 ControlWait::Closed => break,
             }
@@ -1659,49 +1635,14 @@ impl PublisherActor {
         self.shared.floor.fail();
     }
 
-    /// Waits for one control message: a bounded spin, then the blocking
-    /// receive exactly as before. The spin skips the park-to-wake latency (see
-    /// [`PUBLICATION_ACTOR_SPIN_BUDGET`]) and consumes nothing but a message,
-    /// so it is cancellation safe.
-    fn wait_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
-        let started = Instant::now();
-        let mut spins = 0u32;
-        loop {
-            match control.try_recv() {
-                Ok(message) => {
-                    if let Some(counters) = &self.shared.counters {
-                        counters.record_actor_spin_hit();
-                    }
-                    return ControlWait::Message(message);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => return ControlWait::Closed,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-            // The owner sets this before it wakes the actor, so a stop never
-            // waits out the budget.
-            if self.shared.shut.load(Ordering::Acquire) {
-                return ControlWait::Shutdown;
-            }
-            if spins == PUBLICATION_ACTOR_SPIN_CHUNK {
-                if started.elapsed() >= PUBLICATION_ACTOR_SPIN_BUDGET {
-                    return self.block_control(control);
-                }
-                spins = 0;
-            }
-            spins += 1;
-            std::hint::spin_loop();
-        }
-    }
-
-    /// The pre-spin behaviour: a timed linger park first, then a blocking park.
-    /// After a pass that left the backlog empty the tracker parks with the
+    /// Waits for one control message: a timed linger park first, then a
+    /// blocking park. After a pass that left the backlog empty the tracker parks with the
     /// linger timeout rather than blocking immediately, so a lone write on an
     /// idle database is crossed within about the window with no waiter
     /// registered. Only a linger window with no new publication commits to the
     /// indefinite park, which the harvester's CAS then wakes exactly once. Zero
-    /// linger keeps the single blocking receive. Counted as a park fallback
-    /// because the spin found nothing.
-    fn block_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
+    /// linger keeps the single blocking receive, which is counted as a park.
+    fn wait_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
         // A timed park bounds floor/cut/checkpoint staleness without a
         // per-write wake. The park-state stores and loads below and the
         // harvester's published_seq-increment/CAS form a Dekker pair under one
