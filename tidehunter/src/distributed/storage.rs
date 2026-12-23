@@ -395,6 +395,8 @@ const ADOPTION_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// request.
 pub(crate) const ADOPTION_ROUND_FRAMES: usize = 32;
 const ADOPTION_ROUND_BYTES: u64 = 8 * 1024 * 1024;
+/// First fill of a round's read; it doubles while the round wants more frames.
+const ADOPTION_READ_STEP: usize = 256 * 1024;
 
 struct ValidatedLiveFrame {
     group: CompleteGroup,
@@ -574,6 +576,8 @@ pub(crate) struct LiveTestDiagnostics {
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct LiveTestAdoption {
     pub bytes: u64,
+    /// File bytes the rounds read.
+    pub read_bytes: u64,
     pub frames: u64,
     pub rounds: u64,
     pub validate_wall_ns: u64,
@@ -2148,11 +2152,9 @@ impl PartitionLog {
 
     /// Read the declared bytes of one adoption round once and validate its
     /// frames in memory, so the header that places a frame and the bytes that
-    /// are checked are the same bytes. The read covers at most
-    /// `ADOPTION_ROUND_BYTES` from `cursor`, never past `through` or the
-    /// extent end; a first frame longer than that is read whole, and a later
-    /// frame that the read cuts waits for the next round. The first failing
-    /// frame ends the round.
+    /// are checked are the same bytes. See [`Self::fill_adoption_round`] for
+    /// what is read. A frame that the read cuts waits for the next round, and
+    /// the first failing frame ends the round.
     fn prepare_adoption_round(
         &self,
         file: &File,
@@ -2162,21 +2164,11 @@ impl PartitionLog {
         end: u64,
         file_bytes: u64,
     ) -> (Bytes, [Option<PreparedLiveFrame>; ADOPTION_ROUND_FRAMES]) {
-        let declared = through.min(end).saturating_sub(cursor);
-        let offset_in_file = cursor % file_bytes;
-        let window = declared.min(ADOPTION_ROUND_BYTES) as usize;
-        let mut filled = Self::fill_adoption_buffer(file, &mut buffer, 0, window, offset_in_file);
-        if let Some(header) = buffer[..filled].get(..4)
-            && let Some(first) = self.live_frame_len(header, cursor, through, end)
-            && first > window as u64
+        let filled =
+            self.fill_adoption_round(file, &mut buffer, cursor, through, end, cursor % file_bytes);
+        #[cfg(test)]
         {
-            filled = Self::fill_adoption_buffer(
-                file,
-                &mut buffer,
-                filled,
-                first as usize,
-                offset_in_file,
-            );
+            self.state.lock().live_test_diagnostics.adoption.read_bytes += filled as u64;
         }
         let frames = Bytes::from(buffer);
         let mut prepared: [Option<PreparedLiveFrame>; ADOPTION_ROUND_FRAMES] =
@@ -2219,6 +2211,56 @@ impl PartitionLog {
         (frames, prepared)
     }
 
+    /// Read what one round can use: up to `ADOPTION_ROUND_BYTES` from `cursor`,
+    /// never past `through` or the extent end, and a first frame longer than
+    /// that whole. The fill doubles from `ADOPTION_READ_STEP` and stops once it
+    /// holds `ADOPTION_ROUND_FRAMES` frames, so a backlog of small frames is not
+    /// read again by every round. Returns the filled length.
+    fn fill_adoption_round(
+        &self,
+        file: &File,
+        buffer: &mut Vec<u8>,
+        cursor: u64,
+        through: u64,
+        end: u64,
+        offset_in_file: u64,
+    ) -> usize {
+        let window = through
+            .min(end)
+            .saturating_sub(cursor)
+            .min(ADOPTION_ROUND_BYTES) as usize;
+        let mut want = window.min(ADOPTION_READ_STEP);
+        let mut filled = Self::fill_adoption_buffer(file, buffer, 0, want, offset_in_file);
+        let first = buffer[..filled]
+            .get(..4)
+            .and_then(|header| self.live_frame_len(header, cursor, through, end));
+        let limit = first.map_or(window, |len| window.max(len as usize));
+        let (mut walked, mut count) = (0, 0);
+        // A short read ends the fill: the file holds no more.
+        while filled == want && want < limit {
+            while count < ADOPTION_ROUND_FRAMES
+                && let Some(header) = buffer[..filled].get(walked..walked + 4)
+            {
+                let start = cursor + walked as u64;
+                // A refused header ends the round: it is already read.
+                let Some(len) = self.live_frame_len(header, start, through, end) else {
+                    return filled;
+                };
+                if walked + len as usize > filled {
+                    break;
+                }
+                walked += len as usize;
+                count += 1;
+            }
+            if count == ADOPTION_ROUND_FRAMES {
+                break;
+            }
+            want = (want * 2).min(limit);
+            filled = Self::fill_adoption_buffer(file, buffer, filled, want, offset_in_file);
+        }
+        filled
+    }
+
     /// Read `[offset_in_file + from, offset_in_file + to)` into
     /// `buffer[from..to]` and return the bytes now filled. A short file or a
     /// read error stops the fill; the frames beyond it then fail to validate.
@@ -2229,9 +2271,13 @@ impl PartitionLog {
         to: usize,
         offset_in_file: u64,
     ) -> usize {
-        // Grow only: a refill overwrites the bytes it uses, so no zero fill.
+        // Grow only, geometrically up to the frame cap: a refill overwrites the
+        // bytes it uses, so no zero fill.
         if buffer.len() < to {
-            buffer.reserve_exact(to - buffer.len());
+            if buffer.capacity() < to {
+                let capacity = to.max(buffer.capacity() * 2).min(ADOPTION_MAX_FRAME_BYTES);
+                buffer.reserve_exact(capacity - buffer.len());
+            }
             buffer.resize(to, 0);
         }
         let mut filled = from;

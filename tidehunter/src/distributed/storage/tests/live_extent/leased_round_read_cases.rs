@@ -21,8 +21,8 @@ fn round_fixture() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
 }
 
 /// Write one frame per value size back to back, adopt them all, and return the
-/// rounds and frames the adoption took.
-fn adopt_frames(sizes: &[usize]) -> (u64, u64) {
+/// adoption counters.
+fn adopt_frames(sizes: &[usize]) -> LiveTestAdoption {
     let (_temp, config, log) = round_fixture();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
@@ -39,19 +39,35 @@ fn adopt_frames(sizes: &[usize]) -> (u64, u64) {
         (end, sizes.len() as u64),
         "sizes={sizes:?}"
     );
-    let diagnostics = log.live_test_diagnostics().adoption;
-    (diagnostics.rounds, diagnostics.frames)
+    log.live_test_diagnostics().adoption
 }
 
 #[test]
 fn a_frame_cut_by_the_round_read_is_adopted_by_the_next_round() {
     // Four frames end below 8 MiB and the fifth crosses it.
-    assert_eq!(adopt_frames(&[1_900_000; 5]), (2, 5));
+    let counted = adopt_frames(&[1_900_000; 5]);
+    assert_eq!((counted.rounds, counted.frames), (2, 5));
 }
 
 #[test]
 fn a_frame_longer_than_the_round_read_is_read_whole() {
-    assert_eq!(adopt_frames(&[9_000_000, 100]), (2, 2));
+    let counted = adopt_frames(&[9_000_000, 100]);
+    assert_eq!((counted.rounds, counted.frames), (2, 2));
+}
+
+/// A round takes at most 32 frames: a backlog of small frames costs each round
+/// at most one read step more than it adopts.
+#[test]
+fn a_backlog_of_small_frames_is_not_read_again_by_every_round() {
+    let counted = adopt_frames(&[100; 512]);
+    assert_eq!((counted.rounds, counted.frames), (16, 512));
+    let step = 256 * 1024;
+    assert!(
+        counted.read_bytes <= counted.bytes + counted.rounds * step,
+        "read {} bytes to adopt {}",
+        counted.read_bytes,
+        counted.bytes
+    );
 }
 
 #[test]
