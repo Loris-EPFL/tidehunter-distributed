@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 pub(crate) use std::collections::VecDeque;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 #[cfg(test)]
@@ -1201,46 +1201,26 @@ impl RemoteDatabaseConfig {
                 .map_err(LocalDbError::component)?;
         }
         self.validate_read_memory()?;
-        self.recovery_page_limit()?;
         Ok(())
     }
 
-    fn recovery_page_limit(&self) -> Result<usize, LocalDbError> {
-        if self
-            .storage
-            .group_limits
-            .max_encoded_bytes
-            .checked_mul(self.endpoints.len())
-            .is_none_or(|bytes| bytes > self.max_pending_bytes)
-        {
-            return Err(LocalDbError::new(
-                "pending byte budget is below one replay group per owner",
-            ));
-        }
-        let metadata = (self.storage.batch_limits.max_operations as usize)
-            .checked_mul(
-                std::mem::size_of::<Mutation>()
-                    + std::mem::size_of::<super::types::RecordDescriptor>(),
-            )
-            .ok_or_else(|| LocalDbError::new("recovery budget overflow"))?;
+    /// Batches one recovery page may carry: the pending byte budget spread over
+    /// one page per owner, at most 32 and at least one. Replay reads one
+    /// generation at a time, so it holds at most two pages per owner, and the
+    /// owner bounds the bytes of a page. A small budget slows recovery, it
+    /// never refuses it.
+    fn recovery_page_limit(&self) -> usize {
+        let metadata = (self.storage.batch_limits.max_operations as usize).saturating_mul(
+            std::mem::size_of::<Mutation>() + std::mem::size_of::<super::types::RecordDescriptor>(),
+        );
         let per_batch = self
             .storage
             .batch_limits
             .max_encoded_bytes
-            .checked_add(metadata)
-            .and_then(|n| n.checked_add(512))
-            .ok_or_else(|| LocalDbError::new("recovery budget overflow"))?;
-        let one_per_node = per_batch
-            .checked_mul(self.endpoints.len())
-            .filter(|n| *n > 0)
-            .ok_or_else(|| LocalDbError::new("recovery budget overflow"))?;
-        let limit = (self.max_pending_bytes / one_per_node).min(32);
-        if limit == 0 {
-            return Err(LocalDbError::new(
-                "recovery budget cannot hold one bounded batch per node",
-            ));
-        }
-        Ok(limit)
+            .saturating_add(metadata)
+            .saturating_add(512);
+        let one_per_node = per_batch.saturating_mul(self.endpoints.len().max(1));
+        (self.max_pending_bytes / one_per_node).clamp(1, 32)
     }
 }
 
@@ -2417,53 +2397,56 @@ impl RemoteDatabase {
         // yet snapshotted) replays from its start. Batches below the loaded
         // region's cut are read again and dropped by the replay merge.
         let mut live_streams = Vec::new();
+        // One entry per retained stream, up to the bound: looked up, not
+        // scanned.
+        let opened_fronts: HashMap<(u32, u64), StreamFront> = table
+            .opened_fronts()
+            .iter()
+            .map(|front| ((front.partition, front.generation), *front))
+            .collect();
+        let complete_tails: HashSet<(u32, u64, u64)> = owner_tails
+            .iter()
+            .filter(|tail| tail.complete)
+            .map(|tail| (tail.partition, tail.generation, tail.durable_end))
+            .collect();
         // The retained streams that still hold a batch to replay.
         let mut pending_fronts = Vec::new();
         let mut pending_streams = Vec::new();
         for (node, partition) in partitions.iter().enumerate() {
             for generation in histories[node].iter().copied() {
                 live_streams.push((*partition, generation));
-                let front =
-                    match table.opened_fronts().iter().find(|front| {
-                        front.partition == *partition && front.generation == generation
-                    }) {
-                        Some(front) => *front,
-                        None => {
-                            recovery_stats.old_generation_replayed_from_zero += 1;
-                            StreamFront {
-                                partition: *partition,
-                                generation,
-                                replay_from: 0,
-                            }
+                let front = match opened_fronts.get(&(*partition, generation)) {
+                    Some(front) => *front,
+                    None => {
+                        recovery_stats.old_generation_replayed_from_zero += 1;
+                        StreamFront {
+                            partition: *partition,
+                            generation,
+                            replay_from: 0,
                         }
-                    };
+                    }
+                };
                 // A final tail at the stored front: every batch of the stream
                 // is in the stored index, so no page is asked for it. A tail
                 // below the front means the owner lost bytes the index covers;
                 // the page request then refuses the open.
-                let covered = owner_tails.iter().any(|tail| {
-                    tail.partition == *partition
-                        && tail.generation == generation
-                        && tail.complete
-                        && tail.durable_end == front.replay_from
-                });
-                if !covered {
+                if !complete_tails.contains(&(*partition, generation, front.replay_from)) {
                     pending_streams.push((*partition, generation));
                     pending_fronts.push(front);
                 }
             }
         }
+        let live: HashSet<(u32, u64)> = live_streams.iter().copied().collect();
         recovery_stats.stale_region_rows_skipped = u64::try_from(
-            table
-                .opened_fronts()
-                .iter()
-                .filter(|front| !live_streams.contains(&(front.partition, front.generation)))
+            opened_fronts
+                .keys()
+                .filter(|stream| !live.contains(stream))
                 .count(),
         )
         .unwrap_or(u64::MAX);
         let replay_started = Instant::now();
         let page_limit = config
-            .recovery_page_limit()?
+            .recovery_page_limit()
             .max(config.storage.group_limits.max_batches as usize);
         let report = {
             let mut transport = ReplayTransport {

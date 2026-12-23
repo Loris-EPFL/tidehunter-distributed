@@ -185,7 +185,10 @@ pub(super) fn admit_stream(
     let retained = partition_indexes
         .get(&partition)
         .and_then(|node| retained_epochs.get(*node))
-        .is_some_and(|generations| generations.contains(&generation));
+        // The serving generation is last; publications name it almost always.
+        .is_some_and(|generations| {
+            generations.last() == Some(&generation) || generations.contains(&generation)
+        });
     if !retained {
         return Err(LocalDbError::new(format!(
             "owner address names partition {partition} segment generation {generation}, which \
