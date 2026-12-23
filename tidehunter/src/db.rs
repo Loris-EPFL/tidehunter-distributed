@@ -3871,6 +3871,29 @@ impl IntoBytesFixed for WalEntry {
     }
 }
 
+/// A [`WalEntry::Index`] whose blob is `tag` followed by `index`, framed
+/// without first joining the two.
+#[cfg(feature = "experimental-distributed")]
+pub(crate) struct TaggedIndexEntry<'a> {
+    pub(crate) keyspace: KeySpace,
+    pub(crate) tag: &'a [u8],
+    pub(crate) index: &'a [u8],
+}
+
+#[cfg(feature = "experimental-distributed")]
+impl IntoBytesFixed for TaggedIndexEntry<'_> {
+    fn len(&self) -> usize {
+        1 + 1 + self.tag.len() + self.index.len()
+    }
+
+    fn write_into_bytes(&self, buf: &mut BytesMut) {
+        buf.put_u8(WalEntry::WAL_ENTRY_INDEX);
+        buf.put_u8(self.keyspace.0);
+        buf.put_slice(self.tag);
+        buf.put_slice(self.index);
+    }
+}
+
 impl From<io::Error> for DbError {
     fn from(value: io::Error) -> Self {
         Self::Io(value)
