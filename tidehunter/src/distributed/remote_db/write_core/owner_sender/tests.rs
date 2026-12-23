@@ -212,17 +212,17 @@ fn park_recv_loses_no_wake() {
         // Consumes the send's token, as a park between the worker's poll and
         // its wait would.
         thread::park();
-        let control = receiver.park_recv(None).expect("the queued control");
+        let control = receiver.park_recv().expect("the queued control");
         assert!(matches!(control.command, Command::QueueReady));
         sender.unpark_worker();
         assert!(matches!(
-            receiver.park_recv(None),
+            receiver.park_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
         sender.close();
         thread::park();
         assert!(matches!(
-            receiver.park_recv(None),
+            receiver.park_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
         done.send(()).unwrap();
