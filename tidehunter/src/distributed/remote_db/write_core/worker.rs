@@ -3,6 +3,7 @@
 use super::super::*;
 use super::allocation::ExtentQueue;
 use crate::distributed::hybrid::loader::AllocationView;
+use tidehunter_sync_core::wake::WaitAt;
 
 /// Move every per-batch extent the leased writer allocated since the last call
 /// into this stream's allocation queue, in WAL offset order.
@@ -719,7 +720,15 @@ impl ClientWorker {
                             if client.leased_flights_in_flight() != 0 {
                                 client.leased_test_note_flight_adoption_wait();
                             }
-                            if !worker_queue.park() && !queue_credit_blocked {
+                            // A ready frame waits for the adoption on the session
+                            // socket and the eventfd; every other wait below is a
+                            // thread park.
+                            let at = if deferred.is_some() {
+                                WaitAt::Io
+                            } else {
+                                WaitAt::Thread
+                            };
+                            if !worker_queue.park(at) && !queue_credit_blocked {
                                 continue;
                             }
                             if deferred.is_some() {
@@ -799,7 +808,7 @@ impl ClientWorker {
                             if let Some(counters) = &counters {
                                 counters.record_leased_inbox_spin_skip();
                             }
-                            if !worker_queue.park() {
+                            if !worker_queue.park(WaitAt::Thread) {
                                 continue;
                             }
                             if controls.len() == queue_capacity {
@@ -816,7 +825,7 @@ impl ClientWorker {
                             worker_queue.unpark();
                             continue;
                         }
-                        if !worker_queue.park() {
+                        if !worker_queue.park(WaitAt::Thread) {
                             continue;
                         }
                         drop(client);
@@ -906,7 +915,7 @@ impl ClientWorker {
                             || client.leased_flights_in_flight() >= client.leased_write_window()
                             || !matches!(queued.front(), Some(WorkerItem::Control(_))))
                     {
-                        if !worker_queue.park() && !queue_credit_blocked {
+                        if !worker_queue.park(WaitAt::Io) && !queue_credit_blocked {
                             continue;
                         }
                         let waited = client.wait_leased_flights();
