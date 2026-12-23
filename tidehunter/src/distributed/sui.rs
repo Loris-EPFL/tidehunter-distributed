@@ -159,10 +159,11 @@ thread_local! {
 #[derive(Default)]
 struct ArmShard(RwLock<()>);
 
-/// Keeps a diagnostic write-profile arm or disarm from seeing a remote commit
-/// half recorded. A commit holds its thread's shard, shared; an arm holds every
-/// shard. A flush takes nothing: it waits for every version allocated before
-/// it began, as native, and lets later commits run.
+/// Keeps a diagnostic write-sample arm or disarm from seeing a remote commit
+/// half recorded. While a sample is armed or being armed, a commit holds its
+/// thread's shard, shared; an arm or disarm holds every shard. A disarmed
+/// commit takes no lock. A flush takes nothing: it waits for every version
+/// allocated before it began, as native, and lets later commits run.
 #[derive(Default)]
 struct ArmGate([ArmShard; ARM_GATE_SHARDS]);
 impl ArmGate {
@@ -1024,19 +1025,22 @@ impl Db {
     }
     /// A remote commit holds its shard through acknowledgement, so an arm or
     /// disarm never resets counters under it. Independent writers overlap.
-    fn commit_gate(&self) -> crate::lock_metrics::RwReadProbe<'_, ()> {
-        let take =
-            || lock_metrics::rwlock_read(LockClass::SuiWriteGate, self.commits.thread_shard());
-        if self.write_armed() {
-            self.write_gate_wait.measure(take)
-        } else {
-            take()
-        }
+    /// `None` while no sample is armed.
+    fn commit_gate(&self) -> Option<crate::lock_metrics::RwReadProbe<'_, ()>> {
+        self.write_armed().then(|| {
+            self.write_gate_wait.measure(|| {
+                lock_metrics::rwlock_read(LockClass::SuiWriteGate, self.commits.thread_shard())
+            })
+        })
     }
-    /// Relaxed: a sample switch. It changes under every shard of `commits`,
-    /// whose lock orders it for every commit holding one; only a timeline
-    /// disarm that misses its deadline clears it without them, and a commit
-    /// then records or skips one sample.
+    /// Relaxed: a sample switch. It is set, under every shard of `commits`,
+    /// before the engine arms and cleared after the engine disarms. The engine
+    /// publishes its armed state with `Release`, so a commit that sees the
+    /// engine armed (`Acquire`) also sees this and takes its shard. A commit
+    /// that read it earlier runs without a shard: the write-profile arm drains
+    /// its version, and the timeline does not sample it. Only a timeline disarm
+    /// that misses its deadline clears it without the shards, and a commit then
+    /// records or skips one sample.
     fn write_armed(&self) -> bool {
         self.write_armed.load(Ordering::Relaxed) != 0
     }
@@ -1094,25 +1098,38 @@ impl Db {
                 }
             }
             Backend::Remote(remote) => {
-                let _gate = self.commits.arm();
-                remote.db.arm_write_profile(limit).map_err(remote_error)?;
-                self.set_write_armed(WRITE_PROFILE_ARMED, limit != 0);
+                self.switch_sample(WRITE_PROFILE_ARMED, limit != 0, || {
+                    remote.db.arm_write_profile(limit)
+                })?;
             }
         }
         Ok(())
+    }
+    /// Arms or disarms one remote write sample while no commit holds a shard.
+    /// A failed switch keeps the state the sample had.
+    fn switch_sample(
+        &self,
+        sample: u8,
+        armed: bool,
+        engine: impl FnOnce() -> std::result::Result<(), super::storage::LocalDbError>,
+    ) -> Result<()> {
+        let _gate = self.commits.arm();
+        let was_armed = self.write_armed.load(Ordering::Relaxed) & sample != 0;
+        if armed {
+            self.set_write_armed(sample, true);
+        }
+        let switched = engine();
+        self.set_write_armed(sample, if switched.is_ok() { armed } else { was_armed });
+        switched.map_err(remote_error)
     }
     /// Arm request-linked coordinator diagnostics at a quiescent benchmark boundary.
     pub fn arm_write_timeline(&self, limit: usize, sample_every: usize) -> Result<()> {
         let Backend::Remote(remote) = &self.backend else {
             return Err(error("write timeline requires a remote backend"));
         };
-        let _gate = self.commits.arm();
-        remote
-            .db
-            .arm_write_timeline(limit, sample_every)
-            .map_err(remote_error)?;
-        self.set_write_armed(WRITE_TIMELINE_ARMED, limit != 0);
-        Ok(())
+        self.switch_sample(WRITE_TIMELINE_ARMED, limit != 0, || {
+            remote.db.arm_write_timeline(limit, sample_every)
+        })
     }
 
     /// Export after foreground measurement; incomplete records remain explicit.
@@ -1121,8 +1138,9 @@ impl Db {
             return Err(error("write timeline requires a remote backend"));
         };
         let _gate = self.commits.arm();
+        let export = remote.db.finish_write_timeline();
         self.set_write_armed(WRITE_TIMELINE_ARMED, false);
-        remote.db.finish_write_timeline().map_err(remote_error)
+        export.map_err(remote_error)
     }
     /// Finish diagnostics before an absolute monotonic deadline.
     pub fn finish_write_timeline_until(&self, deadline: Instant) -> Result<WriteTimelineExport> {
@@ -1130,17 +1148,15 @@ impl Db {
             return Err(error("write timeline requires a remote backend"));
         };
         let Some(_gate) = self.commits.arm_until(deadline) else {
-            self.set_write_armed(WRITE_TIMELINE_ARMED, false);
             remote.db.write_timeline.abort();
+            self.set_write_armed(WRITE_TIMELINE_ARMED, false);
             return Err(error(
                 "write timeline gate deadline expired; owner disarm may be incomplete",
             ));
         };
+        let export = remote.db.finish_write_timeline_until(deadline);
         self.set_write_armed(WRITE_TIMELINE_ARMED, false);
-        remote
-            .db
-            .finish_write_timeline_until(deadline)
-            .map_err(remote_error)
+        export.map_err(remote_error)
     }
 
     /// Set before serving; zero disables extra actor/protocol diagnostic clocks.
@@ -1184,8 +1200,9 @@ impl Db {
             }
             Backend::Remote(remote) => {
                 let _gate = self.commits.arm();
+                let finished = remote.db.finish_write_profile();
                 self.set_write_armed(WRITE_PROFILE_ARMED, false);
-                remote.db.finish_write_profile().map_err(remote_error)?;
+                finished.map_err(remote_error)?;
             }
         }
         Ok(())
