@@ -59,9 +59,9 @@ pub struct OwnerPosition {
 }
 
 impl OwnerPosition {
-    /// The member frame address inside a batch at `batch_address`: the batch
-    /// offset plus the native CRC header plus the descriptor offset, with the
-    /// descriptor length. `None` on overflow. Shared by the owner scan DTO,
+    /// The record address inside a batch at `batch_address`: the batch offset
+    /// plus the descriptor offset, with the descriptor length. `None` on
+    /// overflow. Shared by the owner scan DTO,
     /// publication and replay so the three cannot drift.
     pub fn member_address(
         batch_address: PhysicalValueAddress,
@@ -69,7 +69,6 @@ impl OwnerPosition {
     ) -> Option<PhysicalValueAddress> {
         let offset = batch_address
             .offset
-            .checked_add(crate::crc::CrcFrame::CRC_HEADER_LENGTH as u64)?
             .checked_add(u64::from(descriptor.offset))?;
         Some(PhysicalValueAddress {
             partition: batch_address.partition,
@@ -82,8 +81,9 @@ impl OwnerPosition {
 
 /// Location of a complete batch frame, never a user mutation version.
 ///
-/// `offset` is relative to the named segment generation; `len` includes the
-/// native CRC frame header. Reusing storage requires a new generation.
+/// `offset` is relative to the named segment generation and is where the batch
+/// header starts; `len` is the batch header and its records. Reusing storage
+/// requires a new generation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct PhysicalValueAddress {
     pub partition: u32,

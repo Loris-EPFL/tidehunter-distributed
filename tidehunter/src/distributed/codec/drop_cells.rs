@@ -2,19 +2,16 @@
 //!
 //! The member bytes are native `WalEntry::DropCells`: `6 | keyspace | first |
 //! last`, where a `CellId` is `0 + be_u64` (integer cell) or `1 + be_u16 byte
-//! count + canonical prefix bytes`. Encoding reuses the native encoder.
+//! count + canonical prefix bytes`. The frame writer encodes it natively.
 //! Decoding is checked over a bounded cursor: native `WalEntry::from_bytes` and
 //! `CellId::from_bytes` panic on malformed input and never see these bytes.
 //!
 //! The member has no value and no record descriptor. Its record header carries
 //! the CRC of its entry, as every member does.
 
-use super::{CodecError, Cursor, MEMBER_HEADER_LEN, Mutation, RangeMemberDescriptor};
+use super::{CodecError, Cursor, Mutation};
 use crate::cell::CellId;
-use crate::crc::IntoBytesFixed;
-use crate::db::WalEntry;
 use crate::key_shape::{CELL_PREFIX_LENGTH, KeyShape, KeySpace, KeyType};
-use bytes::{BufMut, BytesMut};
 
 const TAG: u8 = 6;
 
@@ -80,28 +77,6 @@ pub(super) fn spilled_bytes(first: &CellId, last: &CellId) -> usize {
             _ => 0,
         })
         .sum()
-}
-
-/// Append the framed member and return its descriptor.
-pub(super) fn encode_member(
-    keyspace: KeySpace,
-    first: &CellId,
-    last: &CellId,
-    encoded: &mut BytesMut,
-) -> Result<RangeMemberDescriptor, CodecError> {
-    let entry = WalEntry::DropCells(keyspace, first.clone(), last.clone());
-    let native_len = entry.len();
-    let offset = encoded.len();
-    let descriptor = RangeMemberDescriptor {
-        offset: u32::try_from(offset).map_err(|_| CodecError::TooLarge)?,
-        len: u32::try_from(MEMBER_HEADER_LEN + native_len).map_err(|_| CodecError::TooLarge)?,
-    };
-    encoded.put_u32(native_len as u32);
-    encoded.put_u32(0);
-    entry.write_into_bytes(encoded);
-    let crc = crc32fast::hash(&encoded[offset + MEMBER_HEADER_LEN..]);
-    encoded[offset + 4..offset + MEMBER_HEADER_LEN].copy_from_slice(&crc.to_be_bytes());
-    Ok(descriptor)
 }
 
 /// Checked decode of native member bytes; validates against the shape.

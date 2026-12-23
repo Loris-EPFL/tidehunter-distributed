@@ -7,7 +7,8 @@
 
 use super::codec::{BatchLimits, CodecError, CompleteBatch, Mutation};
 use super::durability::frontier::FrontierError;
-use super::group::{CompleteGroup, GROUP_HEADER_LEN, GroupError, GroupLimits};
+use super::frame::Stream;
+use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits};
 use super::reference_directory::{DirectoryError, ReferenceDirectory, ReferenceDirectoryWriter};
 use super::types::{
     BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority, ValueRecordReference,
@@ -16,7 +17,7 @@ use crate::crc::CrcFrame;
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
-use crate::wal::{PreparedWalWrite, Wal, WalError, WalWriter};
+use crate::wal::{Wal, WalError, WalWriter};
 use crate::{WalKind, WalLayout, WalPosition};
 use arc_swap::ArcSwap;
 use minibytes::Bytes;
@@ -144,8 +145,7 @@ impl PartitionConfig {
         self.group_limits.validate()?;
         if !self.inventory.partitions.contains(&self.partition)
             || self.group_limits.max_encoded_bytes
-                < GROUP_HEADER_LEN
-                    + CompleteGroup::encoded_member_len(self.batch_limits.max_encoded_bytes)?
+                < CompleteGroup::encoded_member_len(self.batch_limits.max_encoded_bytes)?
             || self.fragment_bytes < self.group_limits.max_encoded_bytes as u64 + 8
             || self.fragment_bytes > u32::MAX as u64
             || !self.fragment_bytes.is_multiple_of(8)
@@ -2114,10 +2114,10 @@ impl PartitionLog {
         Ok(None)
     }
 
-    /// The longest frame adoption accepts: the group limit rounded up to a
-    /// block, capped at `ADOPTION_MAX_FRAME_BYTES`.
+    /// The longest frame adoption accepts: the group limit and the frame
+    /// header, capped at `ADOPTION_MAX_FRAME_BYTES`.
     fn max_live_frame(&self) -> u64 {
-        ((self.config().group_limits.max_encoded_bytes as u64 + 8).div_ceil(4096) * 4096)
+        ((self.config().group_limits.max_encoded_bytes + FRAME_HEADER_LEN) as u64)
             .min(ADOPTION_MAX_FRAME_BYTES as u64)
     }
 
@@ -2174,7 +2174,7 @@ impl PartitionLog {
                         self.pause_live_at(LivePausePoint::RoundRead);
                     }
                     let frame = frames.slice(offset..offset + len as usize);
-                    (len, self.decode_live_frame(&frame))
+                    (len, self.decode_live_frame(start, &frame))
                 }
                 // A refused header, or a frame the file does not hold.
                 Some(None) => (0, Err(StorageError::IncompleteLiveFrame)),
@@ -2286,10 +2286,8 @@ impl PartitionLog {
         end: u64,
         file_bytes: u64,
     ) -> Result<u64, StorageError> {
-        // A packed frame can be a few hundred bytes and start inside a page,
-        // so the probe reads only the declared bytes, not a whole block. The
-        // block layout always declares at least one block and is unchanged by
-        // this bound.
+        // A frame can be a few dozen bytes and start inside a page, so the
+        // probe reads only the declared bytes.
         if through - start < crate::distributed::group::packed::PACKED_MIN_FRAME_BYTES
             || end - start < crate::distributed::group::packed::PACKED_MIN_FRAME_BYTES
         {
@@ -2333,26 +2331,20 @@ impl PartitionLog {
         Ok(Bytes::from(std::mem::take(buffer)))
     }
 
-    /// Verify and decode one complete live frame this call owns. The outer CRC,
-    /// live header, group geometry and every member run exactly the validations
-    /// the copied path ran; each member is a zero-copy slice of `frame`, so the
-    /// caller must keep that owner alive while the group is used.
-    fn decode_live_frame(&self, frame: &Bytes) -> Result<ValidatedLiveFrame, StorageError> {
-        let payload =
-            CrcFrame::read_from_bytes(frame, 0).map_err(|_| StorageError::IncompleteLiveFrame)?;
-        // Version 3 is the block layout (flag = block shift 12); version 2 is
-        // the exact packed layout, whose canonical length is the exact group
-        // payload and has no block tail.
-        if payload.len() + 8 != frame.len()
-            || payload.len() < 12
-            || !matches!(&payload[8..12], [0, 3, 0, 12] | [0, 2, 0, 0])
-        {
-            return Err(StorageError::IncompleteLiveFrame);
-        }
+    /// Accept and decode the live frame at `offset` this call owns. Each batch
+    /// is a zero-copy slice of `frame`, so the caller must keep that owner
+    /// alive while the group is used.
+    fn decode_live_frame(
+        &self,
+        offset: u64,
+        frame: &Bytes,
+    ) -> Result<ValidatedLiveFrame, StorageError> {
         let shape = self.shape.load();
-        let group = CompleteGroup::decode_owned(
+        let group = CompleteGroup::decode(
             shape.as_ref(),
-            payload,
+            &log_stream(self.config()),
+            offset,
+            frame.clone(),
             self.config().batch_limits,
             self.config().group_limits,
         )
@@ -2360,7 +2352,7 @@ impl PartitionLog {
         for batch in group.batches() {
             validate_batch(self.config(), batch).map_err(|_| StorageError::IncompleteLiveFrame)?;
         }
-        // The outer CRC covered this header, so the value is the frame CRC.
+        // Acceptance checked this header word, so it is the frame CRC.
         let crc = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
         Ok(ValidatedLiveFrame { group, crc })
     }
@@ -2402,7 +2394,7 @@ impl PartitionLog {
             len,
             open.extent.segment.bytes,
         )?;
-        let validated = self.decode_live_frame(&frame)?;
+        let validated = self.decode_live_frame(start, &frame)?;
         let step = self.publish_adoption_frame(state, open, start, len, validated)?;
         // Publication dropped the group and every slice of `frame`, so the read
         // allocation returns to the extent instead of being reallocated.
@@ -2419,6 +2411,12 @@ impl PartitionLog {
         validated: ValidatedLiveFrame,
     ) -> Result<LiveFrameStep, StorageError> {
         let ValidatedLiveFrame { group, crc } = validated;
+        // The order rule of a log, which recovery applies the same way.
+        if let (Some(tail), Some(first)) = (&state.live_tail, group.batches().first())
+            && first.version().sequence <= tail.version.sequence
+        {
+            return Err(StorageError::IncompleteLiveFrame);
+        }
         for batch in group.batches() {
             // A version names one batch. An operation id can return with a new
             // version: a retry after the coordinator forgot the first one.
@@ -2723,16 +2721,14 @@ impl PartitionLog {
         let mut receipt_count = adoption.receipt_count;
         let mut receipts = Vec::with_capacity(group.batches().len());
         for (batch, offset) in group.batches().iter().zip(group.batch_offsets()) {
-            let receipt = receipt_for(
+            receipts.push(receipt_for(
                 self.config(),
                 batch,
                 member_position(position, *offset, batch),
-            );
-            receipt_digest =
-                extend_live_receipt_digest(receipt_digest, receipt, group.batch_crc(*offset));
+            ));
             receipt_count += 1;
-            receipts.push(receipt);
         }
+        receipt_digest = extend_live_receipt_digest(receipt_digest, crc);
         state.references.publish_group(&receipts, group_end)?;
         #[cfg(test)]
         // AcqRel consumes the one-shot test fault published by its Release store.
@@ -2896,11 +2892,11 @@ impl PartitionLog {
             group.batches().len(),
             descriptor_count,
         )?;
-        if group.encoded().len() as u64 + 8 > 64 * 1024 * 1024 {
+        if group.len() > 64 * 1024 * 1024 {
             return Err(StorageError::Capacity);
         }
         timing.stage(Some(WriteStage::AppendDescriptorPreparation));
-        let prepared = PreparedWalWrite::new(group);
+        let stream = log_stream(config);
         // Refuse a frame that would reach the 45-bit stream offset bound before
         // any state change or provisional poison.
         let next = state
@@ -2908,7 +2904,7 @@ impl PartitionLog {
             .as_ref()
             .ok_or(StorageError::Sealed)?
             .position();
-        let aligned = self.config().layout().align(prepared.len() as u64);
+        let aligned = self.config().layout().align(group.len() as u64);
         check_stream_end(next, aligned)?;
         // Native allocation can advance before a write panics. parking_lot does
         // not poison on unwind: retain this explicit poison until all storage
@@ -2919,12 +2915,14 @@ impl PartitionLog {
         timing.stage(Some(WriteStage::AppendWal));
         #[cfg(test)]
         crate::failpoints::write_model::boundary("append_before");
+        let mut encoded = Ok(());
         let guard = match state
             .writer
             .as_ref()
             .ok_or(StorageError::Sealed)?
-            .write(&prepared)
-        {
+            .write_with(group.len(), |offset, frame| {
+                encoded = group.encode_into(&stream, offset, frame);
+            }) {
             Ok(guard) => guard,
             Err(error) => {
                 state.poison = Some(WriterPoison::Fatal);
@@ -2934,6 +2932,9 @@ impl PartitionLog {
         let position = *guard.wal_position();
         let group_end = position.offset() + position.frame_len() as u64;
         drop(guard); // Native storage copy only, never native index publication.
+        // The group was checked against the frame writer's rules above; the
+        // poison stays if it still refused.
+        encoded?;
         #[cfg(test)]
         crate::failpoints::write_model::boundary("append_after");
         timing.stage(Some(WriteStage::AppendPublication));
@@ -3871,10 +3872,10 @@ impl PartitionLog {
         self.lease_replayed_batch(receipt, member.group_end)
     }
 
-    /// Lease the complete inner native CRC frame of a batch for recovery. The
-    /// caller decoded it from the WAL, so `receipt` names that frame and
-    /// `group_end` is the end of its group. Metadata only; the reader of the
-    /// lease reads and validates the frame.
+    /// Lease the whole span of a batch for recovery. The caller decoded it from
+    /// the WAL, so `receipt` names that batch and `group_end` is the end of its
+    /// frame. Metadata only; the reader of the lease reads and validates the
+    /// batch.
     pub(crate) fn lease_replayed_batch(
         self: &Arc<Self>,
         receipt: AppendedBatch,
@@ -3885,20 +3886,11 @@ impl PartitionLog {
         }
         let _admission = self.read_admission()?;
         let position = WalPosition::new(receipt.address.offset, receipt.address.len);
-        let payload_len = position
-            .frame_len()
-            .checked_sub(8)
-            .ok_or(StorageError::Invalid("invalid batch frame"))?;
-        let mut member = self
+        let member = self
             .wal
-            .plan_record_payload_range(position, 0..payload_len)
+            .plan_record_payload_range(position, 0..position.frame_len())
             .map_err(StorageError::Wal)?
             .ok_or(StorageError::Invalid("authoritative batch disappeared"))?;
-        member.offset = member
-            .offset
-            .checked_sub(8)
-            .ok_or(StorageError::Invalid("invalid frame offset"))?;
-        member.len = member.len.checked_add(8).ok_or(StorageError::Capacity)?;
         let plan = RecordReadPlan {
             member,
             _log: self.clone(),
@@ -4773,11 +4765,20 @@ pub(crate) fn member_position(
     batch: &CompleteBatch,
 ) -> WalPosition {
     // CompleteGroup has validated bounds and alignment; native allocation fits
-    // the outer frame inside one fragment, so every child shares that WAL file.
+    // the frame inside one fragment, so every batch shares that WAL file.
     WalPosition::new(
-        group.offset() + 8 + u64::from(member_offset),
-        (batch.encoded().len() + 8) as u32,
+        group.offset() + u64::from(member_offset),
+        batch.encoded().len() as u32,
     )
+}
+
+/// The log of `config`, which every frame CRC names.
+pub(crate) fn log_stream(config: &PartitionConfig) -> Stream {
+    Stream {
+        database: config.inventory.database,
+        partition: config.partition,
+        epoch: config.inventory.epoch,
+    }
 }
 
 pub(crate) fn receipt_for(

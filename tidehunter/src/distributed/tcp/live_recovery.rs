@@ -3,8 +3,8 @@
 use super::live_control::LiveRecoveryPage;
 use super::live_read::{LiveReadTiming, record_read_io_stats};
 use super::{Client, LiveClientConfig, Receipt, RecoveryPage, TcpError};
-use crate::crc::CrcFrame;
 use crate::distributed::codec::CompleteBatch;
+use crate::distributed::frame::Stream;
 use crate::distributed::nvmeof::live_connect::{ControllerAdoption, LiveConnectTarget};
 use crate::distributed::nvmeof::live_io::{LiveIo, LiveIoError, LiveIoResult, LiveSubmitOutcome};
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
@@ -315,11 +315,7 @@ impl Client {
         // batches to a handful of batches and made replay pay a control round
         // trip per few kilobytes. Adjacent frames are still read as one SQE:
         // `LiveIo::plan_reads` merges contiguous ranges.
-        let per_batch = self
-            .expected
-            .batch_limits
-            .max_encoded_bytes
-            .saturating_add(8);
+        let per_batch = self.expected.batch_limits.max_encoded_bytes;
         let page_limit = limit.min(self.page_limit).min(256);
         // The owner incarnation this reopen sees. The first page attempt may
         // adopt a leftover controller only when its durable intent was created
@@ -784,10 +780,17 @@ impl Client {
                 let validation =
                     LiveReadTiming::start(&self.live_counters, LiveTimingStage::Validation);
                 for (entry, frame) in page.entries[start..index].iter().zip(records) {
-                    let payload = exact_frame_payload(&frame).map_err(TcpError::component)?;
+                    // The owner accepted the frame; the batch's record CRCs
+                    // verify what this read returned.
+                    let stream = Stream {
+                        database: self.expected.inventory.database,
+                        partition: self.expected.partition,
+                        epoch: source_epoch,
+                    };
                     let batch = CompleteBatch::decode_owned(
                         &self.shape,
-                        payload.to_vec(),
+                        &stream,
+                        frame.to_vec(),
                         self.expected.batch_limits,
                     )
                     .map_err(TcpError::component)?;
@@ -829,15 +832,6 @@ impl Client {
         }
         Ok(batches)
     }
-}
-
-fn exact_frame_payload(frame: &[u8]) -> Result<&[u8], TcpError> {
-    let payload = CrcFrame::read_from_slice(frame, 0)
-        .map_err(|_| TcpError::new("invalid live recovery CRC frame"))?;
-    if payload.len().checked_add(8) != Some(frame.len()) {
-        return Err(TcpError::new("live recovery frame length mismatch"));
-    }
-    Ok(payload)
 }
 
 #[cfg(test)]

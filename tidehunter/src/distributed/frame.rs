@@ -25,8 +25,8 @@ use std::fmt;
 
 const ALIGN: usize = 8;
 pub(crate) const FRAME_HEADER_LEN: usize = 8;
-const BATCH_HEADER_LEN: usize = 12;
-const RECORD_HEADER_LEN: usize = 8;
+pub(crate) const BATCH_HEADER_LEN: usize = 12;
+pub(crate) const RECORD_HEADER_LEN: usize = 8;
 /// Tag and keyspace.
 const MIN_ENTRY_LEN: usize = 2;
 const COUNT_BITS: u32 = 30;
@@ -101,6 +101,30 @@ pub(crate) fn push_record(
     let crc = crc32fast::hash(&records[start + RECORD_HEADER_LEN..]);
     records[start + 4..start + RECORD_HEADER_LEN].copy_from_slice(&crc.to_be_bytes());
     Ok(RecordHeader { len, crc })
+}
+
+/// The header of a batch of `count` records, `count` at most 2^30 - 1.
+pub(crate) fn batch_header(sequence: u64, kind: Kind, count: u32) -> [u8; BATCH_HEADER_LEN] {
+    let mut header = [0; BATCH_HEADER_LEN];
+    header[..8].copy_from_slice(&sequence.to_be_bytes());
+    header[8..].copy_from_slice(&((kind as u32) << COUNT_BITS | count).to_be_bytes());
+    header
+}
+
+/// The sequence, kind and record count of the batch header at the front of
+/// `bytes`; `None` if the header is cut short or its kind or count is not
+/// valid.
+pub(crate) fn parse_batch_header(bytes: &[u8]) -> Option<(u64, Kind, u32)> {
+    let header = bytes.first_chunk::<BATCH_HEADER_LEN>()?;
+    let [s0, s1, s2, s3, s4, s5, s6, s7, w0, w1, w2, w3] = *header;
+    let word = u32::from_be_bytes([w0, w1, w2, w3]);
+    let kind = Kind::from_bits(word >> COUNT_BITS)?;
+    let count = word & COUNT_MASK;
+    if count == 0 || (kind == Kind::DropCells && count != 1) {
+        return None;
+    }
+    let sequence = u64::from_be_bytes([s0, s1, s2, s3, s4, s5, s6, s7]);
+    Some((sequence, kind, count))
 }
 
 /// One batch to encode, from the values its writer holds in memory.
@@ -227,28 +251,45 @@ fn check_frame(offset: u64, batches: &[BatchSource<'_>], room: usize) -> Result<
 fn write_headers(stream: &Stream, offset: u64, batches: &[BatchSource<'_>], frame: &mut [u8]) {
     // At most `MAX_BODY_BYTES`, so it fits.
     let body = (frame.len() - FRAME_HEADER_LEN) as u32;
-    let mut crc = FrameCrc::new(stream, offset, body);
     let mut at = FRAME_HEADER_LEN;
     for batch in batches {
-        let mut header = [0; BATCH_HEADER_LEN];
-        header[..8].copy_from_slice(&batch.sequence.to_be_bytes());
         // At most `COUNT_MASK`, checked by `check_frame`.
-        let word = (batch.kind as u32) << COUNT_BITS | batch.headers.len() as u32;
-        header[8..].copy_from_slice(&word.to_be_bytes());
-        crc.update(&header);
-        for record in batch.headers {
-            crc.update(&record.len.to_be_bytes());
-            crc.update(&record.crc.to_be_bytes());
-        }
+        let header = batch_header(batch.sequence, batch.kind, batch.headers.len() as u32);
         frame[at..at + BATCH_HEADER_LEN].copy_from_slice(&header);
         at += BATCH_HEADER_LEN + batch.records.len();
         let end = at.next_multiple_of(ALIGN);
         frame[at..end].fill(0);
-        crc.update(&[0; ALIGN][..end - at]);
         at = end;
     }
     frame[..4].copy_from_slice(&body.to_be_bytes());
-    frame[4..FRAME_HEADER_LEN].copy_from_slice(&crc.finish().to_be_bytes());
+    let crc = frame_crc(stream, offset, body, batches);
+    frame[4..FRAME_HEADER_LEN].copy_from_slice(&crc.to_be_bytes());
+}
+
+/// The CRC of the frame of `batches` with `body` bytes after its header, at
+/// `offset` of `stream`. It hashes the headers in memory and no entry, so a
+/// writer knows it before the records are copied.
+pub(crate) fn frame_crc(
+    stream: &Stream,
+    offset: u64,
+    body: u32,
+    batches: &[BatchSource<'_>],
+) -> u32 {
+    let mut crc = FrameCrc::new(stream, offset, body);
+    for batch in batches {
+        crc.update(&batch_header(
+            batch.sequence,
+            batch.kind,
+            batch.headers.len() as u32,
+        ));
+        for record in batch.headers {
+            crc.update(&record.len.to_be_bytes());
+            crc.update(&record.crc.to_be_bytes());
+        }
+        let len = BATCH_HEADER_LEN + batch.records.len();
+        crc.update(&[0; ALIGN][..len.next_multiple_of(ALIGN) - len]);
+    }
+    crc.finish()
 }
 
 /// True when `records` is exactly the records that `headers` describe. A
@@ -315,6 +356,11 @@ pub(crate) struct Batch<'a> {
 }
 
 impl<'a> Batch<'a> {
+    /// Bytes of the batch: its header and records, without padding.
+    pub(crate) fn encoded_len(&self) -> usize {
+        BATCH_HEADER_LEN + self.records.len()
+    }
+
     pub(crate) fn records(&self) -> impl Iterator<Item = Record<'a>> + use<'a> {
         let mut rest = self.records;
         let mut offset = self.offset + BATCH_HEADER_LEN;
@@ -429,14 +475,9 @@ pub(crate) fn accept<'a>(
 /// The batch that starts at `at` of `body`, and the end of its last record.
 /// `None` if its header or a record length does not fit the body.
 fn parse_batch(body: &[u8], at: usize) -> Option<(Batch<'_>, usize)> {
-    let (header, rest) = body.get(at..)?.split_first_chunk::<BATCH_HEADER_LEN>()?;
-    let [s0, s1, s2, s3, s4, s5, s6, s7, w0, w1, w2, w3] = *header;
-    let word = u32::from_be_bytes([w0, w1, w2, w3]);
-    let kind = Kind::from_bits(word >> COUNT_BITS)?;
-    let count = word & COUNT_MASK;
-    if count == 0 || (kind == Kind::DropCells && count != 1) {
-        return None;
-    }
+    let bytes = body.get(at..)?;
+    let (sequence, kind, count) = parse_batch_header(bytes)?;
+    let rest = &bytes[BATCH_HEADER_LEN..];
     let mut len = 0;
     for _ in 0..count {
         let (header, after) = rest.get(len..)?.split_first_chunk::<RECORD_HEADER_LEN>()?;
@@ -447,7 +488,7 @@ fn parse_batch(body: &[u8], at: usize) -> Option<(Batch<'_>, usize)> {
         len += RECORD_HEADER_LEN + entry;
     }
     let batch = Batch {
-        sequence: u64::from_be_bytes([s0, s1, s2, s3, s4, s5, s6, s7]),
+        sequence,
         kind,
         offset: FRAME_HEADER_LEN + at,
         records: &rest[..len],
@@ -536,7 +577,7 @@ impl FrameCrc {
 
 /// Why a frame is not accepted or not encoded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FrameError {
+pub enum FrameError {
     /// Fewer bytes than the header or the declared length: a cut tail.
     Truncated,
     /// The frame is above [`MAX_FRAME_BYTES`] or the output buffer.

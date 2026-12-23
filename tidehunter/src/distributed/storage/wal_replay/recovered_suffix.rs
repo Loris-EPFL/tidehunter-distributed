@@ -39,16 +39,14 @@ pub(super) struct SuffixRewrite {
 }
 
 impl PartitionLog {
-    /// Write back the validated group frame whose payload is `payload` at global
-    /// WAL offset `offset`.
+    /// Write back the validated `frame` at global WAL offset `offset`.
     pub(super) fn rewrite_validated_frame(
         &self,
         rewrite: &mut SuffixRewrite,
         offset: u64,
-        payload: &[u8],
+        frame: &[u8],
     ) -> Result<(), StorageError> {
-        let frame = CrcFrame::new(&payload.to_vec());
-        self.rewrite_at(rewrite, offset, frame.as_ref())
+        self.rewrite_at(rewrite, offset, frame)
     }
 
     /// Write back the validated skip marker at `offset` and its zero suffix up to

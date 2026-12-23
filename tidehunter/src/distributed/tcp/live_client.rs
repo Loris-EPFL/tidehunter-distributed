@@ -218,11 +218,10 @@ impl<'de> serde::Deserialize<'de> for LiveClientConfig {
     }
 }
 
-/// Retained frame bytes per owner worker: two write windows, so one adoption
-/// round plus one window of payload is the most a resume can need (D-W1-3).
-const RESUME_RETAIN_WINDOWS: usize = 2;
-/// Hard cap on retained frame bytes per owner worker.
-const RESUME_RETAIN_CAP: usize = 64 * 1024 * 1024;
+/// Bytes of page writes in flight per owner worker: two write windows.
+const PAGE_WRITE_BUDGET_WINDOWS: usize = 2;
+/// Hard cap on the bytes of page writes in flight per owner worker.
+const PAGE_WRITE_BUDGET_CAP: usize = 64 * 1024 * 1024;
 /// Frames one asynchronous adoption request coalesces before submission. One
 /// owner round validates and publishes this many, so the request and the round
 /// have the same bound.
@@ -286,14 +285,14 @@ const LEASED_WAIT_CLAMP: std::time::Duration =
     std::time::Duration::from_micros(LEASED_WAIT_POLL_SLICE.as_micros() as u64 * LEASED_WAIT_POLLS);
 
 impl LiveClientConfig {
-    /// Bytes retained for a resume: two write windows, hard capped. The
-    /// adaptive seal policy validates that its `target_inflight` frames fit.
-    pub(crate) const fn resume_retain_bytes_for(max_inflight_bytes: usize) -> usize {
-        let windows = max_inflight_bytes.saturating_mul(RESUME_RETAIN_WINDOWS);
-        if windows < RESUME_RETAIN_CAP {
+    /// Bytes of page writes in flight: two write windows, hard capped. The
+    /// adaptive seal policy validates that its `target_inflight` writes fit.
+    pub(crate) const fn page_write_budget_for(max_inflight_bytes: usize) -> usize {
+        let windows = max_inflight_bytes.saturating_mul(PAGE_WRITE_BUDGET_WINDOWS);
+        if windows < PAGE_WRITE_BUDGET_CAP {
             windows
         } else {
-            RESUME_RETAIN_CAP
+            PAGE_WRITE_BUDGET_CAP
         }
     }
 
@@ -820,64 +819,12 @@ struct FrameWrite {
 
 /// What a submission copies into its DMA buffer before the write.
 enum FrameSeal<'a> {
-    /// One leased group: its member copies were dispatched to the copy lanes
-    /// (or filled inline) before this submission, and the seal places them.
-    Group {
-        group: &'a crate::distributed::group::LiveFrame,
-        assembly: &'a mut leased_lanes::FrameAssembly,
-    },
-    /// A frame a resume resends from the retained set. A resume is off the hot
-    /// path, and its bytes must be identical to the original submission, so it
-    /// re-encodes deterministically instead of asking the copy lanes.
-    Retained(&'a crate::distributed::group::LiveFrame),
     /// A packed page write from the open page buffer, starting at `base`.
     Page { base: u64 },
     /// The fixed 4 KiB extent tail marker: the skip header after `lead`, the
     /// frame bytes of its block, and zeros. It has no member copies, so it is
     /// written directly on the ordering thread.
     Skip { lead: &'a [u8] },
-}
-
-/// What a resume re-sends for one retained write.
-enum RetainedBytes {
-    /// The block layout's frame: re-encoding is deterministic and costs no
-    /// hot-path copy, and the owner's receipt digest proves the identity.
-    Frame(crate::distributed::group::LiveFrame),
-    /// The extent's fixed 4 KiB tail marker. It carries no frame bytes but is
-    /// a write like any other: a detached queue must resend it in stream order
-    /// before the next extent's frames are trusted.
-    Skip,
-}
-
-impl RetainedBytes {
-    fn byte_len(&self) -> usize {
-        match self {
-            Self::Frame(frame) => frame.len(),
-            Self::Skip => crate::distributed::group::LIVE_BLOCK_SIZE,
-        }
-    }
-}
-
-/// One submitted write that the owner has not adopted yet, kept so a resume can
-/// rewrite it as identical bytes at its identical offset (W1).
-struct RetainedFrame {
-    /// The extent grant that owns these bytes; it names the binding a rewrite
-    /// opens and keeps two extents' frames apart during a rollover.
-    token: [u8; 16],
-    start: u64,
-    end: u64,
-    payload: RetainedBytes,
-}
-
-/// One frame a resume resent, as the test observes it: the grant it belongs to,
-/// its absolute start, its length and the completion id the resend used.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-struct ResumeRewrite {
-    token: [u8; 16],
-    start: u64,
-    len: usize,
-    id: u64,
 }
 
 /// One packed page write in flight, design §17.2. Its page range is disjoint
@@ -996,6 +943,7 @@ impl PackedPages {
         frame: &crate::distributed::group::LiveFrame,
         lanes: &mut leased_lanes::LeasedLanes,
         assembly: &mut leased_lanes::FrameAssembly,
+        stream: &crate::distributed::frame::Stream,
     ) -> Result<(), super::TcpError> {
         if self.filled == 0 {
             if !cursor.is_multiple_of(crate::distributed::group::packed::PACKED_PAGE_BYTES) {
@@ -1019,7 +967,7 @@ impl PackedPages {
         if self.buffer.len() < end {
             self.buffer.resize(end, 0);
         }
-        lanes.seal(frame, assembly, &mut self.buffer[at..end])?;
+        lanes.seal(frame, assembly, stream, cursor, &mut self.buffer[at..end])?;
         self.filled = end;
         self.appended_end = cursor
             .checked_add(frame.len() as u64)
@@ -1238,13 +1186,8 @@ fn packed_write_deadline(packed: &PackedPages) -> Option<Instant> {
 /// in its page buffer until the flush policy fires; its deadline has not
 /// started, so a wait must not probe it as a lost flight. Free function so the
 /// slot walk can borrow `packed` beside the writer's mutable queue borrow.
-fn slot_has_flight(
-    packing: crate::distributed::remote_db::FramePacking,
-    packed: &PackedPages,
-    slot: &Slot,
-) -> bool {
-    !packing.is_pack()
-        || slot.completed
+fn slot_has_flight(packed: &PackedPages, slot: &Slot) -> bool {
+    slot.completed
         // A skip marker carries no frame bytes: it is its own submission and
         // waits for its own CQE, which no page write covers.
         || slot.frame_len == 0
@@ -1389,12 +1332,6 @@ pub(super) struct LeasedWriter {
     /// Deadline of the close currently running. A close that must rebind a
     /// released queue retries connect rejection up to this deadline.
     close_deadline: Option<Instant>,
-    /// A retained-frame deferral asked the next adoption to flush the written
-    /// prefix. Retained frames free only on adoption, and a legal frame above
-    /// the remaining retention budget would otherwise defer forever below the
-    /// coalescing trigger. Cleared by the submission that serves it, or when no
-    /// written prefix is unadopted.
-    flush_requested: bool,
     /// Two deques, allocated at configuration and recycled after validated close.
     prefix_buffers: [std::collections::VecDeque<LeasedPrefix>; 2],
     /// Frames sealed and not yet released, in reservation order. A slot owns
@@ -1428,13 +1365,7 @@ pub(super) struct LeasedWriter {
     /// coordinator's stream room.
     granted_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
     queue_rebound: bool,
-    /// Frames submitted but not yet adopted, oldest first. Bound:
-    /// `resume_retain_bytes`; full retention turns the next submission into
-    /// `LeasedSubmit::Deferred`, never into an unbounded queue.
-    retained: std::collections::VecDeque<RetainedFrame>,
-    retained_bytes: usize,
-    /// Packed frame assembly. Unused in the block layout, where `off` keeps the
-    /// writer byte-identical to the earlier implementation.
+    /// Packed frame assembly.
     packed: PackedPages,
     /// Armed-only tail diagnostic state; `None` whenever the timeline is off.
     leased_tail: Option<LeasedTailState>,
@@ -1469,10 +1400,6 @@ pub(super) struct LeasedWriter {
     /// test observe the decision without waiting on elapsed time.
     #[cfg(test)]
     packed_seal_withhelds: u64,
-    /// Test-only: fail the next retained skip-marker rewrite once, so a test
-    /// covers a second break while the marker is being resent.
-    #[cfg(test)]
-    fail_marker_rewrite_once: bool,
     /// Set by the read-only resume probe when its entry lease check refused, so
     /// the step log can name the bound that applied. Cleared at the start of
     /// every probe step. Read by the step log; it changes no decision.
@@ -1482,8 +1409,6 @@ pub(super) struct LeasedWriter {
     /// the break it was healing. The worker's one thread owns this record; a
     /// successful resume clears it and the next break overwrites it.
     original_break: Option<resume::OriginalBreak>,
-    #[cfg(test)]
-    resume_retain_bytes: Option<usize>,
     /// The window a session resume grants outstanding work instead of one I/O
     /// deadline, so a test can observe the probe's escalation without waiting.
     #[cfg(test)]
@@ -1509,13 +1434,6 @@ pub(super) struct LeasedWriter {
     /// The attempt and completed-step count at which the test's lapse landed.
     #[cfg(test)]
     lapse_at: Option<(u32, u32)>,
-    /// The lease stamp to lapse once `rewrites.len()` reaches the given count,
-    /// so a test can land the lapse between two frames of one rewrite.
-    #[cfg(test)]
-    lapse_lease_after_rewrite: Option<(
-        u32,
-        std::sync::Arc<crate::distributed::remote_db::coordinator_lease::LeaseValidity>,
-    )>,
     /// Rounds a resume re-probed a close the owner was still executing.
     #[cfg(test)]
     close_reprobes: u32,
@@ -1555,9 +1473,6 @@ pub(super) struct LeasedWriter {
     /// Extents a resume probed, in probe order.
     #[cfg(test)]
     resume_targets: Vec<PendingTarget>,
-    /// Frames a resume resent, in submission order.
-    #[cfg(test)]
-    rewrites: Vec<ResumeRewrite>,
     /// Every completion id a write command used, in submission order.
     #[cfg(test)]
     submitted_ids: Vec<u64>,
@@ -1952,19 +1867,6 @@ impl LeasedWriter {
     }
 
     fn recycle(&mut self, mut extent: Extent) {
-        // A closed extent adopted its whole prefix, so its retained frames were
-        // pruned already; drop any residue so a later resume cannot rewrite a
-        // grant that no longer exists.
-        let token = extent.lease.extent.token;
-        let mut dropped = 0usize;
-        self.retained.retain(|frame| {
-            let keep = frame.token != token;
-            if !keep {
-                dropped += frame.payload.byte_len();
-            }
-            keep
-        });
-        self.retained_bytes = self.retained_bytes.saturating_sub(dropped);
         extent.prefixes.clear();
         let index = if self.prefix_buffers[0].capacity() == 0 {
             0
@@ -2145,28 +2047,11 @@ impl super::Client {
         histogram
     }
 
-    /// Install the database's physical frame layout. The caller validates that
-    /// `pack` is used only at the native tier; a client defaults to `off`.
-    pub(crate) fn set_frame_packing(
-        &mut self,
-        packing: crate::distributed::remote_db::FramePacking,
-    ) {
-        self.frame_packing = packing;
-    }
-
     /// Install the distinct-page bound of the pack layout (design §17.2). The
     /// caller passes `target_inflight` when the document sets it, else the
     /// §19.2 default of two; zero is meaningless and clamped to one.
     pub(crate) fn set_packed_page_inflight(&mut self, limit: usize) {
         self.packed_page_inflight = limit.max(1);
-    }
-
-    /// Whether the worker's adaptive seal gate must be bypassed for this
-    /// writer. In packed mode the page flush policy replaces K_target/p_min:
-    /// a page must never wait for a flight slot the seal gate would withhold.
-    /// Keep the transport bound (`in_flight < leased_write_window`) outside.
-    pub(crate) fn leased_flush_bypass(&self) -> bool {
-        self.frame_packing.is_pack()
     }
 
     pub(crate) fn install_leased_extent(
@@ -2215,7 +2100,6 @@ impl super::Client {
         }
         if result.is_ok() {
             let adopted_end = reply.adoption.adopted_end;
-            self.prune_retained(reply.adoption.token, adopted_end);
             if adopted_end > previous {
                 // A frame the owner adopted proves the last resume healed the
                 // path, so a later flap starts from a fresh budget.
@@ -2279,35 +2163,10 @@ impl super::Client {
         Ok(())
     }
 
-    /// Drop the retained tail marker once its own write completed. A completed
-    /// write cannot be lost by a later queue break, so only its slot release or
-    /// its successful rewrite still needs bookkeeping.
-    fn drop_retained_skip_in(leased: &mut LeasedWriter, token: [u8; 16]) {
-        let mut dropped = 0usize;
-        leased.retained.retain(|frame| {
-            let drop = frame.token == token && matches!(frame.payload, RetainedBytes::Skip);
-            if drop {
-                dropped += frame.payload.byte_len();
-            }
-            !drop
-        });
-        leased.retained_bytes = leased.retained_bytes.saturating_sub(dropped);
-    }
-
     /// Record that the owner closed a closing extent while its rewritten slots
     /// still wait in the release deque. The closed summary proves every slot's
-    /// bytes, including the tail marker, so drop its retained entries and
-    /// settle its slots now; no later resume may rewrite a closed extent.
+    /// bytes, including the tail marker, so settle its slots now.
     fn mark_closing_closed_at_owner(&mut self, token: [u8; 16]) {
-        let mut dropped = 0usize;
-        self.live_leased.retained.retain(|frame| {
-            let drop = frame.token == token;
-            if drop {
-                dropped += frame.payload.byte_len();
-            }
-            !drop
-        });
-        self.live_leased.retained_bytes = self.live_leased.retained_bytes.saturating_sub(dropped);
         let cursor = self.live_leased.closing.as_ref().map(Extent::cursor);
         for slot in self.live_leased.slots.iter_mut() {
             if slot.token == token && cursor.is_some_and(|cursor| slot.end <= cursor) {
@@ -2488,17 +2347,13 @@ impl super::Client {
     /// Called after delivering the frame receipts. A busy control slot is not an
     /// error: the next pass submits the accumulated prefix when it becomes free.
     /// `flush` submits the whole written prefix now; a lifecycle event (seal,
-    /// fence, close, checkpoint) uses it so adoption never lags that event, and
-    /// a retained-frame deferral sets [`LeasedWriter::flush_requested`] to ask
-    /// for the same. The periodic write path passes `false` and coalesces a
-    /// bounded prefix.
+    /// fence, close, checkpoint) uses it so adoption never lags that event.
+    /// The periodic write path passes `false` and coalesces a bounded prefix.
     pub(crate) fn submit_leased_adoption(&mut self, flush: bool) -> Result<(), super::TcpError> {
         self.ensure_leased_healthy()?;
         let Some(target) = self.adoption_target(flush) else {
-            // Nothing is unadopted, so a queued intent and a flush request are
-            // stale: the retained prefix that could block a frame is gone.
+            // Nothing is unadopted, so a queued intent is stale.
             self.live_leased.pending_intent = None;
-            self.live_leased.flush_requested = false;
             return Ok(());
         };
         if self.live_leased.pending.is_some() {
@@ -2551,11 +2406,6 @@ impl super::Client {
                 let intent = self.live_leased.pending_intent.take();
                 if let (Some(intent), Some(counters)) = (intent, &self.live_counters) {
                     counters.record_adoption_queue_wait(super::elapsed_ns(intent));
-                }
-                if target != PendingTarget::Prelease {
-                    // The submitted frontier covers the retained frames the
-                    // deferral asked about; a later deferral asks again.
-                    self.live_leased.flush_requested = false;
                 }
                 self.live_leased.pending_started = Some(Instant::now());
                 self.live_leased.pending = Some(PendingAdoption {
@@ -2624,18 +2474,9 @@ impl super::Client {
         if bytes == 0 {
             return None;
         }
-        // Retained frames free only on adoption, and a full retention budget
-        // defers submission, so the byte trigger stays below that budget: half
-        // of it leaves one window admissible while the adoption runs.
-        let byte_trigger = if self.resume_writes {
-            ADOPTION_COALESCE_BYTES.min((self.resume_retain_bytes() / 2) as u64)
-        } else {
-            ADOPTION_COALESCE_BYTES
-        };
         (flush
-            || self.live_leased.flush_requested
             || frames >= self.adoption_coalesce_frames()
-            || bytes >= byte_trigger)
+            || bytes >= ADOPTION_COALESCE_BYTES)
             .then_some(PendingTarget::Current)
     }
 
@@ -3328,20 +3169,9 @@ impl super::Client {
     }
 
     /// Exact encoded length, user payload bytes and member count of one owned
-    /// frame. The block layout rounds the written length to a block, so the
-    /// exact length comes from the same alignment the encoder applies.
-    fn frame_shape(
-        group: &crate::distributed::group::LiveFrame,
-        packing: crate::distributed::remote_db::FramePacking,
-    ) -> Result<(usize, u64, u64), super::TcpError> {
+    /// frame.
+    fn frame_shape(group: &crate::distributed::group::LiveFrame) -> (usize, u64, u64) {
         use crate::distributed::codec::Mutation;
-        use crate::distributed::group::LiveFrame;
-        let encoded_len = if packing.is_pack() {
-            group.len()
-        } else {
-            LiveFrame::exact_frame_len_for_batches(group.batches())
-                .map_err(super::TcpError::component)?
-        };
         let mut payload_bytes = 0u64;
         let mut members = 0u64;
         for batch in group.batches() {
@@ -3356,7 +3186,7 @@ impl super::Client {
                 };
             }
         }
-        Ok((encoded_len, payload_bytes, members))
+        (group.len(), payload_bytes, members)
     }
 
     /// Submit one assembled frame, resuming the write path once if the
@@ -3424,11 +3254,6 @@ impl super::Client {
                     // This queue owes the frame's CQE, so a later rebind must
                     // wait for the flight deque again.
                     self.live_leased.queue_detached = false;
-                    // The frame is on the queue: its member blocks can serve
-                    // another frame. A retry above still had them.
-                    if let FrameSeal::Group { assembly, .. } = seal {
-                        self.live_leased.lanes.release(assembly);
-                    }
                     return Ok((id, deadline, submitted_at, encode_ns));
                 }
                 Err(error) => {
@@ -3522,12 +3347,6 @@ impl super::Client {
         // One clock read only for a sampled put, as before.
         let encode_started = timed.then(Instant::now);
         let sealed = match seal {
-            FrameSeal::Group { group, assembly } => {
-                self.live_leased.lanes.seal(group, assembly, &mut buffer)
-            }
-            FrameSeal::Retained(group) => group
-                .encode_into(&mut buffer)
-                .map_err(super::TcpError::component),
             FrameSeal::Page { base } => self
                 .live_leased
                 .packed
@@ -3657,42 +3476,6 @@ impl super::Client {
         Ok(encode_ns)
     }
 
-    /// Whether the next frame would exceed the retained-frame budget. The
-    /// first frame is always admitted, so a budget smaller than one frame still
-    /// makes progress.
-    fn retention_full(&self, frame_len: usize) -> bool {
-        self.resume_writes
-            && !self.live_leased.retained.is_empty()
-            && self.live_leased.retained_bytes.saturating_add(frame_len)
-                > self.resume_retain_bytes()
-    }
-
-    /// Drop the retained frames the owner has adopted. Adopted frames are
-    /// removed wherever they sit, so a tail marker of another extent never
-    /// blocks pruning the frames behind it; the remaining frames keep order.
-    fn prune_retained(&mut self, token: [u8; 16], adopted_end: u64) {
-        let mut dropped = 0usize;
-        self.live_leased.retained.retain(|frame| {
-            let drop = frame.token == token && frame.end <= adopted_end;
-            if drop {
-                dropped += frame.payload.byte_len();
-            }
-            !drop
-        });
-        self.live_leased.retained_bytes = self.live_leased.retained_bytes.saturating_sub(dropped);
-    }
-
-    /// Retained frame budget: two write windows, hard capped. A test may shrink
-    /// it to observe the `Deferred` admission with one window.
-    fn resume_retain_bytes(&self) -> usize {
-        #[cfg(test)]
-        if let Some(bytes) = self.live_leased.resume_retain_bytes {
-            return bytes;
-        }
-        self.live_config.as_ref().map_or(0, |config| {
-            LiveClientConfig::resume_retain_bytes_for(config.max_inflight_bytes)
-        })
-    }
 
     pub(crate) fn leased_write_window(&self) -> usize {
         self.live_config.as_ref().map_or(1, |config| {
@@ -3725,7 +3508,7 @@ impl super::Client {
     /// full. Both wait for a page completion; no timer is involved.
     pub(crate) fn leased_packed_seal_withheld(&mut self, frame_len: usize) -> bool {
         let withheld =
-            if !self.frame_packing.is_pack() || self.live_leased.packed.inflight.is_empty() {
+            if self.live_leased.packed.inflight.is_empty() {
                 false
             } else if self.live_leased.packed.inflight.len() >= self.packed_page_inflight {
                 true
@@ -3780,13 +3563,9 @@ impl super::Client {
     /// header, rounded up to a block, exactly as `RemoteDatabase::validate`
     /// bounds `max_inflight_bytes`. It sizes the owned DMA write pool.
     fn leased_write_frame_bytes(&self) -> Result<usize, super::TcpError> {
-        let slack = if self.frame_packing.is_pack() {
-            // A packed page write reproduces the last page's prefix and pads
-            // its last page, so it can exceed the largest frame by two pages.
-            8 + 4095 + 2 * 4096
-        } else {
-            8 + 4095
-        };
+        // A packed page write reproduces the last page's prefix and pads its
+        // last page, so it can exceed the largest frame by two pages.
+        let slack = 8 + 4095 + 2 * 4096;
         self.expected
             .group_limits
             .max_encoded_bytes
@@ -3933,7 +3712,7 @@ impl super::Client {
             .iter()
             .find(|slot| {
                 !slot.completed
-                    && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
+                    && slot_has_flight(&self.live_leased.packed, slot)
             })
             .is_some_and(|slot| now >= slot.deadline)
             || packed_write_deadline(&self.live_leased.packed).is_some_and(|at| now >= at)
@@ -4229,7 +4008,7 @@ impl super::Client {
             .iter()
             .find(|slot| {
                 !slot.completed
-                    && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
+                    && slot_has_flight(&self.live_leased.packed, slot)
             })
             .is_some_and(|slot| harvested_at >= slot.deadline)
             || packed_write_deadline(&self.live_leased.packed).is_some_and(|at| harvested_at >= at)
@@ -4253,7 +4032,6 @@ impl super::Client {
         let slots_len = self.live_leased.slots.slots.len();
         let release_seq = self.live_leased.slots.release_seq;
         let next_seq = self.live_leased.slots.next_seq;
-        let is_pack = self.frame_packing.is_pack();
         let counters = self.live_counters.as_ref();
         let slots = &mut self.live_leased.slots;
         let released_members = &mut self.live_leased.released_members;
@@ -4283,17 +4061,12 @@ impl super::Client {
             let id = slot.id;
             if let Some(counters) = counters {
                 counters.record_leased_frame(slot.frame_len as u64, slot.receipts.len() as u64);
-                let last_block_fill = if is_pack {
-                    None
-                } else {
-                    Some((slot.encoded_len % crate::distributed::group::LIVE_BLOCK_SIZE) as u64)
-                };
                 counters.record_leased_frame_evidence(
                     slot.encoded_len as u64,
                     slot.payload_bytes,
                     slot.frame_members,
                     slot.receipts.len() as u64,
-                    last_block_fill,
+                    None,
                 );
             }
             if let Some(timeline) = timeline {
@@ -4311,7 +4084,6 @@ impl super::Client {
             .leased_tail
             .as_ref()
             .map(|_| Instant::now());
-        let mut popped_skips = Vec::new();
         loop {
             let Some(front) = self.live_leased.slots.front() else {
                 break;
@@ -4333,9 +4105,8 @@ impl super::Client {
             // written_end, and it stops at the first incomplete front.
             extent.written_end = front.end;
             extent.acknowledged = front.prefix;
-            if front.frame_len == 0 {
-                popped_skips.push(front.token);
-            } else if let Some(popped_at) = popped_at
+            if front.frame_len != 0
+                && let Some(popped_at) = popped_at
                 && let Some(tail) = self.live_leased.leased_tail.as_mut()
             {
                 if let Some(completed_at) = tail.completed.remove(&front.id) {
@@ -4350,9 +4121,6 @@ impl super::Client {
                 }
             }
             self.live_leased.slots.drop_front();
-        }
-        for token in popped_skips {
-            Self::drop_retained_skip_in(&mut self.live_leased, token);
         }
         // Keep the baseline while the queue still owns a terminal completion:
         // a late CQE harvested by the drain must publish its completed write.
@@ -4417,7 +4185,7 @@ impl super::Client {
             .iter()
             .find(|slot| {
                 !slot.completed
-                    && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
+                    && slot_has_flight(&self.live_leased.packed, slot)
             })
             .map(|slot| slot.deadline)
             .into_iter()
@@ -4438,7 +4206,7 @@ impl super::Client {
             .iter()
             .filter(|slot| {
                 !slot.completed
-                    && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
+                    && slot_has_flight(&self.live_leased.packed, slot)
             })
             .map(|slot| slot.submitted_at)
             .min();
@@ -4632,11 +4400,7 @@ impl super::Client {
         // it starts at the next page boundary (design §15.4); everything
         // between the written prefix and that boundary is the zero padding of
         // the last page write.
-        let mut marker = if self.frame_packing.is_pack() {
-            crate::distributed::group::packed::page_ceil(cursor)
-        } else {
-            cursor
-        };
+        let mut marker = crate::distributed::group::packed::page_ceil(cursor);
         // The last page of the extent has no next page: the marker follows the
         // last frame in it, and the page is written again with the same frame
         // bytes. Frames are 8-aligned and the extent ends on a page, so the
@@ -4689,24 +4453,6 @@ impl super::Client {
         // a skip carries no receipts. With frames in flight the marker takes
         // its place in the release order instead and is reaped by the worker.
         //
-        // Retain the marker after the extent's frames and before any frame of
-        // the next extent: a detached queue loses its write and its CQE, and
-        // the resume must resend it in that order. Its end sits above the
-        // written prefix so adoption cannot prune it; closing the extent
-        // recycles the grant and drops it. The packed layout rewrites nothing.
-        if self.resume_writes && !self.frame_packing.is_pack() {
-            let retained = RetainedFrame {
-                token,
-                start: marker,
-                end: marker.saturating_add(crate::distributed::group::LIVE_BLOCK_SIZE as u64),
-                payload: RetainedBytes::Skip,
-            };
-            self.live_leased.retained_bytes = self
-                .live_leased
-                .retained_bytes
-                .saturating_add(retained.payload.byte_len());
-            self.live_leased.retained.push_back(retained);
-        }
         if self.live_leased.slots.len() == 1 {
             self.drain_leased_flights(&mut Vec::new(), None)?;
         }
@@ -4730,9 +4476,6 @@ impl super::Client {
     /// distinct pages overlap.
     fn flush_packed_page(&mut self) -> Result<(), super::TcpError> {
         use crate::distributed::group::packed::PACKED_PAGE_BYTES;
-        if !self.leased_flush_bypass() {
-            return Ok(());
-        }
         // One write may not exceed the queue's owned write-buffer size. A long
         // run of frames that arrived while an earlier page write was in flight
         // is therefore split at page boundaries; the next flush continues from
@@ -4872,7 +4615,8 @@ impl super::Client {
         queue_empty: bool,
         sampled: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
-        use crate::distributed::group::{LiveFrame, member_block_crc};
+        use crate::distributed::frame;
+        use crate::distributed::group::LiveFrame;
         use crate::distributed::nvmeof::live_storage::extend_live_receipt_digest;
         use crate::distributed::write_timeline::WriteTimelineStage as Stage;
         self.ensure_leased_healthy()?;
@@ -4891,26 +4635,14 @@ impl super::Client {
         // only, never a data-path decision.
         let build_started = (timeline.enabled() || sampled).then(Instant::now);
         // Keep ownership of immutable members, but encode only in the queue buffer.
-        // Packed mode uses the exact length; the block layout keeps the
-        // block-rounded frame it has always written.
-        let group = if self.frame_packing.is_pack() {
-            LiveFrame::new_exact(
-                &self.shape,
-                batches,
-                self.expected.batch_limits,
-                self.expected.group_limits,
-            )
-        } else {
-            LiveFrame::new(
-                &self.shape,
-                batches,
-                self.expected.batch_limits,
-                self.expected.group_limits,
-            )
-        }
+        let group = LiveFrame::new(
+            &self.shape,
+            batches,
+            self.expected.batch_limits,
+            self.expected.group_limits,
+        )
         .map_err(super::TcpError::component)?;
         let frame_len = group.len();
-        let build_ns = build_started.map(super::elapsed_ns);
         let build_completed = build_started.map(|_| Instant::now());
         let config = self
             .live_config
@@ -4926,10 +4658,8 @@ impl super::Client {
                 "leased frame exceeds queue, fragment or live frame budget",
             ));
         }
-        let retention_full = self.retention_full(frame_len);
         if self.live_leased.slots.len() == self.leased_write_window()
             || self.live_leased.slots.is_full()
-            || retention_full
             || (!self.live_leased.slots.is_empty()
                 && (self
                     .live_writer
@@ -4941,21 +4671,8 @@ impl super::Client {
                         .as_ref()
                         .is_some_and(|current| current.prefixes.len() == 1024)))
         {
-            if retention_full {
-                // Retained frames free only on adoption. A legal frame that no
-                // longer fits the retention budget must not wait for the
-                // coalescing trigger, which a small retained prefix never
-                // reaches: ask the next adoption submission to flush.
-                self.live_leased.flush_requested = true;
-            }
             return Ok(LeasedSubmit::Deferred(group.into_batches()));
         }
-        // An accepted frame that carries a sampled put records that put's
-        // encode and submit once, at this frame's successful submission.
-        let frame_selected = sampled;
-        // The submit stage starts where the build ended; the encode of the
-        // bytes below is subtracted from it, so the two stages do not overlap.
-        let submit_started = frame_selected.then(|| build_completed.unwrap_or_else(Instant::now));
         // Deferred attempts do not consume timeline membership or group capacity.
         let sample =
             timeline.live_group(owner, group.batches().iter().map(|batch| batch.version()));
@@ -5017,7 +4734,7 @@ impl super::Client {
             // would sit above a hole the owner cannot scan. Write the open
             // page, then wait one harvest turn until nothing is owed. This is
             // a state predicate, never a delay: every deferred turn flushes.
-            if self.frame_packing.is_pack() {
+            {
                 self.flush_packed_page()?;
                 let writing = !self.live_leased.packed.inflight.is_empty();
                 let unwritten =
@@ -5138,7 +4855,7 @@ impl super::Client {
         // Shape evidence of this frame, taken before the copies so it describes
         // exactly the bytes and members that are sealed.
         let (frame_encoded_len, frame_payload_bytes, frame_members) =
-            Self::frame_shape(&group, self.frame_packing)?;
+            Self::frame_shape(&group);
         // Member copies leave the ordering thread here (§5.5 step 1): the lanes
         // fill their blocks while this thread computes the frame's receipts and
         // prefix below. Nothing is reserved or submitted yet (I5), so a frame
@@ -5166,13 +4883,20 @@ impl super::Client {
         if frame_len as u64 > current.lease.extent.end - cursor {
             return Err(super::TcpError::new("frame does not fit granted extent"));
         }
-        let offset = cursor % current.lease.extent.segment.bytes;
         #[cfg(test)]
-        self.live_leased.holds.frame_sealed(offset, frame_len);
+        self.live_leased
+            .holds
+            .frame_sealed(cursor % current.lease.extent.segment.bytes, frame_len);
         let end = cursor
             .checked_add(frame_len as u64)
             .ok_or_else(|| super::TcpError::new("leased write offset overflow"))?;
         let position = crate::WalPosition::new(cursor, frame_len as u32);
+        let stream = frame::Stream {
+            database: self.expected.inventory.database,
+            partition: self.expected.partition,
+            epoch,
+        };
+        let frame_crc = group.crc(&stream, cursor);
         let mut prefix = current.reserved;
         prefix.end = end;
         let mut receipts = Receipts::with_capacity(group.batches().len());
@@ -5198,27 +4922,21 @@ impl super::Client {
                 .count
                 .checked_add(1)
                 .ok_or_else(|| super::TcpError::new("leased receipt count overflow"))?;
-            prefix.digest = extend_live_receipt_digest(
-                prefix.digest,
-                appended,
-                member_block_crc(batch.encoded(), batch.encoded_crc()),
-            );
             receipts.push(receipt);
         }
+        prefix.digest = extend_live_receipt_digest(prefix.digest, frame_crc);
         #[cfg(test)]
         if std::mem::take(&mut self.live_leased.corrupt_next_digest) {
             prefix.digest ^= 1;
         }
-        if self.frame_packing.is_pack() {
-            // Bind the queue before the prefix or this frame's slot exists. A
-            // rebind refuses to replace a queue that still owns DMA, and the
-            // slot below is a record for a page write that has not been
-            // submitted yet, so it must never be the reason that check fires
-            // after a switch. A definitive controller rejection here is
-            // resumed before any byte of this frame is reserved or recorded.
-            if let Err(error) = self.ensure_leased_queue() {
-                self.resume_leased_queue_open(error, "bind_queue")?;
-            }
+        // Bind the queue before the prefix or this frame's slot exists. A rebind
+        // refuses to replace a queue that still owns DMA, and the slot below is a
+        // record for a page write that has not been submitted yet, so it must
+        // never be the reason that check fires after a switch. A definitive
+        // controller rejection here is resumed before any byte of this frame is
+        // reserved or recorded.
+        if let Err(error) = self.ensure_leased_queue() {
+            self.resume_leased_queue_open(error, "bind_queue")?;
         }
         // Record before submission: owner self-adoption may observe a complete
         // frame before the initiator has harvested its CQE.
@@ -5228,129 +4946,98 @@ impl super::Client {
             .ok_or_else(|| super::TcpError::new("lease missing"))?
             .prefixes
             .push_back(prefix);
-        if self.frame_packing.is_pack() {
-            // Packed path: the exact frame is appended at the reservation
-            // front, bytes before position (I5), and the page write is
-            // deferred until the flush policy says so. The frame's slot is
-            // completed by that page write.
-            let id = self
-                .live_leased
-                .next_flight_id
-                .checked_add(1)
-                .ok_or_else(|| super::TcpError::new("leased flight ID exhausted"))?;
-            self.live_leased.next_flight_id = id;
-            self.live_leased.packed.append(
-                cursor,
-                &group,
-                &mut self.live_leased.lanes,
-                &mut assembly,
-            )?;
-            // The frame's bytes are in the packed page buffer, so the lane
-            // blocks are free here.
-            self.live_leased.lanes.release(&mut assembly);
-            let current = self
-                .live_leased
-                .current
-                .as_mut()
-                .ok_or_else(|| super::TcpError::new("lease missing"))?;
-            match current.reserve(frame_len as u64) {
-                Some(reserved) if reserved == cursor => {}
-                _ => {
-                    return Err(super::TcpError::new(
-                        "leased reservation moved under a single sealer",
-                    ));
-                }
-            }
-            current.reserved = prefix;
-            if let Some(queue) = self.live_leased.reservations.as_mut() {
-                queue.extend(receipts.iter().map(|receipt| {
-                    let appended = receipt.appended();
-                    (appended.version(), appended.address())
-                }));
-            }
-            let now = Instant::now();
-            let io_timeout_ms = self
-                .live_config
-                .as_ref()
-                .ok_or_else(|| super::TcpError::new("live config missing"))?
-                .io_timeout_ms;
-            let deadline = now + std::time::Duration::from_millis(io_timeout_ms);
-            self.live_leased.slots.push(Slot {
-                id,
-                token,
-                start: cursor,
-                end,
-                prefix,
-                receipts,
-                members: LeasedMembers::new(),
-                deadline,
-                submitted_at: now,
-                completed: false,
-                released: false,
-                sample,
-                sampled,
-                frame_len,
-                encoded_len: frame_encoded_len,
-                payload_bytes: frame_payload_bytes,
-                frame_members,
-            })?;
-            if let Some(counters) = &self.live_counters {
-                counters.record_max_leased_in_flight(self.live_leased.slots.len() as u64);
-            }
-            // The trigger counts the bytes no submission covers yet: bytes
-            // below an in-flight write's fill point wait for its completion,
-            // and a page's worth above it starts a fresh page write at once.
-            let unwritten = self.live_leased.packed.unwritten_bytes();
-            let flush_due =
-                queue_empty || unwritten >= crate::distributed::group::packed::PACKED_PAGE_BYTES;
-            if flush_due && self.live_leased.packed.can_flush(self.packed_page_inflight) {
-                self.flush_packed_page()?;
-            } else {
-                // The frame's page write was not issued now. Attribute the wait
-                // to the gate that stopped it: the accumulation policy (W2) or
-                // an in-flight page write blocking a due flush (W3). The flush
-                // that submits this frame's last byte resolves it.
-                let kind = if flush_due {
-                    PackedWaitKind::Overlap
-                } else {
-                    PackedWaitKind::Accumulation
-                };
-                self.live_leased.packed_waits.push(PackedWait {
-                    end,
-                    started: now,
-                    kind,
-                });
-            }
-            if let Some(counters) = &self.live_counters {
-                // The one seal-shape sample of this frame, after the page write
-                // this submission may have started: the flights count includes
-                // it, as the worker's post-return sample did. The members are
-                // the mutation values the frame sealed, not its batch count.
-                counters.record_leased_frame_shape(
-                    frame_members,
-                    self.leased_flights_in_flight() as u64,
-                );
-            }
-            let _ = (build_ns, build_completed, frame_selected, submit_started);
-            return Ok(LeasedSubmit::Submitted(id));
-        }
-        timeline.live_group_event(sample, Stage::LiveIoStarted);
-        let (id, deadline, submitted_at, encode_ns) = self.submit_leased_frame(
-            offset,
-            frame_len,
-            queue_empty,
-            &mut FrameSeal::Group {
-                group: &group,
-                assembly: &mut assembly,
-            },
-            frame_selected,
-            sample.map(|sample| (timeline, sample)),
+        // The exact frame is appended at the reservation front, bytes before
+        // position (I5), and the page write is deferred until the flush policy
+        // says so. The frame's slot is completed by that page write.
+        let id = self
+            .live_leased
+            .next_flight_id
+            .checked_add(1)
+            .ok_or_else(|| super::TcpError::new("leased flight ID exhausted"))?;
+        self.live_leased.next_flight_id = id;
+        self.live_leased.packed.append(
+            cursor,
+            &group,
+            &mut self.live_leased.lanes,
+            &mut assembly,
+            &stream,
         )?;
+        // The frame's bytes are in the packed page buffer, so the lane
+        // blocks are free here.
+        self.live_leased.lanes.release(&mut assembly);
         let current = self
             .live_leased
             .current
             .as_mut()
             .ok_or_else(|| super::TcpError::new("lease missing"))?;
+        match current.reserve(frame_len as u64) {
+            Some(reserved) if reserved == cursor => {}
+            _ => {
+                return Err(super::TcpError::new(
+                    "leased reservation moved under a single sealer",
+                ));
+            }
+        }
+        current.reserved = prefix;
+        if let Some(queue) = self.live_leased.reservations.as_mut() {
+            queue.extend(receipts.iter().map(|receipt| {
+                let appended = receipt.appended();
+                (appended.version(), appended.address())
+            }));
+        }
+        let now = Instant::now();
+        let io_timeout_ms = self
+            .live_config
+            .as_ref()
+            .ok_or_else(|| super::TcpError::new("live config missing"))?
+            .io_timeout_ms;
+        let deadline = now + std::time::Duration::from_millis(io_timeout_ms);
+        self.live_leased.slots.push(Slot {
+            id,
+            token,
+            start: cursor,
+            end,
+            prefix,
+            receipts,
+            members: LeasedMembers::new(),
+            deadline,
+            submitted_at: now,
+            completed: false,
+            released: false,
+            sample,
+            sampled,
+            frame_len,
+            encoded_len: frame_encoded_len,
+            payload_bytes: frame_payload_bytes,
+            frame_members,
+        })?;
+        if let Some(counters) = &self.live_counters {
+            counters.record_max_leased_in_flight(self.live_leased.slots.len() as u64);
+        }
+        // The trigger counts the bytes no submission covers yet: bytes
+        // below an in-flight write's fill point wait for its completion,
+        // and a page's worth above it starts a fresh page write at once.
+        let unwritten = self.live_leased.packed.unwritten_bytes();
+        let flush_due =
+            queue_empty || unwritten >= crate::distributed::group::packed::PACKED_PAGE_BYTES;
+        if flush_due && self.live_leased.packed.can_flush(self.packed_page_inflight) {
+            self.flush_packed_page()?;
+        } else {
+            // The frame's page write was not issued now. Attribute the wait
+            // to the gate that stopped it: the accumulation policy (W2) or
+            // an in-flight page write blocking a due flush (W3). The flush
+            // that submits this frame's last byte resolves it.
+            let kind = if flush_due {
+                PackedWaitKind::Overlap
+            } else {
+                PackedWaitKind::Accumulation
+            };
+            self.live_leased.packed_waits.push(PackedWait {
+                end,
+                started: now,
+                kind,
+            });
+        }
         timeline.owner_frame(
             owner,
             group.batches().len(),
@@ -5371,118 +5058,31 @@ impl super::Client {
             },
             false,
         );
-        timeline.live_group_position(
-            sample,
-            cursor,
-            offset,
-            frame_len as u32,
-            cursor / current.lease.extent.segment.bytes,
-            self.live_writer
+        if sample.is_some()
+            && let Some(namespace) = self
+                .live_writer
                 .as_ref()
-                .ok_or_else(|| super::TcpError::new("live queue missing"))?
-                .io
-                .namespace()
-                .ok_or_else(|| super::TcpError::new("live queue missing"))?
-                .block_size,
-        );
-        // The single sealer reserved exactly where it wrote. A second sealer
-        // would make the peek stale; S3 keeps one, and the CAS stays the
-        // authority so that fact is checked rather than assumed.
-        match current.reserve(frame_len as u64) {
-            Some(reserved) if reserved == cursor => {}
-            _ => {
-                return Err(super::TcpError::new(
-                    "leased reservation moved under a single sealer",
-                ));
-            }
-        }
-        current.reserved = prefix;
-        // Publish the owner allocations only for an accepted frame, and only
-        // when the hybrid index writer has enabled recording: a failed
-        // submission poisons this open, and these addresses would then name
-        // bytes that were never written.
-        if let Some(queue) = self.live_leased.reservations.as_mut() {
-            queue.extend(receipts.iter().map(|receipt| {
-                let appended = receipt.appended();
-                (appended.version(), appended.address())
-            }));
-        }
-        self.live_leased.slots.push(Slot {
-            id,
-            token,
-            start: cursor,
-            end,
-            prefix,
-            receipts,
-            // The worker attaches the caller handles immediately after the
-            // submission returns, on this same thread and before any harvest.
-            members: LeasedMembers::new(),
-            deadline,
-            submitted_at,
-            completed: false,
-            released: false,
-            sample,
-            sampled,
-            frame_len,
-            encoded_len: frame_encoded_len,
-            payload_bytes: frame_payload_bytes,
-            frame_members,
-        })?;
-        if let Some(counters) = &self.live_counters {
-            counters.record_max_leased_in_flight(self.live_leased.slots.len() as u64);
-            // The one seal-shape sample of this frame, for the block layout as
-            // well: `leased_seal_samples` counts sealed frames.
-            counters
-                .record_leased_frame_shape(frame_members, self.leased_flights_in_flight() as u64);
-        }
-        // Retain the group, not a copy of its bytes: `encode_into` is
-        // deterministic, so a resume regenerates the identical frame, and the
-        // owner's receipt digest proves it. Bounded admission is what keeps
-        // this deque from growing past `resume_retain_bytes`.
-        // Only a writer whose database enabled the resume pays for retention.
-        if self.resume_writes {
-            self.live_leased.retained_bytes =
-                self.live_leased.retained_bytes.saturating_add(frame_len);
-            self.live_leased.retained.push_back(RetainedFrame {
-                token,
-                start: cursor,
-                end,
-                payload: RetainedBytes::Frame(group),
-            });
-        } else {
-            // Keep the group alive for the packed branch's later use only when
-            // retention is disabled; the drop below is the ordinary path.
-            drop(group);
-        }
-        if std::mem::take(&mut self.live_leased.queue_rebound) {
-            timeline.live_group_event(sample, Stage::LiveQueueRebound);
-        }
-        #[cfg(test)]
-        if std::mem::take(&mut self.live_leased.invalidate_adoption_token)
-            && let Some(current) = &mut self.live_leased.current
+                .and_then(|writer| writer.io.namespace())
+            && let Some(current) = self.live_leased.current.as_ref()
         {
-            current.lease.extent.token[0] ^= 1;
-            // The frame really was written to this grant, so its slot keeps
-            // naming it: the adoption request must be the exchange that
-            // disagrees with the owner, not the local release walk.
-            if let Some(slot) = self.live_leased.slots.back_mut() {
-                slot.token = current.lease.extent.token;
-            }
-        }
-        if let (Some(started), Some(counters)) = (submit_started, self.live_counters.as_ref()) {
-            // Encode work is the group build plus the copy of the member blocks
-            // into the queue buffer; submit is everything after the build except
-            // that copy.
-            let encoded = encode_ns;
-            counters.record_timing(
-                LiveTimingStage::LeasedPutEncode,
-                build_ns.unwrap_or(0).saturating_add(encoded),
-                1,
+            let bytes = current.lease.extent.segment.bytes;
+            timeline.live_group_position(
+                sample,
+                cursor,
+                cursor % bytes,
+                frame_len as u32,
+                cursor / bytes,
+                namespace.block_size,
             );
-            counters.record_timing(
-                LiveTimingStage::LeasedPutSubmit,
-                super::elapsed_ns(started).saturating_sub(encoded),
-                1,
+        }
+        if let Some(counters) = &self.live_counters {
+            // The one seal-shape sample of this frame, after the page write
+            // this submission may have started: the flights count includes
+            // it, as the worker's post-return sample did. The members are
+            // the mutation values the frame sealed, not its batch count.
+            counters.record_leased_frame_shape(
+                frame_members,
+                self.leased_flights_in_flight() as u64,
             );
         }
         Ok(LeasedSubmit::Submitted(id))
@@ -5577,9 +5177,6 @@ impl super::Client {
     }
     pub(crate) fn leased_test_packed_seal_withhelds(&self) -> u64 {
         self.live_leased.packed_seal_withhelds
-    }
-    pub(crate) fn leased_test_fail_marker_rewrite_once(&mut self) {
-        self.live_leased.fail_marker_rewrite_once = true;
     }
     pub(crate) fn leased_test_slots_len(&self) -> usize {
         self.live_leased.slots.len()
@@ -5678,22 +5275,11 @@ impl super::Client {
     pub(crate) fn leased_test_resume(&mut self, enabled: bool) {
         self.set_resume_writes(enabled, None);
     }
-    /// Shrink the retained-frame budget so one frame fills it.
-    pub(crate) fn leased_test_set_resume_retention(&mut self, bytes: usize) {
-        self.live_leased.resume_retain_bytes = Some(bytes);
-    }
     /// Replace the window a session resume grants the outstanding work, so a
     /// test reaches the next expiry without waiting on it. `None` keeps
     /// `io_timeout_ms`.
     pub(crate) fn leased_test_set_retime_window(&mut self, window: std::time::Duration) {
         self.live_leased.retime_window = Some(window);
-    }
-    /// `(retained frames, retained bytes)`.
-    pub(crate) fn leased_test_retained(&self) -> (usize, usize) {
-        (
-            self.live_leased.retained.len(),
-            self.live_leased.retained_bytes,
-        )
     }
     /// Extents the last resumes probed, in probe order, as `"closing"` or
     /// `"current"`.
@@ -5705,15 +5291,6 @@ impl super::Client {
                 PendingTarget::Closing => "closing",
                 PendingTarget::Current | PendingTarget::Prelease => "current",
             })
-            .collect()
-    }
-    /// `(grant token, absolute start, length, completion id)` of every frame a
-    /// resume resent, in submission order.
-    pub(crate) fn leased_test_rewrites(&self) -> Vec<([u8; 16], u64, usize, u64)> {
-        self.live_leased
-            .rewrites
-            .iter()
-            .map(|rewrite| (rewrite.token, rewrite.start, rewrite.len, rewrite.id))
             .collect()
     }
     /// Every completion id a write command used, in submission order.
@@ -5782,15 +5359,6 @@ impl super::Client {
         validity: std::sync::Arc<crate::distributed::remote_db::coordinator_lease::LeaseValidity>,
     ) {
         self.live_leased.lapse_lease_after = Some((steps, validity));
-    }
-    /// Lapse `validity` once `after` frames of one rewrite have been resent, so
-    /// the test lands the lapse between two frames of the same rewrite.
-    pub(crate) fn leased_test_lapse_lease_after_rewrite(
-        &mut self,
-        after: u32,
-        validity: std::sync::Arc<crate::distributed::remote_db::coordinator_lease::LeaseValidity>,
-    ) {
-        self.live_leased.lapse_lease_after_rewrite = Some((after, validity));
     }
     /// `(offset, len)` of every write this queue accepted, in order.
     pub(crate) fn leased_test_write_submissions(&self) -> Vec<(u64, usize)> {

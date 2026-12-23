@@ -15,8 +15,10 @@
 //! coordinator must fail stop on a receipt mismatch or adopted-prefix shortfall.
 //! Alignment is not a power-fail atomicity guarantee.
 
+#[cfg(test)]
+use crate::distributed::frame::Stream;
+#[cfg(test)]
 use crate::distributed::group::{CompleteGroup, GroupError};
-use crate::distributed::storage::AppendedBatch;
 use crate::distributed::types::{BatchId, BatchVersion};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -196,8 +198,14 @@ pub struct LiveGroupDescriptor {
 
 impl LiveGroupDescriptor {
     /// Construct metadata and exact bytes together so their CRC cannot diverge.
-    pub fn from_group(group: &CompleteGroup) -> Result<(Self, Vec<u8>), GroupError> {
-        let frame = group.live_frame()?;
+    #[cfg(test)]
+    pub(crate) fn from_group(
+        group: &CompleteGroup,
+        stream: &Stream,
+        offset: u64,
+    ) -> Result<(Self, Vec<u8>), GroupError> {
+        let mut frame = vec![0; group.len()];
+        group.encode_into(stream, offset, &mut frame)?;
         let batches = group
             .batches()
             .iter()
@@ -367,21 +375,13 @@ pub struct LiveAdoption {
     pub closed: bool,
 }
 
-/// Extend the bounded I5 proof in physical receipt order: a running CRC-32 over
-/// each batch's version, address and member-frame CRC, little-endian. That CRC
-/// covers the batch encoding and both sides already hold it, so no value byte is
-/// hashed here.
-pub fn extend_live_receipt_digest(previous: u32, receipt: AppendedBatch, batch_crc: u32) -> u32 {
-    let version = receipt.version();
-    let address = receipt.address();
+/// Extend the bounded I5 proof in physical frame order: a running CRC-32 over
+/// each frame's CRC, little-endian. That CRC covers the frame's identity,
+/// offset, headers and record CRCs, so it names every batch and no value byte
+/// is hashed here.
+pub fn extend_live_receipt_digest(previous: u32, frame_crc: u32) -> u32 {
     let mut chain = crc32fast::Hasher::new_with_initial(previous);
-    chain.update(&version.epoch.to_le_bytes());
-    chain.update(&version.sequence.to_le_bytes());
-    chain.update(&address.partition.to_le_bytes());
-    chain.update(&address.segment_generation.to_le_bytes());
-    chain.update(&address.offset.to_le_bytes());
-    chain.update(&address.len.to_le_bytes());
-    chain.update(&batch_crc.to_le_bytes());
+    chain.update(&frame_crc.to_le_bytes());
     chain.finalize()
 }
 

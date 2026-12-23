@@ -1,5 +1,6 @@
 //! Owner positions are durable only after the WAL barrier and atomic root install.
 use super::*;
+use crate::distributed::frame;
 use arc_swap::ArcSwap;
 use bincode::Options;
 
@@ -328,13 +329,22 @@ impl MemberBatch {
     }
 }
 
-/// A whole checked outer frame. Member offsets and lengths are in `receipts`.
+/// A whole accepted frame. Batch addresses are in `receipts`.
 #[derive(Clone, Debug)]
 pub struct DecodedGroup {
     pub group: CompleteGroup,
     pub receipts: Vec<AppendedBatch>,
     pub position: WalPosition,
     pub frame_end: u64,
+    /// The frame's bytes.
+    pub frame: minibytes::Bytes,
+}
+
+impl DecodedGroup {
+    /// The CRC the frame header carries, which acceptance checked.
+    pub(crate) fn frame_crc(&self) -> u32 {
+        u32::from_be_bytes([self.frame[4], self.frame[5], self.frame[6], self.frame[7]])
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -666,32 +676,28 @@ impl PartitionLog {
         self.decode_group_from_file(&file, offset)
     }
 
+    /// Accept the frame at `offset`. No configured limit applies: the frame
+    /// format and the fragment end bound it.
     pub(super) fn decode_group_from_file(
         &self,
         file: &File,
         offset: u64,
     ) -> Result<DecodedGroup, StorageError> {
         let header = self.frame_header(file, offset)?;
-        let len = u32::from_be_bytes(
-            header[..4]
-                .try_into()
-                .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?,
-        ) as usize;
-        let frame_len = len.checked_add(8).ok_or(StorageError::Capacity)?;
-        if len == 0
-            || frame_len > self.config().group_limits.max_encoded_bytes + 4096
-            || offset % self.config().fragment_bytes + frame_len as u64
-                > self.config().fragment_bytes
-        {
+        let frame_len = frame::declared_len(&header)
+            .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
+        if offset % self.config().fragment_bytes + frame_len as u64 > self.config().fragment_bytes {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }
-        let bytes = self.read_checked_frame(file, offset, frame_len)?;
+        let bytes = self.read_bytes(file, offset, frame_len)?;
         let shape = self.shape.load();
         let group = CompleteGroup::decode(
             shape.as_ref(),
-            bytes,
-            self.config().batch_limits,
-            self.config().group_limits,
+            &log_stream(self.config()),
+            offset,
+            bytes.clone(),
+            BatchLimits::UNBOUNDED,
+            GroupLimits::UNBOUNDED,
         )?;
         let position = WalPosition::new(offset, frame_len as u32);
         let mut receipts = Vec::with_capacity(group.batches().len());
@@ -710,24 +716,19 @@ impl PartitionLog {
             receipts,
             position,
             frame_end: offset + frame_len as u64,
+            frame: bytes,
         })
     }
 
-    fn read_checked_frame(
+    fn read_bytes(
         &self,
         file: &File,
         offset: u64,
-        frame_len: usize,
+        len: usize,
     ) -> Result<minibytes::Bytes, StorageError> {
-        let mut frame = vec![0; frame_len];
-        file.read_exact_at(&mut frame, offset % self.config().wal_file_bytes)?;
-        let bytes: minibytes::Bytes = frame.into();
-        let payload = CrcFrame::read_from_bytes(&bytes, 0)
-            .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
-        if payload.len() + 8 != frame_len {
-            return Err(StorageError::Invalid(FRAME_BOUNDARY));
-        }
-        Ok(payload)
+        let mut bytes = vec![0; len];
+        file.read_exact_at(&mut bytes, offset % self.config().wal_file_bytes)?;
+        Ok(bytes.into())
     }
 
     pub(super) fn leased_address(state: &State, address: PhysicalValueAddress) -> bool {
@@ -770,19 +771,23 @@ impl PartitionLog {
             .ok_or_else(invalid)?;
         if address.partition != self.config().partition
             || address.segment_generation != self.config().inventory.segment_generation
-            || address.len <= 8
-            || address.len as usize > self.config().batch_limits.max_encoded_bytes + 8
+            || address.len as usize <= crate::distributed::codec::HEADER_LEN
             || address.offset % self.config().fragment_bytes + u64::from(address.len)
                 > self.config().fragment_bytes
         {
             return Err(invalid());
         }
         let bytes = self
-            .read_checked_frame(file, address.offset, address.len as usize)
+            .read_bytes(file, address.offset, address.len as usize)
             .map_err(|_| invalid())?;
         let shape = self.shape.load();
-        let batch = CompleteBatch::decode(shape.as_ref(), bytes, self.config().batch_limits)
-            .map_err(|_| invalid())?;
+        let batch = CompleteBatch::decode(
+            shape.as_ref(),
+            &log_stream(self.config()),
+            bytes,
+            BatchLimits::UNBOUNDED,
+        )
+        .map_err(|_| invalid())?;
         validate_batch(self.config(), &batch).map_err(|_| invalid())?;
         let receipt = receipt_for(
             self.config(),
@@ -1598,21 +1603,6 @@ impl PartitionLog {
                         continue;
                     }
                 };
-            if live
-                && !crate::distributed::group::packed::frame_geometry_is_valid(
-                    cursor,
-                    decoded.position.frame_len(),
-                    &decoded.group.encoded()[8..12],
-                )
-            {
-                if cursor < strict_end {
-                    return Err(StorageError::Invalid(
-                        "invalid live recovery frame geometry",
-                    ));
-                }
-                gap = true;
-                break;
-            }
             if let Some(frontier) = &frontier {
                 if cursor < frontier.end && decoded.frame_end > frontier.end {
                     return Err(StorageError::Invalid("live frame crosses durable frontier"));
@@ -1628,7 +1618,7 @@ impl PartitionLog {
                         .last()
                         .ok_or(StorageError::Invalid("empty live group"))?;
                     if tail.offset != cursor
-                        || tail.crc != crc32fast::hash(decoded.group.encoded())
+                        || tail.crc != decoded.frame_crc()
                         || tail.id != last.id()
                         || tail.version != last.version()
                     {
@@ -1639,22 +1629,33 @@ impl PartitionLog {
             }
             // Only the version names a batch; a late retry repeats an
             // operation id under a new one.
-            let duplicate = decoded
-                .group
-                .batches()
-                .iter()
-                .any(|batch| log.references.lookup_version(batch.version()).is_some());
+            // A live stream also keeps the order rule that adoption applies.
+            let duplicate = (live
+                && last_tail.as_ref().is_some_and(|tail: &LiveFrontierTail| {
+                    decoded
+                        .group
+                        .batches()
+                        .first()
+                        .is_some_and(|batch| batch.version().sequence <= tail.version.sequence)
+                }))
+                || decoded
+                    .group
+                    .batches()
+                    .iter()
+                    .any(|batch| log.references.lookup_version(batch.version()).is_some());
             if duplicate {
                 if cursor >= strict_end && live {
                     gap = true;
                     break;
                 }
-                return Err(StorageError::Invalid("duplicate version in replay suffix"));
+                return Err(StorageError::Invalid(
+                    "duplicate or out of order version in replay suffix",
+                ));
             }
             if let Some(batch) = decoded.group.batches().last() {
                 last_tail = Some(LiveFrontierTail {
                     offset: cursor,
-                    crc: crc32fast::hash(decoded.group.encoded()),
+                    crc: decoded.frame_crc(),
                     id: batch.id(),
                     version: batch.version(),
                 });
@@ -1669,7 +1670,7 @@ impl PartitionLog {
             if cursor >= strict_end
                 && let Some(rewrite) = rewrite.as_mut()
             {
-                log.rewrite_validated_frame(rewrite, cursor, decoded.group.encoded())?;
+                log.rewrite_validated_frame(rewrite, cursor, &decoded.frame)?;
             }
             physical_end = physical_end.max(decoded.frame_end);
             cursor = decoded

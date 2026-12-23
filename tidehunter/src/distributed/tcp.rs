@@ -2033,9 +2033,6 @@ pub struct Client {
     live_writer_closing: bool,
     live_leased: live_client::LeasedWriter,
     live_write_failed: bool,
-    /// Physical frame layout the database configured. `Off` leaves the block
-    /// writer byte-identical; `Pack` selects exact frames and page rewrites.
-    frame_packing: crate::distributed::remote_db::FramePacking,
     /// Distinct packed page writes the pack layout may keep in flight per
     /// extent (design §17.2, §19.2). The default admits two, so a rewrite of an
     /// open page overlaps a write of a fresh page above it; one reproduces the
@@ -2679,7 +2676,7 @@ impl Client {
             || receipt.id.database != self.expected.inventory.database
             || address.partition != self.expected.partition
             || address.segment_generation != receipt.version.epoch
-            || usize::try_from(address.len).ok() != batch.encoded().len().checked_add(8)
+            || usize::try_from(address.len).ok() != Some(batch.encoded().len())
             || address.offset.checked_add(u64::from(address.len)).is_none()
             || address.offset % self.expected.fragment_bytes + u64::from(address.len)
                 > self.expected.fragment_bytes

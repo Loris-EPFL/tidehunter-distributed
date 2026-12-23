@@ -306,15 +306,6 @@ impl PartitionLog {
                 let decoded = self
                     .decode_group_from_file(&candidate.file, cursor)
                     .map_err(|error| self.seal_scan_failure(error))?;
-                if !crate::distributed::group::packed::frame_geometry_is_valid(
-                    cursor,
-                    decoded.position.frame_len(),
-                    &decoded.group.encoded()[8..12],
-                ) {
-                    return Err(self.seal_scan_failure(StorageError::Invalid(
-                        "invalid live frame geometry below the durable position",
-                    )));
-                }
                 for batch in decoded.group.batches() {
                     if batch.version().epoch != config.inventory.epoch {
                         return Err(self.seal_scan_failure(StorageError::Invalid(

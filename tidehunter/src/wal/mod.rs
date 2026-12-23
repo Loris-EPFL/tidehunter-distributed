@@ -211,6 +211,29 @@ impl WalWriter {
             .unwrap())
     }
 
+    /// Allocate `len` bytes and let `fill` write them for their position, for a
+    /// record whose bytes depend on where it lands.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn write_with(
+        &self,
+        len: usize,
+        fill: impl FnOnce(u64, &mut [u8]),
+    ) -> Result<WalGuard, WalError> {
+        // Frame lengths fit the 30 bits of the flat index, as in `multi_write`.
+        assert!(len < (1 << 30), "WAL frame size {len} exceeds 1 GiB limit");
+        let allocation_result = self
+            .allocator
+            .allocate(self.wal.layout.align(len as u64));
+        if let Some(skip_marker_pos) = allocation_result.need_skip_marker() {
+            self.write_skip_marker(skip_marker_pos);
+        }
+        let position = allocation_result.allocated_position();
+        let (map, offset) = self.get_writeable_map(position);
+        let wal_batch = self.wal_tracker.allocated(allocation_result);
+        fill(position, write_buf_at(&map.data, offset, len));
+        Ok(wal_batch.guard(WalPosition::new(position, len as u32)))
+    }
+
     pub fn multi_write<'a>(
         &self,
         writes: impl IntoIterator<Item = &'a PreparedWalWrite> + Clone,
@@ -690,10 +713,10 @@ impl Wal {
         }
     }
 
-    /// Read a bounded member of an authoritative batch, without hashing/copying
-    /// its siblings. The caller MUST first prove membership from a fully validated
-    /// group and then verify the member's independent digest. This deliberately
-    /// does not validate the parent CRC and is not a general replacement for read.
+    /// Read a bounded sub-range of an authoritative batch span, without
+    /// hashing/copying its siblings. The caller MUST first prove membership from
+    /// a fully validated frame and then verify the record's own CRC. This is not a
+    /// general replacement for read.
     /// Kept crate-private and opt-in so native Db reads retain their CRC contract.
     #[cfg(feature = "experimental-distributed")]
     fn checked_member_range(
@@ -707,18 +730,14 @@ impl Wal {
                 "invalid independently verified record range",
             ))
         };
-        let payload_len = parent
-            .frame_len()
-            .checked_sub(CrcFrame::CRC_HEADER_LENGTH)
-            .ok_or_else(invalid)?;
+        let span_len = parent.frame_len();
         let frame_end = parent
             .offset()
             .checked_add(parent.frame_len() as u64)
             .ok_or_else(invalid)?;
         if !parent.is_valid()
-            || parent.frame_len() < CrcFrame::CRC_HEADER_LENGTH
             || range.start > range.end
-            || range.end > payload_len
+            || range.end > span_len
             || frame_end == 0
             || self.layout.locate(parent.offset()).0 != self.layout.locate(frame_end - 1).0
             || self.layout.direct_io
@@ -727,7 +746,7 @@ impl Wal {
             // direct-I/O support is a separate path, not a whole-batch fallback.
             return Err(invalid());
         }
-        Ok(CrcFrame::CRC_HEADER_LENGTH + range.start..CrcFrame::CRC_HEADER_LENGTH + range.end)
+        Ok(range)
     }
 
     #[cfg(feature = "experimental-distributed")]
@@ -2378,7 +2397,7 @@ mod tests {
         drop(writer);
         let mapped = wal.random_reader_at(position, 0).unwrap();
         let pinned = wal
-            .plan_record_payload_range(position, 0..value.len())
+            .plan_record_payload_range(position, 8..8 + value.len())
             .unwrap()
             .unwrap();
         let ids = wal.file_ids();
