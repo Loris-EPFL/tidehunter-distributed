@@ -525,9 +525,6 @@ pub struct PartitionStats {
     /// Syncer barriers that synced the WAL and deferred the live root within a
     /// fragment (bounded policy; WAL-replay history only).
     pub live_frontier_deferred: u64,
-    /// Completed on-demand data barriers requested by owner reads beyond the
-    /// durable prefix (a barrier finding nothing pending also counts).
-    pub read_persist_requests: u64,
     /// Retirement finish passes deferred because the allocator had not passed
     /// a victim. Exported from the owner's file maintenance counters.
     pub deferred_retirements: u64,
@@ -3695,15 +3692,7 @@ impl PartitionLog {
             return Err(StorageError::Invalid("unknown or foreign address"));
         }
         if self.live_stream && member.group_end > self.readable_frontier() {
-            // A position proof need not publish the adopted receipt frontier.
-            // Serving a batch obtains its own covering receipt barrier.
-            if !self.position_covers_batch(appended.address) {
-                return Err(StorageError::NeedsPersistence);
-            }
-            self.persist_for_read()?;
-            if member.group_end > self.readable_frontier() {
-                return Err(StorageError::NeedsPersistence);
-            }
+            return Err(StorageError::NeedsPersistence);
         }
         Ok(member.batch)
     }
@@ -3770,19 +3759,6 @@ impl PartitionLog {
         self.member_batch(address)
     }
 
-    fn position_covers_batch(&self, address: PhysicalValueAddress) -> bool {
-        address
-            .offset
-            .checked_add(u64::from(address.len))
-            .is_some_and(|end| {
-                self.state
-                    .lock()
-                    .wal_root
-                    .as_ref()
-                    .is_some_and(|root| end <= root.synced_end)
-            })
-    }
-
     /// End of the WAL prefix a reader may use: the appended frontier. An
     /// appended group is in the page cache and already indexed, so serving it
     /// is correct for a live process; only a kernel crash can lose it.
@@ -3815,48 +3791,13 @@ impl PartitionLog {
         reference: &ValueRecordReference,
     ) -> Result<MemberBatch, StorageError> {
         let member = self.load_member(reference.batch_address)?;
-        match self.validate_record_authority(reference, &member) {
-            Err(StorageError::NeedsPersistence)
-                if self.position_covers_batch(reference.batch_address) =>
-            {
-                // A completed position proof is not a receipt publication.
-                // Consume it through this read's own covering receipt barrier.
-                self.persist_for_read()?;
-                self.validate_record_authority(reference, &member)?;
-            }
-            result => result?,
-        }
+        self.validate_record_authority(reference, &member)?;
         Ok(member)
     }
 
-    /// Blocking owner-serving boundary. A position proof can cover bytes without
-    /// publishing the receipt frontier. The read obtains its own covering barrier
-    /// before record bytes or a namespace grant leave the owner.
-    fn load_serving_record_authority(
-        &self,
-        reference: &ValueRecordReference,
-    ) -> Result<MemberBatch, StorageError> {
-        match self.load_durable_record_authority(reference) {
-            Err(StorageError::NeedsPersistence) if self.live_stream => {
-                self.persist_for_read()?;
-                self.load_durable_record_authority(reference)
-            }
-            result => result,
-        }
-    }
-
-    /// On-demand data barrier for a read beyond the durable prefix. A read is
-    /// not a lifecycle barrier: a live root keeps the syncer's bounded policy.
-    fn persist_for_read(&self) -> Result<(), StorageError> {
-        self.self_adopt_live_extent()?;
-        self.persist_scope_with(PersistScope::Appended, None, syncer_root_policy(false))?;
-        self.state.lock().stats.read_persist_requests += 1;
-        Ok(())
-    }
-
-    /// Read one independently verified record, never a whole value batch.
-    /// Cold CRC authority is paged under the metadata budget; native file/mapping
-    /// owners survive retirement. Retired addresses are never reused.
+    /// Read one independently verified record of a batch decoded from the WAL.
+    /// Native file/mapping owners survive retirement. Retired addresses are
+    /// never reused.
     pub fn read_record(&self, reference: &ValueRecordReference) -> Result<Mutation, StorageError> {
         let shape = self.shape.load();
         Ok(CompleteBatch::decode_record(
@@ -3884,17 +3825,17 @@ impl PartitionLog {
         &self,
         reference: &ValueRecordReference,
     ) -> Result<(), StorageError> {
-        self.load_serving_record_authority(reference)?;
+        self.load_durable_record_authority(reference)?;
         Ok(())
     }
-    /// Cold authority lookup for tests of the owner serving boundary. The
-    /// returned plan owns both descriptor authority and the native file.
+    /// Record read plan for tests of the owner serving boundary. The returned
+    /// plan owns the native file.
     #[cfg(test)]
     pub(crate) fn plan_record_read(
         self: &Arc<Self>,
         reference: &ValueRecordReference,
     ) -> Result<RecordReadPlan, StorageError> {
-        let member = self.load_serving_record_authority(reference)?;
+        let member = self.load_durable_record_authority(reference)?;
         let _admission = self.read_admission()?;
         self.plan_reference_read(reference, &member)
     }
@@ -4007,7 +3948,7 @@ impl PartitionLog {
                 }
             }
         }
-        let member = self.load_serving_record_authority(reference)?;
+        let member = self.load_durable_record_authority(reference)?;
         let _admission = self.read_admission()?;
         let plan = self.plan_reference_read(reference, &member)?;
         self.live_lease(plan, reference.batch_address.offset)
@@ -4036,13 +3977,7 @@ impl PartitionLog {
         group_end: u64,
     ) -> Result<super::nvmeof::live_storage::LiveRecordLease, StorageError> {
         if group_end > self.readable_frontier() {
-            if !self.position_covers_batch(receipt.address) {
-                return Err(StorageError::NeedsPersistence);
-            }
-            self.persist_for_read()?;
-            if group_end > self.readable_frontier() {
-                return Err(StorageError::NeedsPersistence);
-            }
+            return Err(StorageError::NeedsPersistence);
         }
         let _admission = self.read_admission()?;
         let position = WalPosition::new(receipt.address.offset, receipt.address.len);

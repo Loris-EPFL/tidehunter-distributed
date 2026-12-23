@@ -785,9 +785,6 @@ fn owner_read_of_newest_batch_does_not_persist_on_demand() {
     let newest = append_live_fixture(&log, &config, 0);
     let reference = log.record_reference(newest, 0).unwrap();
     let before = log.stats();
-    // The owner serving boundary (`validate_durable_record_reference`, used by
-    // the owner read handler, read workers and record grants) obtains its own
-    // covering barrier before any byte leaves the owner.
     log.validate_durable_record_reference(&reference).unwrap();
     assert_eq!(
         log.read_record(&reference).unwrap(),
@@ -800,10 +797,6 @@ fn owner_read_of_newest_batch_does_not_persist_on_demand() {
         "a native read issues no WAL sync"
     );
     assert_eq!(after.live_frontier_installs, before.live_frontier_installs);
-    assert_eq!(
-        after.read_persist_requests, before.read_persist_requests,
-        "a native read requests no persistence barrier"
-    );
     drop(log);
     let recovered =
         PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();

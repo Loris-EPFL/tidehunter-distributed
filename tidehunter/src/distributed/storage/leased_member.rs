@@ -27,7 +27,7 @@ use super::*;
 #[derive(Clone)]
 pub(crate) struct RecordReadPlan {
     pub(crate) member: crate::wal::WalMemberReadPlan,
-    // Holds both immutable segment ownership and the directory authority lock.
+    // Holds the log: its WAL files and database lock.
     pub(crate) _log: Arc<PartitionLog>,
 }
 

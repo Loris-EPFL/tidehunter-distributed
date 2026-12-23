@@ -503,6 +503,8 @@ fn cold_grant_reloads_normal_authority_after_healthy_extent_close() {
     ] {
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
+        // As in the owner: the appended frontier releases adopted frames.
+        log.attach_frontier(&DurabilityConfig::default()).unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let (reference, frame) = cold_record(&config, &extent, 0);
         skip(&extent, extent.start + frame.len() as u64);

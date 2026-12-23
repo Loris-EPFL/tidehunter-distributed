@@ -18,9 +18,9 @@ pub struct LocalInventoryConfig {
     pub group_limits: GroupLimits,
     pub fragment_bytes: u64,
     pub wal_file_bytes: u64,
-    /// Per-log resident receipt/descriptor window, never a lifetime batch ceiling.
+    /// Batches of one WAL frame, never a lifetime batch ceiling.
     pub max_batches_per_partition: usize,
-    /// Includes cold-authority cache and metadata pinned through read completion.
+    /// Limit of one frame's batches and record descriptors.
     pub max_reference_metadata_bytes: usize,
 }
 

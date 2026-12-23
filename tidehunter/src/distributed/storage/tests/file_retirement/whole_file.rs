@@ -239,6 +239,7 @@ fn seal_is_lease_logical_and_denies_any_stale_grant() {
     // No further file is past the allocator.
     assert_eq!(log.seal_ready_files().unwrap(), 0);
     // A sealed file stays readable through its unchanged inode.
+    log.persist_appended().unwrap();
     let receipt = log.receipt_page(0, 1).unwrap()[0];
     assert_eq!(
         log.read_batch(receipt).unwrap().id(),
@@ -678,6 +679,7 @@ fn a_pinned_pending_file_keeps_every_victim_open_until_the_lease_drops() {
     let (temp, config, log) = sealed_stream_then_the_next_extent_is_leased();
     let log = Arc::new(log);
     let path = temp.path().join("stream");
+    log.persist_appended().unwrap();
     let receipt = log.receipt_page(0, 1).unwrap()[0];
     let reference = batch(&config, 0)
         .record_reference(receipt.address(), 0)
@@ -749,6 +751,7 @@ fn a_pinned_pending_file_keeps_every_victim_open_until_the_lease_drops() {
 fn a_read_in_flight_pins_before_pending_retirement_can_close() {
     let (temp, config, log) = sealed_stream_then_the_next_extent_is_leased();
     let log = Arc::new(log);
+    log.persist_appended().unwrap();
     let receipt = log.receipt_page(0, 1).unwrap()[0];
     let reference = batch(&config, 0)
         .record_reference(receipt.address(), 0)
