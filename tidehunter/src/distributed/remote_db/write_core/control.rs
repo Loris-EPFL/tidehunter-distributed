@@ -65,23 +65,33 @@ impl WriteCore {
         deferral: &mut Option<LocalDbError>,
     ) -> Result<StoredSnapshot, LocalDbError> {
         let (older, durable_ends) = self.region_streams()?;
-        self.table.snapshot_with(&older, &durable_ends, || {
-            self.await_store_durable(cancel, deferral)
+        self.table.snapshot_with(&older, &durable_ends, |named| {
+            // An older epoch's streams were synced when they were sealed.
+            let next = if named.epoch < self.epoch {
+                0
+            } else {
+                named.sequence
+            };
+            self.await_store_durable(next, cancel, deferral)
         })
     }
 
     /// The store that covers one relocation stripe: the ordinary store, or the
-    /// forced one when that does not cover `q`. Each waits for the owners (see
-    /// [`Self::await_store_durable`]), which covers the stripe's copies and the
-    /// newer writes that hide its old values; native syncs the value WAL before
-    /// it deletes files. Setting `cancel` ends the wait.
+    /// forced one when that does not cover `q`. Each waits until every version
+    /// allocated when it runs is synced: the stripe's copies and the newer writes
+    /// that hide its old values, whose files the adopted starts retire; native
+    /// syncs the value WAL before it deletes files. Setting `cancel` ends the
+    /// wait.
     pub(in crate::distributed::remote_db) fn relocation_store(
         &self,
         q: BatchVersion,
         cancel: &AtomicBool,
     ) -> Result<StoredSnapshot, LocalDbError> {
         let mut deferral = None;
-        let first = self.snapshot_with_gate(cancel, &mut deferral)?;
+        let (older, durable_ends) = self.region_streams()?;
+        let first = self.table.snapshot_with(&older, &durable_ends, |_| {
+            self.await_store_durable(self.sequencer.next(), cancel, &mut deferral)
+        })?;
         if deferral.is_some() || (first.stored && first.cut >= q) {
             return Ok(first);
         }
@@ -97,16 +107,14 @@ impl WriteCore {
     ) -> Result<StoredSnapshot, LocalDbError> {
         let (older, durable_ends) = self.region_streams()?;
         self.table
-            .snapshot_for_relocation_with(q, &older, &durable_ends, || {
-                self.await_store_durable(cancel, &mut None)
+            .snapshot_for_relocation_with(q, &older, &durable_ends, |_| {
+                self.await_store_durable(self.sequencer.next(), cancel, &mut None)
             })
     }
 
     /// The durability gate of a control-region store, native's value WAL sync
-    /// before the region: every version allocated when it runs is published and
-    /// synced on its owner. The store runs it after its passes captured the
-    /// cells, so this covers every position it names: entries, the drop floor,
-    /// and the relocation copies and adopted starts of an earlier stripe.
+    /// before the region: every batch below `next` is published and synced on
+    /// its owner. The store runs it after its passes captured the cells.
     ///
     /// `Ok(false)`: the wait ended first (a slow owner, or `cancel`); the pass
     /// stores nothing, the previous region stays and `deferral` names why.
@@ -115,15 +123,13 @@ impl WriteCore {
     /// A failed owner or database: the prefix cannot become durable.
     fn await_store_durable(
         &self,
+        next: u64,
         cancel: &AtomicBool,
         deferral: &mut Option<LocalDbError>,
     ) -> Result<bool, LocalDbError> {
         let Some(cut) = self.durable_cut.get() else {
             return Ok(true);
         };
-        // Sampled after pass 2: it must be, for every store whose re-points
-        // or starts a later step relies on.
-        let next = self.sequencer.next();
         let waited = self.wait_published_before(next).and_then(|()| {
             cut.wait_through(next, self.config.timeout, || {
                 // Relaxed: the canceller sets the flag and then takes the wait
@@ -538,58 +544,50 @@ impl WriteCore {
         }
         let mut drain_failed = false;
         let shutdown_deadline = Instant::now() + self.config.timeout;
-        if self.live_pool.is_some() {
-            for worker in &self.clients {
-                let (closed, failed_writer) = {
-                    let mut client = worker.client.lock();
-                    if self.concurrent_failure.load(Ordering::Acquire) {
-                        client.record_live_write_error();
+        // One thread per owner: a writer close waits for that owner's last
+        // adoption and syncs. Every accepted asynchronous control request must
+        // receive its reply before a session closes; otherwise the owner sees a
+        // peer close with accepted requests outstanding and must fail-stop into
+        // sealed recovery. So each thread drains its session after its writer,
+        // before the pool teardown.
+        let close_writers = self.live_pool.is_some();
+        let mut workers: Vec<_> = self.clients.iter().collect();
+        let closed = super::super::endpoint_map(&mut workers, |_, worker| {
+            let writer = if close_writers {
+                self.close_owner_writer(worker, shutdown_deadline)
+            } else {
+                Ok(())
+            };
+            let control = worker
+                .client
+                .lock()
+                .drain_pending_control(shutdown_deadline)
+                .map_err(LocalDbError::component);
+            Ok((writer, control))
+        });
+        // An error here is a close thread that did not run or panicked.
+        let closed = closed.unwrap_or_else(|error| {
+            drain_failed = true;
+            self.begin_failure(&error);
+            vec![(Err(error), Ok(()))]
+        });
+        let mut drained = Vec::with_capacity(closed.len());
+        for (writer, control) in closed {
+            if let Err(error) = writer {
+                drain_failed = true;
+                let previous = std::mem::replace(&mut result, Ok(()));
+                result = Err(match previous {
+                    Ok(()) => error,
+                    Err(primary) => {
+                        LocalDbError::new(format!("{primary}; live writer drain failed: {error}"))
                     }
-                    let closed =
-                        client.close_live_writer_until(&mut Vec::new(), None, shutdown_deadline);
-                    let failed_writer = if closed.is_err() {
-                        client.take_failed_live_writer()
-                    } else {
-                        None
-                    };
-                    (closed.map_err(LocalDbError::component), failed_writer)
-                };
-                // Publish poison before the potentially slow DMA retirement.
-                if let Err(error) = &closed {
-                    self.begin_failure(error);
-                }
-                // Ownership is detached under the client mutex; DMA retirement
-                // runs outside it, exactly as in the existing fail-stop path.
-                let closed = match failed_writer.map(|mut writer| writer.drain_failed()) {
-                    Some(Err(error)) => Err(match closed {
-                        Ok(()) => LocalDbError::component(error),
-                        Err(primary) => LocalDbError::new(format!(
-                            "{primary}; detached live writer drain failed: {error}"
-                        )),
-                    }),
-                    _ => closed,
-                };
-                if let Err(error) = closed {
-                    drain_failed = true;
-                    self.begin_failure(&error);
-                    let previous = std::mem::replace(&mut result, Ok(()));
-                    result = Err(match previous {
-                        Ok(()) => error,
-                        Err(primary) => LocalDbError::new(format!(
-                            "{primary}; live writer drain failed: {error}"
-                        )),
-                    });
-                }
+                });
             }
+            drained.push(control);
         }
-        // Every accepted asynchronous control request must receive its reply
-        // before a session closes; otherwise the owner sees a peer close with
-        // accepted requests outstanding and must fail-stop into sealed
-        // recovery. Drain after closing writers and before pool teardown.
-        for worker in &self.clients {
-            let mut client = worker.client.lock();
-            if let Err(error) = client.drain_pending_control(shutdown_deadline) {
-                combine_error(&mut result, LocalDbError::component(error));
+        for control in drained {
+            if let Err(error) = control {
+                combine_error(&mut result, error);
             }
         }
         // A failed close or drain retains the poisoned clients' controllers in
@@ -644,6 +642,47 @@ impl WriteCore {
         self.stopped.store(true, Ordering::Release);
         self.admission.notify_lifecycle();
         result
+    }
+
+    /// Closes the live writer of one owner at shutdown, failing the database
+    /// if that fails.
+    fn close_owner_writer(
+        &self,
+        worker: &super::super::ClientWorker,
+        deadline: Instant,
+    ) -> Result<(), LocalDbError> {
+        let (closed, failed_writer) = {
+            let mut client = worker.client.lock();
+            if self.concurrent_failure.load(Ordering::Acquire) {
+                client.record_live_write_error();
+            }
+            let closed = client.close_live_writer_until(&mut Vec::new(), None, deadline);
+            let failed_writer = if closed.is_err() {
+                client.take_failed_live_writer()
+            } else {
+                None
+            };
+            (closed.map_err(LocalDbError::component), failed_writer)
+        };
+        // Publish poison before the potentially slow DMA retirement.
+        if let Err(error) = &closed {
+            self.begin_failure(error);
+        }
+        // Ownership is detached under the client mutex; DMA retirement runs
+        // outside it, exactly as in the existing fail-stop path.
+        let closed = match failed_writer.map(|mut writer| writer.drain_failed()) {
+            Some(Err(error)) => Err(match closed {
+                Ok(()) => LocalDbError::component(error),
+                Err(primary) => LocalDbError::new(format!(
+                    "{primary}; detached live writer drain failed: {error}"
+                )),
+            }),
+            _ => closed,
+        };
+        if let Err(error) = &closed {
+            self.begin_failure(error);
+        }
+        closed
     }
 }
 

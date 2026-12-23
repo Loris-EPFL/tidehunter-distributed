@@ -184,7 +184,6 @@ impl Fixture {
             max_admitted_batches: 8192,
             max_pending_batches: 64,
             fixed_window: false,
-            pin_hash_owner: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
             inbox_spin_us: 0,
             ack_spin_us: 0,
@@ -423,6 +422,11 @@ fn a_filter_read_error_defers_or_stops_the_pass_by_kind() {
     db.flush().unwrap();
     let remote = db.remote_for_test();
     let cancel = AtomicBool::new(false);
+    // The filter values come from a page read; when it fails, the pass reads
+    // each record alone and classifies that read's error.
+    remote
+        .value_reader()
+        .set_read_many_fault_for_test(Some(std::io::ErrorKind::TimedOut));
     for kind in [
         std::io::ErrorKind::TimedOut,
         std::io::ErrorKind::NotConnected,

@@ -9,6 +9,7 @@
 
 use super::super::pipeline_tests::Fixture;
 use super::super::tests::checkpoint_put;
+use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::types::BatchVersion;
 use crate::wal::position::IndexCut;
@@ -19,8 +20,7 @@ fn stored() -> (Fixture, super::super::RemoteDatabase) {
     let mut fixture = Fixture::new();
     fixture.config.index.relocation_max_reclaim_pct = 100;
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 1)])
-        .expect("write");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 1)])).expect("write");
     db.core.flush_durable().expect("certify the write");
     db.flush_index().expect("store a region");
     assert_ne!(
@@ -219,8 +219,7 @@ fn a_generation_closed_before_any_region_store_gets_no_watermark_and_raises_no_a
     let fixture = Fixture::new();
     let db = fixture.open();
     let first = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 1)])
-        .expect("write");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 1)])).expect("write");
     db.core.flush_durable().expect("certify the write");
     // A fail-stop writes no shutdown checkpoint, so no region names this
     // generation (`shutdown` stores one).
@@ -267,16 +266,14 @@ fn after_the_first_store_every_retained_generation_has_a_watermark() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let first = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 1)])
-        .expect("write");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 1)])).expect("write");
     db.core.flush_durable().expect("certify the write");
     db.shutdown().expect("shutdown");
     drop(db);
 
     let db = fixture.open();
     let partition = db.core.config.endpoints[0].partition;
-    db.write_batch(fixture.operation(0, 2), vec![checkpoint_put(2, 2)])
-        .expect("write");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(2, 2)])).expect("write");
     db.core.flush_durable().expect("certify the write");
     // A cadence pass leaves a fresh dirty cell alone and stores nothing, so the
     // store is forced: `NONE` is below every relocation cut, hence the pass

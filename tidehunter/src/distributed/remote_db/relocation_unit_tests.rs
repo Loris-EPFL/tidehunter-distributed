@@ -42,6 +42,7 @@ fn cursor(
         next: None,
         scan,
         buffer,
+        members: VecDeque::new(),
         start: Some(start),
         // Callers that only classify positions never cross the scan cut.
         above_cut: false,

@@ -92,6 +92,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
+use std::time::Duration;
 use tidehunter_sync_core::pending::{DirtyFlag, DirtyQueue};
 
 /// The live-read cut of `native` visibility: above every real version, in
@@ -230,6 +231,10 @@ pub(crate) struct TableInner {
     /// syncs replayed DropCells bytes before the coordinator replays them, so
     /// a replayed clear is already device-durable and cannot be lost.
     drop_cells_floor: CutFront,
+    /// One above the highest version of a relocation copy an index entry was
+    /// re-pointed at. Raised before the re-point and read after all cells are
+    /// captured, so a store that names a copy waits for its sync.
+    relocation_floor: CutFront,
     /// Older-generation rows written without a known durable end (carried, not
     /// advanced). The coordinator seeds a position for every retained
     /// generation, so a non-zero value is a broken invariant that stays
@@ -239,6 +244,8 @@ pub(crate) struct TableInner {
     /// opener (native `Db::pending_promotion_threads`). `len()` is the shard
     /// count publication hashes against.
     pending_promotion_threads: Box<[OnceLock<thread::Thread>]>,
+    /// The flat-promotion thread, registered by the opener.
+    flat_promotion_thread: OnceLock<thread::Thread>,
     /// Per-keyspace offset of its first mutex in `pending_flags`.
     pending_flag_offsets: Box<[usize]>,
     /// Hybrid-owned dirty flags, one per `(keyspace, mutex)`.
@@ -498,10 +505,12 @@ impl HybridTable {
             streams: OnceLock::new(),
             latch_deferrals: AtomicU64::new(0),
             drop_cells_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
+            relocation_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
             older_rows_without_end: AtomicU64::new(0),
             pending_promotion_threads: (0..config.num_pending_promotion_threads.max(1))
                 .map(|_| OnceLock::new())
                 .collect(),
+            flat_promotion_thread: OnceLock::new(),
             pending_flag_offsets: pending_flag_offsets.into_boxed_slice(),
             pending_flags,
             pending_queues,
@@ -545,6 +554,17 @@ impl HybridTable {
         Ok(Self { inner })
     }
 
+    /// Starts the flat-promotion thread. The opener calls it after recovery, as
+    /// native `Db::open` does: a pass can request an async flush of a cell, and
+    /// the replay spill flushes that cell itself and asserts that none runs.
+    pub(crate) fn start_flat_promotion(&self) -> Result<(), LocalDbError> {
+        let handle = start_flat_promotion_job(Arc::downgrade(&self.inner))?;
+        self.inner
+            .flat_promotion_thread
+            .set(handle.thread().clone())
+            .map_err(|_| LocalDbError::new("flat-promotion thread registered twice"))
+    }
+
     /// Opens an index-only table (no owner streams), for unit tests.
     #[cfg(test)]
     pub(crate) fn open(
@@ -565,7 +585,7 @@ impl HybridTable {
         &self,
         older: &[OlderStream],
         durable_ends: &[(u32, &AtomicU64)],
-        durable: impl FnOnce() -> Result<bool, LocalDbError>,
+        durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
         snapshot::rebuild_control_region(self, false, None, older, durable_ends, durable)
@@ -575,7 +595,7 @@ impl HybridTable {
     /// generation.
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_with(&[], &[], || Ok(true))
+        self.snapshot_with(&[], &[], |_| Ok(true))
     }
 
     /// A snapshot that must cover the relocation pass's scan cut `q` (A22/A23).
@@ -592,7 +612,7 @@ impl HybridTable {
         q: BatchVersion,
         older: &[OlderStream],
         durable_ends: &[(u32, &AtomicU64)],
-        durable: impl FnOnce() -> Result<bool, LocalDbError>,
+        durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
         let promotion_cut = self.last_processed();
@@ -621,7 +641,7 @@ impl HybridTable {
         &self,
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_for_relocation_with(q, &[], &[], || Ok(true))
+        self.snapshot_for_relocation_with(q, &[], &[], |_| Ok(true))
     }
 }
 
@@ -791,21 +811,25 @@ impl TableInner {
         LIVE_CUT
     }
 
-    /// The index lookup behind [`Self::get_value`].
-    fn resolve_value(
+    /// The index lookup behind [`Self::get_value`], for a caller that has
+    /// reduced the key, so that a read hashes a hashed key once.
+    pub(crate) fn resolve_value(
         &self,
         ks: KeySpace,
-        key: &[u8],
+        reduced: &[u8],
         cut: BatchVersion,
     ) -> Result<Option<ResolvedValue>, LocalDbError> {
         let context = self.contexts.ks_context(ks);
-        let reduced = context.ks_config.reduce_key(key);
-        match self.table.get_checkpoint_cached(
-            context,
-            reduced.as_ref(),
-            cut,
-            self.loader.as_ref(),
-        )? {
+        // A live read takes native's order: the value cache first, then the
+        // index. Every applied entry is below `LIVE_CUT`, so the cut-checked
+        // lookup would name the same value and only probe the index first.
+        let found = if cut == LIVE_CUT {
+            self.table.get(context, reduced, self.loader.as_ref())?
+        } else {
+            self.table
+                .get_checkpoint_cached(context, reduced, cut, self.loader.as_ref())?
+        };
+        match found {
             GetResult::WalPosition(position) => Ok(position
                 .is_valid()
                 .then_some(ResolvedValue::Position(position))),
@@ -945,6 +969,11 @@ impl TableInner {
         self.pending_queues[shard]
             .push((keyspace.as_usize(), mutex))
             .then_some(shard)
+    }
+
+    /// Whether [`HybridTable::start_flat_promotion`] ran.
+    pub(super) fn flat_promotion_started(&self) -> bool {
+        self.flat_promotion_thread.get().is_some()
     }
 
     /// Drains this promotion shard's hybrid queue and promotes every
@@ -1113,26 +1142,25 @@ impl TableInner {
     /// when the key's as-of position is also its latest. `value_cache_size = 0`
     /// allocates no LRU, so a position is always returned.
     ///
-    /// A read never resolves like native `Db::get`, which consults the LRU
-    /// before the cell's index state: that path also serves a value whose batch
-    /// sparse publication installed above the published prefix, and so could
-    /// answer later than a key the caller already saw. Every read therefore goes
-    /// through the cut-checked lookup, at the watermark a live read samples.
-    ///
-    /// A live read in `native` visibility (the cut [`Self::live_cut`] returns)
-    /// resolves through the cell's pending table: a committed batch becomes
-    /// visible at one `Transaction::commit`, so the read sees the batch whole
-    /// or not at all, as native `Transaction::commit` makes it. A cut-read (a
-    /// held checkpoint, a snapshot walk, a relocation view) also promotes
-    /// committed pending entries and filters by its cut; the published floor
-    /// advances only after the insert.
+    /// A live read (the cut [`Self::live_cut`] returns) is native
+    /// `LargeTable::get`: it applies committed pending entries, then answers
+    /// from the LRU before it reads the index. The LRU holds only the value of
+    /// a key's newest applied write: publication skips a stale insert, a
+    /// remove, a relocation-filter drop and a range drop evict, and a refill
+    /// installs only the latest position. A committed batch becomes visible at
+    /// one `Transaction::commit`, so the read sees the batch whole or not at
+    /// all. A cut read (a held checkpoint, a snapshot walk, a relocation view)
+    /// also applies committed pending entries, filters by its cut and serves
+    /// the LRU only when the key is unchanged below it.
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn get_value(
         &self,
         ks: KeySpace,
         key: &[u8],
         cut: BatchVersion,
     ) -> Result<Option<ResolvedValue>, LocalDbError> {
-        self.resolve_value(ks, key, cut)
+        let reduced = self.contexts.ks_context(ks).ks_config.reduce_key(key);
+        self.resolve_value(ks, &reduced, cut)
     }
 
     /// Installs a value the coordinator just fetched from its owner into the
@@ -1542,7 +1570,7 @@ impl TableInner {
                         .ks_config
                         .value_cache_size()
                         .is_some()
-                        .then(|| (key, value.clone())),
+                        .then(|| (key, cached_value(value))),
                 },
                 (RecordKind::Put, None) => {
                     return Err(LocalDbError::new("published put carries no resident value"));
@@ -1669,14 +1697,20 @@ impl TableInner {
         let key = Bytes::copy_from_slice(mutation.key);
         let reduced = context.ks_config.reduced_key_bytes(key.clone());
         match (mutation.kind, mutation.value) {
-            (RecordKind::Put, Some(value)) => self.table.insert(
-                context,
-                reduced,
-                key,
-                mutation.position,
-                value,
-                self.loader.as_ref(),
-            ),
+            (RecordKind::Put, Some(value)) => {
+                let cached = context
+                    .ks_config
+                    .value_cache_size()
+                    .map(|_| cached_value(value));
+                self.table.insert(
+                    context,
+                    reduced,
+                    key,
+                    mutation.position,
+                    cached.as_ref().unwrap_or(value),
+                    self.loader.as_ref(),
+                )
+            }
             (RecordKind::Put, None) => {
                 Err(LocalDbError::new("published put carries no resident value"))
             }
@@ -1734,6 +1768,17 @@ impl TableInner {
         self.drop_cells_floor.get()
     }
 
+    /// Records copies up to (excluding) `through` before a re-point names them.
+    pub(crate) fn raise_relocation_floor(&self, through: BatchVersion) {
+        self.relocation_floor.advance(through);
+    }
+
+    /// The exclusive version through which the copies a re-point may name must
+    /// be synced before a store names them.
+    pub(crate) fn relocation_floor(&self) -> BatchVersion {
+        self.relocation_floor.get()
+    }
+
     /// Native `Db::check_background_health`: once a flusher (or any worker the
     /// shared health tracks) failed, every later mutation and snapshot is
     /// refused instead of acknowledging writes into cells that can never flush.
@@ -1785,6 +1830,15 @@ fn drop_index_rows_and_cached_values(
     }
     *changed = true;
     keys
+}
+
+/// The copy of `value` a value cache keeps. A published value is a slice of its
+/// encoded batch, so caching the slice would keep the whole batch resident while
+/// the cache charges the value alone. `Bytes::into_owned` copies when the slice
+/// owns more than 128 bytes beyond the value, so an entry retains at most its
+/// charge plus 128 bytes. Callers copy before they take a row lock.
+fn cached_value(value: &Bytes) -> Bytes {
+    value.clone().into_owned()
 }
 
 /// An all-empty snapshot container for a directory without a control region.
@@ -1840,10 +1894,6 @@ impl Loader for TableInner {
 
     fn index_scan_reader(&self, position: WalPosition) -> Result<WalRandomRead, LocalDbError> {
         self.loader.index_scan_reader(position)
-    }
-
-    fn validate_index_reader(&self, reader: &WalRandomRead) -> Result<(), LocalDbError> {
-        self.loader.validate_index_reader(reader)
     }
 
     fn flush_supported(&self) -> bool {
@@ -1934,7 +1984,61 @@ impl Drop for TableInner {
                 thread.unpark();
             }
         }
+        if let Some(thread) = self.flat_promotion_thread.get() {
+            thread.unpark();
+        }
     }
+}
+
+/// Cadence of the flat promotion, as native `Db::start_flat_promotion_job`.
+const FLAT_PROMOTION_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Starts the thread that compacts the BTree overlays of loaded cells into
+/// their flat arrays every [`FLAT_PROMOTION_INTERVAL`], running native
+/// `LargeTable::promote_flat_job`. It is also native's catch-all for a pending
+/// entry no promotion wake applied.
+///
+/// The job moves only positions below `last_processed`, at most the applied
+/// prefix, so no older write can reach a cell after a newer one went flat. A
+/// latch can lower `last_processed` below an earlier pass; entries already flat
+/// stay: a flush writes them, its completion keeps the ones at or above its own
+/// frontier, a checkpoint samples the published floor, which is above every
+/// earlier pass, and a relocation re-points only the entry it read.
+fn start_flat_promotion_job(
+    table: std::sync::Weak<TableInner>,
+) -> Result<thread::JoinHandle<()>, LocalDbError> {
+    let health = Arc::clone(
+        &table
+            .upgrade()
+            .ok_or_else(|| LocalDbError::new("table dropped before its workers started"))?
+            .health,
+    );
+    thread::Builder::new()
+        .name("flat-promotion".to_owned())
+        .spawn(move || {
+            health.run(BackgroundThread::FlatPromotion, || {
+                loop {
+                    thread::park_timeout(FLAT_PROMOTION_INTERVAL);
+                    let Some(table) = table.upgrade() else { break };
+                    let _timer = table
+                        .metrics
+                        .flat_promotion_job_time_mcs
+                        .clone()
+                        .mcs_timer();
+                    if let Err(error) = table.table.promote_flat_job(&*table) {
+                        let failure = DbError::Io(std::io::Error::new(
+                            error.kind(),
+                            error.message().to_owned(),
+                        ));
+                        table
+                            .health
+                            .record_error(BackgroundThread::FlatPromotion, &failure);
+                        eprintln!("Error in hybrid flat promotion job: {error:?}");
+                    }
+                }
+            });
+        })
+        .map_err(|error| LocalDbError::new(format!("start flat-promotion thread: {error}")))
 }
 
 /// Starts the event-driven promotion thread of one mutex shard (native

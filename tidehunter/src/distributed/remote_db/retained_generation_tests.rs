@@ -18,6 +18,7 @@
 
 use super::fencing_generations::generation_unused;
 use super::pipeline_tests::{Fixture, newest_cut};
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::Decision;
 use crate::distributed::codec::BatchLimits;
@@ -1322,14 +1323,10 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
         key: other.clone().into(),
         value: vec![55; 128].into(),
     };
-    let first = db
-        .write_batch(fixture.operation(0, 1), vec![put(0, 11)])
-        .unwrap();
+    let first = on_owner(0, || db.write_batch(vec![put(0, 11)])).unwrap();
     db.core.flush_durable().unwrap();
     let persisted = db.durable_cut_stats().persisted_next;
-    let second = db
-        .write_batch(fixture.operation(0, 2), vec![put(1, 22)])
-        .unwrap();
+    let second = on_owner(0, || db.write_batch(vec![put(1, 22)])).unwrap();
     // The second barrier puts key 1 below the durable cut, so key 1 is the last
     // kept prefix version and key 2 is the first suffix frame that no owner sync
     // covers.
@@ -1347,9 +1344,7 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     // persist can engage it.
     let (entered, resume) =
         log.pause_live(crate::distributed::storage::LivePausePoint::SyncerBeforePersist);
-    let third = db
-        .write_batch(fixture.operation(0, 3), vec![put(2, 33), put_other()])
-        .unwrap();
+    let third = on_owner(0, || db.write_batch(vec![put(2, 33), put_other()])).unwrap();
     // The frontier only learns of a page-cache frame when the live extent is
     // adopted, so adopt after the write: the owner sync below then has key 2 to
     // persist and reaches the armed hold. A sync requested before the adoption
@@ -1369,9 +1364,7 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     );
     // Appended while the syncer is parked: the failing persist covers it, so
     // key 3 stays a complete later frame in the same fragment that no sync holds.
-    let fourth = db
-        .write_batch(fixture.operation(0, 4), vec![put(3, 44)])
-        .unwrap();
+    let fourth = on_owner(0, || db.write_batch(vec![put(3, 44)])).unwrap();
     // The parked pass adopted at its top, before this frame existed: adopt it
     // now so the persist below has this frame to cover and cannot be an empty
     // no-op. Adoption never persists, so the armed failure still belongs to

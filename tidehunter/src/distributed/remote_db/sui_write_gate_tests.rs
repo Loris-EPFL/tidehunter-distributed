@@ -128,6 +128,26 @@ fn the_commit_stage_is_timed_only_while_a_write_profile_is_armed() {
 }
 
 #[test]
+fn a_refused_timeline_arm_keeps_commits_on_the_gate() {
+    let fixture = one_owner("sui-arm-refused");
+    let db = open(&fixture);
+    let ks = db.ks("root");
+    db.arm_write_timeline(4, 1).expect("arm");
+    db.arm_write_timeline(4, 1)
+        .expect_err("the timeline is armed already");
+    db.insert(ks, 1u32.to_be_bytes().to_vec(), vec![1])
+        .expect("commit");
+    assert_eq!(
+        counters(&db)["write_gate_wait_calls"],
+        1,
+        "the commit took its shard: the first sample is still armed",
+    );
+    db.finish_write_timeline().expect("disarm");
+    db.wait_for_background_threads_to_finish()
+        .expect("shutdown");
+}
+
+#[test]
 fn a_timeline_disarm_does_not_overlap_a_commit_in_flight() {
     let fixture = one_owner("sui-arm-gate");
     let db = open(&fixture);

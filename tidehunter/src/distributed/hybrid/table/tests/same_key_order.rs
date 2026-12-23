@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 mod model;
+mod promotion;
 
 /// Offset of the batch a fixture member belongs to; unique per member.
 fn batch_offset(sequence: u64, operation_index: u32) -> u64 {

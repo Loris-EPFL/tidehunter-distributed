@@ -1,4 +1,5 @@
 use super::pipeline_tests::Fixture;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use std::fs;
 
@@ -452,8 +453,7 @@ fn benchmark_owner_lookup_uses_authoritative_reference_and_reports_absence() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let key = 11u32.to_be_bytes();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(11, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(11, 1)])).unwrap();
     db.drain().unwrap();
     let partition = db
         .partition_for_key_for_benchmark(KeySpace(0), &key)
@@ -466,13 +466,12 @@ fn benchmark_owner_lookup_uses_authoritative_reference_and_reports_absence() {
         None
     );
 
-    db.write_batch(
-        fixture.operation(1, 2),
-        vec![Mutation::Delete {
+    on_owner(1, || {
+        db.write_batch(vec![Mutation::Delete {
             keyspace: KeySpace(0),
             key: key.to_vec().into(),
-        }],
-    )
+        }])
+    })
     .unwrap();
     db.drain().unwrap();
     assert_eq!(
@@ -484,14 +483,13 @@ fn benchmark_owner_lookup_uses_authoritative_reference_and_reports_absence() {
 }
 
 #[test]
-fn checkpoint_restores_overwrite_delete_tail_and_original_retry_receipts() {
+fn checkpoint_restores_overwrite_and_delete_tail() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    let operation = fixture.operation(0, 1);
-    let original = checkpoint_put(1, 1);
-    let version = db
-        .write_batch(operation, vec![original.clone(), checkpoint_put(2, 2)])
-        .unwrap();
+    let version = on_owner(0, || {
+        db.write_batch(vec![checkpoint_put(1, 1), checkpoint_put(2, 2)])
+    })
+    .unwrap();
     let stored = db.core.flush_index().unwrap();
     assert!(stored.stored, "the first flush stores a control region");
     // A cadence pass heads the region at the lowest cell frontier: the batch
@@ -504,27 +502,15 @@ fn checkpoint_restores_overwrite_delete_tail_and_original_retry_receipts() {
     );
     let again = db.core.flush_index().unwrap();
     assert!(!again.stored, "an unchanged flush stores nothing");
-    // Inside one epoch the retry window answers the exact retry and rejects a
-    // changed payload for the same operation id.
-    assert_eq!(
-        db.write_batch(operation, vec![original.clone(), checkpoint_put(2, 2)])
-            .unwrap(),
-        version
-    );
-    assert!(
-        db.write_batch(operation, vec![checkpoint_put(1, 9)])
-            .is_err()
-    );
-    db.write_batch(
-        fixture.operation(1, 2),
-        vec![
+    on_owner(1, || {
+        db.write_batch(vec![
             checkpoint_put(1, 3),
             Mutation::Delete {
                 keyspace: KeySpace(0),
                 key: 2u32.to_be_bytes().to_vec().into(),
             },
-        ],
-    )
+        ])
+    })
     .unwrap();
     fail_stop_without_checkpoint(db);
 
@@ -572,8 +558,7 @@ fn checkpoint_restores_overwrite_delete_tail_and_original_retry_receipts() {
 fn checkpoint_is_not_adopted_until_every_required_shard_is_fenced() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    db.write_batch(fixture.operation(4, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(4, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     db.shutdown().unwrap();
     drop(db);
     assert!(
@@ -612,8 +597,7 @@ fn a_damaged_referenced_value_is_never_served_as_absence() {
     use std::os::unix::fs::FileExt;
     let fixture = Fixture::new();
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 1)])).unwrap();
     let cut = pipeline_tests::newest_cut();
     let position = db
         .core
@@ -660,85 +644,10 @@ fn a_damaged_referenced_value_is_never_served_as_absence() {
 }
 
 #[test]
-fn submit_many_answers_retries_and_deduplicates_the_window() {
-    // The hybrid admission has no receipt-identity cap: it charges each
-    // segment's batch and byte budget and splits a window by partition
-    // capacity (`WriteCore::partition_segments`), so a window of fresh
-    // identities is admitted instead of rejected as a whole.
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let known_id = fixture.operation(0, 1);
-    let active_id = fixture.operation(1, 2);
-    let new_id = fixture.operation(2, 3);
-    let known = checkpoint_put(1, 1);
-    let active = checkpoint_put(2, 2);
-    let new = checkpoint_put(3, 3);
-    let known_version = db.write_batch(known_id, vec![known.clone()]).unwrap();
-    // Hold the active batch's owner so its identity stays Active (allocated,
-    // unpublished); callers no longer wait for publication on submit.
-    let active_connection = Arc::clone(&db.core.clients[1].client);
-    let active_held = active_connection.lock();
-    let active_version = db.submit(active_id, vec![active.clone()]).unwrap();
-    let fresh = db
-        .submit_many(&[
-            (new_id, vec![new.clone()]),
-            (fixture.operation(3, 4), vec![checkpoint_put(4, 4)]),
-        ])
-        .unwrap();
-    assert_eq!(fresh[0].sequence, 2, "the window allocates in input order");
-    assert_eq!(fresh[1].sequence, 3, "the window allocates in input order");
-    assert_eq!(db.core.next_sequence(), 4);
-    assert!(
-        db.core.active_identities() >= 1,
-        "the held batch keeps its allocated identity"
-    );
-
-    // One published retry, one in-flight retry, one fresh identity and its
-    // duplicate: each retry answers with its original version and the
-    // duplicate consumes no second slot.
-    let versions = db
-        .submit_many(&[
-            (known_id, vec![known.clone()]),
-            (active_id, vec![active.clone()]),
-            (new_id, vec![new.clone()]),
-            (new_id, vec![new.clone()]),
-        ])
-        .unwrap();
-    assert_eq!(versions[0], known_version);
-    assert_eq!(versions[1], active_version);
-    assert_eq!(versions[2], fresh[0]);
-    assert_eq!(versions[3], fresh[0]);
-    assert_eq!(db.core.next_sequence(), 4);
-    drop(active_held);
-    db.drain().unwrap();
-    super::pipeline_tests::wait_publication_tails(&db.core, 4);
-    assert_eq!(
-        db.core.with_publisher(|state| state.recent.len()).unwrap(),
-        4
-    );
-    assert_eq!(
-        db.submit_many(&[
-            (known_id, vec![known]),
-            (active_id, vec![active]),
-            (new_id, vec![new]),
-        ])
-        .unwrap(),
-        [known_version, active_version, fresh[0]],
-    );
-    assert_eq!(
-        db.core.next_sequence(),
-        4,
-        "retries allocate no additional slot"
-    );
-}
-
-#[test]
 fn unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    let operation = fixture.operation(0, 200);
-    let mutation = checkpoint_put(7, 42);
-    let version = db.write_batch(operation, vec![mutation.clone()]).unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(7, 42)])).unwrap();
     let first = db.core.flush_index().unwrap();
     assert!(first.stored, "the first flush stores a control region");
     let region = db.core.table.region().lock().path().to_path_buf();
@@ -752,7 +661,6 @@ fn unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained() {
         "an unchanged flush leaves the control region byte-identical"
     );
     assert_eq!(db.storage_stats().unwrap().persistence_barriers, barriers);
-    assert_eq!(db.write_batch(operation, vec![mutation]).unwrap(), version);
     db.shutdown().unwrap();
     let closed = db.shutdown_stats();
     assert!(closed.seal_ns > 0);
@@ -824,8 +732,7 @@ fn failed_setup_joins_owned_workers_and_next_open_reserves_a_new_epoch() {
     let db = fixture.open();
     assert_eq!(db.epoch(), 2);
     assert_eq!(db.recovery_stats().fabric_worker_ns, None);
-    db.write_batch(fixture.operation(4, 201), vec![checkpoint_put(8, 9)])
-        .unwrap();
+    on_owner(4, || db.write_batch(vec![checkpoint_put(8, 9)])).unwrap();
     db.shutdown().unwrap();
 }
 
@@ -946,8 +853,7 @@ fn unusable_read_capacity_is_rejected_before_authority_mutation() {
     for existing in [false, true] {
         if existing {
             let db = fixture.open();
-            db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(0, 7)])
-                .unwrap();
+            on_owner(0, || db.write_batch(vec![checkpoint_put(0, 7)])).unwrap();
             db.shutdown().unwrap();
         }
         let root = if existing {
@@ -993,8 +899,7 @@ fn unusable_read_capacity_is_rejected_before_authority_mutation() {
 fn a_read_checkpoint_from_an_earlier_open_is_refused() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     let old = db.checkpoint().unwrap();
     // Counter-control: inside its own open the view answers.
     assert_eq!(
@@ -1025,12 +930,10 @@ fn a_read_checkpoint_from_an_earlier_open_is_refused() {
 }
 
 #[test]
-fn parallel_replay_refills_keep_one_bounded_ordered_merge_and_exact_retries() {
+fn parallel_replay_refills_keep_one_bounded_ordered_merge() {
     let fixture = Fixture::new_with_capacity(1024);
     let mut db = fixture.open();
-    let first = db
-        .write_batch(fixture.operation(0, 900), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    let first = on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     let old_cut = db.checkpoint().unwrap();
     db.flush_index().unwrap();
     // A cadence pass heads the region at the cell frontier below the first
@@ -1041,13 +944,10 @@ fn parallel_replay_refills_keep_one_bounded_ordered_merge_and_exact_retries() {
         db.core.table.stored_cut() <= first,
         "the stored region must not claim an unflushed batch"
     );
-    let mut acknowledged = Vec::new();
     for round in 0..70u64 {
         for node in 0..5 {
-            let operation = fixture.operation(node, 1000 + round * 5 + node as u64);
-            let mutation = checkpoint_put(1, (round * 5 + node as u64) as u8);
-            let version = db.write_batch(operation, vec![mutation.clone()]).unwrap();
-            acknowledged.push((operation, mutation, version));
+            let mutation = checkpoint_put(1, (round * 5 + u64::from(node)) as u8);
+            on_owner(node, || db.write_batch(vec![mutation])).unwrap();
         }
     }
     // The read view pinned before the tail still answers with the value of its
@@ -1059,25 +959,10 @@ fn parallel_replay_refills_keep_one_bounded_ordered_merge_and_exact_retries() {
             .as_ref(),
         &[7; 32]
     );
-    // Inside one epoch every retry is answered from the retry window with its
-    // recorded version and allocates nothing: the admission counter, which
-    // counts every batch written in this open, does not move.
-    let admitted = db.stats().admitted_batches;
-    assert_eq!(
-        admitted,
-        acknowledged.len() as u64 + 1,
-        "the first batch and every acknowledged round were admitted once"
-    );
-    for (operation, mutation, version) in &acknowledged {
-        assert_eq!(
-            db.write_batch(*operation, vec![mutation.clone()]).unwrap(),
-            *version
-        );
-    }
     assert_eq!(
         db.stats().admitted_batches,
-        admitted,
-        "every in-epoch retry is answered from the window, none is rewritten"
+        351,
+        "the first batch and every round were admitted once"
     );
     fail_stop_without_checkpoint(db);
     let mut db = fixture.open();
@@ -1101,8 +986,7 @@ fn parallel_replay_refills_keep_one_bounded_ordered_merge_and_exact_retries() {
 fn legacy_manifest_modes_fail_open_before_any_mutation() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     db.shutdown().unwrap();
     drop(db);
     let root = fixture.temp.path().join("authority");
@@ -1251,9 +1135,7 @@ fn native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let epoch = db.epoch();
-    let version = db
-        .write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     // A leased owner learns frame positions at adoption, not at write; the
     // acknowledged prefix ends at the acknowledged frame.
@@ -1291,8 +1173,8 @@ fn native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled() {
     );
     assert!(still_unsynced, "the owner had already synced the batch");
     assert!(
-        stored.cut > version && db.durable_cut_stats().persisted_next > version.sequence,
-        "the store covers the batch once its owner synced: {stored:?}"
+        db.durable_cut_stats().persisted_next > version.sequence,
+        "the store waited until the batch was synced: {stored:?}"
     );
     // The owner reports its synced prefix through the strict live root: the
     // durable cut can cover the batch only after the root covers it.

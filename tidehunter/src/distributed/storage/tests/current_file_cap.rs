@@ -83,6 +83,22 @@ fn assert_refusal_state(log: &PartitionLog, last: u64) {
 }
 
 #[test]
+fn a_seal_removes_the_witness_of_every_used_file() {
+    // More files than the former five pages of 256 witnesses.
+    const FILES: u64 = 1300;
+    let (_temp, config, log) = cap_fixture();
+    for file in 0..FILES {
+        set_position(&log, file);
+        assert_eq!(log.prepare_next_live_file().unwrap(), Some(file));
+    }
+    let witnessed = crate::distributed::storage::file_inventory::witnessed_files;
+    assert_eq!(witnessed(&log.path).unwrap().len() as u64, FILES);
+    log.seal_live_epoch(authority(&config), || Ok(()))
+        .unwrap_or_else(|error| panic!("seal after {FILES} files: {error:?}"));
+    assert!(witnessed(&log.path).unwrap().is_empty());
+}
+
+#[test]
 fn lease_accepts_the_2048th_file_and_refuses_the_2049th() {
     let (_temp, config, log) = cap_fixture();
     let last = MAX_CURRENT_FILES_PER_OWNER - 1;

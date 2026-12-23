@@ -165,14 +165,11 @@ fn shape() -> KeyShape {
 /// One marker suffices: it stays above every later write, and the pass never
 /// needs to reclaim past it.
 fn stop_marker(db: &ConcurrentRemoteDatabase) {
-    db.write_batch(
-        0x5354_4f50_0000_0000_0000_0000_0000_0001u128.to_le_bytes(),
-        vec![Mutation::Put {
-            keyspace: KeySpace(1),
-            key: b"stop-mkr".to_vec().into(),
-            value: vec![1; 64].into(),
-        }],
-    )
+    db.write_batch(vec![Mutation::Put {
+        keyspace: KeySpace(1),
+        key: b"stop-mkr".to_vec().into(),
+        value: vec![1; 64].into(),
+    }])
     .unwrap();
 }
 
@@ -241,7 +238,6 @@ impl Fixture {
             max_admitted_batches: 8192,
             max_pending_batches: 64,
             fixed_window: false,
-            pin_hash_owner: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
             inbox_spin_us: 0,
             ack_spin_us: 0,
@@ -446,14 +442,11 @@ fn value(sequence: usize) -> Vec<u8> {
 
 fn churn(db: &ConcurrentRemoteDatabase, first: usize, count: usize) {
     for sequence in first..first + count {
-        db.write_batch(
-            (sequence as u128 + 1).to_le_bytes(),
-            vec![Mutation::Put {
-                keyspace: KeySpace(0),
-                key: key(sequence).into(),
-                value: value(sequence).into(),
-            }],
-        )
+        db.write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: key(sequence).into(),
+            value: value(sequence).into(),
+        }])
         .unwrap();
     }
 }

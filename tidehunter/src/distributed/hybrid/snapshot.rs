@@ -207,17 +207,18 @@ pub(crate) struct StoredSnapshot {
 /// its serving stream; the pass reads it when it takes the fronts.
 ///
 /// `durable` is the store's durability gate, native's value WAL sync before the
-/// region. A pass that will store calls it after pass 2 captured every cell:
-/// `Ok(true)` once every version allocated by then is synced on its owner,
-/// `Ok(false)` when the pass must store nothing. No latch or region lock is
-/// held while it runs.
+/// region. A pass that will store calls it after pass 2 captured every cell,
+/// with the exclusive version the region names through (its head, which covers
+/// the drop floor, and the relocation copies): `Ok(true)` once the owners
+/// synced it, `Ok(false)` when the pass must store nothing. No latch or region
+/// lock is held while it runs.
 pub(crate) fn rebuild_control_region(
     table: &HybridTable,
     force_store: bool,
     promotion_cut: Option<BatchVersion>,
     older: &[OlderStream],
     durable_ends: &[(u32, &AtomicU64)],
-    durable: impl FnOnce() -> Result<bool, LocalDbError>,
+    durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
 ) -> Result<StoredSnapshot, LocalDbError> {
     // One pass at a time (see `TableInner::pass`): the stored cut and the head
     // below are read under it, so no other pass can store between this pass
@@ -313,6 +314,9 @@ pub(crate) fn rebuild_control_region(
     // the floor (Release), so this Acquire read cannot miss it. Never lower
     // the stored head of the previous region.
     let stored_head = head.max(table.drop_cells_floor()).max(region.stored_head());
+    // Read after the capture, like the drop floor: a re-point the capture saw
+    // raised this floor before it.
+    let named_through = stored_head.max(table.relocation_floor());
 
     // Sparse GC: a file is reclaimable iff no position in the snapshot names it
     // and it sits below both safety bounds — a file written during this pass
@@ -422,16 +426,15 @@ pub(crate) fn rebuild_control_region(
     // What the caller sees as the promotion frontier: the cut on the ordinary
     // path, the relocation clamp on a same-cut forced store.
     let stored_promotion = if forced_same_cut { flush_frontier } else { cut };
-    // Native syncs the value WAL here. Every position the region and its blobs
-    // name (entries, relocation copies, the drop floor) was allocated before the
-    // passes above captured it, so a version sampled inside the gate is above
-    // all of them. Only this pass holder drains the streams or writes the
-    // region, and the captured data does not change, so the latch and the
-    // region lock are free while the owners sync.
+    // Native syncs the value WAL here. The blobs hold entries below the flush
+    // frontier, which the head covers, and re-points to relocation copies. Only
+    // this pass holder drains the streams or writes the region, and the
+    // captured data does not change, so the latch and the region lock are free
+    // while the owners sync.
     drop(snapshot_timer);
     drop(region);
     drop(latch);
-    if !durable()? {
+    if !durable(named_through)? {
         let region = table.region().lock();
         return Ok(StoredSnapshot {
             cut: stored,
