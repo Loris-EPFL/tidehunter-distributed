@@ -10,6 +10,10 @@ fn later() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
 
+/// Poll step of a wait for a queued waiter. A spinning poll would advance
+/// Miri's clock past the deadlines of tests that run beside this one.
+const POLL: Duration = Duration::from_millis(1);
+
 /// Start a waiter for `bytes` and return once it is queued.
 fn waiter(gate: &Arc<ByteGate>, bytes: &'static [OwnerBytes]) -> thread::JoinHandle<Admit> {
     let queued = gate.waiting();
@@ -19,7 +23,7 @@ fn waiter(gate: &Arc<ByteGate>, bytes: &'static [OwnerBytes]) -> thread::JoinHan
     while gate.waiting() == queued {
         assert!(!handle.is_finished(), "{bytes:?} did not wait");
         assert!(Instant::now() < deadline, "{bytes:?} did not queue");
-        thread::yield_now();
+        thread::sleep(POLL);
     }
     handle
 }
@@ -103,7 +107,7 @@ fn a_waiter_that_times_out_lets_the_next_one_run() {
     let deadline = Instant::now() + Duration::from_secs(60);
     while gate.waiting() == 0 && !blocked.is_finished() {
         assert!(Instant::now() < deadline, "the large read queues");
-        thread::yield_now();
+        thread::sleep(POLL);
     }
     // Queued behind the large one, or granted if that one already left.
     let small = gate.acquire(&[(0, 0)], 100, later());
