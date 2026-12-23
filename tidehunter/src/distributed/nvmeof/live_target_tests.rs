@@ -428,6 +428,7 @@ fn only_the_public_rdma_port_asks_for_larger_inline_data() {
 fn a_smaller_rdma_port_of_another_owner_keeps_the_default() {
     for (transport, size, public) in [
         ("rdma", "4096", "-1"),
+        ("rdma", "-1", "-1"),
         ("rdma", "16384", "16384"),
         ("tcp", "4096", "16384"),
     ] {

@@ -26,6 +26,15 @@ next extent is leased before the current one is full (`PreleaseLiveExtent`).
   (`nvmeof/live_target.rs`). A completed write is in the owner host's page
   cache. The initiator opens the block device with `O_DIRECT`
   (`nvmeof/live_namespace.rs`), which does not bypass the target's page cache.
+- An owner asks for 16 KiB of in-capsule data on its public RDMA port, so a
+  write up to that size needs no RDMA READ (`nvmeof/live_target.rs`). The
+  kernel sizes the receive buffers of one RDMA card after the port that
+  connects there first. The owner therefore keeps the kernel default (4 KiB)
+  when another RDMA port in configfs has another size. It cannot see a smaller
+  port that is created after its own: if such a port connects while the owner
+  has no queue on the card, writes above 4 KiB fail and the controller reports
+  a fatal error. No write is confirmed falsely. On one card, run one engine
+  version and no other nvmet RDMA export with a smaller size.
 - One subsystem holds up to 1,024 files (`nvmeof/live_storage.rs`
   `FILES_PER_SUBSYSTEM`).
 - There is no target journal. A restarted owner scans the configfs objects of
