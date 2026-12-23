@@ -1888,8 +1888,7 @@ pub(super) fn serve_session(
                         rustls::pki_types::UnixTime::now(),
                     )?;
                 }
-                let charge =
-                    request_charge(&envelope.body, frame_bytes, limits.max_frame_bytes);
+                let charge = request_charge(&envelope.body, frame_bytes, limits.max_frame_bytes);
                 if charge > SESSION_BYTES {
                     return Err(TcpError::new("request exceeds session byte credits"));
                 }
