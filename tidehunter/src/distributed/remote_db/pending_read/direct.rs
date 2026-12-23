@@ -912,6 +912,14 @@ impl DirectReads {
         })
     }
 
+    /// WAL files the owners export to this coordinator.
+    pub(super) fn attachable_wal_files(&self) -> u64 {
+        self.clients
+            .iter()
+            .map(|client| client.lock().attachable_wal_files(self.epoch))
+            .sum()
+    }
+
     /// The grant snapshots that hold the slot of every member, so that the call
     /// borrows the slots instead of counting a reference on each. `None` sends
     /// the call to the resolve path, which holds no snapshot while it waits for
