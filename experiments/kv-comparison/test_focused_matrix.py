@@ -557,13 +557,13 @@ class FocusedMatrixTests(unittest.TestCase):
 
     def test_nvmeof_path_fix_matrix(self):
         jobs = campaign.make_focused_matrix("nvmeof_path_fix")
-        self.assertEqual(len(jobs), 29)
+        self.assertEqual(len(jobs), 27)
         self.assertEqual(Counter(job["group"] for job in jobs),
-                         {"G19W": 15, "G19R": 5, "G19N": 8, "G19X": 1})
+                         {"G19W": 13, "G19R": 5, "G19N": 8, "G19X": 1})
         self.assertEqual(campaign.selection_owner_hosts("nvmeof_path_fix"), 1)
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True,
                          separators=(",", ":")).encode()).hexdigest(),
-                         "a6c9f07e1d9b60c3145e261014250fb61e655517268c6755585100078303f9ae")
+                         "0945ea33732adc6b701b2e437ac379111afbcd8bed423662fe0047091335f2c3")
         self.assertEqual([job["group"] for job in jobs[:6]],
                          ["G19N", "G19W", "G19R", "G19R", "G19W", "G19W"])
         for job in jobs:

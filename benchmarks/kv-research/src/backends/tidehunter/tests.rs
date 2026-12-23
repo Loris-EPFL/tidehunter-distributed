@@ -317,7 +317,7 @@ fn controller_live_preparation_input() -> serde_json::Value {
             "port_id": 1000,
             "queue_geometry": {"io_queues": 1, "poll_queues": 0, "queue_size": 32},
             "service": 4420, "transport": "rdma",
-            "lease_ahead": true, "polled_writes": false
+            "polled_writes": false
         },
         "max_admitted_batches": 1000000, "max_batches_per_partition": 16384,
         "owner_transports": [{
@@ -350,12 +350,10 @@ fn external_preparation_rejects_synchronous_tier_with_a_named_error() {
 #[test]
 fn external_live_input_accepts_explicit_write_settings() {
     let mut value = controller_live_preparation_input();
-    value["live_nvmeof"]["lease_ahead"] = serde_json::json!(false);
     value["live_nvmeof"]["polled_writes"] = serde_json::json!(true);
     value["live_nvmeof"]["leased_write_window"] = serde_json::json!(8);
     let input: ExternalPreparationInput = serde_json::from_value(value).unwrap();
     let live = input.live_nvmeof;
-    assert!(!live.lease_ahead);
     assert!(live.polled_writes);
     assert_eq!(live.leased_write_window, Some(8));
 }
@@ -364,11 +362,9 @@ fn external_live_input_accepts_explicit_write_settings() {
 fn external_live_input_defaults_write_settings_when_absent() {
     let mut value = controller_live_preparation_input();
     let live = value["live_nvmeof"].as_object_mut().unwrap();
-    live.remove("lease_ahead");
     live.remove("polled_writes");
     let input: ExternalPreparationInput = serde_json::from_value(value).unwrap();
     let live = input.live_nvmeof;
-    assert!(live.lease_ahead);
     assert!(!live.polled_writes);
     assert_eq!(live.leased_write_window, None);
 }
@@ -379,9 +375,8 @@ fn controller_live_input_preserves_write_settings_and_owner_documents() {
     let guard = tempfile::TempDir::with_prefix("kv-controller-live-settings-").expect("test tree");
     let root = guard.path().to_path_buf();
     let input = root.join("input.json");
-    for (name, ahead, polled) in [("controller", true, false), ("polled", false, true)] {
+    for (name, polled) in [("controller", false), ("polled", true)] {
         let mut value = controller_live_preparation_input();
-        value["live_nvmeof"]["lease_ahead"] = serde_json::json!(ahead);
         value["live_nvmeof"]["polled_writes"] = serde_json::json!(polled);
         value["live_nvmeof"]["queue_geometry"]["poll_queues"] = serde_json::json!(u8::from(polled));
         fs::write(&input, serde_json::to_vec(&value).unwrap()).unwrap();
@@ -390,7 +385,6 @@ fn controller_live_input_preserves_write_settings_and_owner_documents() {
         let remote: serde_json::Value =
             serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
         assert!(remote.get("history_persistence").is_none());
-        assert_eq!(remote["live_nvme"]["lease_ahead"], ahead);
         assert_eq!(remote["live_nvme"]["polled_writes"], polled);
         assert_eq!(
             remote["live_nvme"]["queue_geometry"],
@@ -478,7 +472,6 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
         assert_eq!(remote["read_grants_per_owner"], 32);
         assert!(remote.get("read_lanes").is_none());
         assert!(remote["live_nvme"].get("inline_reads").is_none());
-        assert_eq!(remote["live_nvme"]["lease_ahead"], true);
         assert_eq!(remote["live_nvme"]["polled_writes"], false);
         assert_eq!(
             remote["live_nvme"]["queue_geometry"],
