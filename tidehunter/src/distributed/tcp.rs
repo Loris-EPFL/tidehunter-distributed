@@ -985,7 +985,7 @@ enum Request {
     ReplayLiveWal {
         authority_epoch: u64,
         source_epoch: u64,
-        from: u64,
+        from: live_wire::ReplayCursor,
         limit: usize,
         require_end: u64,
     },

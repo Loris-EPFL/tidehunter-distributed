@@ -2944,49 +2944,35 @@ impl ControlContext {
                 if limit == 0 || limit > limits.recovery_page_batches || limit > 256 {
                     return Err(TcpError::new("live recovery page count exceeds bound"));
                 }
-                let (batches, next) = if let Some(log) = log {
+                let reply = if let Some(log) = log {
                     // The coordinator replays from a stored stream front (a
                     // member offset or a batch end) that can lie inside a
                     // group frame: start at the group boundary at or below it
                     // instead of flooring the whole fragment.
                     let page = log
                         .replay_page_from_front(
-                            from,
+                            from.offset,
                             limit,
                             limits.max_frame_bytes.saturating_sub(32),
                             require_end,
                         )
                         .map_err(TcpError::component)?;
-                    let mut batches = Vec::new();
-                    for decoded in page.groups {
-                        for (batch, receipt) in decoded.group.batches().iter().zip(decoded.receipts)
-                        {
-                            batches.push(live_wire::LiveRecoveryEntryWire {
-                                receipt: Receipt {
-                                    id: receipt.id(),
-                                    version: receipt.version(),
-                                    address: receipt.address(),
-                                },
-                                members: batch.replay_bytes(),
-                            });
-                        }
-                    }
-                    let next = page
-                        .next
-                        .map(usize::try_from)
-                        .transpose()
-                        .map_err(|_| TcpError::new("replay offset exceeds address space"))?;
-                    (batches, next)
+                    live_wire::LiveRecoveryWire::fill(
+                        page.groups,
+                        from,
+                        page.next,
+                        limits.max_frame_bytes,
+                    )?
                 } else {
-                    if from != 0 {
+                    if from != live_wire::ReplayCursor::at(0) {
                         return Err(TcpError::new("invalid abandoned epoch cursor"));
                     }
-                    (Vec::new(), None)
+                    live_wire::LiveRecoveryWire {
+                        batches: Vec::new(),
+                        next: None,
+                    }
                 };
-                Ok(Response::LiveRecovery(live_wire::LiveRecoveryWire {
-                    batches,
-                    next,
-                }))
+                Ok(Response::LiveRecovery(reply))
             }
             Request::LiveTargetStats => {
                 // Stats verify configfs objects: file I/O, gate only.

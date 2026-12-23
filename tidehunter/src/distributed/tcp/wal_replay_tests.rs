@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::distributed::codec::Mutation;
+use crate::key_shape::KeySpace;
 use crate::distributed::tcp::live_client::leased_tests::Fixture;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
@@ -86,6 +88,71 @@ fn replay_live_wal_page_carries_every_batch_without_values() {
         assert_eq!(receipt, expected_receipt);
     }
     assert_eq!(page.batches[2].0, ReplayBatch::Relocated);
+}
+
+/// A reply holds at most one TCP frame: a group frame of many small batches, and
+/// a batch whose keys alone exceed the frame, arrive over several replies.
+#[test]
+fn replay_splits_a_page_that_exceeds_the_tcp_frame() {
+    const FRAME: usize = 8192;
+    let fixture = Fixture::small_frames(FRAME);
+    let mut client = fixture.writer();
+    let shape = KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
+    let deletes = |sequence: u64, keys: u32| {
+        let original = fixture.batch(sequence);
+        CompleteBatch::new(
+            &shape,
+            original.id().database,
+            original.version(),
+            (0..keys)
+                .map(|key| Mutation::Delete {
+                    keyspace: KeySpace(0),
+                    key: key.to_be_bytes().to_vec().into(),
+                })
+                .collect(),
+            fixture.config.partition.batch_limits,
+        )
+        .unwrap()
+    };
+    let small: Vec<_> = (0..200).map(|sequence| deletes(sequence, 1)).collect();
+    let huge = deletes(200, 2000);
+    assert!(huge.replay_bytes().len() > 2 * FRAME);
+    let mut receipts = client
+        .submit_and_drain_leased_group(1, small.clone(), &WriteTimeline::default(), 1)
+        .unwrap();
+    receipts.extend(
+        client
+            .submit_and_drain_leased_group(1, vec![huge.clone()], &WriteTimeline::default(), 1)
+            .unwrap(),
+    );
+    let last = receipts.last().unwrap().appended().address();
+    let through = last.offset + u64::from(last.len);
+    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.fence_to(2, Vec::new()).unwrap();
+
+    let before = fixture.metrics.snapshot().counts.metadata_requests;
+    let (mut replayed, mut from, mut pages) = (Vec::new(), 0, 0);
+    loop {
+        let page = client
+            .replay_live_wal_page(2, 1, from, 128, through)
+            .unwrap();
+        pages += 1;
+        replayed.extend(page.batches);
+        let Some(next) = page.next else { break };
+        from = next as u64;
+    }
+    let replies = fixture.metrics.snapshot().counts.metadata_requests - before;
+    assert!(replies > pages + 2, "replies={replies} pages={pages}");
+    let batches = small.iter().chain([&huge]);
+    assert_eq!(replayed.len(), receipts.len());
+    for ((actual, receipt), (expected, expected_receipt)) in
+        replayed.iter().zip(batches.zip(&receipts))
+    {
+        let len = u32::try_from(expected.encoded().len()).unwrap();
+        let expected = ReplayBatch::decode(&shape, expected.replay_bytes(), len).unwrap();
+        assert_eq!(actual, &expected);
+        assert_eq!(receipt, expected_receipt);
+    }
 }
 
 /// One sealed recovery source on a real owner, plus what a page reader needs.

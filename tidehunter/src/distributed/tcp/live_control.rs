@@ -2,11 +2,21 @@
 
 use super::*;
 use crate::distributed::codec::ReplayBatch;
+use crate::distributed::tcp::live_wire::ReplayCursor;
 use crate::distributed::nvmeof::live_storage::{
     LiveTargetBinding, LiveWalSegment, archive_export_name, archive_shard_nqn,
 };
 use crate::distributed::tcp::live_wire::{ArchiveShardState, LiveArchiveEntry, LiveArchiveShard};
 use std::collections::BTreeMap;
+
+/// One replay page as its replies arrive: a reply may end inside a group, and
+/// inside a batch of it.
+#[derive(Default)]
+pub(super) struct ReplayAssembly {
+    pub(super) batches: Vec<(ReplayBatch, DurableBatch)>,
+    /// The batch the last reply ended inside, and its members so far.
+    part: Option<(DurableBatch, Vec<u8>)>,
+}
 
 /// One archive namespace resolved from the immutable open snapshot.
 #[derive(Clone, Debug)]
@@ -751,49 +761,78 @@ impl Client {
         }
     }
 
-    /// Validate one `ReplayLiveWal` page: `next` is a WAL byte offset beyond
-    /// `from`, and a page may exceed `limit` by at most one whole group.
-    pub(super) fn validate_live_recovery_page(
+    /// Validate one `ReplayLiveWal` reply, add its batches to `page` and return
+    /// where the next reply starts. `at` is what this one was asked for; a page
+    /// may exceed `limit` by at most one whole group.
+    pub(super) fn append_live_recovery_reply(
         &mut self,
         response: Response,
+        page: &mut ReplayAssembly,
         authority_epoch: u64,
         source_epoch: u64,
-        from: usize,
+        at: ReplayCursor,
         limit: usize,
-    ) -> Result<RecoveryPage, TcpError> {
-        match response {
-            Response::LiveRecovery(page) => {
-                if page.batches.len() > limit.max(self.expected.group_limits.max_batches as usize)
-                    || !page
-                        .next
-                        .is_none_or(|next| !page.batches.is_empty() && next > from)
-                {
-                    return self.invalid_live_metadata(authority_epoch, None);
-                }
-                let mut batches = Vec::with_capacity(page.batches.len());
-                for entry in page.batches {
-                    let receipt = entry.receipt;
-                    if receipt.version.epoch != source_epoch
-                        || receipt.id.database != self.expected.inventory.database
-                        || receipt.address.partition != self.expected.partition
-                        || receipt.address.segment_generation != source_epoch
-                    {
-                        return self.invalid_live_metadata(authority_epoch, None);
-                    }
-                    let Ok(batch) =
-                        ReplayBatch::decode(&self.shape, entry.members, receipt.address.len)
-                    else {
-                        return self.invalid_live_metadata(authority_epoch, None);
-                    };
-                    batches.push((batch, receipt.durable()));
-                }
-                Ok(RecoveryPage {
-                    batches,
-                    next: page.next,
-                })
-            }
-            response => self.invalid_live_response(authority_epoch, response),
+    ) -> Result<Option<ReplayCursor>, TcpError> {
+        let reply = match response {
+            Response::LiveRecovery(reply) => reply,
+            response => return self.invalid_live_response(authority_epoch, response),
+        };
+        let partition = self.expected.partition;
+        let refused = |offset: u64, reason: &dyn std::fmt::Display| {
+            TcpError::new(format!(
+                "invalid replay page of partition {partition} at WAL offset {offset}: {reason}"
+            ))
+        };
+        let next = reply.next;
+        // Every reply moves forward, so a page takes a bounded number of them.
+        let stalled = next.is_some_and(|next| {
+            reply.batches.is_empty()
+                || (at.is_split() && next <= at)
+                || (!next.is_split() && next.offset <= at.offset)
+        });
+        if stalled {
+            return Err(refused(at.offset, &"the cursor does not advance"));
         }
+        let cut = next.is_some_and(|next| next.bytes != 0);
+        let count = reply.batches.len();
+        for (index, entry) in reply.batches.into_iter().enumerate() {
+            let receipt = entry.receipt;
+            let offset = receipt.address.offset;
+            if receipt.version.epoch != source_epoch
+                || receipt.id.database != self.expected.inventory.database
+                || receipt.address.partition != partition
+                || receipt.address.segment_generation != source_epoch
+            {
+                return Err(refused(offset, &"a batch of another stream"));
+            }
+            let receipt = receipt.durable();
+            let members = match page.part.take() {
+                None => entry.members,
+                Some((begun, mut members)) if begun == receipt => {
+                    members.extend_from_slice(&entry.members);
+                    members
+                }
+                Some(_) => return Err(refused(offset, &"a cut batch is not continued")),
+            };
+            let len = receipt.appended().address().len;
+            if cut && index + 1 == count {
+                if members.len() > len as usize {
+                    return Err(refused(offset, &"members longer than their batch"));
+                }
+                page.part = Some((receipt, members));
+            } else {
+                let batch = ReplayBatch::decode(&self.shape, members, len)
+                    .map_err(|error| refused(offset, &error))?;
+                page.batches.push((batch, receipt));
+            }
+        }
+        if page.part.is_some() && !cut {
+            return Err(refused(at.offset, &"a cut batch is not continued"));
+        }
+        if page.batches.len() > limit.max(self.expected.group_limits.max_batches as usize) {
+            return Err(refused(at.offset, &"more batches than a page holds"));
+        }
+        Ok(next)
     }
     /// Snapshot of actual owner target lifecycle operations.
     pub fn live_target_stats(

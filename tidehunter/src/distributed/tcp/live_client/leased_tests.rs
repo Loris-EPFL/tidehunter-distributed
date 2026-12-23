@@ -56,7 +56,7 @@ impl Fixture {
         // time. A test binary runs several fixtures on one machine, so the
         // suite's progress cap bounds a dead peer without failing a loaded
         // one (TST-9); a test that asserts a deadline sets its own.
-        Self::open(config, temp, PROGRESS_CAP)
+        Self::open(config, temp, PROGRESS_CAP, None)
     }
 
     /// A single-partition owner that takes values of up to `value` bytes.
@@ -72,7 +72,7 @@ impl Fixture {
         config.partition.group_limits.max_encoded_bytes = group;
         config.partition.max_batches = 4096;
         config.partition.max_reference_metadata_bytes = 64 * 1024 * 1024;
-        Self::open(config, temp, PROGRESS_CAP)
+        Self::open(config, temp, PROGRESS_CAP, None)
     }
 
     pub(crate) fn native_geometry() -> Self {
@@ -86,10 +86,34 @@ impl Fixture {
         config.partition.max_batches = 4096;
         config.partition.max_reference_metadata_bytes = 64 * 1024 * 1024;
         // Debug validation of a full 128 MiB backlog can exceed ten seconds.
-        Self::open(config, temp, Duration::from_secs(60))
+        Self::open(config, temp, Duration::from_secs(60), None)
     }
 
-    fn open(config: NodeConfig, temp: tempdir::TempDir, client_timeout: Duration) -> Self {
+    /// A single-partition owner whose TCP frame is `frame` bytes, smaller than
+    /// its largest group.
+    pub(crate) fn small_frames(frame: usize) -> Self {
+        let temp = tempdir::TempDir::new("leased-small-frames").unwrap();
+        let mut config = tcp::tests::config(&temp.path().join("node"));
+        config.partition.partition = 2;
+        config.partition.inventory.partitions = vec![2];
+        config.partition.fragment_bytes = 64 * 1024;
+        config.partition.wal_file_bytes = 2 * config.partition.fragment_bytes;
+        config.partition.batch_limits.max_operations = 4096;
+        config.partition.batch_limits.max_encoded_bytes = 32 * 1024;
+        config.partition.group_limits.max_batches = 256;
+        config.partition.group_limits.max_encoded_bytes = 64 * 1024 - 8;
+        config.partition.max_batches = 4096;
+        config.partition.max_reference_metadata_bytes = 64 * 1024 * 1024;
+        Self::open(config, temp, PROGRESS_CAP, Some(frame))
+    }
+
+    /// `frame` overrides the TCP frame limit, which else holds a whole group.
+    fn open(
+        config: NodeConfig,
+        temp: tempdir::TempDir,
+        client_timeout: Duration,
+        frame: Option<usize>,
+    ) -> Self {
         let node = StorageNode::open(config.clone(), tcp::tests::metrics()).unwrap();
         node.set_durability(DurabilityConfig::default()).unwrap();
         let state_dir = temp.path().join("target");
@@ -122,9 +146,11 @@ impl Fixture {
             io_timeout: client_timeout,
             ..Default::default()
         };
-        limits.max_frame_bytes = limits
-            .max_frame_bytes
-            .max(config.partition.group_limits.max_encoded_bytes + 512);
+        limits.max_frame_bytes = frame.unwrap_or(
+            limits
+                .max_frame_bytes
+                .max(config.partition.group_limits.max_encoded_bytes + 512),
+        );
         let server = thread::spawn(move || {
             server_node
                 .serve(listener, server_tls, limits, server_stop)

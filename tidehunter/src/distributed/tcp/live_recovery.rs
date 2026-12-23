@@ -1,6 +1,8 @@
 //! Recovery replay: whole WAL groups from the owner, without their values.
 
+use super::live_control::ReplayAssembly;
 use super::live_read::LiveReadTiming;
+use super::live_wire::ReplayCursor;
 use super::{Client, RecoveryPage, TcpError};
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use std::io;
@@ -179,38 +181,61 @@ impl Client {
         require_end: u64,
         control: &RecoveryControl,
     ) -> Result<RecoveryPage, TcpError> {
-        let cursor = usize::try_from(from)
-            .map_err(|_| TcpError::new("replay offset exceeds address space"))?;
         if limit == 0 || limit > 1024 {
             return Err(TcpError::new("invalid recovery page limit"));
         }
         let page_limit = limit.min(self.page_limit).min(256);
         let partition = self.expected.partition;
-        let result = if let Some(error) =
-            control.check(RecoveryStage::OwnerPageRequest, partition, source_epoch)
-        {
-            Err(error)
-        } else {
+        let mut page = ReplayAssembly::default();
+        let mut at = ReplayCursor::at(from);
+        // A reply that ends inside a group frame is followed by the next one of
+        // the same frame: the caller gets whole frames. The cursor advances with
+        // every reply.
+        let result = loop {
+            if let Some(error) =
+                control.check(RecoveryStage::OwnerPageRequest, partition, source_epoch)
+            {
+                break Err(error);
+            }
             if let Some(counters) = &self.live_counters {
                 counters.record_metadata_request();
             }
             let _control = LiveReadTiming::start(&self.live_counters, LiveTimingStage::Control);
-            self.request(super::Request::ReplayLiveWal {
-                authority_epoch,
-                source_epoch,
-                from,
-                limit: page_limit,
-                require_end,
-            })
-            .and_then(|response| {
-                self.validate_live_recovery_page(
-                    response,
+            let next = self
+                .request(super::Request::ReplayLiveWal {
                     authority_epoch,
                     source_epoch,
-                    cursor,
-                    page_limit,
-                )
-            })
+                    from: at,
+                    limit: page_limit,
+                    require_end,
+                })
+                .and_then(|response| {
+                    self.append_live_recovery_reply(
+                        response,
+                        &mut page,
+                        authority_epoch,
+                        source_epoch,
+                        at,
+                        page_limit,
+                    )
+                });
+            match next {
+                Ok(Some(next)) if next.is_split() => {
+                    control.progressed();
+                    at = next;
+                }
+                Ok(next) => {
+                    break next
+                        .map(|next| usize::try_from(next.offset))
+                        .transpose()
+                        .map_err(|_| TcpError::new("replay offset exceeds address space"))
+                        .map(|next| RecoveryPage {
+                            batches: std::mem::take(&mut page.batches),
+                            next,
+                        });
+                }
+                Err(error) => break Err(error),
+            }
         };
         match &result {
             Ok(_) => control.progressed(),

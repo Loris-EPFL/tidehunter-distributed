@@ -2210,7 +2210,7 @@ pub(super) mod live_fencing {
             Request::ReplayLiveWal {
                 authority_epoch: 2,
                 source_epoch: 1,
-                from: 0,
+                from: live_wire::ReplayCursor::at(0),
                 limit: 16,
                 require_end: end,
             },
@@ -2227,7 +2227,7 @@ pub(super) mod live_fencing {
             vec![0, 1, 2, 3],
             "the history page crosses the packed tail and returns both extents' frames"
         );
-        assert_eq!(page.next, None, "the page covers the whole stream");
+        assert!(page.next.is_none(), "the page covers the whole stream");
         shutdown(&node, 2);
     }
 
