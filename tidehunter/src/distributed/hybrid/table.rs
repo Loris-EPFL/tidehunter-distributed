@@ -1636,7 +1636,7 @@ impl TableInner {
                         .ks_config
                         .value_cache_size()
                         .is_some()
-                        .then(|| (key, cached_value(value))),
+                        .then(|| (key, resident_value(value, source.get(index)))),
                 },
                 (RecordKind::Put, None) => {
                     return Err(LocalDbError::new("published put carries no resident value"));
@@ -1771,7 +1771,7 @@ impl TableInner {
                 let cached = context
                     .ks_config
                     .value_cache_size()
-                    .map(|_| cached_value(value));
+                    .map(|_| resident_value(value, source));
                 self.table.insert(
                     context,
                     reduced,
@@ -1948,6 +1948,19 @@ fn drop_index_rows_and_cached_values(
         index.remove(key, position);
     }
     keys
+}
+
+/// The `Bytes` a value cache keeps for a published put whose batch holds
+/// `value`: the writer's own when its mutation is at hand, as native's LRU
+/// keeps its caller's, and otherwise [`cached_value`] of the batch's slice.
+fn resident_value(value: &Bytes, source: Option<&Mutation>) -> Bytes {
+    match source {
+        Some(Mutation::Put { value: own, .. }) => {
+            debug_assert_eq!(own, value, "source out of member order");
+            own.clone()
+        }
+        _ => cached_value(value),
+    }
 }
 
 /// The copy of `value` a value cache keeps. A published value is a slice of its
