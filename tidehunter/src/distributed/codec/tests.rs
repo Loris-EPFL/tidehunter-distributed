@@ -60,6 +60,12 @@ fn combined_checksums_pass_a_full_rehash_at_every_length() {
         let decoded =
             CompleteBatch::decode(&shape(), built.encoded().clone(), limits).expect("verifies");
         assert_eq!(decoded.digest(), built.digest(), "len {len}");
+        // Publication reads these and hashes nothing for a built batch.
+        assert_eq!(
+            built.member_crcs.len(),
+            built.record_descriptors().len(),
+            "len {len}"
+        );
         for (index, descriptor) in built.record_descriptors().iter().enumerate() {
             let entry = descriptor.offset as usize + 8
                 ..descriptor.offset as usize + descriptor.len as usize;
