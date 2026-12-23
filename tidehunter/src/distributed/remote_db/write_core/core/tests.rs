@@ -74,7 +74,7 @@ fn begin_failure_fences_cached_and_completed_values_before_notifications() {
         .expect("the position resolves");
     let before = core
         .reads
-        .read_member_before(node, &address, 0, std::time::Instant::now() + WAIT, None)
+        .read_member_before(node, &address, std::time::Instant::now() + WAIT, None)
         .expect("the owner read before the failure completes");
     assert!(
         !before.is_empty(),
@@ -126,7 +126,8 @@ fn finish_failure_releases_every_waiter_without_reusing_unknowns() {
         .admission
         .reserve(core.config.max_pending_bytes, || core.ensure_healthy())
         .unwrap();
-    let read_generation = core.reads.admission_generation();
+    // Every gate byte is held, so the second hold waits.
+    let _gate = core.reads.hold_gate_for_test().unwrap();
     let (started, starting) = mpsc::sync_channel(4);
     let (finished, finishing) = mpsc::sync_channel(4);
     std::thread::scope(|scope| {
@@ -151,10 +152,7 @@ fn finish_failure_releases_every_waiter_without_reusing_unknowns() {
         scope.spawn(move || {
             read_started.send(()).unwrap();
             read_finished
-                .send(
-                    core.reads
-                        .wait_admission(read_generation, Some(Instant::now() + WAIT)),
-                )
+                .send(core.reads.hold_gate_for_test().map(drop))
                 .unwrap();
         });
         scope.spawn(move || {

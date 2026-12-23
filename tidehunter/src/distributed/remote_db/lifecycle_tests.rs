@@ -290,9 +290,9 @@ fn missing_batch_drops_later_disjoint_acknowledged_batches() {
 #[test]
 fn public_diagnostic_controls_wait_for_pending_control() {
     #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    let cases = 4;
+    let cases = 3;
     #[cfg(not(all(target_os = "linux", feature = "test-utils")))]
-    let cases = 2;
+    let cases = 1;
     for case in 0..cases {
         let fixture = Fixture::new();
         let mut db = fixture.open();
@@ -313,12 +313,11 @@ fn public_diagnostic_controls_wait_for_pending_control() {
         let owner = thread::spawn(move || {
             let _ = started.send(());
             let outcome = match case {
-                0 => db.storage_stats().map(|_| ()),
-                1 => db.connection_profiles(true, true).map(|_| ()),
+                0 => db.connection_profiles(true, true).map(|_| ()),
                 #[cfg(all(target_os = "linux", feature = "test-utils"))]
-                2 => db.read_evidence_for_benchmark(false).map(|_| ()),
+                1 => db.read_evidence_for_benchmark(false).map(|_| ()),
                 #[cfg(all(target_os = "linux", feature = "test-utils"))]
-                3 => db.process_resources_for_benchmark().map(|_| ()),
+                2 => db.process_resources_for_benchmark().map(|_| ()),
                 _ => unreachable!(),
             };
             let _ = finished.send((db, outcome));
@@ -336,7 +335,7 @@ fn public_diagnostic_controls_wait_for_pending_control() {
             .expect("the diagnostic control completes once the parked control returns");
         owner.join().unwrap();
         outcome.unwrap();
-        if case == 1 {
+        if case == 0 {
             db.connection_profiles(false, false).unwrap();
         }
         db.shutdown().unwrap();
@@ -389,7 +388,9 @@ fn cancelled_control_reply_drains_before_worker_shutdown() {
     let db = fixture.open();
     on_owner(0, || db.write_batch(vec![put(1)])).unwrap();
     let (reply, cancelled) = mpsc::sync_channel(1);
-    db.core.clients[0].send(Command::Stats(reply)).unwrap();
+    db.core.clients[0]
+        .send(Command::FinishProfile(reply))
+        .unwrap();
     drop(cancelled);
     on_owner(0, || db.write_batch(vec![put(2)])).unwrap();
     db.shutdown().unwrap();

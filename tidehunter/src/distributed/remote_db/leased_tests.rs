@@ -374,7 +374,7 @@ fn full_local_controls_keep_driving_pending_adoption() {
     let (entered, release) = fixture
         .node
         .log_for_test(1)
-        .pause_live(LivePausePoint::FrameProbe);
+        .pause_live(LivePausePoint::RoundRead);
     client.submit_leased_adoption(true).unwrap();
     let (worker, failure) = worker_with_capacity(&fixture, client, 1);
     entered.recv_timeout(PROGRESS_CAP).unwrap();
@@ -495,8 +495,8 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
             let (worker, failure) = worker(&fixture, client);
             let guard = worker.client.lock();
             let first = worker.enqueue(1, vec![fixture.batch(0)]).unwrap();
-            let (reply, stats) = mpsc::sync_channel(1);
-            let stats_command = Command::Stats(reply);
+            let (reply, profile) = mpsc::sync_channel(1);
+            let profile_command = Command::FinishProfile(reply);
             let (reply, control) = mpsc::sync_channel(1);
             let control_command = Command::Control(Box::new(move |_| {
                 let _ = reply.send(());
@@ -504,9 +504,9 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
             // Queued typed commands behind the failed first frame, in both
             // orders: neither order may be dispatched.
             let commands = if control_first {
-                [control_command, stats_command]
+                [control_command, profile_command]
             } else {
-                [stats_command, control_command]
+                [profile_command, control_command]
             };
             for command in commands {
                 worker.send(command).unwrap();
@@ -522,7 +522,7 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
             // the queued replies.
             drop(worker);
             assert!(matches!(
-                stats.recv_timeout(PROGRESS_CAP),
+                profile.recv_timeout(PROGRESS_CAP),
                 Err(mpsc::RecvTimeoutError::Disconnected)
             ));
             assert!(matches!(
@@ -610,7 +610,7 @@ fn leased_measurement_gate_observations_keep_warm_extent() {
         }
         let (worker, failure) = worker(&fixture, client);
         // A typed observation command; generic `Control` would close the extent.
-        receive(worker.stats().unwrap()).unwrap();
+        worker.finish_profile().unwrap();
         assert!(worker.client.lock().leased_test_frontier().1);
         // The gate can arm the owner timeline before taking read observations.
         // Neither typed command should terminate the warm extents.
@@ -619,7 +619,7 @@ fn leased_measurement_gate_observations_keep_warm_extent() {
             worker.control_handle().owner_timeline_arm(64).unwrap();
         }
         // A typed observation command; generic `Control` would close the extent.
-        receive(worker.stats().unwrap()).unwrap();
+        worker.finish_profile().unwrap();
         let gate = fixture.metrics.snapshot().counts;
         let open = worker.client.lock().leased_test_frontier().1;
         let measured = receive(worker.enqueue(1, vec![fixture.batch(1)]).unwrap()).unwrap()[0];
@@ -688,11 +688,11 @@ fn leased_measurement_gate_observations_keep_warm_extent() {
 }
 
 #[test]
-fn leased_worker_control_closes_extent_but_stats_does_not() {
+fn leased_worker_control_closes_extent_but_a_profile_control_does_not() {
     let fixture = Fixture::new(16384);
     let (worker, failure) = worker(&fixture, fixture.writer_without_ahead());
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
-    receive(worker.stats().unwrap()).unwrap();
+    worker.finish_profile().unwrap();
     assert!(worker.client.lock().leased_test_frontier().1);
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 0);
     worker.control(|client| client.stats()).unwrap();
@@ -706,13 +706,13 @@ fn leased_worker_control_closes_extent_but_stats_does_not() {
 }
 
 #[test]
-fn leased_worker_queued_stats_then_control_closes_at_dispatch() {
+fn leased_worker_queued_profile_then_control_closes_at_dispatch() {
     let fixture = Fixture::new(16384);
     let (worker, failure) = worker(&fixture, fixture.writer_without_ahead());
     let guard = worker.client.lock();
     let append = worker.enqueue(1, vec![fixture.batch(0)]).unwrap();
-    let (reply, stats) = mpsc::sync_channel(1);
-    worker.send(Command::Stats(reply)).unwrap();
+    let (reply, profile) = mpsc::sync_channel(1);
+    worker.send(Command::FinishProfile(reply)).unwrap();
     let (reply, control) = mpsc::sync_channel(1);
     worker
         .send(Command::Control(Box::new(move |client| {
@@ -721,7 +721,7 @@ fn leased_worker_queued_stats_then_control_closes_at_dispatch() {
         .unwrap();
     drop(guard);
     receive(append).unwrap();
-    assert!(stats.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
+    assert!(profile.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
     assert!(!control.recv_timeout(PROGRESS_CAP).unwrap());
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 1);
     drop(worker);
@@ -730,17 +730,17 @@ fn leased_worker_queued_stats_then_control_closes_at_dispatch() {
 }
 
 #[test]
-fn leased_worker_queued_stats_then_seal_closes_at_dispatch() {
+fn leased_worker_queued_profile_then_seal_closes_at_dispatch() {
     let fixture = Fixture::new(16384);
     let (worker, failure) = worker(&fixture, fixture.writer_without_ahead());
     let guard = worker.client.lock();
     let append = worker.enqueue(1, vec![fixture.batch(0)]).unwrap();
-    let (reply, stats) = mpsc::sync_channel(1);
-    worker.send(Command::Stats(reply)).unwrap();
+    let (reply, profile) = mpsc::sync_channel(1);
+    worker.send(Command::FinishProfile(reply)).unwrap();
     let sealed = worker.seal(1).unwrap();
     drop(guard);
     receive(append).unwrap();
-    assert!(stats.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
+    assert!(profile.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
     assert!(sealed.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
     assert!(!worker.client.lock().leased_test_frontier().1);
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 1);
@@ -807,7 +807,7 @@ fn leased_worker_completes_flight_while_adoption_pending_without_timer_wait() {
     let (entered, release) = fixture
         .node
         .log_for_test(1)
-        .pause_live(LivePausePoint::FrameProbe);
+        .pause_live(LivePausePoint::RoundRead);
     let (worker, failure) = worker(&fixture, client);
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
     entered.recv_timeout(PROGRESS_CAP).unwrap();

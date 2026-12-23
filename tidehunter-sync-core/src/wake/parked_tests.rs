@@ -4,6 +4,7 @@
 //! With `shuttle` it explores interleavings (every atomic is `SeqCst` there);
 //! without it the same source runs on real threads, so Miri checks the
 //! orderings. A lost wake shows as a deadlock.
+#![allow(clippy::mutex_atomic, reason = "`written` waits on the mutex")]
 
 use super::{ParkedAt, WaitAt};
 use crate::sync::{Arc, AtomicBool, Condvar, Mutex, Ordering, PoisonError};

@@ -8,6 +8,7 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 
 mod leased_declared_invalid_frames_cases;
 mod leased_prefix_round_cases;
+mod leased_round_read_cases;
 mod leased_split_block_cases;
 mod leased_validation_and_cold_grant_cases;
 mod live_witness;
