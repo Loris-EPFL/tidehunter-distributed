@@ -5,6 +5,7 @@ use super::super::{
 use super::core::WriteCore;
 use super::owner_queue::OwnerQueue;
 use super::publisher_actor::ColdWaiterGuard;
+use super::range::DropScope;
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
@@ -57,6 +58,9 @@ struct QueuedWindow<'a> {
     core: &'a WriteCore,
     versions: SmallVec<[BatchVersion; 1]>,
     owned: SmallVec<[u64; 1]>,
+    /// The batch of a relocation copy, whose one caller reads the member
+    /// positions from it.
+    relocated: Option<Arc<CompleteBatch>>,
     _credit: WriteCredit,
 }
 
@@ -242,7 +246,8 @@ impl WriteCore {
     }
 
     /// Submits one batch of relocated copies and waits for its publication,
-    /// returning its version and the owner address of its batch frame.
+    /// returning its version, the owner address of its batch frame and the
+    /// batch as written.
     ///
     /// The batch takes an allocator version and publishes in order like any
     /// other, so the cut cells advance over it, but it inserts nothing into the
@@ -251,9 +256,9 @@ impl WriteCore {
     pub(in crate::distributed::remote_db) fn write_relocated(
         self: &Arc<Self>,
         mutations: Vec<Mutation>,
-    ) -> Result<(BatchVersion, PhysicalValueAddress), LocalDbError> {
+    ) -> Result<(BatchVersion, PhysicalValueAddress, Arc<CompleteBatch>), LocalDbError> {
         let inputs = [mutations];
-        let queued =
+        let mut queued =
             self.enqueue_window(&inputs, true, true, None, WindowKind::Relocated, false)?;
         let version = *queued
             .versions
@@ -276,7 +281,11 @@ impl WriteCore {
         // re-point after a fail-stop.
         self.ensure_healthy()
             .map_err(|error| LocalDbError::unknown(version, error))?;
-        Ok((version, address))
+        let batch = queued
+            .relocated
+            .take()
+            .ok_or_else(|| LocalDbError::unknown(version, "relocation copy lost its batch"))?;
+        Ok((version, address, batch))
     }
 
     pub(in crate::distributed::remote_db) fn submit(
@@ -640,6 +649,7 @@ impl WriteCore {
                 core: self,
                 versions: SmallVec::with_capacity(requests),
                 owned: SmallVec::with_capacity(requests),
+                relocated: None,
                 _credit: credit,
             };
             // The plans need no work here: the sparse-view budget is a standing
@@ -668,7 +678,8 @@ impl WriteCore {
             let block_started = self.write_timeline.block_started();
             // A fresh DropCells allocation holds the range gate outside its
             // short allocate transaction and installs the barrier before it
-            // releases, so no higher sequence can publish ahead of it. Order:
+            // releases, so no higher batch with a row in the dropped cells can
+            // publish ahead of it. Order:
             // range gate → owner order → slot; it never takes Admission while
             // holding the gate, and the publication actor takes the gate alone,
             // never while it holds an index, owner or slot lock.
@@ -724,7 +735,21 @@ impl WriteCore {
                         // entirely in a release build, leaving the range
                         // unbarriered and letting a higher sequence publish
                         // ahead of the drop.
-                        let installed = allocation.install(sequence);
+                        let scope = match plan.validated.mutations() {
+                            [
+                                Mutation::DropCells {
+                                    keyspace,
+                                    first_cell,
+                                    last_cell,
+                                },
+                            ] => Some(DropScope {
+                                keyspace: *keyspace,
+                                first: first_cell.clone(),
+                                last: last_cell.clone(),
+                            }),
+                            _ => None,
+                        };
+                        let installed = allocation.install(sequence, scope);
                         debug_assert!(installed, "a fresh range lost the barrier it reserved");
                     }
                 }
@@ -885,6 +910,9 @@ impl WriteCore {
                         LocalDbError::new("encoded allocation lost its publication payload")
                     })?;
                     let batch = Arc::clone(&publication.batch);
+                    if batch.is_relocated() {
+                        queued.relocated = Some(Arc::clone(&batch));
+                    }
                     let slot = self.sequencer.slot(allocation.sequence);
                     {
                         let mut data = slot.data.lock();
@@ -962,66 +990,4 @@ pub(in crate::distributed::remote_db) fn copy_error(error: &LocalDbError) -> Loc
 
 /// Test-only owner choice for the batches the current thread plans.
 #[cfg(test)]
-pub(in crate::distributed::remote_db) mod owner_pin {
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
-
-    thread_local! {
-        /// The candidates of the next batches, taken in turn; empty without a
-        /// pin.
-        static PIN: RefCell<VecDeque<(usize, usize)>> = const { RefCell::new(VecDeque::new()) };
-    }
-
-    /// Runs `write` with `first` and `second` as the candidate owners of every
-    /// batch it plans on this thread.
-    pub(in crate::distributed::remote_db) fn on_candidates<T>(
-        first: usize,
-        second: usize,
-        write: impl FnOnce() -> T,
-    ) -> T {
-        pinned_to([(first, second)].into(), write)
-    }
-
-    /// Runs `write` with every batch it plans on this thread on `owner`.
-    pub(in crate::distributed::remote_db) fn on_owner<T>(
-        owner: u32,
-        write: impl FnOnce() -> T,
-    ) -> T {
-        on_owners(&[owner], write)
-    }
-
-    /// Runs `write` with the batches it plans on this thread on `owners` in
-    /// turn. An owner is an endpoint index, which in the fixtures is its
-    /// partition.
-    pub(in crate::distributed::remote_db) fn on_owners<T>(
-        owners: &[u32],
-        write: impl FnOnce() -> T,
-    ) -> T {
-        let candidates = owners
-            .iter()
-            .map(|&owner| (owner as usize, owner as usize))
-            .collect();
-        pinned_to(candidates, write)
-    }
-
-    fn pinned_to<T>(candidates: VecDeque<(usize, usize)>, write: impl FnOnce() -> T) -> T {
-        let _restore = Restore(PIN.replace(candidates));
-        write()
-    }
-
-    pub(super) fn next_pinned() -> Option<(usize, usize)> {
-        PIN.with_borrow_mut(|pin| {
-            let next = pin.front().copied()?;
-            pin.rotate_left(1);
-            Some(next)
-        })
-    }
-
-    struct Restore(VecDeque<(usize, usize)>);
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PIN.set(std::mem::take(&mut self.0));
-        }
-    }
-}
+pub(in crate::distributed::remote_db) mod owner_pin;

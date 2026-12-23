@@ -339,16 +339,31 @@ impl OwnerControl {
     }
 }
 
-struct RingSlot {
-    ring: Option<LiveIo>,
+/// One pooled read ring and the counters already folded from it. It is boxed,
+/// so a hand-over between the slab, a call and the reaper moves one pointer and
+/// not the ring state.
+struct ReadRing {
+    io: LiveIo,
     recorded: LiveIoStats,
 }
+
+impl ReadRing {
+    fn record_stats(&mut self, counters: Option<&Arc<LiveNvmeCounters>>) {
+        if let Some(counters) = counters {
+            let delta = self.io.fold_read_stats(&mut self.recorded);
+            record_read_io_delta(counters, delta, false);
+        }
+    }
+}
+
+/// One slot's idle ring.
+type RingSlot = CacheLine<Mutex<Option<Box<ReadRing>>>>;
 
 #[cfg(test)]
 type RingHook = Box<dyn FnOnce(&mut LiveIo) + Send>;
 
 struct RingSlab {
-    slots: Box<[CacheLine<Mutex<RingSlot>>]>,
+    slots: Box<[RingSlot]>,
     /// One metrics producer per slot, registered with its first ring, so that
     /// calls on different rings write different counters. A scrape sums them.
     producers: Box<[OnceLock<Arc<LiveNvmeCounters>>]>,
@@ -388,14 +403,7 @@ impl RingSlab {
         let pool = Arc::new(RingPools::new(max_rings, owners));
         let count = pool.slots();
         Self {
-            slots: (0..count)
-                .map(|_| {
-                    CacheLine(Mutex::new(RingSlot {
-                        ring: None,
-                        recorded: LiveIoStats::default(),
-                    }))
-                })
-                .collect(),
+            slots: (0..count).map(|_| CacheLine(Mutex::new(None))).collect(),
             producers: (0..count).map(|_| OnceLock::new()).collect(),
             metrics,
             shared_counters,
@@ -452,10 +460,10 @@ impl RingSlab {
     }
 
     /// Take the ring of one checked-out slot, creating it lazily on first use.
-    fn take_ring(&self, slot: usize) -> Result<(LiveIo, LiveIoStats), LocalDbError> {
+    fn take_ring(&self, slot: usize) -> Result<Box<ReadRing>, LocalDbError> {
         let mut guard = self.slots[slot].lock();
-        if let Some(ring) = guard.ring.take() {
-            return Ok((ring, guard.recorded));
+        if let Some(ring) = guard.take() {
+            return Ok(ring);
         }
         // The ring must hold one largest member even when the budget is
         // smaller: admission lets such a member run alone.
@@ -466,7 +474,6 @@ impl RingSlab {
             self.polled,
         )
         .map_err(|error| LocalDbError::new(format!("create read ring: {error}")))?;
-        guard.recorded = LiveIoStats::default();
         if let Some(metrics) = &self.metrics
             && self.producers[slot].get().is_none()
             && let Ok(counters) = metrics.register()
@@ -476,25 +483,22 @@ impl RingSlab {
         }
         #[cfg(test)]
         self.created.fetch_add(1, Ordering::Relaxed);
-        Ok((ring, LiveIoStats::default()))
+        Ok(Box::new(ReadRing {
+            io: ring,
+            recorded: LiveIoStats::default(),
+        }))
     }
 
     /// Return an idle ring to its slot and wake one waiting caller.
-    fn put(&self, slot: usize, ring: LiveIo, recorded: LiveIoStats) {
-        let mut guard = self.slots[slot].lock();
-        guard.ring = Some(ring);
-        guard.recorded = recorded;
-        drop(guard);
+    fn put(&self, slot: usize, ring: Box<ReadRing>) {
+        *self.slots[slot].lock() = Some(ring);
         self.pool.release(slot);
     }
 
     /// Drop a ring that can no longer serve reads (a recorded ring failure
     /// with no outstanding operations) and make the slot available for a fresh
     /// lazy ring.
-    fn discard(&self, slot: usize, ring: LiveIo) {
-        let mut guard = self.slots[slot].lock();
-        guard.recorded = LiveIoStats::default();
-        drop(guard);
+    fn discard(&self, slot: usize, ring: Box<ReadRing>) {
         drop(ring);
         self.pool.release(slot);
     }
@@ -502,8 +506,7 @@ impl RingSlab {
 
 struct QuarantineJob {
     slot: usize,
-    ring: LiveIo,
-    recorded: LiveIoStats,
+    ring: Box<ReadRing>,
     files: SmallVec<[(Arc<FileSlot>, usize); 4]>,
     bytes: Option<GateHold>,
     drain_deadline: Instant,
@@ -531,22 +534,10 @@ impl ReaperShared {
 /// and the gate bytes. `Drop` returns them or hands the ring to the
 /// reaper if an operation is still outstanding, covering a panic or a thread
 /// exit with leaked I/O.
-fn record_ring_stats(
-    counters: Option<&Arc<LiveNvmeCounters>>,
-    ring: &LiveIo,
-    recorded: &mut LiveIoStats,
-) {
-    let delta = ring.fold_read_stats(recorded);
-    if let Some(counters) = counters {
-        record_read_io_delta(counters, delta, false);
-    }
-}
-
 struct ActiveCall<'a, 'f> {
     direct: &'a DirectReads,
     slot: usize,
-    ring: Option<LiveIo>,
-    recorded: LiveIoStats,
+    ring: Option<Box<ReadRing>>,
     files: SmallVec<[(&'f Arc<FileSlot>, usize); 4]>,
     /// The call's gate bytes: kept across its retries, moved to the reaper
     /// with a ring that still writes its blocks.
@@ -559,15 +550,13 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
     fn new(
         direct: &'a DirectReads,
         slot: usize,
-        ring: LiveIo,
-        recorded: LiveIoStats,
+        ring: Box<ReadRing>,
         bytes: &'f mut Option<GateHold>,
     ) -> Self {
         Self {
             direct,
             slot,
             ring: Some(ring),
-            recorded,
             files: SmallVec::new(),
             bytes,
             #[cfg(test)]
@@ -576,12 +565,8 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
     }
 
     fn record_stats(&mut self) {
-        if let Some(ring) = self.ring.as_ref() {
-            record_ring_stats(
-                self.direct.slab.counters(self.slot),
-                ring,
-                &mut self.recorded,
-            );
+        if let Some(ring) = self.ring.as_mut() {
+            ring.record_stats(self.direct.slab.counters(self.slot));
         }
     }
 
@@ -590,7 +575,7 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
         reason = "the ring stays Some from ActiveCall::new until finish or quarantine"
     )]
     fn ring(&self) -> &LiveIo {
-        self.ring.as_ref().expect("active call ring")
+        &self.ring.as_ref().expect("active call ring").io
     }
 
     #[allow(
@@ -598,7 +583,7 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
         reason = "the ring stays Some from ActiveCall::new until finish or quarantine"
     )]
     fn ring_mut(&mut self) -> &mut LiveIo {
-        self.ring.as_mut().expect("active call ring")
+        &mut self.ring.as_mut().expect("active call ring").io
     }
 
     /// Stop counting the block bytes this call held.
@@ -685,7 +670,7 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
     /// write those buffers and name those descriptors until the terminal CQE.
     fn finish(mut self) -> Result<(), LocalDbError> {
         if let Some(ring) = self.ring.as_ref()
-            && ring.outstanding() != 0
+            && ring.io.outstanding() != 0
         {
             if let Some(ring) = self.ring.take() {
                 self.quarantine_ring(ring);
@@ -696,11 +681,11 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
         self.uncount_blocks();
         self.record_stats();
         if let Some(ring) = self.ring.take() {
-            if ring.fatal() {
+            if ring.io.fatal() {
                 self.direct.slab.discard(self.slot, ring);
             } else {
-                debug_assert_eq!(ring.outstanding(), 0);
-                self.direct.slab.put(self.slot, ring, self.recorded);
+                debug_assert_eq!(ring.io.outstanding(), 0);
+                self.direct.slab.put(self.slot, ring);
             }
         }
         release
@@ -732,17 +717,12 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
         self.quarantine_ring(ring);
     }
 
-    fn quarantine_ring(&mut self, ring: LiveIo) {
-        record_ring_stats(
-            self.direct.slab.counters(self.slot),
-            &ring,
-            &mut self.recorded,
-        );
+    fn quarantine_ring(&mut self, mut ring: Box<ReadRing>) {
+        ring.record_stats(self.direct.slab.counters(self.slot));
         // The reaper outlives the call, so it takes its own references.
         let job = QuarantineJob {
             slot: self.slot,
             ring,
-            recorded: self.recorded,
             files: self
                 .files
                 .drain(..)
@@ -759,15 +739,15 @@ impl Drop for ActiveCall<'_, '_> {
     fn drop(&mut self) {
         self.record_stats();
         if let Some(ring) = self.ring.take() {
-            if ring.outstanding() > 0 {
+            if ring.io.outstanding() > 0 {
                 self.quarantine_ring(ring);
             } else {
                 let _ = self.release_files();
                 self.uncount_blocks();
-                if ring.fatal() {
+                if ring.io.fatal() {
                     self.direct.slab.discard(self.slot, ring);
                 } else {
-                    self.direct.slab.put(self.slot, ring, self.recorded);
+                    self.direct.slab.put(self.slot, ring);
                 }
             }
         } else {
@@ -1382,10 +1362,12 @@ impl DirectReads {
             {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
-            if Instant::now() >= deadline {
+            let warm = self.warm_snapshots(&unique);
+            // A warm resolve cannot wait; the deadline of this attempt is
+            // checked below, after the ring checkout.
+            if warm.is_none() && Instant::now() >= deadline {
                 return Err(deadline_error("remote read deadline expired"));
             }
-            let warm = self.warm_snapshots(&unique);
             let mut resolved: Vec<(SlotRef<'_>, usize)> = Vec::with_capacity(unique.len());
             for (node, position) in &unique {
                 let slot = match &warm {
@@ -1445,7 +1427,7 @@ impl DirectReads {
             RING_HINT.with(|cell| {
                 cell.set(ring_slot);
             });
-            let (ring, recorded) = match self.slab.take_ring(ring_slot) {
+            let ring = match self.slab.take_ring(ring_slot) {
                 Ok(taken) => taken,
                 Err(error) => {
                     self.slab.pool.release(ring_slot);
@@ -1458,11 +1440,17 @@ impl DirectReads {
                     io_timeout = Some(io_timeout.map_or(timeout, |current| current.min(timeout)));
                 }
             }
+            // The one clock of this attempt until its first completion.
+            let mut now = Instant::now();
             let io_deadline = match io_timeout {
-                Some(timeout) => deadline.min(Instant::now() + timeout),
+                Some(timeout) => deadline.min(now + timeout),
                 None => deadline,
             };
-            let mut call = ActiveCall::new(self, ring_slot, ring, recorded, &mut hold);
+            let mut call = ActiveCall::new(self, ring_slot, ring, &mut hold);
+            // An expired call is no owner's lateness: nothing was asked.
+            if now >= deadline {
+                return Err(deadline_error("remote read deadline expired"));
+            }
             #[cfg(test)]
             if let Some(result) = self.slab.take_completion() {
                 call.ring_mut()
@@ -1534,7 +1522,7 @@ impl DirectReads {
             }
             match call
                 .ring_mut()
-                .submit_planned_direct(REQUEST_ID, plan, io_deadline, trace)
+                .submit_planned_direct(REQUEST_ID, plan, io_deadline, now, trace)
             {
                 Ok(LiveSubmitOutcome::Submitted) => {
                     self.state
@@ -1573,7 +1561,10 @@ impl DirectReads {
                 let pause = self.slab.submitted_pause.lock().take();
                 if let Some((entered, resume)) = pause {
                     let _ = entered.send(());
-                    if resume.recv().unwrap_or(false) {
+                    let expire = resume.recv().unwrap_or(false);
+                    // The test may have held the read past its deadline.
+                    now = Instant::now();
+                    if expire {
                         // As at an I/O deadline that expires before the
                         // completion is harvested.
                         let _ = call.ring_mut().submit_and_wait_reads(0, Duration::ZERO);
@@ -1588,18 +1579,16 @@ impl DirectReads {
             let mut polled_spins = 0u32;
             loop {
                 let node = resolved.first().map_or(0, |(_, node)| *node);
-                if Instant::now() >= io_deadline {
-                    match call.ring_mut().progress() {
-                        Ok(mut completions) => {
-                            if let Some(done) = completions.pop() {
-                                completion = Some(done);
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            progress_error = Some(error);
-                            break;
-                        }
+                if now >= io_deadline {
+                    if let Err(error) = call
+                        .ring_mut()
+                        .progress_with(|done| completion = Some(done))
+                    {
+                        progress_error = Some(error);
+                        break;
+                    }
+                    if completion.is_some() {
+                        break;
                     }
                     // A failed enter is this ring's failure, not a late owner.
                     if let Some(error) = call.ring().submit_failure() {
@@ -1627,34 +1616,30 @@ impl DirectReads {
                 }
                 let pending = call.ring().outstanding();
                 if pending == 0 {
-                    match call.ring_mut().progress() {
-                        Ok(mut completions) => {
-                            if let Some(done) = completions.pop() {
-                                completion = Some(done);
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            progress_error = Some(error);
-                            break;
-                        }
+                    if let Err(error) = call
+                        .ring_mut()
+                        .progress_with(|done| completion = Some(done))
+                    {
+                        progress_error = Some(error);
+                        break;
+                    }
+                    if completion.is_some() {
+                        break;
                     }
                     let error = self.protocol_error("live read completed without a result");
                     let _ = call.finish();
                     return Err(error);
                 }
                 if call.ring().polled() {
-                    match call.ring_mut().progress() {
-                        Ok(mut completions) => {
-                            if let Some(done) = completions.pop() {
-                                completion = Some(done);
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            progress_error = Some(error);
-                            break;
-                        }
+                    if let Err(error) = call
+                        .ring_mut()
+                        .progress_with(|done| completion = Some(done))
+                    {
+                        progress_error = Some(error);
+                        break;
+                    }
+                    if completion.is_some() {
+                        break;
                     }
                     std::hint::spin_loop();
                     polled_spins = polled_spins.saturating_add(1);
@@ -1664,12 +1649,10 @@ impl DirectReads {
                     } else {
                         thread::yield_now();
                     }
+                    now = Instant::now();
                     continue;
                 }
-                let remaining = io_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    continue;
-                }
+                let remaining = io_deadline.saturating_duration_since(now);
                 let waited = call.ring_mut().submit_and_wait_reads(pending, remaining);
                 if let Err(other) = waited {
                     if let Some(error) = call.ring().submit_failure() {
@@ -1684,18 +1667,17 @@ impl DirectReads {
                     }
                     return Err(local);
                 }
-                match call.ring_mut().progress() {
-                    Ok(mut completions) => {
-                        if let Some(done) = completions.pop() {
-                            completion = Some(done);
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        progress_error = Some(error);
-                        break;
-                    }
+                if let Err(error) = call
+                    .ring_mut()
+                    .progress_after_enter(|done| completion = Some(done))
+                {
+                    progress_error = Some(error);
+                    break;
                 }
+                if completion.is_some() {
+                    break;
+                }
+                now = Instant::now();
             }
             if let Some(error) = progress_error {
                 if let Some(failure) = call.ring().submit_failure() {
@@ -2585,11 +2567,11 @@ fn run_reaper(shared: &ReaperShared) {
         let mut timeout_ms = i32::MAX;
         let mut polled = false;
         for job in &jobs {
-            if job.ring.polled() {
+            if job.ring.io.polled() {
                 polled = true;
             }
             let remaining = job.drain_deadline.saturating_duration_since(now);
-            if remaining.is_zero() && job.ring.outstanding() > 0 {
+            if remaining.is_zero() && job.ring.io.outstanding() > 0 {
                 abort_reaper(
                     shared,
                     "quarantined read ring did not retire within the drain bound",
@@ -2608,9 +2590,9 @@ fn run_reaper(shared: &ReaperShared) {
             revents: 0,
         });
         for job in &jobs {
-            if !job.ring.polled() {
+            if !job.ring.io.polled() {
                 fds.push(libc::pollfd {
-                    fd: job.ring.ring_fd(),
+                    fd: job.ring.io.ring_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 });
@@ -2630,15 +2612,15 @@ fn run_reaper(shared: &ReaperShared) {
         }
         let mut keep = Vec::with_capacity(jobs.len());
         for mut job in jobs.drain(..) {
-            let progress = job.ring.progress();
+            let progress = job.ring.io.progress();
             match progress {
                 Ok(_) => {
-                    if job.ring.outstanding() == 0 {
+                    if job.ring.io.outstanding() == 0 {
                         finish_job(shared, job);
                         continue;
                     }
                 }
-                Err(error) if job.ring.outstanding() == 0 => {
+                Err(error) if job.ring.io.outstanding() == 0 => {
                     super::super::record_first_failure(
                         &shared.state.first_failure,
                         None,
@@ -2653,11 +2635,11 @@ fn run_reaper(shared: &ReaperShared) {
             }
             // With only entries the kernel never took left, no completion can
             // arrive: drop them now instead of keeping them to the drain bound.
-            if job.ring.abandon_unsubmitted() {
+            if job.ring.io.abandon_unsubmitted() {
                 finish_job(shared, job);
                 continue;
             }
-            if Instant::now() >= job.drain_deadline && job.ring.outstanding() > 0 {
+            if Instant::now() >= job.drain_deadline && job.ring.io.outstanding() > 0 {
                 abort_reaper(
                     shared,
                     "quarantined read ring did not retire within the drain bound",
@@ -2670,7 +2652,7 @@ fn run_reaper(shared: &ReaperShared) {
 }
 
 fn finish_job(shared: &ReaperShared, mut job: QuarantineJob) {
-    if job.ring.outstanding() != 0 {
+    if job.ring.io.outstanding() != 0 {
         abort_reaper(shared, "reaper released a ring with outstanding operations");
     }
     while let Some((slot, node)) = job.files.pop() {
@@ -2695,11 +2677,11 @@ fn finish_job(shared: &ReaperShared, mut job: QuarantineJob) {
         }
     }
     drop(job.bytes);
-    record_ring_stats(shared.slab.counters(job.slot), &job.ring, &mut job.recorded);
-    if job.ring.fatal() {
+    job.ring.record_stats(shared.slab.counters(job.slot));
+    if job.ring.io.fatal() {
         shared.slab.discard(job.slot, job.ring);
     } else {
-        shared.slab.put(job.slot, job.ring, job.recorded);
+        shared.slab.put(job.slot, job.ring);
     }
 }
 
