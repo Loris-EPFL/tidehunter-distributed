@@ -1477,6 +1477,10 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
     drop(guard);
     let deadline = Instant::now() + PROGRESS_CAP;
     let refilled = loop {
+        // The owner counts a leased frame when it adopts it: ask it to sync.
+        observer
+            .durable_progress(1, 1, 0, Duration::from_millis(100), true)
+            .unwrap();
         if observer.stats().unwrap().appended_groups == 3 {
             break true;
         }
