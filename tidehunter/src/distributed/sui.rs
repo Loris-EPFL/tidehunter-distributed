@@ -20,7 +20,7 @@ use crate::config::Config;
 use crate::context::DbOpKind;
 use crate::db::{Db as NativeDb, DbError};
 use crate::key_shape::{KeyShape, KeySpace};
-use crate::lock_metrics::{self, LockClass};
+use crate::lock_metrics::{self, LockClass, ShardedCounter};
 use crate::metrics::{MetricHistogram, MetricIntCounter, Metrics, TimerExt};
 use crate::minibytes::Bytes;
 use parking_lot::RwLock;
@@ -159,10 +159,11 @@ thread_local! {
 #[derive(Default)]
 struct ArmShard(RwLock<()>);
 
-/// Keeps a diagnostic write-profile arm or disarm from seeing a remote commit
-/// half recorded. A commit holds its thread's shard, shared; an arm holds every
-/// shard. A flush takes nothing: it waits for every version allocated before
-/// it began, as native, and lets later commits run.
+/// Keeps a diagnostic write-sample arm or disarm from seeing a remote commit
+/// half recorded. While a sample is armed or being armed, a commit holds its
+/// thread's shard, shared; an arm or disarm holds every shard. A disarmed
+/// commit takes no lock. A flush takes nothing: it waits for every version
+/// allocated before it began, as native, and lets later commits run.
 #[derive(Default)]
 struct ArmGate([ArmShard; ARM_GATE_SHARDS]);
 impl ArmGate {
@@ -562,8 +563,10 @@ pub struct Db {
     durable_native: AtomicBool,
     native_write_profile: NativeWriteProfile,
     operations: AtomicU64,
-    pub read_calls: AtomicU64,
-    pub read_keys: AtomicU64,
+    /// Read by the Sui metrics sampler. Every read adds to both, so each is
+    /// split per thread: readers share no counter line.
+    pub read_calls: ShardedCounter,
+    pub read_keys: ShardedCounter,
     /// Rows returned by remote iterators; read by the Sui metrics sampler.
     pub scan_records: Arc<AtomicU64>,
 }
@@ -579,7 +582,6 @@ struct Remote {
     relocator: relocation::RemoteRelocator,
     /// Shared only with the relocation worker, which `relocator` joins.
     db: Arc<ConcurrentRemoteDatabase>,
-    epoch: u64,
     scalar_read: Stage,
     bulk_read: Stage,
     write_commit: Stage,
@@ -701,13 +703,15 @@ fn remote_multi_get<K: AsRef<[u8]>>(
     let trace = caller_id.and_then(|id| remote.db.begin_read_trace(id, keys.len()));
     // One call for any key count: the table pages internally at the value
     // reader's bounded window, so no separate large-read path exists.
-    let values = remote.bulk_read.run(|| {
-        if let Some(trace) = trace.as_ref() {
-            remote.db.traced_get_many(ks, keys, Some(trace))
-        } else {
-            remote.db.get_many(ks, keys)
-        }
-    });
+    let values = remote
+        .bulk_read
+        .run_sampled(remote.db.read_profile_timing(), || {
+            if let Some(trace) = trace.as_ref() {
+                remote.db.traced_get_many(ks, keys, Some(trace))
+            } else {
+                remote.db.get_many(ks, keys)
+            }
+        });
     let output: Vec<_> = match values {
         Ok(values) => values
             .into_iter()
@@ -732,7 +736,11 @@ fn remote_contains_many<K: AsRef<[u8]>>(
     if keys.is_empty() {
         return Vec::new();
     }
-    let values = remote.bulk_read.run(|| remote.db.contains_many(ks, keys));
+    let values = remote
+        .bulk_read
+        .run_sampled(remote.db.read_profile_timing(), || {
+            remote.db.contains_many(ks, keys)
+        });
     match values {
         Ok(values) => values
             .into_iter()
@@ -941,7 +949,6 @@ impl Db {
         let capture_id =
             kv_capture::open(path, &shape, Some(&db.database_id())).map_err(DbError::from)?;
         db.configure_sui_read_cache();
-        let epoch = db.epoch();
         let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(remote_error)?);
         let profile = db.read_profile_monitor();
         let relocator =
@@ -964,7 +971,6 @@ impl Db {
             Backend::Remote(Remote {
                 relocator,
                 db,
-                epoch,
                 scalar_read: Stage::default(),
                 bulk_read: Stage::default(),
                 write_commit: Stage::default(),
@@ -1003,8 +1009,8 @@ impl Db {
             durable_native: AtomicBool::new(false),
             native_write_profile: NativeWriteProfile::default(),
             operations: AtomicU64::new(0),
-            read_calls: AtomicU64::new(0),
-            read_keys: AtomicU64::new(0),
+            read_calls: ShardedCounter::new(),
+            read_keys: ShardedCounter::new(),
             scan_records: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -1016,19 +1022,22 @@ impl Db {
     }
     /// A remote commit holds its shard through acknowledgement, so an arm or
     /// disarm never resets counters under it. Independent writers overlap.
-    fn commit_gate(&self) -> crate::lock_metrics::RwReadProbe<'_, ()> {
-        let take =
-            || lock_metrics::rwlock_read(LockClass::SuiWriteGate, self.commits.thread_shard());
-        if self.write_armed() {
-            self.write_gate_wait.measure(take)
-        } else {
-            take()
-        }
+    /// `None` while no sample is armed.
+    fn commit_gate(&self) -> Option<crate::lock_metrics::RwReadProbe<'_, ()>> {
+        self.write_armed().then(|| {
+            self.write_gate_wait.measure(|| {
+                lock_metrics::rwlock_read(LockClass::SuiWriteGate, self.commits.thread_shard())
+            })
+        })
     }
-    /// Relaxed: a sample switch. It changes under every shard of `commits`,
-    /// whose lock orders it for every commit holding one; only a timeline
-    /// disarm that misses its deadline clears it without them, and a commit
-    /// then records or skips one sample.
+    /// Relaxed: a sample switch. It is set, under every shard of `commits`,
+    /// before the engine arms and cleared after the engine disarms. The engine
+    /// publishes its armed state with `Release`, so a commit that sees the
+    /// engine armed (`Acquire`) also sees this and takes its shard. A commit
+    /// that read it earlier runs without a shard: the write-profile arm drains
+    /// its version, and the timeline does not sample it. Only a timeline disarm
+    /// that misses its deadline clears it without the shards, and a commit then
+    /// records or skips one sample.
     fn write_armed(&self) -> bool {
         self.write_armed.load(Ordering::Relaxed) != 0
     }
@@ -1086,25 +1095,38 @@ impl Db {
                 }
             }
             Backend::Remote(remote) => {
-                let _gate = self.commits.arm();
-                remote.db.arm_write_profile(limit).map_err(remote_error)?;
-                self.set_write_armed(WRITE_PROFILE_ARMED, limit != 0);
+                self.switch_sample(WRITE_PROFILE_ARMED, limit != 0, || {
+                    remote.db.arm_write_profile(limit)
+                })?;
             }
         }
         Ok(())
+    }
+    /// Arms or disarms one remote write sample while no commit holds a shard.
+    /// A failed switch keeps the state the sample had.
+    fn switch_sample(
+        &self,
+        sample: u8,
+        armed: bool,
+        engine: impl FnOnce() -> std::result::Result<(), super::storage::LocalDbError>,
+    ) -> Result<()> {
+        let _gate = self.commits.arm();
+        let was_armed = self.write_armed.load(Ordering::Relaxed) & sample != 0;
+        if armed {
+            self.set_write_armed(sample, true);
+        }
+        let switched = engine();
+        self.set_write_armed(sample, if switched.is_ok() { armed } else { was_armed });
+        switched.map_err(remote_error)
     }
     /// Arm request-linked coordinator diagnostics at a quiescent benchmark boundary.
     pub fn arm_write_timeline(&self, limit: usize, sample_every: usize) -> Result<()> {
         let Backend::Remote(remote) = &self.backend else {
             return Err(error("write timeline requires a remote backend"));
         };
-        let _gate = self.commits.arm();
-        remote
-            .db
-            .arm_write_timeline(limit, sample_every)
-            .map_err(remote_error)?;
-        self.set_write_armed(WRITE_TIMELINE_ARMED, limit != 0);
-        Ok(())
+        self.switch_sample(WRITE_TIMELINE_ARMED, limit != 0, || {
+            remote.db.arm_write_timeline(limit, sample_every)
+        })
     }
 
     /// Export after foreground measurement; incomplete records remain explicit.
@@ -1113,8 +1135,9 @@ impl Db {
             return Err(error("write timeline requires a remote backend"));
         };
         let _gate = self.commits.arm();
+        let export = remote.db.finish_write_timeline();
         self.set_write_armed(WRITE_TIMELINE_ARMED, false);
-        remote.db.finish_write_timeline().map_err(remote_error)
+        export.map_err(remote_error)
     }
     /// Finish diagnostics before an absolute monotonic deadline.
     pub fn finish_write_timeline_until(&self, deadline: Instant) -> Result<WriteTimelineExport> {
@@ -1122,17 +1145,15 @@ impl Db {
             return Err(error("write timeline requires a remote backend"));
         };
         let Some(_gate) = self.commits.arm_until(deadline) else {
-            self.set_write_armed(WRITE_TIMELINE_ARMED, false);
             remote.db.write_timeline.abort();
+            self.set_write_armed(WRITE_TIMELINE_ARMED, false);
             return Err(error(
                 "write timeline gate deadline expired; owner disarm may be incomplete",
             ));
         };
+        let export = remote.db.finish_write_timeline_until(deadline);
         self.set_write_armed(WRITE_TIMELINE_ARMED, false);
-        remote
-            .db
-            .finish_write_timeline_until(deadline)
-            .map_err(remote_error)
+        export.map_err(remote_error)
     }
 
     /// Set before serving; zero disables extra actor/protocol diagnostic clocks.
@@ -1176,8 +1197,9 @@ impl Db {
             }
             Backend::Remote(remote) => {
                 let _gate = self.commits.arm();
+                let finished = remote.db.finish_write_profile();
                 self.set_write_armed(WRITE_PROFILE_ARMED, false);
-                remote.db.finish_write_profile().map_err(remote_error)?;
+                finished.map_err(remote_error)?;
             }
         }
         Ok(())
@@ -1270,15 +1292,13 @@ impl Db {
         set("read_profile_transport_progress_available", 0);
         set("read_profile_transport_cq_available", 0);
         set("scalar_read_ns_available", 0);
+        set("bulk_read_ns_available", 0);
         set("read_index_ns_available", 0);
         if let Backend::Remote(remote) = &self.backend {
             let read_timing_available = u64::from(remote.db.read_profile_enabled());
             set("scalar_read_ns_available", read_timing_available);
+            set("bulk_read_ns_available", read_timing_available);
             set("read_index_ns_available", read_timing_available);
-            set(
-                "coordinator_outcome_resident_bytes",
-                remote.db.metadata_history_bytes() as u64,
-            );
             visit_stages!(set, remote, scalar_read, bulk_read);
             set(
                 "write_commit_ns",
@@ -1492,15 +1512,13 @@ impl Db {
         set("read_profile_transport_progress_available", 0);
         set("read_profile_transport_cq_available", 0);
         set("scalar_read_ns_available", 0);
+        set("bulk_read_ns_available", 0);
         set("read_index_ns_available", 0);
         if let Backend::Remote(remote) = &self.backend {
             let read_timing_available = u64::from(remote.db.read_profile_enabled());
             set("scalar_read_ns_available", read_timing_available);
+            set("bulk_read_ns_available", read_timing_available);
             set("read_index_ns_available", read_timing_available);
-            set(
-                "coordinator_outcome_resident_bytes",
-                remote.db.try_metadata_history_bytes()? as u64,
-            );
             visit_stages!(set, remote, scalar_read, bulk_read);
             set(
                 "write_commit_ns",
@@ -1931,9 +1949,7 @@ impl Db {
             db.insert(ks, key, value)?;
             return self.native_barrier(true);
         }
-        let mut batch = self.write_batch();
-        batch.write(ks, key, value);
-        batch.commit()
+        self.commit_one(ks, key.into(), Some(value.into()))
     }
     pub fn remove(self: &Arc<Self>, ks: KeySpace, key: impl Into<Bytes>) -> Result<()> {
         if let Some(call) = kv_capture::Call::begin(self.capture_id, ks, kv_capture::DELETE, 1) {
@@ -1951,9 +1967,33 @@ impl Db {
             db.remove(ks, key)?;
             return self.native_barrier(true);
         }
-        let mut batch = self.write_batch();
-        batch.delete(ks, key);
-        batch.commit()
+        self.commit_one(ks, key.into(), None)
+    }
+    /// One remote put, or a delete without `value`: the commit of a one-member
+    /// [`WriteBatch`], with the same gate and capture records, and no builder.
+    /// The builder holds an `Arc<Db>`, so each write would change the count
+    /// that all writers share.
+    fn commit_one(&self, keyspace: KeySpace, key: Bytes, value: Option<Bytes>) -> Result<()> {
+        let mut capture = kv_capture::Batch::begin(self.capture_id);
+        if let Some(capture) = &mut capture {
+            capture.member(keyspace, &key, value.as_deref());
+        }
+        let mutation = match value {
+            Some(value) => Mutation::Put {
+                keyspace,
+                key,
+                value,
+            },
+            None => Mutation::Delete { keyspace, key },
+        };
+        let result = {
+            let _gate = self.commit_gate();
+            self.commit_remote(vec![mutation], None)
+        };
+        if let Some(capture) = capture {
+            capture.finish(result.is_ok());
+        }
+        result
     }
     fn native_barrier(&self, foreground: bool) -> Result<()> {
         if self.durable_native.load(Ordering::Relaxed)
@@ -1992,17 +2032,11 @@ impl Db {
             .engine_ops
             .as_ref()
             .map(EngineOpMetrics::write_batch_times_timer);
-        let sequence = self.operations.fetch_add(1, Ordering::Relaxed);
-        let mut operation = [0u8; 16];
-        operation[..8].copy_from_slice(&remote.epoch.to_le_bytes());
-        operation[8..].copy_from_slice(&sequence.to_le_bytes());
-        if let Some(sample) = sample {
-            remote.db.write_timeline.operation(sample, operation);
-        }
+        self.operations.fetch_add(1, Ordering::Relaxed);
         self.run_commit(&remote.write_commit, || {
             remote
                 .db
-                .write_batch_traced(operation, mutations, sample)
+                .write_batch_traced(mutations, sample)
                 .map(|_| ())
                 .map_err(remote_error)
         })

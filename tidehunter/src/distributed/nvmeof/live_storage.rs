@@ -363,27 +363,26 @@ pub struct LiveAdoption {
     pub token: [u8; 16],
     pub adopted_end: u64,
     pub receipt_count: u64,
-    pub receipt_digest: [u8; 32],
+    pub receipt_digest: u32,
     pub closed: bool,
 }
 
-/// Extend the bounded I5 proof in physical receipt order. The fixed-width
-/// fields below are exactly AppendedBatch's little-endian bincode encoding.
-pub fn extend_live_receipt_digest(previous: [u8; 32], receipt: AppendedBatch) -> [u8; 32] {
-    use blake2::{Blake2b, Digest, digest::consts::U32};
-    let mut hash = Blake2b::<U32>::new();
-    hash.update(b"tidehunter-live-extent-receipt-v1");
-    hash.update(previous);
-    hash.update(receipt.id().database);
-    hash.update(receipt.id().operation);
-    hash.update(receipt.version().epoch.to_le_bytes());
-    hash.update(receipt.version().sequence.to_le_bytes());
-    hash.update(receipt.digest().0);
-    hash.update(receipt.address().partition.to_le_bytes());
-    hash.update(receipt.address().segment_generation.to_le_bytes());
-    hash.update(receipt.address().offset.to_le_bytes());
-    hash.update(receipt.address().len.to_le_bytes());
-    hash.finalize().into()
+/// Extend the bounded I5 proof in physical receipt order: a running CRC-32 over
+/// each batch's version, address and member-frame CRC, little-endian. That CRC
+/// covers the batch encoding and both sides already hold it, so no value byte is
+/// hashed here.
+pub fn extend_live_receipt_digest(previous: u32, receipt: AppendedBatch, batch_crc: u32) -> u32 {
+    let version = receipt.version();
+    let address = receipt.address();
+    let mut chain = crc32fast::Hasher::new_with_initial(previous);
+    chain.update(&version.epoch.to_le_bytes());
+    chain.update(&version.sequence.to_le_bytes());
+    chain.update(&address.partition.to_le_bytes());
+    chain.update(&address.segment_generation.to_le_bytes());
+    chain.update(&address.offset.to_le_bytes());
+    chain.update(&address.len.to_le_bytes());
+    chain.update(&batch_crc.to_le_bytes());
+    chain.finalize()
 }
 
 #[cfg(test)]

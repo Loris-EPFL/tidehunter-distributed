@@ -84,7 +84,9 @@ fn a_crossing_wakes_the_waiter_that_registered_first() {
 #[test]
 fn every_registered_waiter_is_woken_across_many_crossings() {
     const WAITERS: u64 = 16;
-    const TARGET: u64 = 2_000;
+    // Miri interprets every test on one thread against the wall clock, so the
+    // full count runs close to the waiters' deadline there.
+    const TARGET: u64 = if cfg!(miri) { 320 } else { 2_000 };
     let floor = Arc::new(PublishedFloor::new(0));
     let mut waiters = Vec::new();
     for index in 0..WAITERS {

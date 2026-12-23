@@ -2848,7 +2848,12 @@ impl ControlContext {
                 // place, once per file: no list is materialized.
                 let file_bytes = log.config().wal_file_bytes;
                 for file in 0..count {
-                    if log.is_pending_file_retirement(file * file_bytes) {
+                    // An exported file needs no new export and no file stat.
+                    if inventory
+                        .live_bindings
+                        .contains_key(&(authority_epoch, file))
+                        || log.is_pending_file_retirement(file * file_bytes)
+                    {
                         continue;
                     }
                     let segment = match log.live_segment(file) {
@@ -2987,7 +2992,7 @@ impl ControlContext {
                     for decoded in page.groups {
                         for receipt in decoded.receipts {
                             plans.push(
-                                log.resolve_live_batch(receipt)
+                                log.lease_replayed_batch(receipt, decoded.frame_end)
                                     .map_err(TcpError::component)?,
                             );
                             receipts.push(Receipt {

@@ -9,6 +9,7 @@
 //! writes/flushes. Every failure retains its exact history, gate and boundary
 //! trace.
 use super::pipeline_tests::{Fixture, open_live_fixture_host, owner_limits};
+use super::write_core::write::owner_pin::on_candidates;
 use super::*;
 use crate::distributed::test_bounds::CHILD_RUN_CAP;
 use crate::failpoints::write_model;
@@ -140,11 +141,12 @@ struct Restart {
     config: RemoteDatabaseConfig,
     database: [u8; 16],
     owners: Vec<(super::super::tcp::OwnerHostConfig, TlsFiles)>,
-    operations: Vec<[u8; 16]>,
+    /// The candidate owners of each planned batch.
+    candidates: Vec<(usize, usize)>,
 }
 
 impl Restart {
-    fn capture(fixture: &Fixture, operations: Vec<[u8; 16]>) -> Self {
+    fn capture(fixture: &Fixture, candidates: Vec<(usize, usize)>) -> Self {
         Self {
             root: fixture.temp.path().to_path_buf(),
             shape: fixture.shape.clone(),
@@ -156,7 +158,7 @@ impl Restart {
                 .zip(&fixture.startups)
                 .map(|(host, (_, tls, _))| (host.clone(), tls.clone()))
                 .collect(),
-            operations,
+            candidates,
         }
     }
 
@@ -312,7 +314,7 @@ fn write_call(
     db: &ConcurrentRemoteDatabase,
     recorder: &Recorder,
     case: &Case,
-    operations: &[[u8; 16]],
+    candidates: &[(usize, usize)],
     plan: &[Vec<Edit>],
     id: usize,
 ) {
@@ -320,9 +322,11 @@ fn write_call(
         operation: id,
         edits: plan[id].clone(),
     });
-    let receipt = db
-        .write_batch(operations[id], mutations(&plan[id], case.value_bytes()))
-        .unwrap();
+    let (first, second) = candidates[id];
+    let receipt = on_candidates(first, second, || {
+        db.write_batch(mutations(&plan[id], case.value_bytes()))
+    })
+    .unwrap();
     recorder.ack(call, format!("{receipt:?}"));
 }
 
@@ -379,19 +383,23 @@ fn write_child(directory: &Path, case: &Case) {
         key: KEYS - 1,
         value: Some(u64::MAX),
     }]);
-    let operations: Vec<_> = (0..plan.len())
+    let candidates: Vec<_> = (0..plan.len())
         .map(|id| {
-            let owner = if case.concurrent && id < WAVES * 2 {
+            let first = if case.concurrent && id < WAVES * 2 {
                 (case.seed as usize + id) % case.owners
             } else if id < WAVES * 2 {
                 id % case.owners
             } else {
                 3 % case.owners
             };
-            fixture.operation(owner as u32, id as u64 + 1)
+            let second = match case.owners {
+                1 => first,
+                owners => (first + 1 + id % (owners - 1)) % owners,
+            };
+            (first, second)
         })
         .collect();
-    let restart = Restart::capture(&fixture, operations.clone());
+    let restart = Restart::capture(&fixture, candidates.clone());
     fs::write(
         directory.join("restart.json"),
         serde_json::to_vec(&restart).unwrap(),
@@ -407,7 +415,7 @@ fn write_child(directory: &Path, case: &Case) {
     let live_metrics = original.core.live_metrics.clone();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     let recorder = Recorder::open(&directory.join("history.jsonl"));
-    write_call(&db, &recorder, case, &operations, &plan, baseline);
+    write_call(&db, &recorder, case, &candidates, &plan, baseline);
     db.force_rebuild_index().unwrap();
     write_model::arm(
         &directory.join("boundaries.txt"),
@@ -416,32 +424,35 @@ fn write_child(directory: &Path, case: &Case) {
     );
     for wave in 0..case.gate_waves {
         if case.concurrent {
-            concurrent_model::wave(&db, &recorder, case, &operations, &plan, wave);
+            concurrent_model::wave(&db, &recorder, case, &candidates, &plan, wave);
         } else {
             let mut rng = StdRng::seed_from_u64(case.seed ^ wave as u64);
-            let retry = if wave == 0 {
+            // An earlier batch is written again beside the two new ones.
+            let repeat = if wave == 0 {
                 0
             } else {
                 rng.gen_range(0..wave * 2)
             };
-            let mut ids = [wave * 2, wave * 2 + 1, retry];
+            let mut ids = [wave * 2, wave * 2 + 1, repeat];
             for index in (1..ids.len()).rev() {
                 ids.swap(index, rng.gen_range(0..=index));
             }
             let barrier = Barrier::new(4);
             thread::scope(|scope| {
                 for id in ids {
-                    let (db, recorder, operations, plan, barrier) =
-                        (&db, &recorder, &operations, &plan, &barrier);
+                    let (db, recorder, candidates, plan, barrier) =
+                        (&db, &recorder, &candidates, &plan, &barrier);
                     scope.spawn(move || {
                         let call = recorder.begin(Action::Write {
                             operation: id,
                             edits: plan[id].clone(),
                         });
                         barrier.wait();
-                        let receipt = db
-                            .write_batch(operations[id], mutations(&plan[id], case.value_bytes()))
-                            .unwrap();
+                        let (first, second) = candidates[id];
+                        let receipt = on_candidates(first, second, || {
+                            db.write_batch(mutations(&plan[id], case.value_bytes()))
+                        })
+                        .unwrap();
                         recorder.ack(call, format!("{receipt:?}"));
                     });
                 }
@@ -457,7 +468,7 @@ fn write_child(directory: &Path, case: &Case) {
     leased::quiesce(&clients);
     write_model::open_gate();
     for id in WAVES * 2..WAVES * 2 + 4 {
-        write_call(&db, &recorder, case, &operations, &plan, id);
+        write_call(&db, &recorder, case, &candidates, &plan, id);
     }
     db.flush_durable().unwrap();
     db.force_rebuild_index().unwrap();
@@ -504,60 +515,37 @@ fn recover_child(directory: &Path) {
     let epoch = db.epoch();
     let db = ConcurrentRemoteDatabase::new(db).unwrap();
     let values = snapshot(&db);
-    // OWNER decision (BOARD 2026-11-20, decision 2): the retry window is empty
-    // after a restart, so a retry after the reopen is a new write. Retry every
-    // externally acknowledged identity after a real owner restart: each retry
-    // takes a version in the new epoch (never the original receipt) and
-    // re-applies its edits, so the expected state is the recovered state with
-    // the retried edits applied in retry order. A second retry of the same
-    // identity inside this epoch returns the first retry's receipt and applies
-    // nothing. Pending identities are deliberately not retried before the
-    // oracle. Neither are acknowledged identities the durable cut discarded:
-    // recovery removed them, so a retry would be a new write (the parent
-    // checks that the cut allowed each discard).
+    // Write every acknowledged batch that recovery kept once more after a real
+    // owner restart: each takes a version of the new epoch and applies its
+    // edits, so the expected state is the recovered state with those edits
+    // applied in order.
     let calls = history(directory, values.clone());
-    let mut retried = HashSet::new();
+    let mut written = HashSet::new();
     let mut expected = values.clone();
     for call in &calls {
         if let Action::Write { operation, edits } = &call.action
             && let Some(receipt) = &call.receipt
             && !report.discarded(receipt)
-            && retried.insert(*operation)
+            && written.insert(*operation)
         {
-            let new_receipt = db
-                .write_batch(
-                    restart.operations[*operation],
-                    mutations(edits, case.value_bytes()),
-                )
-                .unwrap();
+            let (first, second) = restart.candidates[*operation];
+            let new_receipt = on_candidates(first, second, || {
+                db.write_batch(mutations(edits, case.value_bytes()))
+            })
+            .unwrap();
             assert_eq!(
                 new_receipt.epoch, epoch,
-                "a retry after recovery is a new write in the new epoch operation={operation}"
-            );
-            assert_ne!(
-                &format!("{new_receipt:?}"),
-                receipt,
-                "retry returned the pre-restart receipt operation={operation}"
+                "a write after recovery takes the new epoch operation={operation}"
             );
             for edit in edits {
                 expected[edit.key] = edit.value;
             }
-            let again = db
-                .write_batch(
-                    restart.operations[*operation],
-                    mutations(edits, case.value_bytes()),
-                )
-                .unwrap();
-            assert_eq!(
-                again, new_receipt,
-                "in-epoch retry changed receipt operation={operation}"
-            );
         }
     }
     assert_eq!(
         snapshot(&db),
         expected,
-        "a retry after recovery must apply exactly its edits"
+        "a write after recovery must apply exactly its edits"
     );
     fs::write(
         directory.join("recovered.json"),
@@ -724,7 +712,7 @@ fn history(directory: &Path, recovered: Vec<Option<u64>>) -> Vec<Call> {
     let bytes = fs::read(directory.join("history.jsonl")).unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
     let mut calls = Vec::<Call>::new();
-    let mut receipts = HashMap::new();
+    let mut receipts = HashSet::new();
     let mut clock = 0;
     for line in text.split_inclusive('\n') {
         // exit can cut an in-progress recorder syscall. Only a complete external
@@ -748,12 +736,10 @@ fn history(directory: &Path, recovered: Vec<Option<u64>>) -> Vec<Call> {
                 let Action::Write { operation, .. } = calls[call].action else {
                     panic!("snapshot ack")
                 };
-                if let Some(previous) = receipts.insert(operation, receipt.clone()) {
-                    assert_eq!(
-                        previous, receipt,
-                        "retry changed receipt operation={operation}"
-                    );
-                }
+                assert!(
+                    receipts.insert(receipt.clone()),
+                    "two writes answered with one version operation={operation} {receipt}"
+                );
                 assert!(calls[call].end.replace(clock).is_none());
                 calls[call].receipt = Some(receipt);
             }
@@ -782,13 +768,12 @@ fn history(directory: &Path, recovered: Vec<Option<u64>>) -> Vec<Call> {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Model {
     values: Vec<Option<u64>>,
-    applied: u16,
 }
 
 /// Independent, bounded linearizability search. No engine version, physical WAL
 /// address, receipt order, or recovery implementation supplies the oracle.
 /// Completed calls must occur once; a pending write may occur once or not at
-/// all. Retry identity is idempotent. Each batch transitions all keys at once.
+/// all. Each call is its own write. Each batch transitions all keys at once.
 fn linearizable(calls: &[Call]) -> bool {
     fn search(
         calls: &[Call],
@@ -820,13 +805,9 @@ fn linearizable(calls: &[Call]) -> bool {
             }
             let mut next = model.clone();
             match &call.action {
-                Action::Write { operation, edits } => {
-                    let identity = 1 << operation;
-                    if next.applied & identity == 0 {
-                        for edit in edits {
-                            next.values[edit.key] = edit.value;
-                        }
-                        next.applied |= identity;
+                Action::Write { edits, .. } => {
+                    for edit in edits {
+                        next.values[edit.key] = edit.value;
                     }
                 }
                 Action::Snapshot => {
@@ -852,7 +833,6 @@ fn linearizable(calls: &[Call]) -> bool {
         0,
         Model {
             values: vec![None; KEYS],
-            applied: 0,
         },
         &mut HashSet::new(),
     )

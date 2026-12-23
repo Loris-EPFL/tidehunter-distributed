@@ -55,6 +55,22 @@ fn tombstone_frame(shape: &KeyShape, key: &[u8]) -> Bytes {
     Bytes::copy_from_slice(CrcFrame::new(&entry).as_ref())
 }
 
+/// The checks of a scan or relocation read, which hold the index key only.
+fn decode_member_entry(
+    shape: &KeyShape,
+    ks: KeySpace,
+    indexed_key: &[u8],
+    position: VersionPosition,
+    frame: &Bytes,
+) -> Result<Option<(Bytes, Bytes)>, LocalDbError> {
+    decode_entry_at(
+        shape.ks(ks),
+        MemberKey::Indexed(indexed_key),
+        position,
+        frame,
+    )
+}
+
 #[test]
 fn a_member_delete_of_the_requested_key_is_a_tombstone() {
     let shape = shape();
@@ -503,11 +519,9 @@ fn hashed_shape() -> KeyShape {
 }
 
 #[test]
-fn a_hashed_keyspace_member_binds_by_the_hash_and_returns_the_full_key() {
-    // The index holds the hash of the key. Reducing the index key again would
-    // hash the hash; comparing the member's full key with the hash directly (the
-    // `need_check_index_key() == false` branch) would never match. Either would
-    // reject every member of a hashed keyspace.
+fn a_hashed_keyspace_scan_returns_the_members_full_key() {
+    // The index holds the hash of the key and a scan holds no full key: the
+    // member's full key must come back although it differs from the index key.
     let shape = hashed_shape();
     let ks = keyspace(&shape);
     let full = b"abcdWXYZ";
@@ -526,21 +540,36 @@ fn a_hashed_keyspace_member_binds_by_the_hash_and_returns_the_full_key() {
 }
 
 #[test]
-fn a_hashed_keyspace_member_whose_hash_differs_is_rejected_not_reported_absent() {
-    // A key binding failure is an error: `Ok(None)` means only "tombstone", and a
-    // caller that skips a tombstone (relocation drops it from the index) must
-    // never receive one for a mismatch.
+fn a_hashed_keyspace_read_binds_the_full_key() {
+    // Native compares the whole key of the record it reads, so a read of one
+    // key must not take a member of another.
     let shape = hashed_shape();
     let ks = keyspace(&shape);
-    let other = shape.ks(ks).reduce_key(b"another!").into_owned();
     let frame = member_frame(&shape, b"abcdWXYZ", b"value");
     let position = position(1, 1, 4096, payload_crc(&frame));
-    let error = decode_member_entry(&shape, ks, &other, position, &frame).unwrap_err();
+    assert_eq!(
+        decode_member(&shape, ks, b"abcdWXYZ", position, &frame).unwrap(),
+        Some(Bytes::from_static(b"value"))
+    );
+    let error = decode_member(&shape, ks, b"another!", position, &frame).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(
-        error
-            .message()
-            .contains("another key than the index asked for")
+}
+
+#[test]
+fn two_full_keys_under_one_reduced_key_are_told_apart() {
+    // Both keys index as `abcd`: the index entry cannot tell them apart, the
+    // member's full key does. The other key reads as absent, as native's does.
+    let shape = reduced_shape();
+    let ks = keyspace(&shape);
+    let frame = member_frame(&shape, b"abcdWXYZ", b"value");
+    let position = position(1, 1, 4096, payload_crc(&frame));
+    assert_eq!(
+        decode_member(&shape, ks, b"abcdWXYZ", position, &frame).unwrap(),
+        Some(Bytes::from_static(b"value"))
+    );
+    assert_eq!(
+        decode_member(&shape, ks, b"abcd1234", position, &frame).unwrap(),
+        None
     );
 }
 
@@ -633,7 +662,6 @@ fn a_crc_valid_entry_that_is_not_a_put_or_delete_is_invalid_data() {
     // native wrapper itself.
     let shape = shape();
     let ks = keyspace(&shape);
-    let desc = shape.ks(ks);
     let encoded = |entry: &WalEntry| {
         Bytes::copy_from_slice(&CrcFrame::new(entry).as_ref()[MEMBER_HEADER_LEN..])
     };
@@ -698,7 +726,7 @@ fn a_crc_valid_entry_that_is_not_a_put_or_delete_is_invalid_data() {
             "{name}: unexpected message: {}",
             error.message()
         );
-        let native = crate::db::decode_record_frame(desc, b"key-a", payload).expect_err(name);
+        let native = crate::db::decode_record_frame(payload).expect_err(name);
         assert!(
             matches!(&native, crate::db::DbError::Io(inner) if inner.kind() == io::ErrorKind::InvalidData),
             "{name}: native wrapper returned {native:?}"

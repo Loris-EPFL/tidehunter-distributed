@@ -132,6 +132,11 @@ impl Ring {
         match *self {}
     }
 
+    #[cfg(test)]
+    pub(crate) fn submit_first(&mut self, _count: u32) -> io::Result<usize> {
+        match *self {}
+    }
+
     pub(crate) fn submit_and_wait_n_timeout(
         &mut self,
         _wait_nr: u32,

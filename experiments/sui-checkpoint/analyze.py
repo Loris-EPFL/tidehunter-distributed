@@ -521,6 +521,9 @@ def adapter_stats(values):
         for name in ('scalar_read_ns', 'read_index_ns'):
             if name in stats and stats.get(name + '_available') != 1:
                 stats[name] = None
+        # Older engines timed every bulk read and export no flag for it.
+        if stats.get('bulk_read_ns_available') == 0:
+            stats['bulk_read_ns'] = None
         for name in list(stats):
             if name.startswith('read_profile_') and name.endswith('_ns'):
                 unavailable = stats.get('read_profile_enabled') != 1
@@ -786,7 +789,7 @@ def adapter_means(stats):
         flags = (('write_profile_available',) if stage.startswith('write_profile_') else
                  ('native_profile_available',) if stage.startswith('native_profile_') else
                  () if stage == 'write_gate_wait' else ('remote_timing_available',))
-        if stage in ('scalar_read', 'read_index'):
+        if stage in ('scalar_read', 'read_index') or stage + '_ns_available' in stats:
             flags += (stage + '_ns_available',)
         # `write_commit_calls` counts every commit; only those under an armed
         # write sample are timed. Older scrapes timed all and lack the count.

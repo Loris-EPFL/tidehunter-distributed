@@ -44,7 +44,52 @@ impl Case {
     }
 
     fn build(batches: usize, max_pending_reads: usize, read_timeout: Duration) -> Self {
+        Self::try_build(batches, max_pending_reads, read_timeout).expect("read service")
+    }
+
+    fn try_build(
+        batches: usize,
+        max_pending_reads: usize,
+        read_timeout: Duration,
+    ) -> Result<Self, LocalDbError> {
         let fixture = Fixture::single_partition(16384);
+        let written = (0..batches)
+            .map(|sequence| fixture.batch(sequence as u64))
+            .collect();
+        Self::try_on(
+            fixture,
+            written,
+            max_pending_reads,
+            16 * 1024 * 1024,
+            read_timeout,
+        )
+    }
+
+    fn on(
+        fixture: Fixture,
+        written: Vec<CompleteBatch>,
+        max_pending_reads: usize,
+        max_pending_read_bytes: usize,
+        read_timeout: Duration,
+    ) -> Self {
+        Self::try_on(
+            fixture,
+            written,
+            max_pending_reads,
+            max_pending_read_bytes,
+            read_timeout,
+        )
+        .expect("read service")
+    }
+
+    /// Write `written` to `fixture`, one batch per group, and open reads on it.
+    fn try_on(
+        fixture: Fixture,
+        written: Vec<CompleteBatch>,
+        max_pending_reads: usize,
+        max_pending_read_bytes: usize,
+        read_timeout: Duration,
+    ) -> Result<Self, LocalDbError> {
         let mut client = fixture.writer();
         client
             .set_live_metrics(Arc::clone(&fixture.metrics))
@@ -58,10 +103,8 @@ impl Case {
         let pool = Arc::new(LiveControllerPool::new(registry, 64, 8).expect("pool"));
         client.set_live_pool(Arc::clone(&pool));
         let partition = fixture.config.partition.partition;
-        let mut written = Vec::with_capacity(batches);
-        let mut positions = Vec::with_capacity(batches);
-        for sequence in 0..batches {
-            let batch = fixture.batch(sequence as u64);
+        let mut positions = Vec::with_capacity(written.len());
+        for batch in &written {
             let receipts = client
                 .submit_and_drain_leased_group(
                     1,
@@ -70,8 +113,7 @@ impl Case {
                     partition,
                 )
                 .expect("leased write");
-            positions.push(position(&batch, receipts[0].appended().address()));
-            written.push(batch);
+            positions.push(position(batch, receipts[0].appended().address()));
         }
         let frames = written
             .iter()
@@ -106,7 +148,7 @@ impl Case {
         }];
         config.tls = fixture.tls.clone();
         config.max_pending_reads = max_pending_reads;
-        config.max_pending_read_bytes = 16 * 1024 * 1024;
+        config.max_pending_read_bytes = max_pending_read_bytes;
         config.timeout = WAIT;
         config.live_nvme = client.live_config_for_test().expect("live config");
 
@@ -116,16 +158,13 @@ impl Case {
             .expect("pin client metrics");
         pin_client.set_live_pool(Arc::clone(&pool));
         let clients = vec![pin_client, client];
-        let reads = Arc::new(
-            ReadService::from_clients(
-                &config,
-                1,
-                clients,
-                &mut RecoveryStats::default(),
-                Arc::new(std::sync::OnceLock::new()),
-            )
-            .expect("read service"),
-        );
+        let reads = Arc::new(ReadService::from_clients(
+            &config,
+            1,
+            clients,
+            &mut RecoveryStats::default(),
+            Arc::new(std::sync::OnceLock::new()),
+        )?);
         let shape = Arc::new(KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape"));
         let locations = Arc::new(
             LocationTable::from_stored(
@@ -144,7 +183,7 @@ impl Case {
             Arc::clone(&locations),
             read_timeout,
         );
-        Self {
+        Ok(Self {
             _fixture: fixture,
             pool,
             reads,
@@ -156,7 +195,7 @@ impl Case {
             key,
             values,
             _registry: registry_dir,
-        }
+        })
     }
 
     fn new_reader(&self, read_timeout: Duration) -> ValueReader {
@@ -292,7 +331,7 @@ fn direct_thread_reuses_its_ring_across_sequential_reads() {
     for index in 0..4 {
         let frames = case
             .reads
-            .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+            .read_member_before(0, &address, Instant::now() + WAIT, None)
             .expect("direct read");
         assert_eq!(frames.len(), 1, "read {index} returns one member");
     }
@@ -330,22 +369,6 @@ fn direct_deadline_error_is_transient_and_the_next_read_succeeds() {
 }
 
 #[test]
-fn direct_reads_resume_after_retirement_pause() {
-    let case = Case::new(1);
-    let pause = case
-        .reads
-        .pause_live_for_retirement()
-        .expect("idle direct service pauses");
-    drop(pause);
-    let fresh = case.new_reader(WAIT);
-    let value = fresh
-        .read(KeySpace(0), &case.key, case.positions[0])
-        .expect("read after resume")
-        .expect("the member is a put");
-    assert_eq!(value, case.values[0], "the resumed read returns the value");
-}
-
-#[test]
 fn direct_read_records_completed_read_metrics() {
     let case = Case::new(1);
     let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
@@ -354,7 +377,7 @@ fn direct_read_records_completed_read_metrics() {
         .expect("position resolves");
     let frames = case
         .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .read_member_before(0, &address, Instant::now() + WAIT, None)
         .expect("direct read");
     assert_eq!(frames.len(), 1, "one member returns");
     assert_eq!(frames[0], case.frames[0], "the read returns the member");
@@ -380,7 +403,7 @@ fn direct_read_resumes_after_controller_loss_single_key() {
     // Populate the grant snapshot before the loss.
     let first = case
         .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .read_member_before(0, &address, Instant::now() + WAIT, None)
         .expect("first direct read");
     assert_eq!(first[0], case.frames[0], "first read returns the member");
     let file = address.offset / case._fixture.config.partition.wal_file_bytes;
@@ -392,7 +415,7 @@ fn direct_read_resumes_after_controller_loss_single_key() {
         .expect("inject lost controller");
     let resumed = case
         .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .read_member_before(0, &address, Instant::now() + WAIT, None)
         .expect("direct read resumes after controller loss");
     assert_eq!(resumed[0], case.frames[0], "resumed read returns the value");
     let counts = case._fixture.metrics.snapshot().counts;
@@ -418,16 +441,35 @@ impl MultiOwnerCase {
     }
 
     fn with_timeout(owners: usize, batches_per_owner: usize, read_timeout: Duration) -> Self {
+        Self::on(
+            owners,
+            || Fixture::single_partition(16384),
+            |fixture, owner| {
+                (0..batches_per_owner)
+                    .map(|sequence| fixture.batch((owner * batches_per_owner + sequence) as u64))
+                    .collect()
+            },
+            read_timeout,
+        )
+    }
+
+    /// Each owner writes the batches `batches` gives it, one per group.
+    fn on(
+        owners: usize,
+        fixture: impl Fn() -> Fixture,
+        batches: impl Fn(&Fixture, usize) -> Vec<CompleteBatch>,
+        read_timeout: Duration,
+    ) -> Self {
         assert!(owners >= 2, "multi-owner fixture needs at least two owners");
         let mut fixtures = Vec::with_capacity(owners);
         let mut registries = Vec::with_capacity(owners);
         let mut pools = Vec::with_capacity(owners);
         let mut clients = Vec::with_capacity(owners * 2);
-        let mut positions = Vec::with_capacity(owners * batches_per_owner);
-        let mut frames = Vec::with_capacity(owners * batches_per_owner);
+        let mut positions = Vec::new();
+        let mut frames = Vec::new();
         let mut config = None;
         for owner in 0..owners {
-            let fixture = Fixture::single_partition(16384);
+            let fixture = fixture();
             let registry_dir = tempdir::TempDir::new("direct-multi-registry").expect("registry");
             let registry = LiveConnectionRegistry::open(
                 &registry_dir.path().join("registry"),
@@ -457,8 +499,7 @@ impl MultiOwnerCase {
                 )
                 .expect("locations"),
             );
-            for sequence in 0..batches_per_owner {
-                let batch = fixture.batch((owner * batches_per_owner + sequence) as u64);
+            for batch in batches(&fixture, owner) {
                 let receipts = control
                     .submit_and_drain_leased_group(
                         1,
@@ -644,7 +685,7 @@ fn two_hundred_fifty_six_callers_complete_with_bounded_lazy_rings() {
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             let frames = reads
-                .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+                .read_member_before(0, &address, Instant::now() + WAIT, None)
                 .expect("caller read completes");
             assert_eq!(frames.len(), 1, "one member returns");
             assert_eq!(frames[0], expected, "the caller reads the exact frame");
@@ -674,7 +715,7 @@ fn a_resolve_deadline_names_its_owner_only_while_time_was_left() {
         .expect("position resolves");
     let error = case
         .reads
-        .read_member_before(0, &address, 0, Instant::now(), None)
+        .read_member_before(0, &address, Instant::now(), None)
         .expect_err("the deadline is already spent");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     assert!(
@@ -703,7 +744,7 @@ fn read_first(case: &Case) -> Result<Vec<Bytes>, LocalDbError> {
         .resolve_address(&case.locations)
         .expect("position resolves");
     case.reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .read_member_before(0, &address, Instant::now() + WAIT, None)
 }
 
 /// After a failed read the authority still serves every member of the same
@@ -719,7 +760,7 @@ fn assert_next_reads_serve(case: &Case) {
             .expect("position resolves");
         let frames = case
             .reads
-            .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+            .read_member_before(0, &address, Instant::now() + WAIT, None)
             .expect("the next read tries the device again");
         assert_eq!(&frames[0], expected, "the next read returns the member");
     }
@@ -743,6 +784,11 @@ fn direct_exhausted_eio_fails_only_that_read() {
     let case = Case::new(2);
     case.reads.direct.arm_next_read_eio_exhausted_for_test();
     let error = read_first(&case).expect_err("the exhausted EIO fails the read");
+    assert_eq!(
+        error.kind(),
+        io::Error::from_raw_os_error(libc::EIO).kind(),
+        "the device error keeps its kind: {error}"
+    );
     assert!(
         error.to_string().contains("os error 5"),
         "the error names the device error: {error}"
@@ -770,6 +816,135 @@ fn direct_control_resolve_errors_fail_only_that_read() {
 }
 
 #[test]
+fn a_failed_enter_fails_the_read_and_drops_the_ring() {
+    // One ring: the next read needs the slot of the failed one.
+    let case = Case::build(2, 1, WAIT);
+    case.reads.direct.arm_next_enter_result_for_test(libc::EIO);
+    let error = read_first(&case).expect_err("the refused enter fails the read");
+    assert!(
+        error.to_string().contains("live read ring enter"),
+        "the error names the enter: {error}"
+    );
+    // The kernel took no entry, so nothing waits and the slot is free at once.
+    assert_next_reads_serve(&case);
+    assert_eq!(
+        case.reads.direct_rings_created_for_test(),
+        2,
+        "the failed ring was dropped and a new one built"
+    );
+}
+
+#[test]
+fn a_deadline_with_nothing_sent_blames_no_owner() {
+    // One ring: the next read needs it back.
+    let case = Case::build(2, 1, WAIT);
+    read_first(&case).expect("warm the grant");
+    case.reads
+        .direct
+        .arm_next_ring_for_test(|ring| ring.refuse_enters(libc::EAGAIN));
+    let timeouts = || {
+        case.reads
+            .state
+            .diagnostics
+            .read_timeouts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let timeouts_before = timeouts();
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let error = case
+        .reads
+        .read_member_before(0, &address, deadline, None)
+        .expect_err("the refused submission misses the deadline");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(
+        error.late_owners().is_empty(),
+        "an owner that got nothing is not blamed: {:?}",
+        error.late_owners()
+    );
+    assert_eq!(timeouts(), timeouts_before, "no owner timeout is counted");
+    // The ring was dropped with its entry: the slot is free.
+    assert_next_reads_serve(&case);
+    assert_eq!(
+        case.reads.direct_rings_created_for_test(),
+        2,
+        "a new ring replaced the dropped one"
+    );
+}
+
+#[test]
+fn entries_taken_before_a_failed_enter_wait_in_the_reaper() {
+    // Two owners: one ring holds one entry for each.
+    let case = MultiOwnerCase::new(2, 1);
+    let read = || {
+        case.reads
+            .read_members_before(&case.positions, Instant::now() + WAIT, None)
+    };
+    read().expect("warm the grants");
+    let direct = &case.reads.direct;
+    direct.hold_reaper_for_test(true);
+    direct.arm_next_ring_for_test(|ring| ring.take_then_fail_enter(1, libc::EIO));
+    let error = read().expect_err("the failed enter fails the read");
+    assert!(
+        error.to_string().contains("live read ring enter"),
+        "the error names the enter: {error}"
+    );
+    assert_eq!(
+        case.reads.direct_checked_out_rings_for_test(),
+        1,
+        "the taken entry keeps the ring slot"
+    );
+    direct.hold_reaper_for_test(false);
+    let deadline = Instant::now() + WAIT;
+    while case.reads.direct_checked_out_rings_for_test() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the reaper harvests the entry and frees the slot"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        read().expect("the next read serves"),
+        case.frames,
+        "both owners serve again"
+    );
+    case.reads.stop().expect("nothing is left in flight");
+}
+
+#[test]
+fn entries_never_sent_leave_the_reaper_with_the_sent_ones() {
+    // Two owners: one entry is taken, the other is refused for good.
+    let case = MultiOwnerCase::new(2, 1);
+    let read = || {
+        case.reads
+            .read_members_before(&case.positions, Instant::now() + WAIT, None)
+    };
+    read().expect("warm the grants");
+    case.reads.direct.arm_next_ring_for_test(|ring| {
+        ring.take_then_fail_enter(1, libc::EIO);
+        ring.refuse_enters(libc::EIO);
+    });
+    read().expect_err("the failed enter fails the read");
+    // Well before the 30 s drain bound, which would stop the process.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while case.reads.direct_checked_out_rings_for_test() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the reaper releases the ring slot"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        read().expect("the next read serves"),
+        case.frames,
+        "both owners serve again"
+    );
+    case.reads.stop().expect("nothing is left in flight");
+}
+
+#[test]
 fn direct_resolve_replaces_a_broken_control_session() {
     let case = Case::new(1);
     case.reads.direct.break_control_session_for_test(0);
@@ -790,7 +965,7 @@ fn direct_short_read_on_a_lost_controller_recovers() {
         .expect("position resolves");
     let first = case
         .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .read_member_before(0, &address, Instant::now() + WAIT, None)
         .expect("first direct read");
     assert_eq!(first[0], case.frames[0], "first read returns the member");
     let file = address.offset / case._fixture.config.partition.wal_file_bytes;
@@ -808,7 +983,7 @@ fn direct_short_read_on_a_lost_controller_recovers() {
         .read_controller_resumes;
     let resumed = case
         .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .read_member_before(0, &address, Instant::now() + WAIT, None)
         .expect("a short read on a lost controller recovers");
     assert_eq!(resumed[0], case.frames[0], "resumed read returns the value");
     assert!(
@@ -839,7 +1014,7 @@ fn direct_eio_is_retried_by_the_ring_without_poisoning() {
         .arm_next_completion_result_for_test(-libc::EIO);
     let frames = case
         .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .read_member_before(0, &address, Instant::now() + WAIT, None)
         .expect("the ring re-reads the failed page");
     assert_eq!(
         frames[0], case.frames[0],
@@ -867,7 +1042,7 @@ fn direct_eagain_enter_is_retried_without_poisoning() {
         .arm_next_enter_result_for_test(libc::EAGAIN);
     let frames = case
         .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .read_member_before(0, &address, Instant::now() + WAIT, None)
         .expect("an EAGAIN enter is retried");
     assert_eq!(
         frames[0], case.frames[0],
@@ -879,43 +1054,43 @@ fn direct_eagain_enter_is_retried_without_poisoning() {
     );
 }
 
+/// A budget under which the ring of a one-ring case holds no whole block, so
+/// every read takes its blocks from the gate.
+const GATED: usize = 16_000;
+
 #[test]
-fn direct_admission_park_is_bounded_by_the_read_deadline() {
+fn a_wait_for_gate_bytes_is_bounded_by_the_read_deadline() {
     let case = Case::build(1, 1, WAIT);
+    case.reads.set_limits_for_test(Some(GATED));
     let address = case.positions[0]
         .resolve_address(&case.locations)
         .expect("position resolves");
-    let held = case
-        .reads
-        .state
-        .reserve(1, 1, 1, 1)
-        .expect("hold the only request credit");
+    let held = case.reads.hold_gate_for_test().expect("hold the gate");
     let started = Instant::now();
     let error = case
         .reads
-        .read_member_before(0, &address, 0, started + Duration::from_millis(50), None)
-        .expect_err("a parked admission observes its read deadline");
+        .read_member_before(0, &address, started + Duration::from_millis(50), None)
+        .expect_err("a read waiting for bytes observes its deadline");
     assert_eq!(
         error.kind(),
         io::ErrorKind::TimedOut,
-        "the parked admission keeps the deadline kind: {error}"
+        "the wait keeps the deadline kind: {error}"
     );
-    assert!(
-        started.elapsed() < WAIT,
-        "the admission park is bounded by the read deadline"
+    assert_eq!(
+        case.reads.direct_checked_out_rings_for_test(),
+        0,
+        "a read waiting for bytes holds no ring"
     );
     drop(held);
-    let frames = case
-        .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
-        .expect("the next read admits and completes");
+    let frames = read_first(&case).expect("the next read admits and completes");
     assert_eq!(
         frames[0], case.frames[0],
         "the admitted read returns the member"
     );
+    assert_eq!(case.reads.state.gate.used(), 0, "every byte is released");
     assert!(
         !case.reads.failed(),
-        "a bounded admission park does not poison the authority"
+        "a bounded wait does not poison the authority"
     );
 }
 
@@ -992,17 +1167,16 @@ fn direct_byte_budget_splits_a_page_and_preserves_order() {
             .expect("second position resolves"),
     ];
     let wal_file_bytes = case._fixture.config.partition.wal_file_bytes;
-    let single_charge = |address: &PhysicalValueAddress| -> usize {
+    let blocks = |address: &PhysicalValueAddress| -> usize {
         let block = 4096u64;
         let offset = address.offset % wal_file_bytes;
-        let start = offset / block * block;
-        let end = offset + u64::from(address.len);
-        let aligned_end = end.div_ceil(block) * block;
-        let plan = usize::try_from(aligned_end - start).expect("plan length") + 4095;
-        512 + super::member_charge(address).expect("member charge") + plan
+        let aligned = (offset % block + u64::from(address.len)).div_ceil(block) * block;
+        usize::try_from(aligned).expect("block length") + 4095
     };
-    let limit = single_charge(&addresses[0]).max(single_charge(&addresses[1]));
-    case.reads.set_limits_for_test(Some(limit));
+    let one = blocks(&addresses[0]).max(blocks(&addresses[1]));
+    // The gate keeps half the budget: it holds one member, not both.
+    case.reads.set_limits_for_test(Some(2 * one + 64));
+    let before = case.reads.live_read_submissions_for_test();
     let fresh = case.new_reader(WAIT);
     let rows = vec![
         (case.key.clone(), case.positions[0]),
@@ -1022,6 +1196,11 @@ fn direct_byte_budget_splits_a_page_and_preserves_order() {
         Some(&case.values[1]),
         "the second slot keeps input order"
     );
+    assert_eq!(
+        case.reads.live_read_submissions_for_test() - before,
+        2,
+        "the page ran as two waves"
+    );
     assert!(
         !case.reads.failed(),
         "a byte-budget split does not poison the authority"
@@ -1029,59 +1208,101 @@ fn direct_byte_budget_splits_a_page_and_preserves_order() {
 }
 
 #[test]
-fn direct_reads_refuse_outstanding_pause_and_block_new_admission() {
-    let case = Case::new(1);
-    let address = case.positions[0]
-        .resolve_address(&case.locations)
-        .expect("position resolves");
-    let held = case
-        .reads
-        .state
-        .reserve(1, 1, 1, 1)
-        .expect("hold one read credit");
-    let error = case
-        .reads
-        .pause_live_for_retirement()
-        .err()
-        .expect("retirement refuses while a read credit is held");
+fn large_values_are_written_and_read_back() {
+    // The largest is the frame bound less the headers and padding.
+    for len in [32 * 1024 * 1024, 64 * 1024 * 1024 - 16 * 1024] {
+        let fixture = Fixture::large_values(len);
+        let batch = fixture.value_batch(1, len);
+        let case = Case::on(fixture, vec![batch], 256, 64 * 1024 * 1024, WAIT);
+        let frames = read_first(&case).expect("the value reads with the default budget");
+        assert!(frames[0] == case.frames[0], "{len} bytes read back");
+        // A budget below the value: the read takes all of it and runs alone.
+        case.reads.set_limits_for_test(Some(1 << 20));
+        let frames = read_first(&case).expect("the value reads alone");
+        assert!(frames[0] == case.frames[0], "{len} bytes read back alone");
+        assert_eq!(case.reads.state.gate.used(), 0, "every byte is released");
+    }
+}
+
+#[test]
+fn concurrent_reads_hold_at_most_the_budget_or_one_oversized_read() {
+    const MIB: usize = 1 << 20;
+    const BUDGET: usize = 4 * MIB;
+    const LARGE: usize = 6 * MIB;
+    // Five owners with a 1 MiB value each; the first also has one above the
+    // budget, and a page of all six is above it too.
+    let case = MultiOwnerCase::on(
+        5,
+        || Fixture::large_values(LARGE),
+        |fixture, owner| {
+            let mut batches = vec![fixture.value_batch(2 * owner as u64, MIB)];
+            if owner == 0 {
+                batches.push(fixture.value_batch(1, LARGE));
+            }
+            batches
+        },
+        WAIT,
+    );
+    case.reads.set_limits_for_test(Some(BUDGET));
+    let barrier = Barrier::new(64);
+    std::thread::scope(|scope| {
+        for caller in 0..64 {
+            let (case, barrier) = (&case, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for round in 0..4 {
+                    let range = match caller % 16 {
+                        0 => 0..case.positions.len(),
+                        1 => 1..2,
+                        _ => {
+                            let index = (caller + round) % case.positions.len();
+                            index..index + 1
+                        }
+                    };
+                    let frames = case
+                        .reads
+                        .read_members_before(
+                            &case.positions[range.clone()],
+                            Instant::now() + 6 * WAIT,
+                            None,
+                        )
+                        .expect("every read is admitted in time");
+                    assert!(frames == case.frames[range.clone()], "members {range:?}");
+                }
+            });
+        }
+    });
+    let peak = case.reads.direct.peak_blocks_for_test();
     assert!(
-        error.message().contains("outstanding reads"),
-        "the refusal names outstanding reads: {}",
-        error.message()
+        (LARGE..=LARGE + 4 * 4096).contains(&peak),
+        "the large read ran alone and nothing above it: {peak} bytes held"
     );
-    drop(held);
-    let pause = case
-        .reads
-        .pause_live_for_retirement()
-        .expect("an idle direct service pauses");
-    let error = case
-        .reads
-        .read_member_before(
-            0,
-            &address,
-            0,
-            Instant::now() + Duration::from_millis(50),
-            None,
-        )
-        .expect_err("a paused admission waits to its deadline");
+    assert_eq!(case.reads.state.gate.used(), 0, "every byte is released");
+}
+
+/// Reads that do not end hold every ring they may claim: all the shared
+/// rings, and owner 0's reserve. A page of the other owners still ends, split
+/// over their reserves; a page with owner 0 ends at its deadline.
+#[test]
+fn reads_of_one_owner_leave_the_reserves_of_the_others() {
+    let case = MultiOwnerCase::new(3, 1);
+    let read = |members: &[(usize, PhysicalValueAddress)], deadline: Duration| {
+        case.reads
+            .read_members_before(members, Instant::now() + deadline, None)
+    };
+    read(&case.positions, WAIT).expect("warm the grants");
+    let _owner0 = case.reads.direct.hold_rings_for_test(Some(0));
     assert_eq!(
-        error.kind(),
-        io::ErrorKind::TimedOut,
-        "the paused admission keeps the deadline kind: {error}"
+        read(&case.positions[1..], WAIT).expect("the other owners read"),
+        case.frames[1..],
+        "their page splits over their reserves"
     );
-    drop(pause);
-    let frames = case
-        .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
-        .expect("the resumed admission serves the read");
-    assert_eq!(
-        frames[0], case.frames[0],
-        "the resumed read returns the member"
-    );
-    assert!(
-        !case.reads.failed(),
-        "a clean retirement pause does not poison the authority"
-    );
+    let error = read(
+        &[case.positions[1], case.positions[0]],
+        Duration::from_millis(200),
+    )
+    .expect_err("owner 0's part waits for its reserve to its deadline");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
 }
 
 #[test]
@@ -1099,15 +1320,6 @@ fn direct_oversized_requests_fail_before_device_io() {
     assert!(
         error.message().contains("page bound"),
         "the oversized request names the page bound: {}",
-        error.message()
-    );
-    let error = case
-        .reads
-        .read_member_before(0, &address, 16 * 1024 * 1024, Instant::now() + WAIT, None)
-        .expect_err("a request above the byte budget fails");
-    assert!(
-        error.message().contains("byte budget"),
-        "the oversized request names the byte budget: {}",
         error.message()
     );
     let after = case._fixture.metrics.snapshot().counts.completed_read_ops;
@@ -1129,7 +1341,7 @@ fn stop_waits_for_a_read_that_holds_no_ring() {
     let (parked, resume) = case.reads.direct_pause_next_read_entry();
     let reads = Arc::clone(&case.reads);
     let reader = std::thread::spawn(move || {
-        reads.read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        reads.read_member_before(0, &address, Instant::now() + WAIT, None)
     });
     parked.recv_timeout(WAIT).expect("reader parks");
     assert_eq!(case.reads.direct_checked_out_rings_for_test(), 0);
@@ -1160,59 +1372,146 @@ fn stop_waits_for_a_read_that_holds_no_ring() {
 }
 
 #[test]
-fn stop_waits_for_an_active_read_waiter() {
+fn stop_wakes_a_read_waiting_for_bytes() {
     let case = Case::build(1, 1, WAIT);
+    case.reads.set_limits_for_test(Some(GATED));
     let address = case.positions[0]
         .resolve_address(&case.locations)
         .expect("position resolves");
-    let held = case
-        .reads
-        .state
-        .reserve(1, 1, 1, 1)
-        .expect("hold the only request credit");
-    let (parked, resume) = case.reads.pause_admission_wait();
+    let held = case.reads.hold_gate_for_test().expect("hold the gate");
     let reads = Arc::clone(&case.reads);
     let reader = std::thread::spawn(move || {
-        reads.read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        reads.read_member_before(0, &address, Instant::now() + WAIT, None)
     });
-    let _observed = parked.recv_timeout(WAIT).expect("reader parks");
-    let stopped = Arc::clone(&case.reads);
-    let (stop_done, stop_result) = std::sync::mpsc::sync_channel(1);
-    let stopper = std::thread::spawn(move || {
-        let result = stopped.stop();
-        let _ = stop_done.send(result);
-    });
-    // The parked reader holds the park lock, so stop cannot pass its wake yet.
-    while !case
-        .reads
-        .state
-        .stopped
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
+    let deadline = Instant::now() + WAIT;
+    while case.reads.state.gate.waiting() == 0 {
+        assert!(Instant::now() < deadline, "the read waits for bytes");
         std::thread::yield_now();
     }
-    assert!(
-        stop_result.try_recv().is_err(),
-        "stop must wait for the active read waiter"
-    );
-    resume.send(()).expect("release the parked admission wait");
-    drop(held);
+    case.reads.stop().expect("stop succeeds");
     let error = reader
         .join()
         .expect("reader thread completes")
         .expect_err("the stopped read fails");
     assert!(
         error.message().contains("poisoned or closed"),
-        "the active read observes stop: {}",
+        "the waiting read observes stop: {}",
         error.message()
     );
-    stop_result
-        .recv_timeout(WAIT)
-        .expect("stop completes after the read exits")
-        .expect("stop succeeds");
-    stopper.join().expect("stop thread completes");
+    drop(held);
     assert!(
         !case.reads.failed(),
         "a read stopped by clean shutdown does not poison the service"
     );
+}
+
+#[test]
+fn a_failed_construction_leaves_no_control_actor() {
+    direct::fail_start::arm(0);
+    let error = Case::try_build(1, 4, WAIT)
+        .err()
+        .expect("the injected failure fails the construction");
+    assert!(
+        error.to_string().contains("injected construction failure"),
+        "unexpected error: {error}"
+    );
+    let clients = direct::fail_start::clients();
+    assert_eq!(clients.len(), 1, "one control actor had started");
+    assert_eq!(
+        clients[0].strong_count(),
+        0,
+        "the actor was joined, so it holds its client no longer"
+    );
+}
+
+/// Read position `index` on the calling thread of a new thread.
+fn spawn_read(
+    case: &Case,
+    index: usize,
+) -> std::thread::JoinHandle<Result<Vec<Bytes>, LocalDbError>> {
+    let address = case.positions[index]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let reads = Arc::clone(&case.reads);
+    std::thread::spawn(move || reads.read_member_before(0, &address, Instant::now() + WAIT, None))
+}
+
+#[test]
+fn more_callers_than_rings_each_read_their_own_member() {
+    let case = Case::build(8, 2, WAIT);
+    let barrier = Arc::new(Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|index| {
+            let address = case.positions[index]
+                .resolve_address(&case.locations)
+                .expect("position resolves");
+            let expected = case.frames[index].clone();
+            let reads = Arc::clone(&case.reads);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..32 {
+                    let frames = reads
+                        .read_member_before(0, &address, Instant::now() + WAIT, None)
+                        .expect("a caller waits for a ring and reads");
+                    assert_eq!(frames[0], expected, "each caller gets its own member");
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("caller thread completes");
+    }
+    assert!(
+        case.reads.direct_rings_created_for_test() <= 2,
+        "the pool bound holds"
+    );
+}
+
+#[test]
+fn the_reaper_releases_a_read_that_timed_out_in_flight() {
+    // One ring: the next read needs it back.
+    let case = Case::build(2, 1, WAIT);
+    let (paused, resume) = case.reads.direct.pause_next_submitted_read_for_test();
+    let reader = spawn_read(&case, 0);
+    paused.recv_timeout(WAIT).expect("the read submits");
+    resume.send(true).expect("abandon the read");
+    let error = reader
+        .join()
+        .expect("reader thread completes")
+        .expect_err("the abandoned read times out");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert_next_reads_serve(&case);
+    case.reads.stop().expect("nothing is left in flight");
+}
+
+#[test]
+fn a_file_retired_under_a_read_in_flight_serves_that_read_and_later_ones() {
+    let case = Case::build(2, 4, WAIT);
+    let (paused, resume) = case.reads.direct.pause_next_submitted_read_for_test();
+    let in_flight = spawn_read(&case, 0);
+    paused.recv_timeout(WAIT).expect("the read submits");
+    // A failed read of the same file retires it while the first one holds it.
+    case.reads.direct.arm_next_read_eio_exhausted_for_test();
+    spawn_read(&case, 1)
+        .join()
+        .expect("reader thread completes")
+        .expect_err("the exhausted EIO fails its read");
+    let later = spawn_read(&case, 1);
+    resume.send(false).expect("resume the read");
+    let first = in_flight
+        .join()
+        .expect("reader thread completes")
+        .expect("the read in flight completes");
+    assert_eq!(first[0], case.frames[0], "it returns its member");
+    let later = later
+        .join()
+        .expect("reader thread completes")
+        .expect("the file opens again");
+    assert_eq!(
+        later[0], case.frames[1],
+        "the later read returns its member"
+    );
+    assert_next_reads_serve(&case);
+    case.reads.stop().expect("nothing is left in flight");
 }
