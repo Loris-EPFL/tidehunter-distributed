@@ -81,6 +81,13 @@ pub(super) fn spilled_bytes(first: &CellId, last: &CellId) -> usize {
 
 /// Checked decode of native member bytes; validates against the shape.
 pub(super) fn decode_native(shape: &KeyShape, native: &[u8]) -> Result<Mutation, CodecError> {
+    let mutation = parse_native(native)?;
+    super::validate_mutation(shape, &mutation)?;
+    Ok(mutation)
+}
+
+/// Checked decode of native member bytes, with no schema check.
+pub(super) fn parse_native(native: &[u8]) -> Result<Mutation, CodecError> {
     let mut cursor = Cursor::new(native);
     if cursor.u8()? != TAG {
         return Err(CodecError::InvalidMutation);
@@ -91,7 +98,6 @@ pub(super) fn decode_native(shape: &KeyShape, native: &[u8]) -> Result<Mutation,
     if cursor.position != native.len() {
         return Err(CodecError::TrailingBytes);
     }
-    validate(shape, keyspace, &first_cell, &last_cell)?;
     Ok(Mutation::DropCells {
         keyspace,
         first_cell,

@@ -42,12 +42,6 @@ pub struct GroupLimits {
 }
 
 impl GroupLimits {
-    /// Only the format's own bounds, for a reader of the log.
-    pub(crate) const UNBOUNDED: Self = Self {
-        max_batches: 65_536,
-        max_encoded_bytes: FRAME_MAX_EXCLUSIVE - FRAME_HEADER_LEN - 1,
-    };
-
     pub fn validate(self) -> Result<(), GroupError> {
         if self.max_batches == 0
             || self.max_batches > 65_536
@@ -284,35 +278,23 @@ impl CompleteGroup {
         })
     }
 
-    /// Accept the frame that is exactly `frame`, at `offset` of `stream`, and
-    /// decode its batches as zero-copy slices of it.
-    pub(crate) fn decode(
-        shape: &KeyShape,
-        stream: &Stream,
-        offset: u64,
-        frame: Bytes,
-        batch_limits: BatchLimits,
-        limits: GroupLimits,
-    ) -> Result<Self, GroupError> {
-        limits.validate()?;
+    /// Accept the frame that is exactly `frame`, at `offset` of `stream`, as
+    /// every reader of the log holds a frame valid, and decode its batches as
+    /// zero-copy slices of it. No table schema and no configured limit
+    /// applies: a reader that uses the keys checks them.
+    pub(crate) fn accept(stream: &Stream, offset: u64, frame: Bytes) -> Result<Self, GroupError> {
         let accepted = frame::accept(&frame, stream, offset)?;
         let len = accepted.encoded_len();
         if len != frame.len() {
             return Err(GroupError::TrailingBytes);
         }
-        if len - FRAME_HEADER_LEN > limits.max_encoded_bytes {
-            return Err(GroupError::TooLarge);
-        }
         let mut batches = Vec::new();
         let mut batch_offsets = Vec::new();
         for batch in accepted.batches() {
-            check_count(batches.len() + 1, limits)?;
             batch_offsets.push(batch.offset as u32);
             batches.push(CompleteBatch::from_accepted(
-                shape,
                 stream,
                 frame.slice(batch.offset..batch.offset + batch.encoded_len()),
-                batch_limits,
             )?);
         }
         Ok(Self {

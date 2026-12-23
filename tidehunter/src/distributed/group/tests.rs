@@ -21,13 +21,8 @@ fn frame_of(group: &CompleteGroup) -> Vec<u8> {
     frame
 }
 
-fn decode(
-    shape: &KeyShape,
-    frame: impl Into<Bytes>,
-    bl: BatchLimits,
-    gl: GroupLimits,
-) -> Result<CompleteGroup, GroupError> {
-    CompleteGroup::decode(shape, &stream(), OFFSET, frame.into(), bl, gl)
+fn decode(frame: impl Into<Bytes>) -> Result<CompleteGroup, GroupError> {
+    CompleteGroup::accept(&stream(), OFFSET, frame.into())
 }
 
 #[test]
@@ -82,7 +77,7 @@ fn live_frame_encoder_matches_the_sealed_copy_for_group_shapes() {
                 group.batch_offsets(),
                 "{context}"
             );
-            let decoded = decode(&shape, encoded, bl, gl).unwrap();
+            let decoded = decode(encoded).unwrap();
             assert_eq!(decoded.batch_offsets(), group.batch_offsets(), "{context}");
             assert_eq!(decoded.batches().len(), count, "{context}");
         }
@@ -280,7 +275,7 @@ fn complete_group_frame_is_the_batches_padded_at_their_offsets() {
     }
     assert_eq!(&frame[..4], &(body_len as u32).to_be_bytes());
     assert_eq!(&frame[FRAME_HEADER_LEN..], body.as_slice());
-    let recovered = decode(&shape(), frame.clone(), batch_limits, group_limits).unwrap();
+    let recovered = decode(frame.clone()).unwrap();
     assert_eq!(recovered.batches().len(), group.batches().len());
     for (i, offset) in recovered.batch_offsets().iter().enumerate() {
         let offset = *offset as usize;
@@ -301,10 +296,7 @@ fn every_truncation_rejects_partial_group() {
     let group = CompleteGroup::new(&shape(), vec![batch(3, 1), batch(4, 2)], bl, gl).unwrap();
     let frame = Bytes::from(frame_of(&group));
     for cut in 0..frame.len() {
-        assert!(
-            decode(&shape(), frame.slice(..cut), bl, gl).is_err(),
-            "cut {cut}"
-        );
+        assert!(decode(frame.slice(..cut)).is_err(), "cut {cut}");
     }
 }
 
@@ -451,9 +443,9 @@ fn group_decoder_reports_each_defect() {
         (trailing, Some(GroupError::TrailingBytes)),
     ] {
         match error {
-            Some(error) => assert_eq!(decode(&shape(), bytes, bl, gl).unwrap_err(), error),
+            Some(error) => assert_eq!(decode(bytes).unwrap_err(), error),
             None => assert_eq!(
-                decode(&shape(), bytes, bl, gl).unwrap().batches()[0].encoded(),
+                decode(bytes).unwrap().batches()[0].encoded(),
                 group.batches()[0].encoded()
             ),
         }
@@ -477,15 +469,7 @@ fn group_decoder_reports_each_defect() {
         ),
     ] {
         assert_eq!(
-            CompleteGroup::decode(
-                &shape(),
-                &other_stream,
-                offset,
-                valid.clone().into(),
-                bl,
-                gl
-            )
-            .unwrap_err(),
+            CompleteGroup::accept(&other_stream, offset, valid.clone().into()).unwrap_err(),
             GroupError::Frame(FrameError::FrameCrc)
         );
     }
@@ -500,7 +484,7 @@ fn immutable_groups_can_be_decoded_concurrently() {
         for _ in 0..4 {
             scope.spawn(|| {
                 for _ in 0..16 {
-                    let decoded = decode(&shape(), frame.clone(), bl, gl).unwrap();
+                    let decoded = decode(frame.clone()).unwrap();
                     assert_eq!(decoded.batch_offsets(), group.batch_offsets());
                 }
             });
@@ -510,16 +494,15 @@ fn immutable_groups_can_be_decoded_concurrently() {
 
 #[test]
 fn bytes_shorter_than_the_frame_header_are_truncated() {
-    let (bl, gl) = limits();
     for length in [0, 1, FRAME_HEADER_LEN - 1] {
         assert_eq!(
-            decode(&shape(), vec![0u8; length], bl, gl).unwrap_err(),
+            decode(vec![0u8; length]).unwrap_err(),
             GroupError::Frame(FrameError::Truncated)
         );
     }
     // A zero header declares no frame.
     assert_eq!(
-        decode(&shape(), vec![0u8; FRAME_HEADER_LEN], bl, gl).unwrap_err(),
+        decode(vec![0u8; FRAME_HEADER_LEN]).unwrap_err(),
         GroupError::Frame(FrameError::Malformed)
     );
 }
@@ -596,7 +579,7 @@ fn owned_decode_is_byte_identical_to_the_copied_member_path() {
                 frame.range_of_slice(copied[0].encoded().as_ref()).is_none(),
                 "the copying oracle must not share the frame: {context}"
             );
-            let owned = decode(&shape, frame.clone(), bl, gl).unwrap();
+            let owned = decode(frame.clone()).unwrap();
             assert_eq!(
                 owned.batch_offsets(),
                 group.batch_offsets(),
@@ -647,7 +630,7 @@ fn owned_decode_rejects_every_corrupted_frame_byte() {
         let mut bytes = frame.clone();
         bytes[index] ^= 0x80;
         assert!(
-            decode(&shape(), bytes, bl, gl).is_err(),
+            decode(bytes).is_err(),
             "byte {index} of the frame must be rejected"
         );
     }
@@ -668,7 +651,7 @@ fn owned_decode_checks_every_record_crc_behind_a_valid_frame_crc() {
             + descriptor.len as usize;
         bytes[entry_end - 1] ^= 1;
         assert_eq!(
-            decode(&shape(), bytes, bl, gl).unwrap_err(),
+            decode(bytes).unwrap_err(),
             GroupError::Frame(FrameError::RecordCrc)
         );
     }

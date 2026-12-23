@@ -253,10 +253,10 @@ fn owned_decode_reuses_exact_buffer_and_arbitrary_decode_detaches_mmap() {
 }
 
 /// The window of an accepted frame is decoded in place. Frame acceptance has
-/// checked its record CRCs, so only the structure and the schema are checked
-/// here; a copying decode checks the CRCs too.
+/// checked its record CRCs, so only the structure is checked here; a copying
+/// decode checks the CRCs and the schema too.
 #[test]
-fn accepted_window_decode_slices_it_without_copying_and_keeps_the_shape_checks() {
+fn accepted_window_decode_slices_it_without_copying() {
     let original = batch(vec![
         put(b"shared value"),
         Mutation::Delete {
@@ -267,8 +267,7 @@ fn accepted_window_decode_slices_it_without_copying_and_keeps_the_shape_checks()
     let owner = Bytes::from(original.encoded().as_ref().to_vec());
     let window = owner.slice(..);
     let pointer = window.as_ptr();
-    let decoded =
-        CompleteBatch::from_accepted(&shape(), &stream(), window.clone(), limits()).unwrap();
+    let decoded = CompleteBatch::from_accepted(&stream(), window.clone()).unwrap();
     assert_eq!(
         decoded.encoded().as_ptr(),
         pointer,
@@ -286,22 +285,16 @@ fn accepted_window_decode_slices_it_without_copying_and_keeps_the_shape_checks()
     );
     for cut in 0..window.len() {
         assert!(
-            CompleteBatch::from_accepted(&shape(), &stream(), window.slice(..cut), limits())
-                .is_err(),
+            CompleteBatch::from_accepted(&stream(), window.slice(..cut)).is_err(),
             "cut {cut}"
         );
     }
     let mut trailing = original.encoded().to_vec();
     trailing.push(0);
     assert_eq!(
-        CompleteBatch::from_accepted(&shape(), &stream(), trailing.into(), limits()).unwrap_err(),
+        CompleteBatch::from_accepted(&stream(), trailing.into()).unwrap_err(),
         CodecError::TrailingBytes
     );
-    let wrong_shape = KeyShape::new_single(8, 1, KeyType::uniform(1));
-    assert!(matches!(
-        CompleteBatch::from_accepted(&wrong_shape, &stream(), window, limits()),
-        Err(CodecError::InvalidKeyLength { .. })
-    ));
     // Every byte of a record is checked by the copying decoder. The batch
     // header is covered by the frame around the batch.
     for index in HEADER_LEN..original.encoded().len() {

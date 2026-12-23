@@ -284,7 +284,8 @@ impl MemberBatch {
     }
 }
 
-/// A whole accepted frame. Batch addresses are in `receipts`.
+/// A whole accepted frame. Batch addresses are in `receipts`. No schema applied:
+/// a reader that uses the keys checks them.
 #[derive(Clone, Debug)]
 pub struct DecodedGroup {
     pub group: CompleteGroup,
@@ -649,20 +650,14 @@ impl PartitionLog {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }
         let bytes = self.read_bytes(file, offset, frame_len)?;
-        let shape = self.shape.load();
-        let group = CompleteGroup::decode(
-            shape.as_ref(),
-            &log_stream(self.config()),
-            offset,
-            bytes,
-            BatchLimits::UNBOUNDED,
-            GroupLimits::UNBOUNDED,
-        )
-        .map_err(|error| match error {
-            // Not a frame: the same verdict as an invalid boundary.
-            GroupError::Frame(_) => StorageError::Invalid(FRAME_BOUNDARY),
-            error => error.into(),
-        })?;
+        let group =
+            CompleteGroup::accept(&log_stream(self.config()), offset, bytes).map_err(|error| {
+                match error {
+                    // Not a frame: the same verdict as an invalid boundary.
+                    GroupError::Frame(_) => StorageError::Invalid(FRAME_BOUNDARY),
+                    error => error.into(),
+                }
+            })?;
         let position = WalPosition::new(offset, frame_len as u32);
         let mut receipts = Vec::with_capacity(group.batches().len());
         for (batch, member) in group.batches().iter().zip(group.batch_offsets()) {

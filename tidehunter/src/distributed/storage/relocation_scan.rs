@@ -152,6 +152,9 @@ impl PartitionLog {
                 if receipt.address().offset >= end {
                     break;
                 }
+                // Recovery accepts frames without the schema; reducing a key
+                // needs it.
+                batch.validate_for(&shape, BatchLimits::UNBOUNDED)?;
                 let mut puts = Vec::new();
                 for (index, mutation) in batch.mutations().iter().enumerate() {
                     let Mutation::Put { keyspace, key, .. } = mutation else {
