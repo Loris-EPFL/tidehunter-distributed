@@ -31,6 +31,15 @@ Sequence: admission and grouping (`remote_db/write_core/{sequencer,owner_queue,w
 leased NVMe-oF extent (`write_core/worker.rs`) → owner page-cache publication
 → logical version (`write_core/publisher.rs`). A group is the completeness
 boundary; one group holds whole batches with independent inner CRC frames.
+
+Every write call is a new write. The coordinator keeps no caller operation id,
+no registry of writes in flight and no window of published writes, as
+single-node (`db.rs` `do_write_batch`). The 16-byte id field of a batch header
+holds `(epoch, sequence)` of its version (`types.rs` `BatchId::of_version`). A
+write whose outcome is unknown at its deadline returns an error with its
+version and may still be published. A repeat of the call is a second write with
+a later version.
+
 Backpressure: bounded pending batches/bytes (`RemoteDatabaseConfig`:
 `max_pending_batches`, `max_pending_bytes`, `owner_append_occupancy`,
 `coordinator_lease_ms`); the drain is the ack barrier. Foreground writes take the shared write gate only.
@@ -256,11 +265,8 @@ tier and is tracked. A stored region names only positions that are owner-synced;
 (`storage/wal_replay.rs`) validates everything inside the persisted root. It
 adopts complete valid frames beyond the root across skip markers. It stops at
 the first invalid frame and discards the tail after it, as native WAL replay
-does (owner decision, 2026-11-20). The recent-receipt window
-(`storage/history.rs`) serves retries only and is never persisted. After a
-restart the window is empty, exactly as on a single node. A retry of an
-unknown version is then applied again as a new write (accepted, owner
-decision, 2026-11-20).
+does (owner decision, 2026-11-20). The owner's recent-receipt window
+(`storage/history.rs`) is never persisted and is empty after a restart.
 
 | Owner event | Result | Operator action |
 |---|---|---|
@@ -552,10 +558,7 @@ Accepted weakenings against the Exact index (owner decision, 2026-11-20):
 
 - The member CRC-32 replaces the reference digests as the value integrity check.
 - Iterators are live; there is no retained view of an older cut for a scan.
-- A retry of a batch that left the retry window applies again, as a new batch
-  under a new version, also on an owner that still holds the first one. An owner
-  keeps both receipts; a lookup by operation id names the newer.
-- After a restart, the retry window is empty until new batches fill it.
+- A repeated write call applies again, as a new batch under a new version.
 
 ## 11. Test surfaces
 
