@@ -674,4 +674,3 @@ fn node_wal_prewrite_defaults_on_and_is_always_serialized() {
         "an absent key is the prewrite default"
     );
 }
-

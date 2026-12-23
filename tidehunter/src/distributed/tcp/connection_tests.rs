@@ -223,4 +223,3 @@ fn a_parked_exchange_refuses_the_replacement_until_it_clears() {
         "the replacement installed a usable session"
     );
 }
-

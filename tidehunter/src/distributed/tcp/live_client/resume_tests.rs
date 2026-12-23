@@ -3835,9 +3835,8 @@ fn a_status_handshake_behind_a_parked_owner_control_ends_at_its_deadline() {
 
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
     let (endpoint, tls, partition) = (&fixture.endpoint, &fixture.tls, &fixture.config.partition);
-    let connect = |timeout| {
-        Client::connect(endpoint, tls, timeout, partition.clone(), &shape).map(drop)
-    };
+    let connect =
+        |timeout| Client::connect(endpoint, tls, timeout, partition.clone(), &shape).map(drop);
     std::thread::scope(|scope| {
         let (reply, bounded) = std::sync::mpsc::sync_channel(1);
         scope.spawn(move || reply.send(connect(Duration::from_secs(1))));

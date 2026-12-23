@@ -373,10 +373,7 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
                     return;
                 }
             }
-            assert!(
-                Instant::now() < deadline,
-                "the warm controls never settled"
-            );
+            assert!(Instant::now() < deadline, "the warm controls never settled");
             thread::sleep(Duration::from_millis(1));
         }
     }
