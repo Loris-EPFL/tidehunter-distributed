@@ -2643,7 +2643,7 @@ impl super::Client {
             self.progress_session()?;
             self.harvest_leased_adoption()?;
             if self.live_leased.pending.is_some() {
-                self.pause_session_poll(&mut polling);
+                self.pause_session_poll(&mut polling)?;
             }
         }
         Ok(())
@@ -2673,7 +2673,7 @@ impl super::Client {
             if self.live_leased.closing.is_some()
                 || (require_next && self.live_leased.next.is_none())
             {
-                self.pause_session_poll(&mut polling);
+                self.pause_session_poll(&mut polling)?;
             }
         }
         Ok(())
