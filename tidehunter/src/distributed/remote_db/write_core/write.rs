@@ -816,12 +816,8 @@ impl WriteCore {
                     self.write_timeline
                         .batch(sample, batch.id().operation, version);
                 }
-                self.write_timeline.batch_event(
-                    version,
-                    WriteTimelineStage::Prepared,
-                    None,
-                    None,
-                );
+                self.write_timeline
+                    .batch_event(version, WriteTimelineStage::Prepared, None, None);
                 let last_mutation = batch
                     .mutation_version(batch.mutations().len() - 1)
                     .ok_or_else(|| LocalDbError::new("empty admitted batch"))?;

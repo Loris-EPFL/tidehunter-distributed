@@ -1379,9 +1379,8 @@ fn a_lost_reply_keeps_the_existing_failure_contract() {
     let connection = Arc::clone(&db.core.clients[0].client);
     let mut held = connection.lock();
     held.leased_test_fail_write(-libc::EIO);
-    let versions = writes.map(|(key, value)| {
-        on_owner(0, || db.submit(vec![put(key, value)])).unwrap()
-    });
+    let versions =
+        writes.map(|(key, value)| on_owner(0, || db.submit(vec![put(key, value)])).unwrap());
     drop(held);
     assert!(db.drain().is_err());
     assert!(db.core.ensure_healthy().is_err());
@@ -1393,9 +1392,8 @@ fn a_lost_reply_keeps_the_existing_failure_contract() {
     drop(connection);
     let mut reopened = fixture.open();
     // The same writes are two new writes of a later epoch.
-    let repeated = writes.map(|(key, value)| {
-        on_owner(0, || reopened.submit(vec![put(key, value)])).unwrap()
-    });
+    let repeated =
+        writes.map(|(key, value)| on_owner(0, || reopened.submit(vec![put(key, value)])).unwrap());
     for (repeated, recorded) in repeated.iter().zip(&versions) {
         assert!(repeated.epoch > recorded.epoch);
     }
