@@ -981,6 +981,33 @@ impl Drop for McsHistogramRefTimer<'_> {
     }
 }
 
+/// [`McsHistogramRefTimer`] for a microsecond counter.
+#[cfg(feature = "experimental-distributed")]
+pub(crate) struct McsCounterRefTimer<'a> {
+    counter: &'a MetricIntCounter,
+    start: Option<Instant>,
+}
+
+#[cfg(feature = "experimental-distributed")]
+impl MetricIntCounter {
+    /// The borrowing form of [`TimerExt::mcs_timer`].
+    pub(crate) fn mcs_timer_ref(&self) -> McsCounterRefTimer<'_> {
+        McsCounterRefTimer {
+            counter: self,
+            start: self.inner.is_some().then(Instant::now),
+        }
+    }
+}
+
+#[cfg(feature = "experimental-distributed")]
+impl Drop for McsCounterRefTimer<'_> {
+    fn drop(&mut self) {
+        if let Some(start) = self.start.take() {
+            self.counter.inc_by(start.elapsed().as_micros() as u64)
+        }
+    }
+}
+
 impl TimerExt for MetricIntCounter {
     fn mcs_timer(self) -> impl Drop {
         McsCounterTimer {

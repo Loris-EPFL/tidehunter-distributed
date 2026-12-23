@@ -16,7 +16,7 @@ pub mod frontier;
 #[cfg(test)]
 mod tests;
 
-use frontier::{FrontierConfig, SyncPolicy};
+use frontier::FrontierConfig;
 
 fn reject_removed_durability_tier<'de, D>(deserializer: D) -> Result<(), D::Error>
 where
@@ -32,7 +32,6 @@ where
 #[derive(serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct DurabilityConfigInput {
-    max_unsynced_age_ms: Option<u64>,
     max_pending_completions: usize,
     #[serde(deserialize_with = "reject_removed_durability_tier")]
     tier: (),
@@ -41,7 +40,6 @@ struct DurabilityConfigInput {
 impl Default for DurabilityConfigInput {
     fn default() -> Self {
         Self {
-            max_unsynced_age_ms: None,
             max_pending_completions: FrontierConfig::DEFAULT_MAX_PENDING,
             tier: (),
         }
@@ -55,7 +53,6 @@ impl<'de> serde::Deserialize<'de> for DurabilityConfig {
     {
         let input = DurabilityConfigInput::deserialize(deserializer)?;
         Ok(Self {
-            max_unsynced_age_ms: input.max_unsynced_age_ms,
             max_pending_completions: input.max_pending_completions,
         })
     }
@@ -64,10 +61,6 @@ impl<'de> serde::Deserialize<'de> for DurabilityConfig {
 /// Engine configuration of the durability layer. Every field has the native default.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct DurabilityConfig {
-    /// Opt-in: also sync once the oldest unsynced byte is this old (milliseconds). `None`
-    /// (default) is native Tidehunter: sync only when a WAL fragment is finalized, or on
-    /// demand (explicit flush, checkpoint capture).
-    pub max_unsynced_age_ms: Option<u64>,
     /// Capacity of each owner's out-of-order completion buffer.
     pub max_pending_completions: usize,
 }
@@ -75,7 +68,6 @@ pub struct DurabilityConfig {
 impl Default for DurabilityConfig {
     fn default() -> Self {
         Self {
-            max_unsynced_age_ms: None,
             max_pending_completions: FrontierConfig::DEFAULT_MAX_PENDING,
         }
     }
@@ -89,10 +81,7 @@ impl DurabilityConfig {
         FrontierConfig {
             start,
             max_pending: self.max_pending_completions,
-            policy: SyncPolicy {
-                fragment_bytes,
-                max_unsynced_age_ms: self.max_unsynced_age_ms,
-            },
+            fragment_bytes,
         }
     }
 }

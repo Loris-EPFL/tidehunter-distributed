@@ -44,41 +44,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// When the syncer runs without a waiter.
-///
-/// Native Tidehunter syncs a WAL map (fragment) when it is finalized and has no other
-/// trigger (paper §3.1). The default policy is the same: the syncer runs when the appended
-/// frontier crosses a fragment boundary. This is a sync trigger, not a lag bound: a stalled
-/// or slow fsync cannot be interrupted, and writes accumulate meanwhile without backpressure.
-/// Waiters (explicit flush, checkpoint capture) and a queued nudge barrier demand
-/// ([`Frontier::request_barrier_sync`]) always trigger an immediate sync in addition.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SyncPolicy {
-    /// Size of the owner WAL fragment. Crossing a multiple of it triggers a sync.
-    /// Must be at least 1. Read it from the owner storage configuration.
-    pub fragment_bytes: u64,
-    /// Opt-in extra trigger, stronger than native, not a hard bound: also start a sync once
-    /// the oldest unsynced appended byte is this old (milliseconds). `None` (the default) matches native Tidehunter.
-    pub max_unsynced_age_ms: Option<u64>,
-}
-
-impl SyncPolicy {
-    /// The native cadence for an owner WAL with fragments of `fragment_bytes`.
-    #[must_use]
-    pub const fn native(fragment_bytes: u64) -> Self {
-        Self {
-            fragment_bytes,
-            max_unsynced_age_ms: None,
-        }
-    }
-
-    #[must_use]
-    pub fn max_unsynced_age(self) -> Option<Duration> {
-        self.max_unsynced_age_ms.map(Duration::from_millis)
-    }
-}
-
 /// Construction parameters of one [`Frontier`].
+///
+/// Without a waiter the syncer runs as native Tidehunter: when the appended frontier
+/// crosses a fragment boundary, a finalized WAL map (paper §3.1). This is a sync trigger,
+/// not a lag bound: a stalled or slow fsync cannot be interrupted, and writes accumulate
+/// meanwhile without backpressure. Waiters (explicit flush, checkpoint capture) and a
+/// queued nudge barrier demand ([`Frontier::request_barrier_sync`]) always trigger an
+/// immediate sync in addition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrontierConfig {
     /// First position of the tracked WAL range: the recovered durable end of the owner WAL.
@@ -86,7 +59,9 @@ pub struct FrontierConfig {
     pub start: u64,
     /// Capacity of the out-of-order completion buffer. Must be at least 1.
     pub max_pending: usize,
-    pub policy: SyncPolicy,
+    /// Size of the owner WAL fragment. Crossing a multiple of it triggers a sync.
+    /// Must be at least 1. Read it from the owner storage configuration.
+    pub fragment_bytes: u64,
 }
 
 impl FrontierConfig {
@@ -98,7 +73,7 @@ impl FrontierConfig {
         Self {
             start,
             max_pending: Self::DEFAULT_MAX_PENDING,
-            policy: SyncPolicy::native(fragment_bytes),
+            fragment_bytes,
         }
     }
 }
@@ -238,6 +213,9 @@ struct State {
     parked_flush_waits: u64,
     #[cfg(test)]
     undue_rounds: u64,
+    /// Completions that woke the syncer. Test observation only.
+    #[cfg(test)]
+    completion_wakes: u64,
 }
 
 /// The appended frontier at the instant the syncer picked its fsync target.
@@ -251,7 +229,7 @@ pub(super) struct Capture {
 /// See the module documentation.
 pub struct Frontier {
     max_pending: usize,
-    policy: SyncPolicy,
+    fragment_bytes: u64,
     /// Mirror of `State::appended_end`; `Release` store under the lock, `Acquire` load.
     appended: AtomicU64,
     /// Mirror of `State::synced_end`; same ordering.
@@ -259,7 +237,7 @@ pub struct Frontier {
     state: Mutex<State>,
     /// Notified when the synced frontier advances, on syncer exit and on failure.
     synced_cv: Condvar,
-    /// Wakes the single syncer: appended advanced, demand rose, stop, or failure.
+    /// Wakes the single syncer: an append finished a fragment, demand rose, stop, or failure.
     syncer_cv: Condvar,
     /// Notified when the pending buffer shrinks, on stop and on failure.
     space_cv: Condvar,
@@ -276,12 +254,12 @@ impl Frontier {
     }
 
     pub fn with_config(config: FrontierConfig) -> Result<Arc<Self>, FrontierError> {
-        if config.max_pending == 0 || config.policy.fragment_bytes == 0 {
+        if config.max_pending == 0 || config.fragment_bytes == 0 {
             return Err(FrontierError::InvalidConfig);
         }
         Ok(Arc::new(Self {
             max_pending: config.max_pending,
-            policy: config.policy,
+            fragment_bytes: config.fragment_bytes,
             appended: AtomicU64::new(config.start),
             synced: AtomicU64::new(config.start),
             state: Mutex::new(State {
@@ -304,6 +282,8 @@ impl Frontier {
                 parked_flush_waits: 0,
                 #[cfg(test)]
                 undue_rounds: 0,
+                #[cfg(test)]
+                completion_wakes: 0,
             }),
             synced_cv: Condvar::new(),
             syncer_cv: Condvar::new(),
@@ -406,11 +386,21 @@ impl Frontier {
                 if st.pending.front().is_some_and(|next| next.start < end) {
                     return Err(FrontierError::Overlap);
                 }
+                let before = st.appended_end;
                 self.advance(st, completion);
                 // A blocked writer proceeds when the buffer drains or when the
                 // frontier reaches its start, so every advance wakes them.
                 self.space_cv.notify_all();
-                self.syncer_cv.notify_one();
+                // An append makes a sync due only when it finishes a fragment;
+                // demands and stop wake the syncer themselves. A busy syncer
+                // reads the frontier again before it waits.
+                if st.appended_end / self.fragment_bytes > before / self.fragment_bytes {
+                    #[cfg(test)]
+                    {
+                        st.completion_wakes += 1;
+                    }
+                    self.syncer_cv.notify_one();
+                }
                 return Ok(());
             }
             let at = st.pending.partition_point(|queued| queued.start < start);
@@ -651,8 +641,14 @@ impl Frontier {
         self.state.lock().undue_rounds
     }
 
-    /// Test barrier: block until the syncer has evaluated its cadence with unsynced data
-    /// and found nothing due, more times than `baseline` (read through
+    /// Test hook: how many completions woke the syncer.
+    #[cfg(test)]
+    pub(super) fn completion_wakes(&self) -> u64 {
+        self.state.lock().completion_wakes
+    }
+
+    /// Test barrier: wake the syncer and block until it has evaluated its cadence with
+    /// unsynced data and found nothing due, more times than `baseline` (read through
     /// [`Frontier::undue_rounds`] before the completion under test). Panics with a message
     /// if `deadline` (a hang guard, never a premise) passes first.
     ///
@@ -661,6 +657,12 @@ impl Frontier {
     /// because the syncer was merely late.
     #[cfg(test)]
     pub(super) fn wait_undue_rounds_above(&self, baseline: u64, deadline: Instant) {
+        // A completion inside a fragment does not wake the syncer; this wake is the
+        // spurious one the syncer must tolerate. The lock keeps it from being lost.
+        {
+            let _state = self.state.lock();
+            self.syncer_cv.notify_one();
+        }
         self.wait_test_counter("undue syncer rounds", baseline + 1, deadline, |st| {
             st.undue_rounds
         });
@@ -805,22 +807,17 @@ impl Frontier {
                 return None;
             }
             if st.appended_end > st.synced_end || st.barrier_demand {
-                let now = Instant::now();
-                let since = st.unsynced_since.unwrap_or(now);
-                let age = now.saturating_duration_since(since);
                 let lag_bytes = st.appended_end - st.synced_end;
                 // A fragment finalized since the last sync: the appended frontier is past
                 // a fragment boundary that lies above the synced frontier.
-                let finalized = st.appended_end - st.appended_end % self.policy.fragment_bytes;
+                let finalized = st.appended_end - st.appended_end % self.fragment_bytes;
                 let due = st.stopping
                     || st.barrier_demand
                     || st.demand_end > st.synced_end
-                    || finalized > st.synced_end
-                    || self
-                        .policy
-                        .max_unsynced_age()
-                        .is_some_and(|bound| age >= bound);
+                    || finalized > st.synced_end;
                 if due {
+                    let now = Instant::now();
+                    let age = now.saturating_duration_since(st.unsynced_since.unwrap_or(now));
                     let lag_batches = st.appended_batches - st.synced_batches;
                     let c = &mut st.counters;
                     c.peak_lag_bytes = c.peak_lag_bytes.max(lag_bytes);
@@ -837,18 +834,8 @@ impl Frontier {
                     st.undue_rounds += 1;
                     self.parked_cv.notify_all();
                 }
-                // Fragment, demand, stop and failure changes notify the syncer; only the
-                // opt-in age bound needs a timed wait.
-                match self
-                    .policy
-                    .max_unsynced_age()
-                    .and_then(|bound| since.checked_add(bound))
-                {
-                    Some(wake) => {
-                        self.syncer_cv.wait_until(&mut st, wake);
-                    }
-                    None => self.syncer_cv.wait(&mut st),
-                }
+                // Fragment, demand, stop and failure changes notify the syncer.
+                self.syncer_cv.wait(&mut st);
             } else if st.stopping {
                 return None;
             } else {

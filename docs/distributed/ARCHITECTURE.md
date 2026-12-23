@@ -117,7 +117,7 @@ it.
 |---|---|
 | Control session lost, or a write deadline passed | Resumed: the coordinator reconnects, asks how far each extent is adopted and rewrites only the rest |
 | Data queue could not be opened, no write outstanding | Resumed |
-| Data path lost with writes outstanding (a failed or cancelled device write) | The database stops: a late older page image could erase a confirmed frame. Reopen |
+| Data path lost under an open write queue (a failed or cancelled device write, or a lost controller, which reads share) | The database stops: a late older page image could erase a confirmed frame. Reopen |
 
 ### 2.5 One path per WAL subsystem
 
