@@ -799,7 +799,7 @@ impl WriteCore {
             slot.done.notify_all();
             drop(data);
             if let Some(charge) = charge {
-                drop(ChargeToken::new(self, charge));
+                ChargeToken::new(self).add(charge);
             }
         }
         // Every floor shard is gated and notified, so a caller that registered

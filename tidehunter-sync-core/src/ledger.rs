@@ -117,10 +117,6 @@ fn pack(high: usize, low: usize) -> u64 {
     ((high as u64) << LOW_BITS).wrapping_add(low as u64)
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "both halves hold counts of 64-bit machines"
-)]
 fn unpack(word: u64) -> (usize, usize) {
     ((word >> LOW_BITS) as usize, (word & LOW_MASK) as usize)
 }

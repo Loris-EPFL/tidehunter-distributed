@@ -1,6 +1,8 @@
 //! Shuttle models of the ledger protocol with the queue a caller puts behind it:
 //! grants never exceed a limit, and a waiter that fits is woken.
 
+#![expect(clippy::expect_used, reason = "a model fails by panicking")]
+
 use super::{Charge, Ledger, Limits};
 use crate::sync::{Arc, AtomicUsize, Condvar, Mutex, Ordering, PoisonError};
 use shuttle::thread;
