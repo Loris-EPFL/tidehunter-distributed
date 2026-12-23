@@ -3099,7 +3099,7 @@ impl PartitionLog {
     }
 
     /// The same bound for a stream the owner has not recovered since it
-    /// restarted: its WAL files above the durable end its root records. The
+    /// restarted: its WAL files above the durable end its root records, as the
     /// pages the previous process left may still be dirty.
     pub(crate) fn stored_unsynced_bytes_bound(
         path: &Path,

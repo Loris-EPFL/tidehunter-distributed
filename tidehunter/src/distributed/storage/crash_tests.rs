@@ -73,7 +73,7 @@ fn batch(config: &PartitionConfig, sequence: u64) -> CompleteBatch {
 fn durable_inside_a_later_file(path: &Path, config: &PartitionConfig) -> (PartitionLog, u64) {
     let log = PartitionLog::create(path, config.clone(), &shape(), metrics()).unwrap();
     let mut persisted = false;
-    for n in 0..12 {
+    for n in 0..48 {
         let receipt = log
             .append_complete_batch(authority(config), &batch(config, n))
             .unwrap();
@@ -84,7 +84,7 @@ fn durable_inside_a_later_file(path: &Path, config: &PartitionConfig) -> (Partit
     }
     let durable = log.state.lock().durable_end;
     let appended = log.state.lock().appended_end;
-    assert!(durable > config.wal_file_bytes && durable % config.wal_file_bytes != 0);
+    assert!(durable > config.wal_file_bytes && !durable.is_multiple_of(config.wal_file_bytes));
     assert!(appended / config.wal_file_bytes > durable / config.wal_file_bytes);
     (log, durable)
 }
