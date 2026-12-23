@@ -1352,7 +1352,9 @@ fn flush_waiting_when_the_cut_stops_returns_the_stopped_error() {
         "expected the stopped error, not a timeout: {error}"
     );
     assert!(!error.is_durable_cut_failed());
-    db.shutdown().unwrap();
+    // The final region store cannot wait for a stopped cut, and shutdown says so.
+    let error = db.shutdown().expect_err("the final store did not happen");
+    assert!(error.to_string().contains("durable cut stopped"), "{error}");
 }
 
 /// A wedged owner persist bounds `flush_durable` by the configured timeout and
