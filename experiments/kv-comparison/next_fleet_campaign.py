@@ -479,7 +479,9 @@ def cloud_spec(selection, drops=()):
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
         "max_extension_seconds": fair_campaign.MAX_EXTENSION_SECONDS,
         "reservation_hours": hours, "owner_hosts": fleet["owners"],
-        "continue_on_case_failure": True, "max_failed_cases": 0,
+        # A failed case is retried once and then listed; the window stops only on an
+        # infrastructure error, a failed check case or wrong data.
+        "continue_on_case_failure": True, "max_failed_cases": len(cells),
         "case_telemetry": True,
         "host_setup": {"apply": True,
                        "dirty_bytes": 2 * fair_campaign.GIB,
