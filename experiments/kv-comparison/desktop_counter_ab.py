@@ -349,8 +349,16 @@ class LocalHarnessController:
         nonce = os.urandom(16).hex()
         if "launch_nonce: ''" not in launch_text:
             raise RuntimeError("launch.yaml has no empty launch_nonce")
-        launch_path.write_text(
-            launch_text.replace("launch_nonce: ''", f"launch_nonce: '{nonce}'"))
+        launch_text = launch_text.replace("launch_nonce: ''", f"launch_nonce: '{nonce}'")
+        if "owner_wal_prewrite" in job:
+            wanted = "true" if cloud_controller.case_owner_wal_prewrite(job) else "false"
+            launch_text, found = re.subn(r"\bwal_prewrite: (true|false)\b",
+                                         "wal_prewrite: " + wanted, launch_text)
+            if found != 1:
+                raise RuntimeError("launch.yaml has no single wal_prewrite")
+            self.proof.dump(directory / "owner-settings.json",
+                            {"wal_prewrite": [wanted == "true"]})
+        launch_path.write_text(launch_text)
         partition = int(self.ppr.yaml_scalar(launch_path.read_text(), "partition"))
         ready_file = Path(self.ppr.yaml_scalar(launch_path.read_text(), "ready_file"))
         self.stop_file = Path(self.ppr.yaml_scalar(launch_path.read_text(), "stop_file"))

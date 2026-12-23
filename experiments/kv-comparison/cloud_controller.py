@@ -5618,7 +5618,7 @@ class Controller:
         live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
         prep = external_prepare_input(self.config, job, guest_root,
                                       storage_batches=storage_batches, binary_seal=binary_seal)
-        receipts, nonces = {}, {}
+        receipts, nonces, prewrite = {}, {}, {}
         dump(directory / "prepare-input.json", prep)
         prepared = directory / "prepared"
         command([str(executable), "--prepare-external-case", directory / "prepare-input.json", "--output", prepared],
@@ -5677,6 +5677,7 @@ class Controller:
                     raise SafetyError("prepared live target is missing or differs from selected transport")
             elif "host" in launch or launch.get("node", {}).get("live_target") is not None:
                 raise SafetyError("unexpected live target in non-live campaign case")
+            prewrite[index] = cloud_campaign.owner_launch_config(launch)["wal_prewrite"]
             launch["launch_nonce"] = nonces[index] = secrets.token_hex(16)
             launch_path.write_text(yaml.safe_dump(launch, sort_keys=False))
             files = {"launch.yaml": launch_path}
@@ -5713,6 +5714,9 @@ class Controller:
             futures = [pool.submit(start, index) for index in range(owner_count)]
             for future in futures:
                 future.result()
+        # The owner settings the launch files carried, beside the evidence.
+        dump(directory / "owner-settings.json",
+             {"wal_prewrite": [prewrite[index] for index in range(owner_count)]})
         receipt_paths = []
         for index in range(owner_count):
             path = (directory / "owner-durability" / f"node-{index}.durability.json").absolute()
