@@ -51,7 +51,6 @@
         "grant_resolve_samples",
         "inline_installs",
         "lease_exchanges",
-        "lease_namespace_sync_ns",
         "lease_profile_samples",
         "lease_publish_ns",
         "lease_reserve_ns",

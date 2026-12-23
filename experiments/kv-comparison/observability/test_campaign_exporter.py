@@ -481,7 +481,7 @@ class CaseIdentityTests(unittest.TestCase):
         self.assertNotIn('stage="adoption_async",statistic="sum"', text)
         self.assertIn('stage="adoption_settle",statistic="sum"} 3e-08', text)
         # Run 13 first launch: the engine exports owner lease/adoption profiles and lease-ahead counts.
-        counters.update(lease_reserve_ns=60177392, lease_namespace_sync_ns=199, lease_publish_ns=2807,
+        counters.update(lease_reserve_ns=60177392, lease_publish_ns=2807,
                         lease_profile_samples=3, adopt_owner_ns=356584672, adopt_close_scan_ns=86328087,
                         adopt_close_scan_bytes=4096, adopt_profile_samples=93, extent_preleases=2,
                         extent_switch_waits=0, leased_worker_waits=20, leased_worker_wait_timeouts=1,
@@ -677,7 +677,7 @@ class CaseIdentityTests(unittest.TestCase):
         evidence = live_write_diagnostics()
         counters = dict.fromkeys(expected, 0) | evidence["profile"]["stages"]["live_nvmeof"]
         evidence["profile"]["stages"]["live_nvmeof"] = counters
-        clocks = {"lease_reserve_ns": 125_000_000, "lease_namespace_sync_ns": 250_000_000,
+        clocks = {"lease_reserve_ns": 125_000_000,
                   "lease_publish_ns": 375_000_000, "adopt_owner_ns": 500_000_000,
                   "adopt_close_scan_ns": 625_000_000}
         events = {"lease_profile_samples": 2, "adopt_profile_samples": 3,

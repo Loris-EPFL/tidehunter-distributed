@@ -147,10 +147,6 @@ class TimingPopulations(unittest.TestCase):
                      write_profile_storage_persist_wal_file_ns=40000,
                      write_profile_storage_namespace_persist_calls=1,
                      write_profile_storage_persist_namespace_ns=30000,
-                     write_profile_storage_inventory_file_persist_calls=2,
-                     write_profile_storage_persist_inventory_file_ns=14000,
-                     write_profile_storage_inventory_namespace_persist_calls=1,
-                     write_profile_storage_persist_inventory_namespace_ns=11000,
                      write_durable_receipt_publication_blocked_batches=2,
                      write_durable_receipt_publication_blocked_ns=12000,
                      write_checkpoint_count=3, write_checkpoint_ns=21000)
@@ -161,8 +157,6 @@ class TimingPopulations(unittest.TestCase):
                 ('write_profile_storage_persist_total', 10),
                 ('write_profile_storage_persist_wal_file', 10),
                 ('write_profile_storage_persist_namespace', 30),
-                ('write_profile_storage_persist_inventory_file', 7),
-                ('write_profile_storage_persist_inventory_namespace', 11),
                 ('write_durable_receipt_publication_blocked', 6), ('write_checkpoint', 7)):
             self.assertEqual(means[stage]['mean_us'], expected)
         stats['write_profile_available'] = 0
