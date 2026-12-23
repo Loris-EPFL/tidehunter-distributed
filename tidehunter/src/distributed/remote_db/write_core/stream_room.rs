@@ -25,6 +25,15 @@ pub(in crate::distributed::remote_db) struct StreamRoom {
     controller_bound: bool,
 }
 
+/// The limit a stream is full at.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::distributed::remote_db) enum Full {
+    /// [`MAX_STREAM_END`], or the RDMA controller limit below it.
+    Bytes,
+    /// Unretired WAL files.
+    Files,
+}
+
 #[derive(Default)]
 struct OwnerStream {
     /// Files of the serving stream retired so far.
@@ -49,9 +58,10 @@ impl StreamRoom {
         }
     }
 
-    /// The refusal of a batch that no owner has room for.
-    pub(in crate::distributed::remote_db) fn full_error(&self) -> &'static str {
-        if self.controller_bound {
+    /// The refusal of a batch that no owner has room for, naming the limit the
+    /// last of them hit.
+    pub(in crate::distributed::remote_db) fn full_error(&self, hit: Full) -> &'static str {
+        if hit == Full::Bytes && self.controller_bound {
             "every owner WAL stream is at the RDMA controller limit of this device; a reopen \
              starts new streams, larger wal_file_bytes or fewer owners per device raise the limit"
         } else {
@@ -59,18 +69,17 @@ impl StreamRoom {
         }
     }
 
-    /// Whether the stream of `owner`, granted up to `granted_end`, takes no
-    /// more batches. `cold` batches (relocation copies, cell drops) free space
-    /// and keep only half the reserve. Warns once at 80 percent of a limit.
+    /// The limit for which the stream of `owner`, granted up to `granted_end`,
+    /// takes no more batches, if any. `cold` batches (relocation copies, cell
+    /// drops) free space and keep only half the reserve. Warns once at 80
+    /// percent of a limit.
     pub(in crate::distributed::remote_db) fn full(
         &self,
         owner: usize,
         granted_end: u64,
         cold: bool,
-    ) -> bool {
-        let Some(stream) = self.owners.get(owner) else {
-            return false;
-        };
+    ) -> Option<Full> {
+        let stream = self.owners.get(owner)?;
         let reserve = self.reserve.load(Relaxed) >> u32::from(cold);
         let byte_limit = self.byte_limit.load(Relaxed);
         let file_limit = self.file_limit.load(Relaxed);
@@ -87,7 +96,7 @@ impl StreamRoom {
             && !stream.warned.load(Relaxed)
             && !stream.warned.swap(true, Relaxed)
         {
-            let remedy = if self.controller_bound {
+            let remedy = if self.controller_bound && end > byte_limit / 5 * 4 {
                 "the byte limit is the RDMA controller limit; a reopen starts a new stream"
             } else {
                 "relocation frees files, a reopen starts a new stream"
@@ -97,7 +106,11 @@ impl StreamRoom {
                  {byte_limit} bytes, {files} of {file_limit} unretired files); {remedy}"
             );
         }
-        end > byte_limit || files > file_limit
+        if end > byte_limit {
+            Some(Full::Bytes)
+        } else {
+            (files > file_limit).then_some(Full::Files)
+        }
     }
 
     /// Records that `files` files of the serving stream of `owner` are retired.

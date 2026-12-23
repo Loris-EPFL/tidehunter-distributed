@@ -3,7 +3,7 @@
 use super::RemoteDatabase;
 use super::copy_durable_pass_tests as relocation;
 use super::pipeline_tests::Fixture;
-use super::write_core::stream_room::StreamRoom;
+use super::write_core::stream_room::{Full, StreamRoom};
 use super::write_core::write::owner_pin::on_owner;
 use crate::distributed::codec::Mutation;
 use crate::distributed::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER;
@@ -33,8 +33,27 @@ fn present(db: &mut RemoteDatabase, key: u32) -> bool {
 fn small_wal_files_do_not_make_an_empty_stream_full() {
     // A reserve of 1 GiB is 262,144 files of 4 KiB, far above the file cap.
     let room = StreamRoom::new(1, 4096, 1 << 30, u64::MAX);
-    assert!(!room.full(0, 0, false));
-    assert!(room.full(0, 4096 * MAX_UNRETIRED_FILES_PER_OWNER, false));
+    assert_eq!(room.full(0, 0, false), None);
+    assert_eq!(
+        room.full(0, 4096 * MAX_UNRETIRED_FILES_PER_OWNER, false),
+        Some(Full::Files)
+    );
+}
+
+#[test]
+fn a_refusal_names_the_limit_that_was_hit() {
+    let subsystem = FILES_PER_SUBSYSTEM * 4096;
+    // A controller share above the file limit, as with a single owner.
+    let room = StreamRoom::new(1, 4096, 0, 24 * subsystem);
+    let hit = room
+        .full(0, 4096 * MAX_UNRETIRED_FILES_PER_OWNER + 1, false)
+        .expect("past the file limit");
+    assert!(room.full_error(hit).contains("relocation frees files"));
+    let room = StreamRoom::new(1, 4096, 0, 2 * subsystem);
+    let hit = room
+        .full(0, 2 * subsystem + 1, false)
+        .expect("past the controller limit");
+    assert!(room.full_error(hit).contains("RDMA controller limit"));
 }
 
 #[test]

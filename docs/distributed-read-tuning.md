@@ -112,9 +112,14 @@ On irdma (16383 MR, 2043 QP), no archive and the default 4 queues of 128
 
 | `wal_file_bytes` | 1 owner | 5 owners | 10 owners |
 | --- | --- | --- | --- |
-| 256 MiB | 6 TiB | 1 TiB | 512 GiB |
-| 1 GiB | 24 TiB | 4 TiB | 2 TiB |
+| 256 MiB | 4 TiB (file limit) | 1 TiB | 512 GiB |
+| 1 GiB | 16 TiB (file limit) | 4 TiB | 2 TiB |
 | 10 GiB | no limit below 32 TiB | no limit below 32 TiB | 20 TiB |
+
+An owner also holds at most 16,384 unretired WAL files. With one owner that
+limit comes before the controller limit; relocation frees files, and the error
+is then `every owner WAL stream is full; relocation frees files, a reopen starts
+new streams`.
 
 The refusal starts one write reserve, `4 x (max_pending_bytes +
 fragment_bytes)`, before these sizes. Archived data takes controllers from the
