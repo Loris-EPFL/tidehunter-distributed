@@ -16,8 +16,6 @@ pub struct LiveInlineExportStats {
     /// `LeaseLiveExtent` (kind 33): a lease without a current extent, the first
     /// after open or after a fence.
     pub lease: u64,
-    /// `AdoptLiveExtent { lease_next: true }` (kind 34): rollover preparation.
-    pub rollover: u64,
     /// `PreleaseLiveExtent` (kind 36): background lease-ahead.
     pub prelease: u64,
     /// `ResolveLiveRecords` (kind 29): the first resolution of a file without
