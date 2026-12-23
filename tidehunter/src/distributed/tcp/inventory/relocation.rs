@@ -1,6 +1,6 @@
 //! Stream lookup for the R1 relocation scan (CAPACITY-R0-R1.md §5).
 use super::*;
-use crate::distributed::storage::RelocationPage;
+use crate::distributed::storage::{RelocationCursor, RelocationPage};
 use crate::distributed::types::BatchVersion;
 
 /// Batches per relocation page; one page per owner is the coordinator's
@@ -18,13 +18,13 @@ impl NodeInventory {
         inventory: &Mutex<NodeInventory>,
         authority_generation: u64,
         source_generation: u64,
-        from: u64,
+        from: RelocationCursor,
         end: u64,
         cut: Option<BatchVersion>,
         limit: u16,
         limits: TcpLimits,
     ) -> Result<RelocationPage, TcpError> {
-        if limit == 0 || limit > MAX_RELOCATION_PAGE || from > end {
+        if limit == 0 || limit > MAX_RELOCATION_PAGE || from.offset > end {
             return Err(TcpError::new("relocation page request exceeds bound"));
         }
         if source_generation > authority_generation {
@@ -35,13 +35,7 @@ impl NodeInventory {
             .relocation_log(authority_generation, source_generation)?;
         match log {
             Some(log) => log
-                .relocation_page(
-                    from,
-                    end,
-                    cut,
-                    usize::from(limit),
-                    limits.max_frame_bytes.saturating_sub(4096),
-                )
+                .relocation_page(from, end, cut, usize::from(limit), limits.max_frame_bytes)
                 .map_err(TcpError::component),
             // An abandoned generation adopted no batch.
             None if end == 0 => Ok(RelocationPage::default()),
