@@ -714,7 +714,12 @@ impl BatchCursor {
             .ok_or(ReplaySourceError::InvalidPage(
                 "member index outside the batch mutations",
             ))?;
-        let payload_crc = member_payload_crc(&self.batch, descriptor)?;
+        let payload_crc =
+            self.batch
+                .member_payload_crc(descriptor)
+                .ok_or(ReplaySourceError::InvalidPage(
+                    "member frame outside the batch payload",
+                ))?;
         let operation_index = u32::try_from(index).map_err(|_| {
             ReplaySourceError::InvalidPage("member index exceeds the position encoding")
         })?;
@@ -744,24 +749,6 @@ impl BatchCursor {
         self.next_member += 1;
         Ok(Some(ReplayFrame::Entry { position, entry }))
     }
-}
-
-/// CRC of the member's own bytes after its framing prefix: what a read
-/// re-verifies before decoding the value. The 8 B `[len][checksum]` prefix and
-/// the native entry header are not part of it.
-fn member_payload_crc(
-    batch: &CompleteBatch,
-    descriptor: &RecordDescriptor,
-) -> Result<u32, ReplaySourceError> {
-    let start = descriptor.offset as usize + MEMBER_HEADER_LEN;
-    let end = descriptor.offset as usize + descriptor.len as usize;
-    batch
-        .encoded()
-        .get(start..end)
-        .map(crc32fast::hash)
-        .ok_or(ReplaySourceError::InvalidPage(
-            "member frame outside the batch payload",
-        ))
 }
 
 /// K-way merge of owner streams in [`BatchVersion`] order, filtered by Version

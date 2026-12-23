@@ -63,13 +63,18 @@ fn combined_checksums_pass_a_full_rehash_at_every_length() {
         for (index, descriptor) in built.record_descriptors().iter().enumerate() {
             let entry = descriptor.offset as usize + 8
                 ..descriptor.offset as usize + descriptor.len as usize;
-            let index = index as u32;
+            let crc = Some(crc32fast::hash(&built.encoded()[entry]));
+            // Carried by construction, hashed for a decoded batch.
             assert_eq!(
-                built.member_crc(index),
-                Some(crc32fast::hash(&built.encoded()[entry])),
+                built.member_payload_crc(descriptor),
+                crc,
                 "len {len} member {index}"
             );
-            assert_eq!(decoded.member_crc(index), None);
+            assert_eq!(
+                decoded.member_payload_crc(descriptor),
+                crc,
+                "len {len} decoded member {index}"
+            );
         }
     }
 }
