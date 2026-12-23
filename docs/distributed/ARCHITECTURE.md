@@ -391,8 +391,8 @@ no degraded mode.
   the 5 s keep-alive. No such bound holds while the host's keep-alives continue
   and one I/O queue stalls, while a write is blocked on the owner's disk, or for
   a controller whose keep-alive was raised to 60..=255 s for its delete. The
-  fence request waits `LIFECYCLE_TIMEOUT` (34.5 s) and retries once; a timeout
-  does not stop the drain, the owner goes on with the fence. Only files still in
+  fence request waits `LIFECYCLE_TIMEOUT` (34.5 s); a timeout does not stop the
+  drain, the owner goes on with the fence. Only files still in
   use are drained: the allocator has passed every other file, so no write into
   it is left. A drain is one disable and enable, so their number does not grow
   with the data written. Write protection still costs one admin command per

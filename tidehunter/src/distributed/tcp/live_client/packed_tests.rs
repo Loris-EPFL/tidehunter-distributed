@@ -1685,6 +1685,45 @@ fn a_full_last_page_tail_recovers_the_next_extent() {
     }
 }
 
+/// A page write the queue has no credit for waits for the write in flight
+/// instead of failing, and a run longer than the queue budget goes out in
+/// several writes.
+#[test]
+fn a_page_write_waits_for_queue_credit() {
+    let fixture = Fixture::single_partition(1 << 20);
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    let config = client.live_config.as_mut().expect("a configured writer");
+    // Room for one frame and one page write beside another, not for two page
+    // writes.
+    config.max_inflight_bytes = 16_000;
+    config.io_timeout_ms = 60_000;
+    let mut released = Vec::new();
+    let first = batch_with_value_len(&fixture, &shape, 0, 40);
+    assert!(matches!(
+        submit_packed_batch(&mut client, first, true),
+        LeasedSubmit::Submitted(_)
+    ));
+    for sequence in 1..4 {
+        let batch = batch_with_value_len(&fixture, &shape, sequence, 3000);
+        assert!(matches!(
+            submit_packed_batch(&mut client, batch, false),
+            LeasedSubmit::Submitted(_)
+        ));
+    }
+    assert_eq!(
+        client.leased_test_packed_inflight_len(),
+        1,
+        "premise: the first page write is still the only one"
+    );
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the held pages are written");
+    assert_eq!(released.len(), 4, "every frame is confirmed");
+    scan_released_frames(&client, &fixture, 4);
+}
+
 /// Submit one arbitrary batch into the packed writer without draining it.
 fn submit_packed_batch(
     client: &mut Client,
