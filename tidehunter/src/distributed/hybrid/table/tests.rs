@@ -17,7 +17,6 @@ use crate::index::index_format::{HEADER_SIZE, IndexFormat};
 use crate::index::index_table::IndexTable;
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
 use crate::large_table::Loader;
-use crate::lookup::RandomRead;
 use crate::metrics::Metrics;
 use crate::wal::PreparedWalWrite;
 use crate::wal::position::IndexPosition;
@@ -1434,7 +1433,7 @@ fn a_flushed_blob_carries_the_v5_tag_and_load_strips_it() {
 }
 
 #[test]
-fn an_untagged_or_v4_blob_is_refused_by_load_and_both_readers() {
+fn an_untagged_or_v4_blob_is_refused_by_load() {
     let dir = tempdir::TempDir::new("hybrid-blob-untagged").expect("scratch directory");
     let cuts = CutSources::new(1);
     let table = two_keyspace_table(&dir, &cuts);
@@ -1461,116 +1460,88 @@ fn an_untagged_or_v4_blob_is_refused_by_load_and_both_readers() {
         load_error.to_string().contains("no V5 format tag"),
         "{load_error}"
     );
-
-    let reader_error = table
-        .loader()
-        .index_reader(at)
-        .err()
-        .expect("untagged random reader must fail");
-    assert_eq!(
-        reader_error.kind(),
-        std::io::ErrorKind::InvalidData,
-        "{reader_error}"
-    );
-    assert!(
-        reader_error.to_string().contains("no V5 format tag"),
-        "{reader_error}"
-    );
-
-    let scan_error = table
-        .loader()
-        .index_scan_reader(at)
-        .err()
-        .expect("untagged scan reader must fail");
-    assert_eq!(
-        scan_error.kind(),
-        std::io::ErrorKind::InvalidData,
-        "{scan_error}"
-    );
-    assert!(
-        scan_error.to_string().contains("no V5 format tag"),
-        "{scan_error}"
-    );
 }
 
 #[test]
-fn a_file_path_blob_validates_its_own_tag_after_the_row_lock() {
+fn lookup_and_scan_readers_start_at_the_blob_body() {
     // Without the blob cache the reader is the file range; with it, a fill.
-    for cache_bytes in [None, Some(64 * 1024)] {
-        assert_untagged_file_blob_is_refused(cache_bytes);
+    for index_blob_cache_bytes in [None, Some(64 * 1024)] {
+        let dir = tempdir::TempDir::new("hybrid-blob-body").expect("scratch directory");
+        let cuts = CutSources::new(1);
+        let config = HybridIndexConfig {
+            frag_size: 4096,
+            wal_file_size: 16 * 1024,
+            max_maps: 3,
+            max_index_maps: Some(3),
+            index_blob_cache_bytes,
+            index_blob_cache_min_bytes: 1,
+            ..HybridIndexConfig::default()
+        };
+        let table = HybridTable::open(dir.path(), shape(), &config, cuts, Metrics::new(), &[0])
+            .expect("open table");
+        let desc = table.shape().iter_ks().next().expect("keyspace");
+        let ks = desc.id();
+        let loader = table.loader();
+        let mut data = IndexTable::<VersionPosition>::default();
+        data.insert(
+            Bytes::copy_from_slice(&[7; 4]),
+            varied(11, 1_000, 3, 0x1234_5678),
+        );
+        let at = loader.flush(ks, &data).expect("tagged blob");
+        // Move the index writer past the mmap window so the readers take the
+        // syscall path.
+        let target = 6 * config.frag_size;
+        while loader.index_writer().position() < target {
+            loader.flush(ks, &data).expect("churn the index window");
+        }
+        for reader in [
+            loader.index_reader(at).expect("lookup reader"),
+            loader.index_scan_reader(at).expect("scan reader"),
+        ] {
+            let found = desc
+                .index_format()
+                .lookup_unloaded::<VersionPosition>(desc, &reader, &[7; 4], table.metrics())
+                .expect("the file-backed reader finds its key");
+            assert_eq!(found.batch(), version(11), "{index_blob_cache_bytes:?}");
+        }
     }
 }
 
-fn assert_untagged_file_blob_is_refused(index_blob_cache_bytes: Option<usize>) {
-    let dir = tempdir::TempDir::new("hybrid-blob-file-tag").expect("scratch directory");
-    let cuts = CutSources::new(1);
-    let config = HybridIndexConfig {
-        frag_size: 4096,
-        wal_file_size: 16 * 1024,
-        max_maps: 3,
-        max_index_maps: Some(3),
-        index_blob_cache_bytes,
-        index_blob_cache_min_bytes: 1,
-        ..HybridIndexConfig::default()
-    };
-    let table = HybridTable::open(dir.path(), shape(), &config, cuts, Metrics::new(), &[0])
-        .expect("open table");
-    let desc = table.shape().iter_ks().next().expect("keyspace");
-    let ks = desc.id();
-    let loader = table.loader();
-    let mut data = IndexTable::<VersionPosition>::default();
-    data.insert(
-        Bytes::copy_from_slice(&[7; 4]),
-        varied(11, 1_000, 3, 0x1234_5678),
-    );
-    let valid_at = loader.flush(ks, &data).expect("valid tagged blob");
-    let body = desc.index_format().serialize_index(&data, desc);
-    let bad_at = write_raw_index_blob(&table, ks, body);
-    assert_ne!(valid_at, bad_at, "each blob has its own position");
-    // Move the index writer past the mmap window so both readers take the
-    // syscall path, where the tag is not read under the row lock.
-    let target = 6 * config.frag_size;
-    while loader.index_writer().position() < target {
-        loader.flush(ks, &data).expect("churn the index window");
-    }
-    let reader = loader.index_reader(valid_at).expect("open valid reader");
-    let found = desc
-        .index_format()
-        .lookup_unloaded::<VersionPosition>(desc, &reader, &[7; 4], table.metrics())
-        .expect("the file-backed valid reader finds its key");
-    assert_eq!(
-        found.batch(),
-        version(11),
-        "the file-backed blob reads its body"
-    );
+/// Lookups do not read the blob tag, so every database that can name an older
+/// blob must be refused at open.
+#[test]
+fn a_database_with_the_pre_v5_blob_format_is_refused_at_open() {
+    let fixture = Fixture::new("hybrid-pre-v5-format");
+    fixture.publish(RecordKind::Put, 7, 3, 1_000);
+    fixture.table.advance_applied(version(4));
+    fixture.cuts.set_durable(version(4));
+    fixture
+        .table
+        .snapshot_for_relocation(version(4))
+        .expect("store the region and its index blobs");
+    let Fixture { dir, table, .. } = fixture;
+    drop(table);
+    let region = dir.path().join(crate::db::CONTROL_REGION_FILE);
+    let mut bytes = std::fs::read(&region).expect("the stored region");
+    // The header is a u64 sentinel and a u32 version. Version 4 named untagged
+    // blobs of 48-byte positions.
+    bytes[8..12].copy_from_slice(&4u32.to_le_bytes());
+    std::fs::write(&region, bytes).expect("write the old version");
 
-    let bad_reader = loader
-        .index_reader(bad_at)
-        .expect("a file-backed blob opens without reading its tag under the row lock");
-    let skipped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        bad_reader.skip(0).read(0..1)
-    }));
+    let error = HybridTable::open(
+        dir.path(),
+        shape(),
+        &HybridIndexConfig::default(),
+        CutSources::new(2),
+        Metrics::new(),
+        &[0, 1],
+    )
+    .err()
+    .expect("a pre-V5 database is refused");
     assert!(
-        skipped.is_err(),
-        "a skipped reader must not return bytes of an untagged blob (cache {index_blob_cache_bytes:?})"
-    );
-    let _bad_scan = loader
-        .index_scan_reader(bad_at)
-        .expect("a file-backed scan opens without reading its tag under the row lock");
-    let context = table.contexts().ks_context(ks);
-    let cell = table.shape().ks(ks).cell_id(&[7; 4]);
-    table
-        .large_table()
-        .with_entry_for_test(context, &cell, |entry| {
-            entry.set_levels_for_test(crate::index::levels::IndexLevels::single(bad_at));
-        });
-    let error = table
-        .get(ks, &[7; 4], version(3))
-        .expect_err("a table read of the untagged blob returns a typed refusal");
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
-    assert!(
-        error.message().contains("no V5 format tag"),
-        "the deferred refusal names the missing tag: {error}"
+        error.message().contains("has version 4")
+            && error.message().contains("load the database again"),
+        "{error}"
     );
 }
 
