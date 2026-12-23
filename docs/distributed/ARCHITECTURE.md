@@ -184,7 +184,7 @@ sync poisons the stream (`storage/file_seal.rs`).
 
 ## 6. Control plane
 
-- Wire protocol **50** (`tcp.rs` `PROTOCOL`). A peer with another protocol or
+- Wire protocol **51** (`tcp.rs` `PROTOCOL`). A peer with another protocol or
   transport mode is refused; rebuild all processes together. Request and
   response tags are frozen (`tcp/wire_tag_tests.rs`).
 - Every control request has one deadline: the data timeout, or at least 34.5 s

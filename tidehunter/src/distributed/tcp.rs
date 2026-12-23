@@ -185,7 +185,10 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// which an older coordinator refuses.
 /// 50 adds to Fence the scan start of each retained generation and removes the
 /// live-frontier counters of the statistics replies (payloads change in place).
-const PROTOCOL: u32 = 50;
+/// 51 removes the inventory witness counters of the statistics replies, the
+/// lease namespace sync time and the preparation and lease sync owner events
+/// (payloads change in place).
+const PROTOCOL: u32 = 51;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
