@@ -904,7 +904,8 @@ fn a_wait_for_the_rings_of_one_owner_fails_only_its_keys() {
     let of_owner_0: Vec<Vec<u8>> = keys
         .iter()
         .zip(&owners)
-        .filter_map(|(key, &owner)| (owner == 0).then(|| key.clone()))
+        .filter(|&(_, &owner)| owner == 0)
+        .map(|(key, _)| key.clone())
         .cycle()
         .take(4 * 256)
         .collect();
