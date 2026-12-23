@@ -1939,20 +1939,6 @@ impl StorageNode {
     /// This database's geometry must fit the transport's frame bound and its
     /// largest Status reply.
     pub(crate) fn validate_limits(&self, limits: TcpLimits) -> Result<(), TcpError> {
-        if self
-            .inventory
-            .lock()
-            .config
-            .partition
-            .group_limits
-            .max_encoded_bytes
-            > limits.max_frame_bytes.saturating_sub(512)
-        {
-            return Err(TcpError::with_kind(
-                io::ErrorKind::InvalidInput,
-                "transport frame cannot carry configured complete groups",
-            ));
-        }
         // The status no longer grows with retained history; the largest reply
         // carrying generation data is a full inventory page.
         let mut largest_status = self.status()?;

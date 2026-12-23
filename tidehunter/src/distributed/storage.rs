@@ -10,6 +10,7 @@ use super::durability::frontier::FrontierError;
 use super::frame::Stream;
 use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits};
 use super::reference_directory::{DirectoryError, ReferenceDirectory, ReferenceDirectoryWriter};
+use super::MAX_FRAME_BYTES;
 use super::types::{
     BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority, ValueRecordReference,
 };
@@ -368,7 +369,17 @@ struct AdoptionRound {
     maximum_active: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-const ADOPTION_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Adoption keeps a read buffer up to this size for the next round and frees a
+/// larger one, so a large value costs its bytes only while it is read.
+const ADOPTION_RETAIN_BYTES: usize = 64 * 1024 * 1024;
+
+fn retained(buffer: Vec<u8>) -> Vec<u8> {
+    if buffer.capacity() > ADOPTION_RETAIN_BYTES {
+        Vec::new()
+    } else {
+        buffer
+    }
+}
 /// Frames one adoption round validates and publishes. The coordinator coalesces
 /// one request per this many frames too, so one round usually answers one
 /// request.
@@ -1822,7 +1833,7 @@ impl PartitionLog {
                     drop(state);
                     adoption_round_span.end_at(cursor_now);
                     drop(prepared);
-                    round.buffer = frames.into_vec();
+                    round.buffer = retained(frames.into_vec());
                     continue 'rounds;
                 }
                 let mut open = state
@@ -1864,7 +1875,7 @@ impl PartitionLog {
                 }
                 // Publication consumed every prepared frame, so no decoded slice
                 // pins the read buffer and taking it back copies nothing.
-                round.buffer = frames.into_vec();
+                round.buffer = retained(frames.into_vec());
                 let adopted_end = open.adoption.adopted_end;
                 state.open_live_extent = Some(open);
                 if let Some(error) = failure {
@@ -1966,10 +1977,10 @@ impl PartitionLog {
     }
 
     /// The longest frame adoption accepts: the group limit and the frame
-    /// header, capped at `ADOPTION_MAX_FRAME_BYTES`.
+    /// header, capped at `MAX_FRAME_BYTES`.
     fn max_live_frame(&self) -> u64 {
         ((self.config().group_limits.max_encoded_bytes + FRAME_HEADER_LEN) as u64)
-            .min(ADOPTION_MAX_FRAME_BYTES as u64)
+            .min(MAX_FRAME_BYTES as u64)
     }
 
     /// The exact length the header at `start` declares, if the shape rule
@@ -2111,7 +2122,7 @@ impl PartitionLog {
         // bytes it uses, so no zero fill.
         if buffer.len() < to {
             if buffer.capacity() < to {
-                let capacity = to.max(buffer.capacity() * 2).min(ADOPTION_MAX_FRAME_BYTES);
+                let capacity = to.max(buffer.capacity() * 2).min(MAX_FRAME_BYTES);
                 buffer.reserve_exact(capacity - buffer.len());
             }
             buffer.resize(to, 0);
@@ -2170,7 +2181,7 @@ impl PartitionLog {
         if buffer.capacity() < len as usize {
             let capacity = (len as usize)
                 .max(buffer.capacity() * 2)
-                .min(ADOPTION_MAX_FRAME_BYTES);
+                .min(MAX_FRAME_BYTES);
             buffer.reserve_exact(capacity - buffer.len());
         }
         // The whole frame is read here, including the block the boundary probe
@@ -2249,7 +2260,7 @@ impl PartitionLog {
         let step = self.publish_adoption_frame(state, open, start, len, validated)?;
         // Publication dropped the group and every slice of `frame`, so the read
         // allocation returns to the extent instead of being reallocated.
-        open.buffer = frame.into_vec();
+        open.buffer = retained(frame.into_vec());
         Ok(step)
     }
 
@@ -2376,7 +2387,7 @@ impl PartitionLog {
             return Err(StorageError::Poisoned);
         }
         open.closing = false;
-        open.buffer = buffer;
+        open.buffer = retained(buffer);
         if let Err(error) = result {
             if state.poison.is_none() {
                 state.poison = Some(if matches!(error, StorageError::IncompleteLiveFrame) {
@@ -2765,9 +2776,6 @@ impl PartitionLog {
             group.batches().len(),
             descriptor_count,
         )?;
-        if group.len() > 64 * 1024 * 1024 {
-            return Err(StorageError::Capacity);
-        }
         timing.stage(Some(WriteStage::AppendDescriptorPreparation));
         let stream = log_stream(config);
         // Refuse a frame that would reach the 45-bit stream offset bound before

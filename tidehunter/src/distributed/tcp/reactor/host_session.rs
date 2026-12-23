@@ -267,7 +267,7 @@ pub(in super::super) fn serve_host_session(
                 partition,
                 shape_yaml,
                 live_target,
-            } => core.serving().and_then(|(limits, principal)| {
+            } => core.serving().and_then(|(_, principal)| {
                 let reply = actor.submit_provision(
                     ProvisionRequest {
                         database,
@@ -277,7 +277,6 @@ pub(in super::super) fn serve_host_session(
                             live_target,
                         },
                     },
-                    limits,
                     principal,
                 )?;
                 wait_reply(&reply, deadline, shutdown).map(|ack| Response::ProvisionDatabase {

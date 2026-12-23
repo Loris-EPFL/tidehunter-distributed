@@ -11,7 +11,10 @@ fn byte_budget_counts_queued_groups_and_keeps_control_headroom() {
     assert!(budget.admits(group, group));
     assert!(!budget.admits(group * 2, group));
     assert!(!budget.admits(usize::MAX, group));
-    assert!(AppendByteBudget::new(group, 1, group).is_err());
+    // A group above the transport bound goes, and only alone.
+    let alone = AppendByteBudget::new(group, 1, group).unwrap();
+    assert!(alone.admits(0, group));
+    assert!(!alone.admits(1, group));
     assert!(AppendByteBudget::new(group * 2, 0, group).is_err());
     assert!(AppendByteBudget::add_batch_charge(64, usize::MAX).is_none());
 }

@@ -277,6 +277,10 @@ const LEASED_WAIT_CLAMP: std::time::Duration =
     std::time::Duration::from_micros(LEASED_WAIT_POLL_SLICE.as_micros() as u64 * LEASED_WAIT_POLLS);
 
 impl LiveClientConfig {
+    /// Largest page write and the size of the DMA write buffers. A larger frame
+    /// spans several writes.
+    pub(crate) const MAX_PAGE_WRITE_BYTES: usize = 16 * 1024 * 1024;
+
     /// Bytes of page writes in flight: two write windows, hard capped. The
     /// adaptive seal policy validates that its `target_inflight` writes fit.
     pub(crate) const fn page_write_budget_for(max_inflight_bytes: usize) -> usize {
@@ -3571,9 +3575,10 @@ impl super::Client {
             .min(queue_bytes.saturating_sub(4095) & !4095) as u64)
     }
 
-    /// Largest frame one lease can seal: the group byte limit, plus the frame
-    /// header, rounded up to a block, exactly as `RemoteDatabase::validate`
-    /// bounds `max_inflight_bytes`. It sizes the owned DMA write pool.
+    /// Largest page write one lease issues: the group byte limit plus the frame
+    /// header, rounded up to a block and capped at `MAX_PAGE_WRITE_BYTES`,
+    /// exactly as `RemoteDatabase::validate` bounds `max_inflight_bytes`. It
+    /// sizes the owned DMA write pool.
     fn leased_write_frame_bytes(&self) -> Result<usize, super::TcpError> {
         // A packed page write reproduces the last page's prefix and pads its
         // last page, so it can exceed the largest frame by two pages.
@@ -3582,7 +3587,7 @@ impl super::Client {
             .group_limits
             .max_encoded_bytes
             .checked_add(slack)
-            .map(|bytes| bytes & !4095)
+            .map(|bytes| (bytes & !4095).min(LiveClientConfig::MAX_PAGE_WRITE_BYTES))
             .ok_or_else(|| super::TcpError::new("live frame size overflow"))
     }
 
@@ -4677,19 +4682,8 @@ impl super::Client {
         let frame_len = group.len();
         let build_ns = build_started.map(super::elapsed_ns);
         let build_completed = build_started.map(|_| Instant::now());
-        let config = self
-            .live_config
-            .as_ref()
-            .ok_or_else(|| super::TcpError::new("live configuration missing"))?;
-        if frame_len
-            .checked_add(4095)
-            .is_none_or(|n| n > config.max_inflight_bytes)
-            || frame_len as u64 > self.expected.fragment_bytes
-            || frame_len > 64 * 1024 * 1024
-        {
-            return Err(super::TcpError::new(
-                "leased frame exceeds queue, fragment or live frame budget",
-            ));
+        if frame_len as u64 > self.expected.fragment_bytes {
+            return Err(super::TcpError::new("leased frame exceeds the fragment"));
         }
         if self.live_leased.slots.len() == self.leased_write_window()
             || self.live_leased.slots.is_full()

@@ -13,6 +13,7 @@ pub(crate) fn validate_owner_occupancy(occupancy: usize) -> Result<(), &'static 
 
 /// Charge of active plus worker-local queued groups. The session reactor also
 /// checks retained-output credit; this bound reserves headroom for controls.
+/// A group above the bound goes alone.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AppendByteBudget {
     append_limit: usize,
@@ -27,11 +28,12 @@ impl AppendByteBudget {
         let append_limit = transport_bytes
             .checked_sub(control_reserve)
             .ok_or("control reserve exceeds transport byte limit")?;
-        if control_reserve == 0 || largest_group_charge == 0 || largest_group_charge > append_limit
-        {
-            return Err("append byte budget cannot fit a complete group and control reserve");
+        if control_reserve == 0 || largest_group_charge == 0 {
+            return Err("append byte budget needs a control reserve and a group");
         }
-        Ok(Self { append_limit })
+        Ok(Self {
+            append_limit: append_limit.max(largest_group_charge),
+        })
     }
 
     /// Match TcpClient::submit_append_many: 64 bytes per command and per batch,
