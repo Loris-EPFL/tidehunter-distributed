@@ -1878,6 +1878,8 @@ impl LiveTargetManager {
         };
         let result = output
             .sync_all()
+            .and_then(|()| sync_if_present(&identity.path, File::sync_data))
+            .and_then(|()| identity.path.parent().map_or(Ok(()), sync_directory))
             .and_then(|()| publish_marker(&temp, &destination));
         if result.is_err() {
             let _ = fs::remove_file(&temp);
@@ -1898,19 +1900,32 @@ impl LiveTargetManager {
             .into_iter()
             .try_for_each(|identity| {
                 if let Some((_, temp, destination)) = self.stage_sealed(identity)? {
-                    staged.push((temp, destination));
+                    staged.push((temp, destination, identity.path.as_path()));
                 }
                 Ok(())
             })
-            .and_then(|()| in_parallel(&staged, |(temp, _)| File::open(temp)?.sync_all()))
-            // A marker gets its name only once its content is durable.
+            .and_then(|()| {
+                in_parallel(&staged, |(temp, _, wal)| {
+                    File::open(temp)?.sync_all()?;
+                    sync_if_present(wal, File::sync_data)
+                })
+            })
+            .and_then(|()| {
+                let mut directories: Vec<_> =
+                    staged.iter().filter_map(|(.., wal)| wal.parent()).collect();
+                directories.sort_unstable();
+                directories.dedup();
+                directories.into_iter().try_for_each(sync_directory)
+            })
+            // A marker gets its name only once its content, the file it
+            // names and that file's name are durable.
             .and_then(|()| {
                 staged
                     .iter()
-                    .try_for_each(|(temp, destination)| publish_marker(temp, destination))
+                    .try_for_each(|(temp, destination, _)| publish_marker(temp, destination))
             });
         if result.is_err() {
-            for (temp, _) in &staged {
+            for (temp, ..) in &staged {
                 let _ = fs::remove_file(temp);
             }
         }
@@ -2191,6 +2206,34 @@ fn create_target_id(
             Err(error)
         }
     }
+}
+
+/// Test hook: each path fails its next sync before a marker.
+#[cfg(test)]
+static FAIL_MARKED_SYNC: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+/// A sealed marker records its file's size, so the file and its name are durable
+/// before the marker is: a power loss never leaves a marker that its own file
+/// fails. A retired file or directory is unlinked already and has nothing left
+/// to sync.
+fn sync_if_present(path: &Path, sync: fn(&File) -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let mut failing = FAIL_MARKED_SYNC.lock();
+        if let Some(index) = failing.iter().position(|failed| failed == path) {
+            failing.swap_remove(index);
+            return Err(io::Error::other("injected sync failure"));
+        }
+    }
+    match File::open(path) {
+        Ok(file) => sync(&file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(path_error("sync sealed WAL", path, error)),
+    }
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    sync_if_present(path, File::sync_all)
 }
 
 /// Gives a staged, durable marker its name.

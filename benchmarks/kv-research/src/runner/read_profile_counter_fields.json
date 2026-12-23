@@ -6,6 +6,7 @@
     "read_profile_admission_parks",
     "read_profile_admission_wakes",
     "read_profile_batch_pages",
+    "read_profile_completed",
     "read_profile_enabled",
     "read_profile_limit",
     "read_profile_live_exports_prefetch_failures",

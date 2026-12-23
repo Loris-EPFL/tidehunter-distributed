@@ -758,12 +758,6 @@ fn live_retired_stream() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
     (temp, config, log)
 }
 
-/// The inventory witness file of WAL file `file` (the prefix is private to
-/// `file_inventory`).
-fn witness_path(path: &Path, file: u64) -> std::path::PathBuf {
-    path.join(format!("partition-required-wal-v1-{file:016x}"))
-}
-
 /// A'7 (a): the graceful shutdown of an owner whose sealed frame files were
 /// all retired live. `persist_scope_inner` starts at `state.durable_end`, so
 /// it reaches the retired files; it must skip them (a retired file was
@@ -820,58 +814,6 @@ fn a_graceful_shutdown_after_every_sealed_frame_file_retired_writes_the_seal_and
         &path,
         3 * FILE,
         FrontierReplay::RefusedInRetiredFile,
-    );
-}
-
-/// A'7 (b): the same shutdown with `namespace_synced_file == None`, the state
-/// a log has after its owner restarted (`recover_wal_replay` starts it at
-/// `None`). The namespace sync and the inventory witnesses then run for files
-/// `0..=last_file`, retired ones included. A witness is a file of its own, so
-/// a missing witness is recreated (counted in `inventory_witnesses`), while
-/// the others are validated and kept. The persist and reopen succeed.
-///
-/// Negative control: skip witness creation in the namespace persist.
-#[test]
-fn the_persist_past_retired_files_recreates_a_missing_witness() {
-    let (temp, config, log) = live_retired_stream();
-    let path = temp.path().join("stream");
-    for file in 0..3 {
-        assert!(
-            witness_path(&path, file).exists(),
-            "premise: witness {file} exists"
-        );
-    }
-    std::fs::remove_file(witness_path(&path, 1)).unwrap();
-    assert!(
-        !witness_path(&path, 1).exists(),
-        "premise: witness 1 is missing"
-    );
-    log.state.lock().namespace_synced_file = None;
-    let witnesses = log.state.lock().stats.inventory_witnesses;
-    log.persist_appended()
-        .unwrap_or_else(|error| panic!("the persist reached a retired file: {error:?}"));
-    for file in 0..3 {
-        assert!(
-            witness_path(&path, file).exists(),
-            "the witness of file {file}"
-        );
-    }
-    let written = log.state.lock().stats.inventory_witnesses - witnesses;
-    assert_eq!(written, 1, "exactly the missing witness was written");
-    assert_eq!(
-        log.state
-            .lock()
-            .namespace_synced_file
-            .map(|file| file.as_u64()),
-        Some(2),
-        "the namespace sync ran for the last file of the log"
-    );
-    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
-    drop(log);
-    let recovered = recover(&path, &config);
-    assert!(
-        recovered.is_retired(0).unwrap(),
-        "premise: the retirement is durable"
     );
 }
 

@@ -534,63 +534,6 @@ fn leased_metadata_pressure_finishes_declared_range() {
 }
 
 #[test]
-fn leased_namespace_and_witness_are_durable_before_export_authority() {
-    let (temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    // Inspection is the power-loss ordering oracle: a process crash alone
-    // cannot simulate loss of an unsynced directory entry or file witness.
-    assert_eq!(
-        log.state.lock().namespace_synced_file.unwrap().as_u64(),
-        extent.segment.file_index
-    );
-    assert_eq!(log.stats().namespace_syncs, 1);
-    assert_eq!(log.stats().inventory_witnesses, 1);
-    assert_eq!(log.synced_frontier(), 0);
-    assert_eq!(log.receipt_count(), 0);
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)], extent.start);
-    let file = OpenOptions::new()
-        .write(true)
-        .open(&extent.segment.path)
-        .unwrap();
-    file.write_all_at(&frame, extent.start % extent.segment.bytes)
-        .unwrap();
-    file.sync_data().unwrap();
-    drop(file);
-    drop(log);
-    let path = temp.path().join("stream");
-    let recovered =
-        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
-    assert_eq!(recovered.receipt_count(), 1);
-    assert!(matches!(
-        recovered.lease_live_extent(authority(&config)),
-        Err(StorageError::Sealed)
-    ));
-    assert!(PartitionLog::create_live(&path, config, &shape(), metrics()).is_err());
-}
-
-#[test]
-fn leased_namespace_or_witness_failure_never_grants_an_extent() {
-    for witness in [false, true] {
-        let (_temp, config, log) = fixture();
-        if witness {
-            log.fail_next_inventory_witness(false);
-        } else {
-            log.fail_next_namespace_persist();
-        }
-        assert!(matches!(
-            log.lease_live_extent(authority(&config)),
-            Err(StorageError::Unknown(_))
-        ));
-        assert!(matches!(log.state.lock().poison, Some(WriterPoison::Fatal)));
-        assert_eq!(log.receipt_count(), 0);
-        assert!(matches!(
-            log.lease_live_extent(authority(&config)),
-            Err(StorageError::Poisoned)
-        ));
-    }
-}
-
-#[test]
 fn leased_recovery_refuses_uncertain_revocation_before_opening_wal() {
     let (temp, config, log) = fixture();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
@@ -613,34 +556,6 @@ fn leased_recovery_refuses_uncertain_revocation_before_opening_wal() {
         })
         .unwrap();
     assert_eq!(recovered.receipt_count(), 1);
-}
-
-#[test]
-fn leased_namespace_persistence_exposes_no_transient_poison_and_preserves_terminal_poison() {
-    for terminal in [false, true] {
-        let (_temp, config, log) = fixture();
-        let log = Arc::new(log);
-        let (entered, resume) = log.pause_next_persist();
-        let worker = log.clone();
-        let lease = std::thread::spawn(move || worker.lease_live_extent(authority(&config)));
-        entered.recv_timeout(PROGRESS_CAP).unwrap();
-        // The syncer validates state before acquiring persistence ownership.
-        // A temporarily marked Fatal here would permanently fail its frontier.
-        assert!(log.state.lock().poison.is_none());
-        assert_eq!(log.persist_appended().unwrap(), 0);
-        if terminal {
-            log.poison_writer();
-        }
-        resume.send(()).unwrap();
-        let result = lease.join().unwrap();
-        if terminal {
-            assert!(matches!(result, Err(StorageError::Poisoned)));
-            assert!(matches!(log.state.lock().poison, Some(WriterPoison::Fatal)));
-        } else {
-            assert!(result.is_ok());
-            assert!(log.state.lock().poison.is_none());
-        }
-    }
 }
 
 #[test]
@@ -1116,8 +1031,7 @@ fn leased_repeated_prelease_answers_only_the_same_reservation() {
         .expect("the repeated prelease names its own reservation");
     assert_eq!(again, reserved, "the repeat answers the same extent");
     assert_eq!(
-        (same.reserve_ns, same.namespace_sync_ns),
-        (profile.reserve_ns, profile.namespace_sync_ns),
+        same.reserve_ns, profile.reserve_ns,
         "the repeat answers the same timings"
     );
     assert_eq!(
@@ -1316,73 +1230,6 @@ fn leased_native_geometry_close_rejects_a_crash_style_tail() {
 }
 
 #[test]
-fn repeated_prelease_waits_for_the_namespace_witness() {
-    for fail_witness in [false, true] {
-        let (_temp, config, log) = fixture();
-        let log = std::sync::Arc::new(log);
-        let auth = authority(&config);
-        let first = log.lease_live_extent(auth).unwrap().0;
-        close_for_preparation(&log, &config, &first, 0);
-        let current = log.lease_live_extent(auth).unwrap().0;
-        assert_eq!(current.start, config.fragment_bytes);
-        assert_eq!(current.end, config.wal_file_bytes);
-        let (syncing, release_sync) = log.pause_next_persist();
-        if fail_witness {
-            log.fail_next_inventory_witness(false);
-        }
-        let owner = log.clone();
-        let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
-        let first_thread = std::thread::spawn(move || {
-            first_tx
-                .send(owner.prelease_live_extent_or_repeated(auth, current.token))
-                .unwrap();
-        });
-        syncing
-            .recv_timeout(PROGRESS_CAP)
-            .expect("the first prelease reaches its namespace sync");
-        let (waiting, release_wait) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
-        let owner = log.clone();
-        let (second_tx, second_rx) = std::sync::mpsc::sync_channel(1);
-        let second_thread = std::thread::spawn(move || {
-            second_tx
-                .send(owner.prelease_live_extent_or_repeated(auth, current.token))
-                .unwrap();
-        });
-        waiting
-            .recv_timeout(PROGRESS_CAP)
-            .expect("the repeated prelease waits for the namespace witness");
-        assert!(
-            matches!(
-                second_rx.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ),
-            "the repeat must not return before the namespace witness is durable, fail={fail_witness}"
-        );
-        release_wait.send(()).unwrap();
-        release_sync.send(()).unwrap();
-        let first = first_rx
-            .recv_timeout(PROGRESS_CAP)
-            .expect("the first prelease finishes");
-        let second = second_rx
-            .recv_timeout(PROGRESS_CAP)
-            .expect("the repeated prelease finishes");
-        first_thread.join().unwrap();
-        second_thread.join().unwrap();
-        if fail_witness {
-            assert!(matches!(first, Err(StorageError::Unknown(_))));
-            assert!(matches!(second, Err(StorageError::Poisoned)));
-        } else {
-            let (first, _first_profile, first_granted) =
-                first.expect("the first prelease succeeds");
-            let (second, _second_profile, second_granted) = second.expect("the repeat succeeds");
-            assert!(first_granted, "the first request creates the reservation");
-            assert!(!second_granted, "the repeat answers that reservation");
-            assert_eq!(first, second, "both requests receive the same extent");
-        }
-    }
-}
-
-#[test]
 fn repeated_prelease_waits_during_unlocked_preparation() {
     let (_temp, config, log) = fixture();
     let log = std::sync::Arc::new(log);
@@ -1436,8 +1283,8 @@ fn repeated_prelease_waits_during_unlocked_preparation() {
     assert_eq!(first.0, second.0, "both requests receive the same extent");
 }
 
-/// The namespace witness of the next file is durable but the mapper has not
-/// published that file, so the first request prepares it without the state lock.
+/// The mapper has not published the next file, so the first request prepares it
+/// without the state lock.
 /// The second request arrives after the mapper is ready and reserves the
 /// successor first; the first request must answer that reservation.
 #[test]
@@ -1448,7 +1295,6 @@ fn repeated_prelease_answers_a_successor_prepared_during_the_first_preparation()
     let first = log.lease_live_extent(auth).unwrap().0;
     close_for_preparation(&log, &config, &first, 0);
     let current = log.lease_live_extent(auth).unwrap().0;
-    log.state.lock().namespace_synced_file = Some(crate::wal::position::WalFileId::from_u64(1));
     let (preparing, release_preparing) = log.pause_live(LivePausePoint::LeasePreparingFile);
     let owner = log.clone();
     let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);

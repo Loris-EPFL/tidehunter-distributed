@@ -122,16 +122,6 @@ impl PersistPauseSlot {
             _ => None,
         }
     }
-
-    /// Takes the pause on a path with no captured appended end, which never
-    /// covers appended bytes: only a "next persist" (`0`) pause matches.
-    pub(super) fn take_uncovering(&self) -> Option<PersistPause> {
-        let mut slot = self.0.lock();
-        match slot.as_ref() {
-            Some(pause) if pause.covering_appended == 0 => slot.take(),
-            _ => None,
-        }
-    }
 }
 
 /// Files sealed per maintenance kick; bounds one kick's scan and root work.
