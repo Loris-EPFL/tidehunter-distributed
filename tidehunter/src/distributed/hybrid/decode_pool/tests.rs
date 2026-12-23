@@ -38,12 +38,6 @@ fn member_frame(shape: &KeyShape, key: &[u8], value: &[u8]) -> Bytes {
     Bytes::copy_from_slice(CrcFrame::new(&entry).as_ref())
 }
 
-/// The CRC a publisher stores for `frame`: the native entry after the member's
-/// own 8-byte header.
-fn frame_crc(frame: &[u8]) -> u32 {
-    crc32fast::hash(&frame[8..])
-}
-
 /// One task for member `index`, whose value is `value-{index}`.
 fn task(shape: &KeyShape, index: usize) -> DecodeTask {
     let key = format!("k{index}");
@@ -60,7 +54,6 @@ fn task(shape: &KeyShape, index: usize) -> DecodeTask {
             4096 * index as u64,
             u32::try_from(frame.len()).expect("the member frame fits an address length"),
             0,
-            frame_crc(&frame),
         )
         .expect("valid test position"),
         frame,
@@ -137,6 +130,22 @@ fn narrow_batches_spread_over_the_workers() {
     });
 }
 
+/// A late zeroed page is refused on the pool as on the caller's thread.
+#[test]
+fn a_zeroed_member_is_refused_on_the_pool() {
+    let shape = shape();
+    let desc = shape.ks(keyspace(&shape));
+    let pool = DecodePool::new();
+    let mut tasks: Vec<DecodeTask> = (0..4).map(|index| task(&shape, index)).collect();
+    tasks[2].frame = Bytes::from(vec![0u8; tasks[2].frame.len()]);
+    let (mut outcomes, _wait) = pool.decode(desc, tasks);
+    let error = outcomes
+        .remove(2)
+        .expect_err("a zeroed member cannot decode");
+    assert!(error.message().contains("length disagrees"), "{error}");
+    assert!(outcomes.iter().all(Result::is_ok), "the neighbours decode");
+}
+
 /// A corrupt member fails its own task only; the neighbour tasks still decode
 /// and the error names the position of the corrupted task.
 #[test]
@@ -158,7 +167,7 @@ fn a_decode_failure_is_attributed_to_its_slot() {
         if index == corrupt {
             let error = outcome.expect_err("the corrupted member cannot decode");
             assert!(
-                error.message().contains("member payload CRC mismatch"),
+                error.message().contains("member record CRC mismatch"),
                 "the error names the failed check: {error}"
             );
             assert!(

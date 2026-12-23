@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// every database that can name a blob of an older format.
 pub(crate) const BLOB_TAG_LEN: usize = 12;
 const BLOB_TAG_MAGIC: [u8; 4] = *b"THIX";
-const BLOB_FORMAT_VERSION: u32 = 5;
+const BLOB_FORMAT_VERSION: u32 = 6;
 
 fn blob_tag(position_len: usize) -> [u8; BLOB_TAG_LEN] {
     let mut tag = [0u8; BLOB_TAG_LEN];
@@ -80,7 +80,7 @@ pub(crate) fn validate_blob_tag(tag: &[u8], position_len: usize) -> Result<(), L
     if tag[0..4] != BLOB_TAG_MAGIC {
         return Err(LocalDbError::with_kind(
             io::ErrorKind::InvalidData,
-            "index blob has no V5 format tag (missing magic); refusing an untagged or V4 blob",
+            "index blob has no format tag (missing magic); refusing an untagged blob",
         ));
     }
     let format = u32::from_le_bytes([tag[4], tag[5], tag[6], tag[7]]);
@@ -113,7 +113,7 @@ fn strip_blob_tag(blob: minibytes::Bytes) -> Result<minibytes::Bytes, LocalDbErr
         return Err(LocalDbError::with_kind(
             io::ErrorKind::InvalidData,
             format!(
-                "index blob is {} bytes, shorter than the {BLOB_TAG_LEN}-byte V5 tag",
+                "index blob is {} bytes, shorter than the {BLOB_TAG_LEN}-byte format tag",
                 blob.len()
             ),
         ));
@@ -662,7 +662,7 @@ impl HybridLoader {
                 io::ErrorKind::InvalidData,
                 format!(
                     "index blob at index WAL offset {} is a {}-byte frame, shorter than the \
-                     {BLOB_TAG_LEN}-byte V5 tag",
+                     {BLOB_TAG_LEN}-byte format tag",
                     position.offset(),
                     position.frame_len()
                 ),

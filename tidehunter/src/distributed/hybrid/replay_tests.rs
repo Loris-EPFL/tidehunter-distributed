@@ -738,13 +738,13 @@ fn batch_anchor_drops_the_whole_batch_at_the_cutoff() {
         value_offset: 14,
         value_len: 2,
     };
-    let earlier = VersionPosition::member(version(1), 0, address, 0, descriptor, 7)
+    let earlier = VersionPosition::member(version(1), 0, address, 0, descriptor)
         .expect("valid earlier position");
     let anchor = VersionPosition::batch_start(version(2), 0, address).expect("valid batch start");
-    let member0 = VersionPosition::member(version(2), 0, address, 0, descriptor, 7)
-        .expect("valid member zero");
-    let member1 = VersionPosition::member(version(2), 0, address, 1, descriptor, 7)
-        .expect("valid member one");
+    let member0 =
+        VersionPosition::member(version(2), 0, address, 0, descriptor).expect("valid member zero");
+    let member1 =
+        VersionPosition::member(version(2), 0, address, 1, descriptor).expect("valid member one");
     assert!(earlier < anchor, "the previous batch must survive");
     assert!(anchor <= member0, "the anchor must not sort after member 0");
     assert!(member0 < member1);
@@ -1128,7 +1128,6 @@ fn published_delete(
             value_offset: 14,
             value_len: 0,
         },
-        crc32fast::hash(b"value"),
     )
     .expect("valid published position");
     table
@@ -1176,7 +1175,6 @@ fn published_put(
             value_offset: 14,
             value_len: 2,
         },
-        crc32fast::hash(b"value"),
     )
     .expect("valid published position");
     table

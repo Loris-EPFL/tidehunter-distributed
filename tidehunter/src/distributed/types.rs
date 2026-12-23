@@ -54,7 +54,6 @@ pub struct MutationVersion {
 pub struct OwnerPosition {
     pub batch: BatchVersion,
     pub operation_index: u32,
-    pub payload_crc: u32,
     pub address: PhysicalValueAddress,
 }
 

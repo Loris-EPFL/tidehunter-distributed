@@ -732,12 +732,6 @@ impl BatchCursor {
             .ok_or(ReplaySourceError::InvalidPage(
                 "member index outside the batch mutations",
             ))?;
-        let payload_crc =
-            self.batch
-                .member_payload_crc(descriptor)
-                .ok_or(ReplaySourceError::InvalidPage(
-                    "member frame outside the batch payload",
-                ))?;
         let operation_index = u32::try_from(index).map_err(|_| {
             ReplaySourceError::InvalidPage("member index exceeds the position encoding")
         })?;
@@ -761,7 +755,6 @@ impl BatchCursor {
             self.address,
             operation_index,
             *descriptor,
-            payload_crc,
         )
         .map_err(ReplaySourceError::Position)?;
         self.next_member += 1;

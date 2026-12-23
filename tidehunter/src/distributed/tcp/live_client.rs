@@ -775,6 +775,11 @@ impl Extent {
 
     /// Reserve `len` bytes at the front of this grant. `None` when the frame
     /// does not fit: the caller switches or defers, never rewinds (I2).
+    ///
+    /// Reads rely on it: within a generation an offset names one record, as an
+    /// index position carries no CRC. So a resume rewrites only the retained
+    /// bytes at their offsets, and a packed data break fail-stops instead of
+    /// rewriting a page whose lost queue may still land (#601).
     fn reserve(&self, len: u64) -> Option<u64> {
         let mut cursor = self.cursor();
         loop {
