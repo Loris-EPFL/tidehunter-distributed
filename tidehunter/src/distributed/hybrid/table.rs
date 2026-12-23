@@ -959,6 +959,11 @@ impl TableInner {
             .then_some(shard)
     }
 
+    /// Whether [`HybridTable::start_flat_promotion`] ran.
+    pub(super) fn flat_promotion_started(&self) -> bool {
+        self.flat_promotion_thread.get().is_some()
+    }
+
     /// Drains this promotion shard's hybrid queue and promotes every
     /// `(keyspace, mutex)` whose flag is still set. The queue lock is released
     /// before any row lock is taken.
@@ -966,11 +971,6 @@ impl TableInner {
     /// A promotion error is fatal: the worker calls `BackgroundHealth::record_error`,
     /// so `check_background_health` refuses every later mutation and snapshot. The
     /// database has stopped and a requeue is not needed.
-    /// Whether [`HybridTable::start_flat_promotion`] ran.
-    pub(super) fn flat_promotion_started(&self) -> bool {
-        self.flat_promotion_thread.get().is_some()
-    }
-
     fn promote_dirty_queue(&self, shard_idx: usize, num_shards: usize) -> Result<(), LocalDbError> {
         self.table.fp.fp_promote_dirty_pending();
         debug_assert_eq!(num_shards, self.pending_queues.len());
