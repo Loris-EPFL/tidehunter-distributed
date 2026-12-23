@@ -121,12 +121,12 @@ fn a_database_needing_more_grants_than_the_setting_still_opens() {
     let mut fixture = fixture();
     fixture.config.read_grants_per_owner = 1;
     let db = fixture.open();
-    write_generation(&fixture, &db, 1);
+    write_generation(&db, 1);
     db.shutdown().expect("shutdown");
     drop(db);
     // One archive shard and the current shard: two grants against a wish of one.
     let mut db = fixture.open();
-    write_generation(&fixture, &db, 2);
+    write_generation(&db, 2);
     assert_eq!(read_generation(&mut db, 1), vec![1; 32]);
     assert_eq!(read_generation(&mut db, 2), vec![2; 32]);
     db.shutdown().expect("shutdown");
