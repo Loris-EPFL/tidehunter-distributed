@@ -42,8 +42,9 @@ mod storage_node;
 #[path = "control_tests.rs"]
 mod tests;
 
-/// Namespaces the deferred teardown removes per hold of the lifecycle gate.
-const ARCHIVE_TEARDOWN_STEP: usize = 64;
+/// Namespaces the deferred teardown removes per hold of the lifecycle gate;
+/// one takes about 10 ms on the CI kernel.
+const ARCHIVE_TEARDOWN_STEP: usize = 16;
 const MAX_COMMANDS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 256 * 1024 * 1024;
 // See `Shared::flush` for the capacity bound.

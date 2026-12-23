@@ -90,13 +90,11 @@ impl StreamPressure {
 /// The stream positions an open starts with: one entry per owner partition and
 /// served retained generation.
 ///
-/// `retained` is the manifest's retained generations below the serving one,
-/// each with `true` for an aborted reservation. An owner that reports a tail
-/// gets exactly that tail; only a final (sealed or abandoned) generation is
-/// `complete`, and the relocation scan and trim eligibility treat an incomplete
-/// one as blocking. A served generation an owner does not report has no proof
-/// of its tail and fails the open. An aborted one gets no entry; an owner that
-/// reports data in it fails the open.
+/// `retained` is the served generations below the serving one. An owner that
+/// reports a tail gets exactly that tail; only a final (sealed or abandoned)
+/// generation is `complete`, and the relocation scan and trim eligibility treat
+/// an incomplete one as blocking. A generation an owner does not report has no
+/// proof of its tail and fails the open.
 ///
 /// The tail is never derived from replay: replay stops at the stored front's
 /// suffix, so its end can be below the real tail, which would make the
@@ -104,21 +102,20 @@ impl StreamPressure {
 /// members.
 ///
 /// # Errors
-/// More streams than [`MAX_REGION_STREAMS`], or a non-aborted retained
-/// generation an owner did not report.
+/// More streams than [`MAX_REGION_STREAMS`], or a retained generation an owner
+/// did not report.
 pub(super) fn seed_positions(
     partitions: &[u32],
-    retained: &[(u64, bool)],
+    retained: &[u64],
     tails: &[OwnerTail],
 ) -> Result<BTreeMap<(u32, u64), StreamPosition>, LocalDbError> {
     // The reservation already refused an over-bound table (`check_stream_bound`),
     // and trim only shrinks `retained`; this is the invariant, not a user error.
-    let served = retained.iter().filter(|(_, aborted)| !aborted).count();
-    if stream_count(partitions.len(), served) > MAX_REGION_STREAMS {
+    if stream_count(partitions.len(), retained.len()) > MAX_REGION_STREAMS {
         return Err(LocalDbError::new(format!(
-            "{} owners with {served} retained generations exceed the {MAX_REGION_STREAMS}-stream \
-             bound",
-            partitions.len()
+            "{} owners with {} retained generations exceed the {MAX_REGION_STREAMS}-stream bound",
+            partitions.len(),
+            retained.len()
         )));
     }
     let reported: BTreeMap<(u32, u64), &OwnerTail> = tails
@@ -127,27 +124,8 @@ pub(super) fn seed_positions(
         .collect();
     let mut positions = BTreeMap::new();
     for &partition in partitions {
-        for &(generation, aborted) in retained {
-            let tail = reported.get(&(partition, generation));
-            if aborted {
-                // An aborted reservation never acknowledged a write
-                // (`fencing_generations::retained_below`): bytes in its log are
-                // state this authority cannot explain. The open fails closed
-                // here, before any trim decision, and reads nothing beyond the
-                // tails the fence sweep already collected. An empty one holds
-                // nothing to scan or cover: it gets no stream.
-                if tail.is_some_and(|tail| tail.durable_end > 0) {
-                    return Err(LocalDbError::with_kind(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "aborted fencing generation {generation} contains accepted WAL data \
-                             (owner {partition})"
-                        ),
-                    ));
-                }
-                continue;
-            }
-            let Some(tail) = tail else {
+        for &generation in retained {
+            let Some(tail) = reported.get(&(partition, generation)) else {
                 return Err(LocalDbError::new(format!(
                     "owner {partition} did not report retained generation {generation}"
                 )));

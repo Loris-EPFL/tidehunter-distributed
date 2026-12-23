@@ -897,19 +897,19 @@ fn lifecycle_queue_full_is_would_block() {
     };
     let first = host
         .actor
-        .submit_provision(request(1), TcpLimits::default(), COORDINATOR)
+        .submit_provision(request(1), COORDINATOR)
         .unwrap();
     entered_rx.recv().unwrap();
     let queued: Vec<_> = (2..4)
         .map(|seed| {
             host.actor
-                .submit_provision(request(seed), TcpLimits::default(), COORDINATOR)
+                .submit_provision(request(seed), COORDINATOR)
                 .unwrap()
         })
         .collect();
     let error = host
         .actor
-        .submit_provision(request(9), TcpLimits::default(), COORDINATOR)
+        .submit_provision(request(9), COORDINATOR)
         .err()
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);

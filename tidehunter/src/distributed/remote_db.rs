@@ -749,17 +749,6 @@ impl RemoteDatabaseConfig {
         }
     }
 
-    fn append_byte_budget(&self) -> Result<AppendByteBudget, LocalDbError> {
-        let largest_charge = self
-            .storage
-            .group_limits
-            .max_encoded_bytes
-            .checked_add((self.storage.group_limits.max_batches as usize + 1) * 64)
-            .ok_or_else(|| LocalDbError::new("owner append byte budget overflow"))?;
-        AppendByteBudget::new(super::tcp::APPEND_SESSION_BYTES, 64 * 1024, largest_charge)
-            .map_err(LocalDbError::new)
-    }
-
     /// Validate bounded execution and recovery geometry without filesystem or
     /// network access, so preparation can reject invalid campaigns locally.
     ///
@@ -845,19 +834,20 @@ impl RemoteDatabaseConfig {
                     .and_then(|bytes| bytes.checked_mul(2))
                     .and_then(|bytes| bytes.checked_add(3 * 4095))
                     .ok_or_else(|| LocalDbError::new("live recovery size overflow"))?;
-                let write_bytes = write_frame
-                    .checked_add(4095)
-                    .ok_or_else(|| LocalDbError::new("live write size overflow"))?;
                 // A packed page write reproduces its first page's prefix and
-                // pads its last page, so its buffer can exceed the largest
-                // frame by two pages.
-                let packed_bytes = write_bytes.saturating_add(2 * 4096);
+                // pads its last page, so it can exceed the largest frame by two
+                // pages, up to the page write size; a larger frame spans
+                // several writes.
+                let max_write = write_frame
+                    .checked_add(2 * 4096)
+                    .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?
+                    .min(crate::distributed::tcp::LiveClientConfig::MAX_PAGE_WRITE_BYTES);
                 let refuse = |reason: String| {
                     Err(LocalDbError::new(format!(
                         "live queue or fragment cannot admit the configured write and recovery limits: {reason}"
                     )))
                 };
-                let needed = write_bytes.max(recovery_bytes).max(packed_bytes);
+                let needed = (max_write + 4095).max(recovery_bytes);
                 if live.max_inflight_bytes < needed {
                     return refuse(format!(
                         "live_nvme.max_inflight_bytes {} is below the {needed} bytes one write or \
@@ -884,9 +874,6 @@ impl RemoteDatabaseConfig {
                 // writer's page write budget. Its page flush waits for queue
                 // credit under `max_inflight_bytes`.
                 let page_writes = self.target_inflight.unwrap_or(PACKED_PAGE_INFLIGHT_DEFAULT);
-                let max_write = write_frame
-                    .checked_add(2 * 4096)
-                    .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?;
                 let budget = crate::distributed::tcp::LiveClientConfig::page_write_budget_for(
                     live.max_inflight_bytes,
                 );
@@ -911,7 +898,6 @@ impl RemoteDatabaseConfig {
         self.inventory(1)
             .validate()
             .map_err(LocalDbError::component)?;
-        self.append_byte_budget()?;
         if self
             .endpoints
             .iter()
@@ -1816,9 +1802,10 @@ impl RemoteDatabase {
             config.endpoints.len(),
             fencing_generations::served_below(&manifest, manifest.next_generation).len(),
         )?;
-        // One durable replacement folds a previous reservation into Aborted,
-        // appends Reserved(g) and advances the never-reused counter before ANY
-        // owner may activate g. A failed partial fence is aborted by the next open.
+        // One durable replacement drops a previous reservation, appends
+        // Reserved(g) and advances the never-reused counter before ANY owner
+        // may activate g. The next successful open trims what a failed one
+        // left on owners.
         let epoch = fencing_generations::reserve(&mut manifest, config.storage.database)?;
         persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
         #[cfg(test)]
@@ -1875,7 +1862,7 @@ impl RemoteDatabase {
                 .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("inventory sweep: {error}"))
                 })?;
-            let mut history =
+            let (history, unused) =
                 fencing_generations::owner_history(partition, &entries, &manifest, epoch)?;
             // The tail of each retained older stream is what its owner reports;
             // nothing is derived from replay (see `seed_positions`).
@@ -1894,9 +1881,6 @@ impl RemoteDatabase {
                     ),
                 })
                 .collect();
-            // The tails above cover aborted reservations too, so that data in
-            // one fails the open. They hold none and get no stream.
-            history.retain(|generation| served_retained.binary_search(generation).is_ok());
             if let Some(metrics) = &live_metrics {
                 metrics.record_fence(super::nvmeof::live_metrics::LiveFenceEvidence {
                     partition: config.endpoints[node].partition,
@@ -1907,14 +1891,16 @@ impl RemoteDatabase {
                 });
             }
             let report = status.fence_prepare.clone();
-            Ok((history, tails, (report, status)))
+            Ok((history, unused, tails, (report, status)))
         })?;
         let mut histories = Vec::with_capacity(fenced.len());
+        let mut unused_generations = Vec::with_capacity(fenced.len());
         let mut owner_tails = Vec::new();
         let mut fence_reports = Vec::with_capacity(fenced.len());
         let mut owner_statuses = Vec::with_capacity(fenced.len());
-        for (history, tails, (report, served_status)) in fenced {
+        for (history, unused, tails, (report, served_status)) in fenced {
             histories.push(history);
+            unused_generations.push(unused);
             owner_tails.extend(tails);
             fence_reports.push(report);
             owner_statuses.push(served_status);
@@ -2465,11 +2451,7 @@ impl RemoteDatabase {
         // relocation scan short. Every owner and retained generation gets an
         // entry (see `stream_positions`), so a missing entry always means "no
         // proof".
-        let positions = seed_positions(
-            &partitions,
-            &fencing_generations::retained_below(&manifest, epoch),
-            &owner_tails,
-        )?;
+        let positions = seed_positions(&partitions, &served_retained, &owner_tails)?;
         let callback_starts = callback_starts::load(
             &manifest.callback_starts,
             config.storage.wal_file_bytes,
@@ -2614,6 +2596,7 @@ impl RemoteDatabase {
             &owner_statuses,
         )?;
         database.core.table.start_flat_promotion()?;
+        fencing_generations::trim_unused(&database.core, &unused_generations);
         if let Some(guard) = &mut live_open_guard {
             guard.disarm();
         }
@@ -4013,6 +3996,8 @@ mod tests;
 
 #[cfg(test)]
 mod dead_wal_files_tests;
+#[cfg(test)]
+mod large_value_tests;
 #[cfg(test)]
 mod leased_tests;
 #[cfg(test)]

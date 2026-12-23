@@ -53,7 +53,7 @@ impl Client {
         LiveGroupBudget {
             max_batches: self.expected.group_limits.max_batches as usize,
             max_payload: self.expected.group_limits.max_encoded_bytes,
-            max_frame: (self.expected.fragment_bytes as usize).min(64 * 1024 * 1024),
+            max_frame: self.expected.fragment_bytes as usize,
         }
     }
 

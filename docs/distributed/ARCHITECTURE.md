@@ -239,10 +239,34 @@ coordinator opens a sealed
 file read-only and sets its host block device read-only (`BLKROSET`), each file
 has its sealed marker, so no later export of it is writable, and the old
 epoch's requests fail the epoch check. The old epoch's subsystems lose their
-port links before `ArchiveReady`, at which the target deletes their controllers
-(`nvmet_port_del_ctrls`); a background thread then disables and removes their
-namespaces, 64 per hold of the lifecycle gate. A file that is deleted or
-exported again meanwhile is revoked first (`nvmeof/live_target.rs`).
+port links before `ArchiveReady`, at which the target starts to delete their
+controllers (`nvmet_port_del_ctrls`). The unlink is not a drain: the deletion
+is asynchronous, so no write is kept off by it. That rests on the protect and
+drain of the fence and on no writer being left on the other files. A background
+thread then disables and removes the namespaces, 16 per hold of the lifecycle
+gate. A file that is deleted or exported again meanwhile is revoked first
+(`nvmeof/live_target.rs`). A failed removal of an old port link refuses the
+open. A failed later teardown does not: it counts in the target's errors and is
+retried by the next retirement request, archive open or shutdown.
+
+Cost per file on a GitHub VM (loopback NVMe/TCP, one subsystem of 256,
+`measure_per_namespace_operation_costs`):
+
+| Operation | ms |
+|---|---|
+| Export (archive open, owner) | 1.3 |
+| Connect and scan (coordinator attach) | 2 |
+| Write protection (`Set Features`) | 0.55 |
+| Disable and enable (fence drain) | 7 to 9 |
+| Sealed marker write and `fsync` | 1.7 |
+| Disconnect (the host removes the disks) | 19 |
+| Revoke (deferred teardown) | 9 |
+
+From these, an archive open and attach would take about 1.5 s for 500 files per
+owner, 10 s for 4,096 and 30 to 50 s for 16,384. These are estimates: nothing
+above 256 files was timed, and those files were empty ones on `tmpfs`. `nvmet`
+holds one global lock over every enable and disable, so threads do not shorten
+those.
 
 The open waits `LIFECYCLE_TIMEOUT` plus 30 s for each archive shard (`tcp.rs`
 `ARCHIVE_SHARD_BUDGET`). Kernel target costs for one subsystem of 256 files,
@@ -263,7 +287,10 @@ total time divided by 256, NVMe/TCP over loopback on a CI runner (run
 ## 7. Lifecycle
 
 - A new fencing generation per open, never reused
-  (`remote_db/fencing_generations.rs`).
+  (`remote_db/fencing_generations.rs`). A successful open trims the generations
+  that never served and hold no data. It cannot tell them from a generation
+  that a diverged copy of the authority served with no data on any owner: that
+  copy then stops opening.
 - A file is retired only below both the relocation start and the stored replay
   start of its stream (`storage/file_retirement.rs`).
 - Provision and drop of a database run over authenticated control with a

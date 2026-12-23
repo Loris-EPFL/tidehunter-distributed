@@ -277,6 +277,10 @@ const LEASED_WAIT_CLAMP: std::time::Duration =
     std::time::Duration::from_micros(LEASED_WAIT_POLL_SLICE.as_micros() as u64 * LEASED_WAIT_POLLS);
 
 impl LiveClientConfig {
+    /// Largest page write and the size of the DMA write buffers. A larger frame
+    /// spans several writes.
+    pub(crate) const MAX_PAGE_WRITE_BYTES: usize = 16 * 1024 * 1024;
+
     /// Bytes of page writes in flight: two write windows, hard capped. The
     /// adaptive seal policy validates that its `target_inflight` writes fit.
     pub(crate) const fn page_write_budget_for(max_inflight_bytes: usize) -> usize {
@@ -819,7 +823,8 @@ struct FrameWrite {
 
 /// What a submission copies into its DMA buffer before the write.
 enum FrameSeal<'a> {
-    /// A packed page write from the open page buffer, starting at `base`.
+    /// A packed page write from the open page buffer and the held frames,
+    /// starting at `base`.
     Page { base: u64 },
     /// The fixed 4 KiB extent tail marker: the skip header after `lead`, the
     /// frame bytes of its block, and zeros. It has no member copies, so it is
@@ -871,6 +876,11 @@ struct PackedPages {
     /// read.
     buffer: Vec<u8>,
     filled: usize,
+    /// Large frames a page write may still need, in offset order. `buffer`
+    /// skips their bytes: each write encodes the part it covers straight into
+    /// the queue's buffer, so the page buffer never holds or copies a large
+    /// value, and a frame larger than one write spans several.
+    held: Vec<HeldFrame>,
     /// Absolute end of the frame bytes appended so far.
     appended_end: u64,
     /// Absolute end of the contiguous frame-byte prefix that completed page
@@ -888,11 +898,42 @@ struct PackedPages {
     done: Vec<(u64, u64)>,
 }
 
+/// A large frame whose bytes exist only in the batches it names.
+struct HeldFrame {
+    /// Absolute start of the frame.
+    at: u64,
+    len: u64,
+    frame: crate::distributed::group::LiveFrame,
+    stream: crate::distributed::frame::Stream,
+}
+
+impl HeldFrame {
+    fn end(&self) -> u64 {
+        self.at + self.len
+    }
+}
+
 impl PackedPages {
+    /// Index in `buffer` of the byte at `offset`, which `start` is at or below:
+    /// the buffered bytes from `start` to it, held frames skipped.
+    fn index(&self, offset: u64) -> u64 {
+        let held: u64 = self
+            .held
+            .iter()
+            .map(|held| {
+                held.end()
+                    .min(offset)
+                    .saturating_sub(held.at.max(self.start))
+            })
+            .sum();
+        offset - self.start - held
+    }
+
     fn reset(&mut self, token: [u8; 16], start: u64) {
         self.token = token;
         self.start = start;
         self.filled = 0;
+        self.held.clear();
         self.appended_end = start;
         self.written_end = start;
         self.inflight.clear();
@@ -936,7 +977,8 @@ impl PackedPages {
     /// `cursor` in the extent, so the bytes here are exactly the bytes the
     /// reservation names. The member bodies are placed by the copy lanes (or
     /// inline when a lane did not return in time), exactly as the block layout
-    /// seals its frame; only the page prefix is the flush's own copy.
+    /// seals its frame; only the page prefix is the flush's own copy. A frame
+    /// too large for the lanes is held instead.
     fn append(
         &mut self,
         cursor: u64,
@@ -945,7 +987,7 @@ impl PackedPages {
         assembly: &mut leased_lanes::FrameAssembly,
         stream: &crate::distributed::frame::Stream,
     ) -> Result<(), super::TcpError> {
-        if self.filled == 0 {
+        if self.filled == 0 && self.held.is_empty() {
             if !cursor.is_multiple_of(crate::distributed::group::packed::PACKED_PAGE_BYTES) {
                 return Err(super::TcpError::new(
                     "packed page buffer starts off a page boundary",
@@ -958,6 +1000,19 @@ impl PackedPages {
                 "packed append moved the write frontier",
             ));
         }
+        let frame_end = cursor
+            .checked_add(frame.len() as u64)
+            .ok_or_else(|| super::TcpError::new("packed frame end overflow"))?;
+        if frame.len() > leased_lanes::LANE_FRAME_MAX {
+            self.held.push(HeldFrame {
+                at: cursor,
+                len: frame.len() as u64,
+                frame: frame.clone(),
+                stream: *stream,
+            });
+            self.appended_end = frame_end;
+            return Ok(());
+        }
         let at = self.filled;
         let end = at
             .checked_add(frame.len())
@@ -969,9 +1024,49 @@ impl PackedPages {
         }
         lanes.seal(frame, assembly, stream, cursor, &mut self.buffer[at..end])?;
         self.filled = end;
-        self.appended_end = cursor
-            .checked_add(frame.len() as u64)
-            .ok_or_else(|| super::TcpError::new("packed frame end overflow"))?;
+        self.appended_end = frame_end;
+        Ok(())
+    }
+
+    /// Fill `out` with the pages of the write at `base`: the appended bytes it
+    /// covers, and zeros after them.
+    fn write_into(&self, base: u64, out: &mut [u8]) -> Result<(), super::TcpError> {
+        let lost = || super::TcpError::new("packed page write is no longer buffered");
+        if base < self.start {
+            return Err(lost());
+        }
+        let through = self.appended_end.min(base + out.len() as u64);
+        // The buffered bytes from `from` on, into `out`.
+        let buffered = |from: u64, out: &mut [u8]| {
+            let at = self.index(from) as usize;
+            let bytes = self.buffer[..self.filled]
+                .get(at..at + out.len())
+                .ok_or_else(lost)?;
+            out.copy_from_slice(bytes);
+            Ok::<_, super::TcpError>(())
+        };
+        let local = |offset: u64| (offset - base) as usize;
+        let mut next = base;
+        for held in &self.held {
+            let (from, to) = (held.at.max(base), held.end().min(through));
+            if from >= to {
+                continue;
+            }
+            buffered(next, &mut out[local(next)..local(from)])?;
+            held.frame
+                .encode_range_into(
+                    &held.stream,
+                    held.at,
+                    (from - held.at) as usize,
+                    &mut out[local(from)..local(to)],
+                )
+                .map_err(super::TcpError::component)?;
+            next = to;
+        }
+        if next < through {
+            buffered(next, &mut out[local(next)..local(through)])?;
+        }
+        out[local(through)..].fill(0);
         Ok(())
     }
 
@@ -1135,23 +1230,41 @@ impl PackedPages {
     /// Drop everything below the page that holds the contiguous written
     /// frontier. Bytes below it are on disk, and every flush copies its own
     /// bytes before submission, so no in-flight write needs the buffer.
-    fn trim_to(&mut self, frontier: u64) {
+    ///
+    /// A held frame the written frontier passed is replaced by its bytes in
+    /// that page, so a large value is not kept alive once it is on the owner.
+    fn trim_to(&mut self, frontier: u64) -> Result<(), super::TcpError> {
         let keep_from = crate::distributed::group::packed::page_floor(frontier);
         if keep_from > self.start {
-            let drop = usize::try_from(keep_from - self.start).unwrap_or(usize::MAX);
+            let drop = usize::try_from(self.index(keep_from)).unwrap_or(usize::MAX);
             let drop = drop.min(self.filled);
             self.buffer.copy_within(drop..self.filled, 0);
             self.filled -= drop;
             self.start = keep_from;
+            self.held.retain(|held| held.end() > keep_from);
         }
-    }
-
-    /// The `len` buffered bytes from `base`, or `None` once a trim dropped
-    /// them. Bytes past the appended end are not buffered.
-    fn buffered(&self, base: u64, len: usize) -> Option<&[u8]> {
-        let local = usize::try_from(base.checked_sub(self.start)?).ok()?;
-        let tail = self.buffer[..self.filled].get(local..)?;
-        Some(&tail[..len.min(tail.len())])
+        while let Some(held) = self.held.first().filter(|held| held.end() <= frontier) {
+            // It ends above `start`, or the retain above had dropped it.
+            let from = held.at.max(self.start);
+            let len = (held.end() - from) as usize;
+            let at = self.index(from) as usize;
+            let filled = self.filled + len;
+            if self.buffer.len() < filled {
+                self.buffer.resize(filled, 0);
+            }
+            self.buffer.copy_within(at..self.filled, at + len);
+            held.frame
+                .encode_range_into(
+                    &held.stream,
+                    held.at,
+                    (from - held.at) as usize,
+                    &mut self.buffer[at..at + len],
+                )
+                .map_err(super::TcpError::component)?;
+            self.filled = filled;
+            self.held.remove(0);
+        }
+        Ok(())
     }
 }
 
@@ -3299,15 +3412,7 @@ impl super::Client {
         // copied inline): this is the frame's only ordering-thread byte work,
         // the blocks into the owned buffer plus the headers and frame CRC.
         let sealed = match seal {
-            FrameSeal::Page { base } => self
-                .live_leased
-                .packed
-                .buffered(*base, buffer.len())
-                .ok_or_else(|| super::TcpError::new("packed page write is no longer buffered"))
-                .map(|page| {
-                    buffer[..page.len()].copy_from_slice(page);
-                    buffer[page.len()..].fill(0);
-                }),
+            FrameSeal::Page { base } => self.live_leased.packed.write_into(*base, &mut buffer),
             FrameSeal::Skip { lead } => {
                 let (below, marker) = buffer.split_at_mut(lead.len());
                 below.copy_from_slice(lead);
@@ -3475,9 +3580,26 @@ impl super::Client {
         )
     }
 
-    /// Largest frame one lease can seal: the group byte limit, plus the frame
-    /// header, rounded up to a block, exactly as `RemoteDatabase::validate`
-    /// bounds `max_inflight_bytes`. It sizes the owned DMA write pool.
+    /// Largest page write. It may not exceed the queue's owned write-buffer
+    /// size, so a long run of frames that arrived while an earlier page write
+    /// was in flight is split at page boundaries; the next flush continues from
+    /// the same page, and the frame that straddles the split is completed by the
+    /// later write. The queue also charges a write up to a page above its
+    /// length against `max_inflight_bytes`, and one write must fit it alone.
+    fn page_write_limit(&self) -> Result<u64, super::TcpError> {
+        let queue_bytes = self
+            .live_config
+            .as_ref()
+            .map_or(usize::MAX, |config| config.max_inflight_bytes);
+        Ok(self
+            .leased_write_frame_bytes()?
+            .min(queue_bytes.saturating_sub(4095) & !4095) as u64)
+    }
+
+    /// Largest page write one lease issues: the group byte limit plus the frame
+    /// header, rounded up to a block and capped at `MAX_PAGE_WRITE_BYTES`,
+    /// exactly as `RemoteDatabase::validate` bounds `max_inflight_bytes`. It
+    /// sizes the owned DMA write pool.
     fn leased_write_frame_bytes(&self) -> Result<usize, super::TcpError> {
         // A packed page write reproduces the last page's prefix and pads its
         // last page, so it can exceed the largest frame by two pages.
@@ -3486,7 +3608,7 @@ impl super::Client {
             .group_limits
             .max_encoded_bytes
             .checked_add(slack)
-            .map(|bytes| bytes & !4095)
+            .map(|bytes| (bytes & !4095).min(LiveClientConfig::MAX_PAGE_WRITE_BYTES))
             .ok_or_else(|| super::TcpError::new("live frame size overflow"))
     }
 
@@ -3802,7 +3924,7 @@ impl super::Client {
                 // marks every slot the completed union now covers, never only
                 // the ones below this write's fill point.
                 let frontier = self.live_leased.packed.written_end;
-                self.live_leased.packed.trim_to(frontier);
+                self.live_leased.packed.trim_to(frontier)?;
                 let tail_armed = self.live_leased.leased_tail.is_some();
                 let mut newly_completed = [0u64; LEASED_SLOT_COUNT];
                 let mut newly_completed_len = 0usize;
@@ -4337,13 +4459,8 @@ impl super::Client {
             marker = crate::distributed::group::packed::page_floor(cursor);
             let len = usize::try_from(cursor - marker)
                 .map_err(|_| super::TcpError::new("tail marker offset overflows"))?;
-            lead = self
-                .live_leased
-                .packed
-                .buffered(marker, len)
-                .filter(|bytes| bytes.len() == len)
-                .ok_or_else(|| super::TcpError::new("tail marker page is not buffered"))?
-                .to_vec();
+            lead = vec![0; len];
+            self.live_leased.packed.write_into(marker, &mut lead)?;
         }
         let offset = marker % current.lease.extent.segment.bytes;
         let (id, deadline, submitted_at) =
@@ -4398,19 +4515,7 @@ impl super::Client {
     /// distinct pages overlap.
     fn flush_packed_page(&mut self) -> Result<(), super::TcpError> {
         use crate::distributed::group::packed::PACKED_PAGE_BYTES;
-        // One write may not exceed the queue's owned write-buffer size. A long
-        // run of frames that arrived while an earlier page write was in flight
-        // is therefore split at page boundaries; the next flush continues from
-        // the same page, and the frame that straddles the split is completed by
-        // the later write. The queue also charges a write up to a page above its
-        // length against `max_inflight_bytes`, and one write must fit it alone.
-        let queue_bytes = self
-            .live_config
-            .as_ref()
-            .map_or(usize::MAX, |config| config.max_inflight_bytes);
-        let max_write = self
-            .leased_write_frame_bytes()?
-            .min(queue_bytes.saturating_sub(4095) & !4095) as u64;
+        let max_write = self.page_write_limit()?;
         let Some((base, write_end)) = self
             .live_leased
             .packed
@@ -4474,6 +4579,10 @@ impl super::Client {
         self.live_leased.packed.flushed_through = self.live_leased.packed.submitted_frontier();
         let frontier = self.live_leased.packed.flushed_through;
         for slot in self.live_leased.slots.iter_mut() {
+            // A frame of several writes is as late as its latest one.
+            if !slot.completed && slot.start < write_end && slot.end > base {
+                slot.deadline = deadline;
+            }
             if slot.sample.is_some() && slot.io_submitted.is_none() && slot.end <= frontier {
                 slot.io_submitted = Some(submitted_at);
             }
@@ -4598,19 +4707,8 @@ impl super::Client {
         let frame_len = group.len();
         let build_ns = build_started.map(super::elapsed_ns);
         let build_completed = build_started.map(|_| Instant::now());
-        let config = self
-            .live_config
-            .as_ref()
-            .ok_or_else(|| super::TcpError::new("live configuration missing"))?;
-        if frame_len
-            .checked_add(4095)
-            .is_none_or(|n| n > config.max_inflight_bytes)
-            || frame_len as u64 > self.expected.fragment_bytes
-            || frame_len > 64 * 1024 * 1024
-        {
-            return Err(super::TcpError::new(
-                "leased frame exceeds queue, fragment or live frame budget",
-            ));
+        if frame_len as u64 > self.expected.fragment_bytes {
+            return Err(super::TcpError::new("leased frame exceeds the fragment"));
         }
         if self.live_leased.slots.len() == self.leased_write_window()
             || self.live_leased.slots.is_full()
@@ -4891,8 +4989,8 @@ impl super::Client {
             &stream,
         )?;
         timeline.live_group_event(sample, Stage::LiveFrameEncoded);
-        // The frame's bytes are in the packed page buffer, so the lane
-        // blocks are free here.
+        // The frame's bytes are in the packed page buffer, or in no lane block
+        // at all, so the lane blocks are free here.
         let copy_ns = copy_started.map_or(0, super::elapsed_ns);
         self.live_leased.lanes.release(&mut assembly);
         let current = self

@@ -79,6 +79,15 @@ impl LiveTargetManager {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
         }
+        // A staged archive shard may still export the file.
+        if let Some((device, inode)) = self
+            .exports
+            .iter()
+            .find(|export| export.file.path == path)
+            .map(|export| (export.file.device, export.file.inode))
+        {
+            self.revoke_unpublished_file(device, inode)?;
+        }
         if self.exports.iter().any(|export| export.file.path == path) {
             return Err(invalid("WAL namespace is still registered"));
         }
