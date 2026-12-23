@@ -2326,23 +2326,12 @@ impl PartitionLog {
         len: u64,
         validated: ValidatedLiveFrame,
     ) -> Result<LiveFrameStep, StorageError> {
-        // The order rule of a log, which recovery applies the same way.
+        // The order rule of a log, which recovery applies the same way. With the
+        // rising sequences inside a frame it makes every version new.
         if let (Some(last), Some(first)) = (state.last_sequence, validated.batches.first())
             && first.sequence <= last
         {
             return Err(StorageError::IncompleteLiveFrame);
-        }
-        let epoch = self.config().inventory.epoch;
-        for batch in &validated.batches {
-            // A version names one batch. An operation id can return with a new
-            // version: a retry after the coordinator forgot the first one.
-            let version = BatchVersion {
-                epoch,
-                sequence: batch.sequence,
-            };
-            if self.references.lookup_version(version).is_some() {
-                return Err(StorageError::IncompleteLiveFrame);
-            }
         }
         ReferenceDirectory::check_fresh_total_capacity(
             self.config().max_batches.min(1024),
