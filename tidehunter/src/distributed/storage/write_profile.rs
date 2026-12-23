@@ -57,7 +57,6 @@ pub struct StorageWriteProfile {
     #[serde(default)]
     pub persist_barriers: u64,
     #[serde(default)]
-    pub persist_barrier_receipts: u64,
     /// Present only for a non-noop single persist invocation; aggregates omit it.
     pub persistence_capture: Option<PersistenceCapture>,
 }
@@ -87,7 +86,6 @@ impl StorageWriteProfile {
             namespace_persist_successes,
             durable_publications,
             persist_barriers,
-            persist_barrier_receipts,
         );
         self.persistence_capture = None;
     }
@@ -163,11 +161,8 @@ impl<'a> WriteTiming<'a> {
         }
     }
 
-    pub(super) fn success(&mut self, receipts: usize) {
+    pub(super) fn success(&mut self) {
         self.success = true;
-        self.record(|profile| {
-            profile.persisted_receipts = profile.persisted_receipts.saturating_add(receipts as u64);
-        });
     }
 }
 

@@ -355,7 +355,7 @@ impl Admission {
     }
 
     fn fits_reference(&self, batches: usize, records: usize) -> bool {
-        ReferenceDirectory::check_fresh_total_capacity(
+        check_frame_capacity(
             self.partition_batches,
             self.reference_bytes,
             batches,
@@ -521,7 +521,7 @@ impl Admission {
                     "write exceeds one owner's admission share",
                 ));
             }
-            ReferenceDirectory::check_fresh_total_capacity(
+            check_frame_capacity(
                 self.partition_batches,
                 self.reference_bytes,
                 charge.batches,

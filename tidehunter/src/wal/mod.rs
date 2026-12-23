@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::ops::Range;
-#[cfg(feature = "experimental-distributed")]
+#[cfg(all(test, feature = "experimental-distributed"))]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -701,7 +701,7 @@ impl Wal {
     /// a fully validated frame and then verify the record's own CRC. This is not a
     /// general replacement for read.
     /// Kept crate-private and opt-in so native Db reads retain their CRC contract.
-    #[cfg(feature = "experimental-distributed")]
+    #[cfg(all(test, feature = "experimental-distributed"))]
     fn checked_member_range(
         &self,
         parent: WalPosition,
@@ -895,7 +895,7 @@ impl Wal {
         self.layout.offset_in_wal_file(position.offset())
     }
 
-    #[cfg(feature = "experimental-distributed")]
+    #[cfg(all(test, feature = "experimental-distributed"))]
     pub(crate) fn read_record_payload_range(
         &self,
         parent: WalPosition,

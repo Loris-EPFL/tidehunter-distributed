@@ -314,9 +314,8 @@ A retired range answers `NotFound`. The coordinator re-resolves once. Then it
 returns the typed error "value evicted during read".
 
 Run `kv-research --experimental-live-nvmeof-qualification INPUT.json --output FRESH_DIR`
-before admitting a physical campaign. `expected_route=local_file` is explicitly
-component-only. TCP/RDMA input requires already running owners and verified
-Linux initiator namespaces. The native run
+before admitting a physical campaign. TCP/RDMA input requires already running
+owners and verified Linux initiator namespaces. The native run
 verifies live writes, mixed/delete batches, ordered and missing reads,
 checkpoints/iteration, cache miss/hit, graceful reopen and separate abrupt-exit
 tail recovery. Its final receipts require actual namespace-drain and
@@ -327,7 +326,6 @@ Qualification input has no `durability_tier` key; the only contract is native.
 The guest gate runs each selected target with a fresh owner launch. Admission
 checks the proof against the independently collected owner process identity
 and effective durability receipt; a requested tier alone is not evidence.
-`local_file` does not qualify an owner process or physical transport.
 
 Live Prometheus collection is registered for live mode even without a sealed
 reader. `tidehunter_nvmeof_live_*` and the typed quiescent boundary artifact

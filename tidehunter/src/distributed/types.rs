@@ -129,6 +129,7 @@ pub struct ValueRecordReference {
 }
 
 impl ValueRecordReference {
+    #[cfg(test)]
     pub fn mutation_version(self) -> MutationVersion {
         MutationVersion {
             batch: self.batch_version,

@@ -9,40 +9,11 @@ fn scope_prefix(database: [u8; 16], partition: u32) -> String {
 }
 
 #[test]
-fn local_file_qualification_persists_and_recovers_real_frames() {
-    let guard = tempfile::TempDir::with_prefix("live-file-qualification-").expect("test tree");
-    let root = guard.path().to_path_buf();
-    let input = root.join("input.json");
-    fs::write(
-        &input,
-        serde_json::to_vec(&serde_json::json!({
-            "coordinator_path": root.join("stream"),
-            "namespace": [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
-            "expected_route": "local_file",
-            "value_bytes": 256
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let output = root.join("result");
-    run(&input, &output).unwrap();
-    let proof: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("qualification.json")).unwrap()).unwrap();
-    assert_eq!(proof["kind"], "live_nvmeof_file_component_qualification");
-    assert_eq!(proof["frame_count"], 3);
-    assert_eq!(proof["owner_validate_persist_retry_recovery"], true);
-    assert!(
-        proof.get("durability_tier").is_none(),
-        "the proof carries no durability tier"
-    );
-}
-
-#[test]
 fn qualification_input_has_no_durability_tier() {
     let base = serde_json::json!({
         "coordinator_path": "/unused",
         "namespace": vec![1; 16],
-        "expected_route": "local_file",
+        "expected_route": "tcp",
         "value_bytes": 256
     });
     serde_json::from_value::<Input>(base.clone()).expect("the input needs no tier");

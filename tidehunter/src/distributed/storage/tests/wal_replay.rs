@@ -8,49 +8,10 @@ fn recover(path: &Path, config: &PartitionConfig) -> Result<PartitionLog, Storag
     PartitionLog::recover_live_sealed(path, config, metrics(), || Ok(()))
 }
 
-fn window_config() -> PartitionConfig {
-    let mut config = live_config();
-    config.fragment_bytes = 64 * 1024;
-    config.wal_file_bytes = 1024 * 1024;
-    config
-}
-
 fn no_history(path: &Path) {
     assert!(path.join("partition-wal-root-v1").is_file());
     assert!(!path.join("storage-history-v2").exists());
     assert!(!path.join("storage-history-root-v2").exists());
-}
-
-#[test]
-fn wal_replay_window_evicts_oldest_and_keeps_recent_retries() {
-    let temp = tempdir::TempDir::new("wal-window").unwrap();
-    let config = window_config();
-    let path = temp.path().join("stream");
-    let log = create(&path, &config);
-    for n in 0..=4096 {
-        append_live_fixture(&log, &config, n);
-    }
-    assert_eq!(
-        log.lookup_version(batch(&config, 0).version()).unwrap(),
-        None
-    );
-    for n in 1..=4096 {
-        let found = log.lookup_version(batch(&config, n).version()).unwrap();
-        assert_eq!(
-            found.map(|receipt| receipt.id()),
-            Some(id_for(&config, n)),
-            "batch {n} is inside the window"
-        );
-    }
-    assert_eq!(log.receipt_count(), 4097);
-    assert!(matches!(
-        log.receipt_page(0, 1),
-        Err(StorageError::Invalid(
-            "receipt ordinal outside the replay window"
-        ))
-    ));
-    assert_eq!(log.receipt_page(1, 1).unwrap()[0].id(), id_for(&config, 1));
-    no_history(&path);
 }
 
 #[test]
@@ -142,38 +103,6 @@ fn wal_replay_missing_nonretired_file_below_scan_position_fails() {
         recover(&path, &config),
         Err(StorageError::Invalid("unexplained missing WAL file"))
     ));
-}
-
-#[test]
-fn wal_replay_read_decodes_the_member_of_a_batch_outside_the_window() {
-    let temp = tempdir::TempDir::new("wal-member-authority").unwrap();
-    let config = window_config();
-    let path = temp.path().join("stream");
-    let log = create(&path, &config);
-    let first = append_live_fixture(&log, &config, 0);
-    let reference = log.record_reference(first, 0).unwrap();
-    for n in 1..5000 {
-        append_live_fixture(&log, &config, n);
-    }
-    log.persist_appended().unwrap();
-    assert_eq!(log.lookup(first.id()).unwrap(), None);
-    assert_eq!(
-        log.read_record(&reference).unwrap(),
-        batch(&config, 0).mutations()[0]
-    );
-    let mut forged = reference;
-    forged.batch_address.len += 8;
-    assert!(matches!(
-        log.read_record(&forged),
-        Err(StorageError::Invalid(
-            "WAL member differs from the reference"
-        ))
-    ));
-    assert!(matches!(
-        log.persist_through(first),
-        Err(StorageError::Invalid("receipt outside the replay window"))
-    ));
-    no_history(&path);
 }
 
 #[test]

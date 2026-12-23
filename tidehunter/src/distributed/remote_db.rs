@@ -23,13 +23,12 @@ use super::hybrid::read::{ValueReader, is_empty_value_position};
 use super::hybrid::region::{HybridRegionStore, StreamFront};
 use super::hybrid::replay::{ReplayTransport, replay_into};
 use super::hybrid::table::{HybridTable, ResolvedValue};
-use super::reference_directory::ReferenceDirectory;
 #[cfg(test)]
 use super::storage::read_metadata;
 use super::storage::{
     DurableBatch, PartitionConfig, PartitionStats, ScanStart, StaticInventory,
-    WAL_REPLAY_WINDOW_BATCHES, decode_metadata, encode_metadata, install_metadata,
-    read_metadata_payload,
+    WAL_REPLAY_WINDOW_BATCHES, check_frame_capacity, decode_metadata, encode_metadata,
+    install_metadata, read_metadata_payload,
 };
 use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig};
 use super::tcp::{

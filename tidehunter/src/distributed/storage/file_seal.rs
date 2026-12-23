@@ -27,7 +27,7 @@
 //! unchanged. The poisoned generation is never re-sealed: the next open of the
 //! owner root starts a new serving generation, and the old one is recovered as
 //! an immutable sealed stream, whose files (sealed or not) retire through the
-//! sealed-stream path (`retire_sealed_stream_files`) under the coordinator's
+//! sealed-stream path (`reserve_sealed_retirement`) under the coordinator's
 //! watermark. A file that is not yet sealable (busy, still open, not yet
 //! passed) is not an error and retries on the next kick.
 //!

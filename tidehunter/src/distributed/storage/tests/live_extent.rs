@@ -271,7 +271,7 @@ fn cold_frontiers(log: &PartitionLog) -> (u64, u64, u64, u64, usize) {
         state.durable_end,
         state.wal_root.as_ref().map_or(0, |root| root.synced_end),
         log.readable_frontier(),
-        log.receipt_count(),
+        state.published.len(),
     )
 }
 
