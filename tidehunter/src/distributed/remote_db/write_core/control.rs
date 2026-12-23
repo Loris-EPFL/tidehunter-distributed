@@ -76,30 +76,16 @@ impl WriteCore {
         })
     }
 
-    /// The store that covers one relocation stripe: the ordinary store, or the
-    /// forced one when that does not cover `q`. Each waits until every version
-    /// allocated when it runs is synced: the stripe's copies and the newer writes
-    /// that hide its old values, whose files the adopted starts retire; native
-    /// syncs the value WAL before it deletes files. Setting `cancel` ends the
-    /// wait.
-    pub(in crate::distributed::remote_db) fn relocation_store(
-        &self,
-        q: BatchVersion,
-        cancel: &AtomicBool,
-    ) -> Result<StoredSnapshot, LocalDbError> {
-        let mut deferral = None;
-        let (older, durable_ends) = self.region_streams()?;
-        let first = self.table.snapshot_with(&older, &durable_ends, |_| {
-            self.await_store_durable(self.sequencer.next(), cancel, &mut deferral)
-        })?;
-        if deferral.is_some() || (first.stored && first.cut >= q) {
-            return Ok(first);
-        }
-        self.snapshot_table_for_relocation(q, cancel)
-    }
-
     /// A snapshot that covers a relocation scan cut; see
-    /// `HybridTable::snapshot_for_relocation_with`.
+    /// `HybridTable::snapshot_for_relocation_with`. It flushes every dirty cell.
+    ///
+    /// It is the store that covers each relocation stripe. A re-point is in no
+    /// WAL, so this store must write it before the old file goes, and a periodic
+    /// store leaves a cell it flushed recently. It waits until every version
+    /// allocated when it runs is synced: the stripe's copies and the newer
+    /// writes that hide its old values, whose files the adopted starts retire;
+    /// native syncs the value WAL before it deletes files. Setting `cancel`
+    /// ends the wait.
     pub(in crate::distributed::remote_db) fn snapshot_table_for_relocation(
         &self,
         q: BatchVersion,

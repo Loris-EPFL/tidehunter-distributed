@@ -2431,6 +2431,86 @@ fn fill_stripes(db: &Arc<Db>) -> KeySpace {
     ks
 }
 
+/// A re-point is in no WAL, so the store that covers a relocation stripe must
+/// write every re-pointed cell, also one flushed too recently for a periodic
+/// store to unload it. Here `x` advanced past the scan cut while clean, and an
+/// old dirty cell `y` holds the stored cut below it until that store flushes
+/// `y`.
+#[test]
+fn a_relocation_store_writes_a_recently_flushed_re_pointed_cell() {
+    // About 2 MiB of values.
+    const WRITES_OF_Y: u64 = 256;
+    let mut fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    fixture.config.index.snapshot_unload_threshold = 3 * 1024 * KIB;
+    let db = open(&fixture);
+    let epoch = serving_epoch(&db);
+    let (x, y) = (db.ks("a"), db.ks("s"));
+    let write = |ks: KeySpace, sequence: u64| {
+        let mut batch = db.write_batch();
+        batch.write(ks, key(sequence), fill_value(sequence));
+        batch.commit().expect("write");
+    };
+    let force_store = || {
+        flush_durable(&db);
+        db.remote_for_test()
+            .force_rebuild_index()
+            .expect("flush every dirty cell");
+    };
+    write(x, 0);
+    write(x, 1);
+    write(y, 0);
+    force_store();
+    // `y` is dirty from here on; `x` stays clean.
+    let write_y = || {
+        (0..WRITES_OF_Y).for_each(|sequence| write(y, sequence % 4));
+        flush_durable(&db);
+    };
+    write_y();
+    // A periodic store leaves `y`, young yet, and advances clean `x`.
+    let core = db.remote_for_test().write_core();
+    core.flush_index().expect("periodic store");
+    let q = core.table.last_processed();
+    // Now `y` is old enough to unload and `x`, advanced 2 MiB later, is not.
+    write_y();
+    let indexed = |db: &Db, sequence| {
+        db.remote_for_test()
+            .hybrid_table()
+            .get(db.ks("a"), &key(sequence), newest_cut())
+            .expect("lookup")
+            .expect("indexed")
+    };
+    // Re-point key 0 of `x`, as a pass does with a durable copy. Another
+    // record's address stands in for the copy.
+    let (old, other) = (indexed(&db, 0), indexed(&db, 1));
+    let new = old
+        .repointed_to(other.location_id(), other.offset(), other.len())
+        .expect("a valid address");
+    let cell = core.table.shape().ks(x).cell_id(&key(0));
+    core.table
+        .relocation_apply(
+            x,
+            &cell,
+            crate::distributed::hybrid::RelocationApply::Repoint(&[(key(0).into(), old, new)]),
+            &[(0, epoch, u64::MAX)],
+        )
+        .expect("re-point");
+    let stored = core
+        .snapshot_table_for_relocation(q, &AtomicBool::new(false))
+        .expect("relocation store");
+    assert!(
+        stored.stored && stored.cut >= q,
+        "premise: a store a pass retires files on: {stored:?}, q {q:?}"
+    );
+
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 0, close(db));
+    let reopened = indexed(&db, 0);
+    assert!(
+        reopened.same_physical(&new),
+        "the stored index lost the re-point: {reopened:?}, old {old:?}, new {new:?}"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
 fn owner_wal_exists(fixture: &Fixture, owner: usize, generation: u64, index: u64) -> bool {
     fixture
         .owner_database_root(owner)
