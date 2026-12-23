@@ -76,7 +76,7 @@ use crate::index_blob_cache::IndexBlobCache;
 use crate::iterators::IteratorResult;
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc};
 use crate::large_table::{
-    CellUpdateError, GetResult, LargeTable, Loader, PendingBatchOp, SnapshotEntryData,
+    CellUpdateError, GetResult, LargeTable, LevelStamp, Loader, PendingBatchOp, SnapshotEntryData,
 };
 use crate::metrics::{Metrics, TimerExt};
 use crate::wal::layout::WalKind;
@@ -899,12 +899,27 @@ impl TableInner {
         reduced: &[u8],
         cut: BatchVersion,
     ) -> Result<Option<ResolvedValue>, LocalDbError> {
+        self.resolve_value_stamped(ks, reduced, cut, None)
+    }
+
+    /// [`Self::resolve_value`] that also puts into `stamp` what a refill of
+    /// the answered position needs, when the keyspace has a value cache and a
+    /// live read walks the on-disk index for it.
+    pub(crate) fn resolve_value_stamped(
+        &self,
+        ks: KeySpace,
+        reduced: &[u8],
+        cut: BatchVersion,
+        stamp: Option<&mut LevelStamp>,
+    ) -> Result<Option<ResolvedValue>, LocalDbError> {
         let context = self.contexts.ks_context(ks);
         // A live read takes native's order: the value cache first, then the
         // index. Every applied entry is below `LIVE_CUT`, so the cut-checked
         // lookup would name the same value and only probe the index first.
         let found = if cut == LIVE_CUT {
-            self.table.get(context, reduced, self.loader.as_ref())?
+            let stamp = stamp.filter(|_| context.ks_config.value_cache_size().is_some());
+            self.table
+                .get_stamped(context, reduced, self.loader.as_ref(), stamp)?
         } else {
             self.table
                 .get_checkpoint_cached(context, reduced, cut, self.loader.as_ref())?
@@ -1263,11 +1278,26 @@ impl TableInner {
         full_key: Bytes,
         value: Bytes,
     ) {
+        self.refill_resolved(ks, reduced, position, &LevelStamp::new(), full_key, value);
+    }
+
+    /// [`Self::refill_value`] with the stamp [`Self::resolve_value_stamped`]
+    /// took, which also lets a key that only the on-disk index holds fill the
+    /// cache, as native's read does.
+    pub(crate) fn refill_resolved(
+        &self,
+        ks: KeySpace,
+        reduced: Bytes,
+        position: VersionPosition,
+        stamp: &LevelStamp,
+        full_key: Bytes,
+        value: Bytes,
+    ) {
         let context = self.contexts.ks_context(ks);
         self.table.refill_lru(
             context,
             reduced,
-            position,
+            (position, stamp),
             full_key,
             value,
             self.loader.as_ref(),
