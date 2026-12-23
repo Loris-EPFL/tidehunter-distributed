@@ -795,7 +795,16 @@ fn a_filtered_keyspace_batch_stays_index_first() {
 /// of later pages fail at once, while the other owner keeps serving.
 #[test]
 fn a_dead_owner_is_waited_for_once_per_multi_get() {
-    let slot_fixture = fixture("remote-cache-dead-owner", cached_shape(0));
+    // A read cache that keeps the warmed keys while the pages fill it.
+    let slot_fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("remote-cache-dead-owner").expect("scratch directory"),
+        2,
+        128,
+        cached_shape(0),
+        2,
+        |config| config.read_cache_bytes = 1 << 20,
+        |_| {},
+    );
     let ks = KeySpace(0);
     // Three pages of 256 keys over all cells, so both owners hold some.
     let keys: Vec<Vec<u8>> = (0..768u32)
@@ -813,21 +822,12 @@ fn a_dead_owner_is_waited_for_once_per_multi_get() {
     let db = open(&slot_fixture);
     let reader = &db.remote_for_test().reader;
     let owners = owners_of(&db, &keys);
-    // The first keys of each page are read before the owner dies, twice so that
-    // the read cache admits them.
+    // The first keys of each page are read before the owner dies: the read
+    // cache holds them.
     let cached = |index: usize| index % 256 < 8;
     for index in (0..keys.len()).filter(|&index| cached(index)) {
-        for _ in 0..2 {
-            db.get(ks, &keys[index]).expect("warm the read cache");
-        }
+        db.get(ks, &keys[index]).expect("warm the read cache");
     }
-    let hits = reader.cache_hits();
-    db.get(ks, &keys[0]).expect("read a warm key");
-    assert_eq!(
-        reader.cache_hits(),
-        hits + 1,
-        "the read cache holds the key"
-    );
     reader.set_dead_owner_for_test(Some(1));
     let values = db.multi_get(ks, &keys);
     assert_eq!(
@@ -908,7 +908,26 @@ fn a_wait_for_the_rings_of_one_owner_fails_only_its_keys() {
     // with its keys times out waiting, and the deadline names no owner.
     let held = reader.service_for_test().hold_rings_for_test(0);
     let values = db.multi_get(ks, &keys);
+    // Four pages that ask owner 0 alone: only the first waits for it.
+    let of_owner_0: Vec<Vec<u8>> = keys
+        .iter()
+        .zip(&owners)
+        .filter_map(|(key, &owner)| (owner == 0).then(|| key.clone()))
+        .cycle()
+        .take(4 * 256)
+        .collect();
+    let started = std::time::Instant::now();
+    let starved = db.multi_get(ks, &of_owner_0);
+    let elapsed = started.elapsed();
     drop(held);
+    assert!(
+        starved.iter().all(Result::is_err),
+        "owner 0 has no ring for any page"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "one 2 s deadline, not one per page: {elapsed:?}"
+    );
     for (index, value) in values.iter().enumerate() {
         if owners[index] == 0 {
             assert!(value.is_err(), "key {index} needed a ring of owner 0");

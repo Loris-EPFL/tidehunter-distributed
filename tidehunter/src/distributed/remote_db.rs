@@ -1630,13 +1630,11 @@ struct PageRows<'a> {
     reduced_keys: Vec<Cow<'a, [u8]>>,
     /// The result each row answers.
     slots: Vec<usize>,
-    /// The rows of one owner, split from a read that met its deadline.
-    alone: bool,
 }
 
 impl<'a> PageRows<'a> {
     /// The rows at the indexes of `picked`, its second field.
-    fn select(&self, picked: &[(usize, usize)], alone: bool) -> Self {
+    fn select(&self, picked: &[(usize, usize)]) -> Self {
         Self {
             rows: picked.iter().map(|&(_, row)| self.rows[row]).collect(),
             reduced_keys: picked
@@ -1644,7 +1642,6 @@ impl<'a> PageRows<'a> {
                 .map(|&(_, row)| self.reduced_keys[row].clone())
                 .collect(),
             slots: picked.iter().map(|&(_, row)| self.slots[row]).collect(),
-            alone,
         }
     }
 }
@@ -3271,7 +3268,6 @@ impl RemoteDatabase {
                 rows,
                 reduced_keys,
                 slots,
-                alone: false,
             });
             let mut split: Vec<PageRows<'_>> = Vec::new();
             while let Some(mut group) = next.take().or_else(|| split.pop()) {
@@ -3418,7 +3414,8 @@ impl RemoteDatabase {
     /// what it holds, the keys of a late owner fail, and the others are read
     /// again in `split`. When the deadline names no owner (a wait for a ring or
     /// for the byte gate), the rows of each owner are read alone. An owner
-    /// whose rows met a deadline alone is not waited for again.
+    /// whose rows met a deadline alone is not waited for again in the call,
+    /// also when the wait was for the gate that all owners share.
     fn after_deadline<'a>(
         &self,
         ks: KeySpace,
@@ -3461,17 +3458,15 @@ impl RemoteDatabase {
         // owner is asked alone, and a lone owner is not asked again.
         if named {
             if !left.is_empty() {
-                split.push(group.select(&left, false));
+                split.push(group.select(&left));
             }
         } else if asked.len() > 1 {
             left.sort_unstable();
             for rows in left.chunk_by(|a, b| a.0 == b.0) {
-                split.push(group.select(rows, true));
+                split.push(group.select(rows));
             }
         } else {
-            if group.alone {
-                late.extend_from_slice(&asked);
-            }
+            late.extend_from_slice(&asked);
             for (_, row) in left {
                 results[group.slots[row]] = Err(failed());
             }
