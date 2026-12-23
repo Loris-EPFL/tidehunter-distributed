@@ -183,8 +183,10 @@ impl Sequencer {
         // credit and allocates seq2; H then allocates seq3 and reuses seq1's slot.
         // G reset -> credit return (Release) -> X reservation (Acquire) ->
         // X fetch_add (Release) -> H fetch_add (Acquire) -> H reuse. Allocation
-        // therefore relays retirement even for an old held reservation.
-        let sequence = self.next.fetch_add(1, Ordering::AcqRel);
+        // therefore relays retirement even for an old held reservation. SeqCst
+        // includes AcqRel and orders the draw against the fail-stop sweep, see
+        // `WriteCore::ensure_healthy`.
+        let sequence = self.next.fetch_add(1, Ordering::SeqCst);
         assert!(
             sequence < u64::MAX >> SHIFT,
             "sequence generation exhausted"
@@ -233,8 +235,9 @@ impl Sequencer {
     }
 
     pub(super) fn next(&self) -> u64 {
-        // Acquire observes allocation before control operations take a cut.
-        self.next.load(Ordering::Acquire)
+        // Observes allocation before control operations take a cut; SeqCst for
+        // the fail-stop sweep, see `WriteCore::ensure_healthy`.
+        self.next.load(Ordering::SeqCst)
     }
 
     pub(super) fn reuse_next(&self) -> u64 {

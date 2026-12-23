@@ -832,6 +832,14 @@ impl WriteCore {
                 Ok(AllocationResult::Allocated)
             });
             drop(range_allocation);
+            #[cfg(test)]
+            {
+                let pause = self.test_hooks.lock().before_initialise.take();
+                if let Some((drawn, resume)) = pause {
+                    let _ = drawn.try_send(());
+                    let _ = resume.recv();
+                }
+            }
             // Outside the owner order: a drawn sequence owns its slot and its
             // queue entry. Run whatever `allocated` says, so no drawn sequence
             // stays without a slot.
