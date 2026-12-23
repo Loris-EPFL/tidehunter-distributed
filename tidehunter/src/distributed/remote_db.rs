@@ -1285,6 +1285,7 @@ pub(crate) fn set_archive_open_hook(database: [u8; 16], hook: Option<ArchiveOpen
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PipelineStats {
     pub prepare_calls: u64,
+    /// The encode times are counted while a profile is armed.
     pub prepare_wall_ns: u64,
     /// Sum of worker elapsed durations: overlaps; not process CPU time.
     pub prepare_task_ns: u64,
@@ -1309,6 +1310,8 @@ pub struct PipelineStats {
 
 /// Monotonic diagnostic spans. Background checkpoint lifetimes overlap foreground
 /// work; task sums and parent spans are not additive critical-path clocks.
+/// The write path reads the clock for `storage_wait_ns`, `authority_prepare_ns`
+/// and `authority_admit_ns` only while a profile is armed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AuthorityWriteStats {
     pub storage_wait_ns: u64,
