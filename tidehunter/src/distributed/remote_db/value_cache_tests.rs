@@ -159,6 +159,53 @@ fn a_reopen_refills_the_cache_from_the_owner() {
     );
 }
 
+/// A batch read fills the per-cell cache under the index key and the full key it
+/// borrowed from the caller, so that a hashed or reducing keyspace answers the
+/// next batch from it.
+#[test]
+fn a_batch_refills_the_cache_of_hashed_and_reduced_keyspaces() {
+    use crate::key_shape::KeyIndexing;
+    for (name, indexing) in [
+        ("remote-cache-batch-hash", KeyIndexing::Hash),
+        (
+            "remote-cache-batch-reduced",
+            KeyIndexing::key_reduction(4, 0..2),
+        ),
+    ] {
+        let shape = KeyShape::new_single_config_indexing(
+            indexing,
+            1,
+            KeyType::uniform(1),
+            KeySpaceConfig::new().with_value_cache_size(16),
+        );
+        let fixture = fixture(name, shape);
+        let ks = KeySpace(0);
+        let keys = vec![vec![1u8, 2, 3, 4], vec![5u8, 6, 7, 8]];
+        {
+            let db = fixture.open();
+            db.write_batch([1; 16], vec![put(&keys[0], 1), put(&keys[1], 2)])
+                .expect("write");
+            db.drain().expect("drain");
+            db.shutdown().expect("shutdown");
+        }
+        let mut db = fixture.open();
+        let expected = vec![
+            Some(Bytes::from(vec![1u8; 8])),
+            Some(Bytes::from(vec![2u8; 8])),
+        ];
+        let before = db.core.reads.live_read_submissions_for_test();
+        assert_eq!(db.get_many(ks, &keys).unwrap(), expected, "{name}");
+        let fetched = db.core.reads.live_read_submissions_for_test();
+        assert!(fetched > before, "{name}: a cold cache asks an owner");
+        assert_eq!(db.get_many(ks, &keys).unwrap(), expected, "{name}");
+        assert_eq!(
+            db.core.reads.live_read_submissions_for_test(),
+            fetched,
+            "{name}: the batch refilled the cache"
+        );
+    }
+}
+
 /// Wait until `key` reads `value` through the public path: a write becomes
 /// visible (index row and resident value) only when it publishes, and that is
 /// the state the assertions below need. Waits on observed progress, never a

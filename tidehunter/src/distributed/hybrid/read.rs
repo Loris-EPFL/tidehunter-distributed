@@ -459,18 +459,17 @@ impl ValueReader {
     ///
     /// Each row holds the full key of its member. A reducing keyspace reads
     /// through [`Self::read_many_entries`] instead.
-    pub(crate) fn read_many(
+    pub(crate) fn read_many<K: RowKey>(
         &self,
         ks: KeySpace,
-        rows: &[(Bytes, VersionPosition)],
+        rows: &[(K, VersionPosition)],
     ) -> Result<Vec<Option<Bytes>>, LocalDbError> {
         Self::check_page_len(rows.len())?;
         #[cfg(test)]
         self.injected_read_many_fault()?;
         let mut values: Vec<Option<Bytes>> = vec![None; rows.len()];
         let mut remote: Vec<Option<VersionPosition>> = vec![None; rows.len()];
-        let mut groups: Vec<Vec<(usize, PhysicalValueAddress)>> =
-            vec![Vec::new(); self.lanes.owner_count()];
+        let mut wanted = Vec::with_capacity(rows.len());
         for (slot, (_, position)) in rows.iter().enumerate() {
             Self::check_position(*position)?;
             if let Some(value) = self.cache.get(position.identity(), ks.0) {
@@ -481,20 +480,20 @@ impl ValueReader {
             self.misses.fetch_add(1, Ordering::Relaxed);
             remote[slot] = Some(*position);
             let (node, address) = self.resolve(*position)?;
-            groups[node].push((slot, address));
+            wanted.push((node, slot, address));
         }
         #[cfg(test)]
-        self.injected_dead_owner(&groups)?;
+        self.injected_dead_owner(&wanted)?;
         let mut batch = ReadBatch::new(
             &self.lanes,
             values,
-            groups,
+            wanted,
             Instant::now() + self.read_timeout,
         )?;
         self.drain(&mut batch)?;
         let desc = self.shape.ks(ks);
         let mut slots = Vec::with_capacity(rows.len());
-        let mut tasks = Vec::with_capacity(rows.len());
+        let mut members = Vec::with_capacity(rows.len());
         for (slot, (key, position)) in rows.iter().enumerate() {
             if remote[slot].is_none() {
                 continue;
@@ -503,13 +502,9 @@ impl ValueReader {
                 .take()
                 .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
             slots.push(slot);
-            tasks.push(DecodeTask {
-                key: MemberKey::Full(key.clone()),
-                position: *position,
-                frame,
-            });
+            members.push((MemberKey::Full(key), *position, frame));
         }
-        let outcomes = self.decode_page(desc, tasks);
+        let outcomes = self.decode_page(desc, members);
         if slots.len() != outcomes.len() {
             return Err(LocalDbError::new("decode page returned the wrong count"));
         }
@@ -542,52 +537,45 @@ impl ValueReader {
     /// same as [`Self::read_many`], so a page costs one owner read per owner while
     /// one concurrent wave of members fits the pending-read byte credit; a wave
     /// above it is split into several owner reads per owner.
-    pub(crate) fn read_many_entries(
+    pub(crate) fn read_many_entries<K: RowKey>(
         &self,
         ks: KeySpace,
-        rows: &[(Bytes, VersionPosition)],
+        rows: &[(K, VersionPosition)],
     ) -> Result<Vec<Option<(Bytes, Bytes)>>, LocalDbError> {
         Self::check_page_len(rows.len())?;
         #[cfg(test)]
         self.injected_read_many_fault()?;
-        let mut groups: Vec<Vec<(usize, PhysicalValueAddress)>> =
-            vec![Vec::new(); self.lanes.owner_count()];
+        let mut wanted = Vec::with_capacity(rows.len());
         for (slot, (_, position)) in rows.iter().enumerate() {
             Self::check_position(*position)?;
             // No hit or miss is counted here: the identity cache is not part of
             // this read, and the scalar reduced read counts neither.
             let (node, address) = self.resolve(*position)?;
-            groups[node].push((slot, address));
+            wanted.push((node, slot, address));
         }
         #[cfg(test)]
-        self.injected_dead_owner(&groups)?;
+        self.injected_dead_owner(&wanted)?;
         let mut batch = ReadBatch::new(
             &self.lanes,
             vec![None; rows.len()],
-            groups,
+            wanted,
             Instant::now() + self.read_timeout,
         )?;
         self.drain(&mut batch)?;
         let desc = self.shape.ks(ks);
-        let mut slots = Vec::with_capacity(rows.len());
-        let mut tasks = Vec::with_capacity(rows.len());
+        let mut members = Vec::with_capacity(rows.len());
         for (slot, (indexed_key, position)) in rows.iter().enumerate() {
             let frame = batch.values[slot]
                 .take()
                 .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
-            slots.push(slot);
-            tasks.push(DecodeTask {
-                key: MemberKey::Indexed(indexed_key.clone()),
-                position: *position,
-                frame,
-            });
+            members.push((MemberKey::Indexed(indexed_key), *position, frame));
         }
-        let outcomes = self.decode_page(desc, tasks);
-        if slots.len() != outcomes.len() {
+        let outcomes = self.decode_page(desc, members);
+        if rows.len() != outcomes.len() {
             return Err(LocalDbError::new("decode page returned the wrong count"));
         }
         let mut entries: Vec<Option<(Bytes, Bytes)>> = vec![None; rows.len()];
-        for (slot, outcome) in slots.into_iter().zip(outcomes) {
+        for (slot, outcome) in outcomes.into_iter().enumerate() {
             entries[slot] = outcome.inspect_err(|_| {
                 self.decode_failures.fetch_add(1, Ordering::Relaxed);
             })?;
@@ -648,24 +636,39 @@ impl ValueReader {
         })
     }
 
-    /// Decode one page of fetched members, in task order.
+    /// Decode one page of fetched members `(key, position, frame)`, in order.
     ///
-    /// A page at or above the pool thresholds is decoded on the fixed pool; a
-    /// small page, and every point read (which never reaches here), decodes on
-    /// the caller, so no handoff is added where it cannot pay for itself. The
-    /// pool is created on the first pooled page only.
-    fn decode_page(&self, desc: &KeySpaceDesc, tasks: Vec<DecodeTask>) -> Vec<DecodeOutcome> {
-        // A page with nothing to decode (all cache hits) is not a decode batch
-        // on either path, so it counts on neither.
-        if tasks.is_empty() {
-            return Vec::new();
-        }
-        let payload = tasks
-            .iter()
-            .fold(0usize, |bytes, task| bytes.saturating_add(task.frame.len()));
+    /// A page at or above the pool thresholds is decoded on the fixed pool,
+    /// which takes an owned key; a smaller page, and every point read (which
+    /// never reaches here), decodes on the caller from the borrowed key, so no
+    /// handoff is added where it cannot pay for itself. The pool is created on
+    /// the first pooled page only.
+    fn decode_page<K: RowKey>(
+        &self,
+        desc: &KeySpaceDesc,
+        members: Vec<(MemberKey<&K>, VersionPosition, Bytes)>,
+    ) -> Vec<DecodeOutcome> {
+        let payload = members.iter().fold(0usize, |bytes, (_, _, frame)| {
+            bytes.saturating_add(frame.len())
+        });
+        // A page with nothing to decode (all cache hits) has no payload, so it
+        // is not a decode batch on either path.
         if !worth_pooling(payload) || self.decode_pool.worker_count() == 0 {
-            return decode_inline(desc, &tasks);
+            return members
+                .into_iter()
+                .map(|(key, position, frame)| {
+                    decode_entry_at(desc, key.map(K::as_ref), position, &frame)
+                })
+                .collect();
         }
+        let tasks = members
+            .into_iter()
+            .map(|(key, position, frame)| DecodeTask {
+                key: key.map(K::shared),
+                position,
+                frame,
+            })
+            .collect();
         self.decode_pool.decode(desc, tasks).0
     }
 
@@ -712,10 +715,10 @@ impl ValueReader {
     #[cfg(test)]
     fn injected_dead_owner(
         &self,
-        groups: &[Vec<(usize, PhysicalValueAddress)>],
+        wanted: &[(usize, usize, PhysicalValueAddress)],
     ) -> Result<(), LocalDbError> {
         if let Some((node, batches)) = self.dead_owner.lock().expect("dead owner lock").as_mut()
-            && groups.get(*node).is_some_and(|group| !group.is_empty())
+            && wanted.iter().any(|(owner, ..)| owner == node)
         {
             *batches += 1;
             return Err(LocalDbError::with_kind(
@@ -754,12 +757,23 @@ impl ValueReader {
     }
 }
 
-/// Decode a page on the calling thread, in task order.
-fn decode_inline(desc: &KeySpaceDesc, tasks: &[DecodeTask]) -> Vec<DecodeOutcome> {
-    tasks
-        .iter()
-        .map(|task| decode_entry_at(desc, task.key.borrowed(), task.position, &task.frame))
-        .collect()
+/// The key of one row of a batch read: borrowed from the caller, or already
+/// shared.
+pub(crate) trait RowKey: AsRef<[u8]> {
+    /// The key for a decode worker.
+    fn shared(&self) -> Bytes;
+}
+
+impl RowKey for Bytes {
+    fn shared(&self) -> Bytes {
+        self.clone()
+    }
+}
+
+impl RowKey for &[u8] {
+    fn shared(&self) -> Bytes {
+        Bytes::copy_from_slice(self)
+    }
 }
 
 /// The key a member must carry.
@@ -771,6 +785,15 @@ pub(super) enum MemberKey<K> {
     /// The index key, for a read that holds no full key (scan, relocation):
     /// the member's key must reduce to it.
     Indexed(K),
+}
+
+impl<K> MemberKey<K> {
+    fn map<U>(self, key: impl FnOnce(K) -> U) -> MemberKey<U> {
+        match self {
+            Self::Full(full) => MemberKey::Full(key(full)),
+            Self::Indexed(indexed) => MemberKey::Indexed(key(indexed)),
+        }
+    }
 }
 
 impl MemberKey<Bytes> {

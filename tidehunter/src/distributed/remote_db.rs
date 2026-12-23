@@ -3140,11 +3140,12 @@ impl RemoteDatabase {
             // Allocated on the first position of the page: a page answered
             // entirely from resident values and empty cells touches no owner,
             // and pre-sizing these two vectors would allocate for nothing.
-            // Each row holds the key its member must name: the full key, or
-            // the index key of a reducing keyspace. `reduced_keys` holds the
-            // index key of each row.
-            let mut rows: Vec<(Bytes, VersionPosition)> = Vec::new();
-            let mut reduced_keys: Vec<Bytes> = Vec::new();
+            // Each row borrows the key its member must name from the caller:
+            // the full key, or the index key of a reducing keyspace.
+            // `reduced_keys` holds the index key of each row, which only a
+            // hashed keyspace owns.
+            let mut rows: Vec<(&[u8], VersionPosition)> = Vec::new();
+            let mut reduced_keys: Vec<Cow<'_, [u8]>> = Vec::new();
             let mut slots: Vec<usize> = Vec::new();
             for key in page {
                 let key = key.as_ref();
@@ -3176,17 +3177,15 @@ impl RemoteDatabase {
                             slots.reserve(page.len());
                         }
                         slots.push(results.len());
-                        let row_key = Bytes::copy_from_slice(if descriptor.need_check_index_key() {
-                            &reduced
-                        } else {
-                            key
-                        });
-                        reduced_keys.push(match reduced {
-                            Cow::Owned(hashed) => hashed.into(),
-                            // Fixed and variable-length keys are their own
-                            // index key, and a reducing row already holds it.
-                            Cow::Borrowed(_) => row_key.clone(),
-                        });
+                        let row_key = match &reduced {
+                            // A reducing keyspace's index key is a slice of
+                            // the caller's key.
+                            &Cow::Borrowed(index_key) if descriptor.need_check_index_key() => {
+                                index_key
+                            }
+                            _ => key,
+                        };
+                        reduced_keys.push(reduced);
                         rows.push((row_key, position));
                         results.push(Ok(None));
                     }
@@ -3248,7 +3247,7 @@ impl RemoteDatabase {
                         if refill {
                             table.refill_value(
                                 ks,
-                                reduced.clone(),
+                                Bytes::copy_from_slice(reduced),
                                 *position,
                                 full_key,
                                 value.clone(),
@@ -3263,18 +3262,19 @@ impl RemoteDatabase {
                     for (((slot, reduced), (full, position)), value) in slots
                         .iter()
                         .copied()
-                        .zip(&reduced_keys)
+                        .zip(reduced_keys.drain(..))
                         .zip(&rows)
                         .zip(values)
                     {
                         if refill && let Some(value) = &value {
-                            table.refill_value(
-                                ks,
-                                reduced.clone(),
-                                *position,
-                                full.clone(),
-                                value.clone(),
-                            );
+                            let full = Bytes::copy_from_slice(full);
+                            let reduced = match reduced {
+                                Cow::Owned(hashed) => hashed.into(),
+                                // Fixed and variable-length keys are their
+                                // own index key.
+                                Cow::Borrowed(_) => full.clone(),
+                            };
+                            table.refill_value(ks, reduced, *position, full, value.clone());
                         }
                         results[slot] = Ok(value);
                     }
@@ -3308,7 +3308,7 @@ impl RemoteDatabase {
                         results[slot] = self.read_value(
                             ks,
                             keys[slot].as_ref(),
-                            Cow::Borrowed(reduced.as_ref()),
+                            Cow::Borrowed(reduced),
                             cut,
                             ResolvedValue::Position(*position),
                             refill,
