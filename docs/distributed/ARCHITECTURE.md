@@ -215,7 +215,8 @@ are synced side by side, then their directory once. The fence request waits
 
 The owner exports every retained sealed file under new NQNs, up to 1024 per
 shard, and links each shard once. It does not write-protect them: single-node
-does not protect its old WAL files either, and the protection cost tens of
+does not protect its old WAL files either, and protecting them needed a
+commissioning controller whose connect, scan and disconnect cost tens of
 milliseconds per file. The software guards stay: the coordinator opens a sealed
 file read-only and sets its host block device read-only (`BLKROSET`), each file
 has its sealed marker, so no later export of it is writable, and the old
@@ -227,8 +228,8 @@ drain of the fence and on no writer being left on the other files. A background
 thread then disables and removes the namespaces, 16 per hold of the lifecycle
 gate. A file that is deleted or exported again meanwhile is revoked first
 (`nvmeof/live_target.rs`). A failed removal of an old port link refuses the
-open. A failed later teardown does not: it is retried, and each failure counts
-in the target's errors.
+open. A failed later teardown does not: it counts in the target's errors and is
+retried by the next retirement request, archive open or shutdown.
 
 Cost per file on a GitHub VM (loopback NVMe/TCP, one subsystem of 256,
 `measure_per_namespace_operation_costs`):
@@ -243,9 +244,11 @@ Cost per file on a GitHub VM (loopback NVMe/TCP, one subsystem of 256,
 | Disconnect (the host removes the disks) | 19 |
 | Revoke (deferred teardown) | 9 |
 
-An archive open and attach then takes about 1.5 s for 500 files per owner,
-10 s for 4,096 and 30 to 50 s for 16,384. `nvmet` holds one global lock over
-every enable and disable, so threads do not shorten those.
+From these, an archive open and attach would take about 1.5 s for 500 files per
+owner, 10 s for 4,096 and 30 to 50 s for 16,384. These are estimates: nothing
+above 256 files was timed, and those files were empty ones on `tmpfs`. `nvmet`
+holds one global lock over every enable and disable, so threads do not shorten
+those.
 
 ## 7. Lifecycle
 

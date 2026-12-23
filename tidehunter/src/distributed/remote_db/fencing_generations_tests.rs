@@ -28,13 +28,17 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::configured(|_| {})
+    }
+
+    fn configured(configure: impl FnOnce(&mut RemoteDatabaseConfig)) -> Self {
         let fixture = Fixture::new_with_root(
             tempdir::TempDir::new("remote-fencing-generations").unwrap(),
             2,
             128,
             KeyShape::new_single(4, 1, KeyType::uniform(1)),
             2,
-            |_| {},
+            configure,
             |_| {},
         );
         let root = fixture.temp.path().join("authority");
@@ -649,6 +653,35 @@ fn a_failed_open_of_a_diverged_authority_trims_nothing() {
     );
     let mut db = harness.open().unwrap();
     assert_eq!(value(&mut db, 1), Some(vec![7; 32]));
+}
+
+/// The generation of an open that failed late leaves preallocated files, which
+/// the next open's archive exports when a fragment is a whole file. That open's
+/// trim revokes those archive namespaces with the generation's other bindings
+/// and every owner stays healthy.
+#[test]
+fn the_next_open_trims_the_generation_of_an_open_that_failed_late() {
+    let harness = Harness::configured(|config| {
+        config.storage.fragment_bytes = config.storage.wal_file_bytes;
+    });
+    let db = harness.open().unwrap();
+    harness.put(&db, 1, 7);
+    harness.put(&db, 2, 9);
+    fail_stop_without_checkpoint(db);
+    assert_injected(
+        harness.open_with(OpenInterruption::AfterReadSetup),
+        "injected interruption after read setup",
+    );
+    let db = harness.open().unwrap();
+    assert_eq!(db.epoch(), 3);
+    harness.put(&db, 1, 3);
+    harness.put(&db, 2, 4);
+    for node in &harness.fixture.nodes {
+        assert!(node.status().unwrap().healthy);
+    }
+    for generations in harness.owner_generations() {
+        assert!(!generations.contains(&2), "{generations:?}");
+    }
 }
 
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
