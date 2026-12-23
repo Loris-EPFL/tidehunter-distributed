@@ -2,8 +2,8 @@
 
 use super::super::location::StreamLocation;
 use super::{
-    HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS,
-    OlderStream, StreamFront, max_region_cells, older_replay_from, snapshot_due, stale_threshold,
+    HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront,
+    max_region_cells, older_replay_from, snapshot_due, stale_threshold,
 };
 use crate::cell::CellId;
 use crate::container::LargeTableContainer;

@@ -46,7 +46,6 @@ const HEADER_LEN: usize = 12;
 /// Native sentinel ("this is a versioned control region, not V1 bincode").
 const SENTINEL: u64 = u64::MAX;
 
-
 /// Upper bound on the owner streams one control region (and the coordinator's
 /// position and callback-start tables) may name.
 ///
