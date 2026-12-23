@@ -12,9 +12,10 @@
 //!
 //! Every `next_entry` takes its entry from the index at that moment, as native
 //! does, so a live iterator sees what is committed then. Values are fetched
-//! in pages: a refill walks up to a window of entries and reads their positions
-//! as one owner-grouped page ([`ValueReader::read_many_entries`]), so a scan
-//! waits for one owner round trip per page instead of one per record. A
+//! in pages: a refill walks up to a window of entries, or until their records
+//! hold [`PAGE_BYTES`], and reads their positions as one owner-grouped page
+//! ([`ValueReader::read_many_entries`]), so a scan waits for one owner round
+//! trip per page instead of one per record. A
 //! buffered value is served only for the same key at the same version; any
 //! other entry is read by itself. The window starts at one entry and doubles per
 //! refill up to the iterator's `prefetch`, so a caller that takes one row (a
@@ -59,6 +60,9 @@ use std::time::Instant;
 const DEFAULT_PREFETCH: usize = 64;
 /// Maximum read-ahead window: the value path's maximum page size.
 const MAX_PREFETCH: usize = 256;
+/// A page takes no further entry once its records hold this many bytes, so an
+/// iterator buffers at most this and one record. Native holds one record.
+const PAGE_BYTES: u64 = 1 << 20;
 
 /// Cumulative clocks and batch counters of distributed iterators, exported as
 /// `iterator_*` metrics.
@@ -501,8 +505,8 @@ impl HybridIterSource {
     }
 
     /// Walk up to `limit` entries behind `prev_key` and append the positions to
-    /// fetch to `rows`; a resident value needs no fetch. An index error ends the
-    /// walk: the step that gets there reports it.
+    /// fetch to `rows` until they hold [`PAGE_BYTES`]; a resident value needs no
+    /// fetch. An index error ends the walk: the step that gets there reports it.
     fn walk_page(
         &mut self,
         step: Step<'_>,
@@ -514,13 +518,18 @@ impl HybridIterSource {
     ) {
         let mut cache = std::mem::take(&mut self.state.refill_cache);
         let mut walked = 0;
-        while walked < limit {
+        let mut bytes: u64 = rows
+            .iter()
+            .map(|(_, position)| u64::from(position.len()))
+            .sum();
+        while walked < limit && bytes < PAGE_BYTES {
             let found = self.walk_one(step, cell, Some(prev_key), &mut cache, timing);
             let Ok(Some(found)) = found else {
                 break;
             };
             walked += 1;
             if let ResolvedValue::Position(position) = found.value {
+                bytes += u64::from(position.len());
                 rows.push((found.key.clone(), position));
             }
             let Some(next_cell) = found.cell else {
