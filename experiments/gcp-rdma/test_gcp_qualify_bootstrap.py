@@ -837,8 +837,7 @@ class FleetBootstrapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             run = root / 'run-1'
-            owned = [f'{target}-{tier}' for target in ('live-tcp', 'live-rdma', 'live-rdma-spdk')
-                     for tier in ('native', 'synchronous')]
+            owned = [f'{target}-native' for target in ('live-tcp', 'live-rdma', 'live-rdma-spdk')]
             for name in (*owned, 'production'):
                 (run / name).mkdir(parents=True)
                 (run / name / 'data').write_text('data')

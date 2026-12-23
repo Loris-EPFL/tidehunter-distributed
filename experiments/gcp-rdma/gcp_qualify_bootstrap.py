@@ -498,16 +498,14 @@ def _pair(package, cfg, deadline, store, own, identity):
             result['live_nvmeof'] = {}
             for transport in cfg['live_transports']:
                 result['live_nvmeof'][transport] = {}
-                for tier in ('native', 'synchronous'):
-                    live = gcp_live_qualification.run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, transport, tier)
-                    if live is not None:
-                        result['live_nvmeof'][transport][tier] = live
+                live = gcp_live_qualification.run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, transport, 'native')
+                if live is not None:
+                    result['live_nvmeof'][transport]['native'] = live
             if cfg.get('live_spdk'):
                 result['live_spdk_rdma'] = {}
-                for tier in ('native', 'synchronous'):
-                    live = gcp_live_qualification.run(package, {**cfg, 'qualification_target': 'spdk'}, deadline, store, own, own_id, identity, api, info, zone, 'rdma', tier)
-                    if live is not None:
-                        result['live_spdk_rdma'][tier] = live
+                live = gcp_live_qualification.run(package, {**cfg, 'qualification_target': 'spdk'}, deadline, store, own, own_id, identity, api, info, zone, 'rdma', 'native')
+                if live is not None:
+                    result['live_spdk_rdma']['native'] = live
         _put(store, prefix + own + '/diagnostic.json', result)
         _put(store, prefix + own + '/done.json', identity)
         _wait(store, prefix + cfg['peer_instance'] + '/done.json', deadline, identity)
@@ -567,12 +565,11 @@ def _fleet_cleanup(run_id):
     if root.is_symlink():
         raise ValueError('qualification data root is a symlink')
     for target in ('live-tcp', 'live-rdma', 'live-rdma-spdk'):
-        for tier in ('native', 'synchronous'):
-            path = root / f'{target}-{tier}'
-            if path.is_symlink():
-                raise ValueError('qualification data directory is a symlink')
-            if path.exists():
-                shutil.rmtree(path)
+        path = root / f'{target}-native'
+        if path.is_symlink():
+            raise ValueError('qualification data directory is a symlink')
+        if path.exists():
+            shutil.rmtree(path)
 
 
 def _fleet_pair(package, cfg, deadline):
