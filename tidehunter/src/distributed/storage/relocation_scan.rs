@@ -23,7 +23,6 @@
 //! end is an error, never an end of history.
 use super::wal_replay::{FRAME_BOUNDARY, ReplayStart, StartProof};
 use super::*;
-use crate::distributed::codec::MEMBER_HEADER_LEN;
 use crate::distributed::types::OwnerPosition;
 use minibytes::Bytes;
 
@@ -143,31 +142,18 @@ impl PartitionLog {
                         .record_descriptors()
                         .get(index)
                         .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
-                    // The member is `[len u32][checksum u32]` plus its native
-                    // entry; the entry starts after that member header. The
-                    // batch's own outer `CrcFrame` header precedes the member
-                    // area and is already included in `descriptor.offset`.
-                    // The position's CRC here verifies this transfer only: the
-                    // copy ladder reuses the indexed `payload_crc`, so no CRC
-                    // read from owner bytes ever reaches the index.
-                    let member_start = usize::try_from(descriptor.offset)
-                        .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
-                    let member_end = member_start
-                        .checked_add(
-                            usize::try_from(descriptor.len)
-                                .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?,
-                        )
-                        .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
-                    let payload = batch
-                        .encoded()
-                        .get(member_start + MEMBER_HEADER_LEN..member_end)
+                    // The position's CRC verifies this transfer only: the copy
+                    // ladder reuses the indexed `payload_crc`, so no CRC read
+                    // from owner bytes ever reaches the index.
+                    let payload_crc = batch
+                        .member_payload_crc(descriptor)
                         .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
                     let address = OwnerPosition::member_address(receipt.address(), *descriptor)
                         .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
                     let position = OwnerPosition {
                         batch: batch.version(),
                         operation_index: descriptor.operation_index,
-                        payload_crc: crc32fast::hash(payload),
+                        payload_crc,
                         address,
                     };
                     puts.push(RelocationPut {

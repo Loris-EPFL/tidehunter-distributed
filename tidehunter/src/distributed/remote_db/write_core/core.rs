@@ -308,13 +308,10 @@ pub(in crate::distributed::remote_db) struct TestHooks {
 
 /// Lock order for the final engine: fresh-range gate → owner order → slot data,
 /// taken nested at allocation. Admission is never held with these locks. A
-/// publication pass takes the publication lock and no caller allocation lock:
-/// it reads the range gate alone, then releases it before it touches an index,
-/// owner or slot lock. The inline fast path takes the
-/// publication lock after its `Client` mutex; no holder of the publication
-/// lock takes a `Client`, owner-queue or flight lock. Transport I/O, encoding,
-/// index flush, checkpoint persistence and worker joins happen after all
-/// foreground guards are dropped.
+/// publication takes no caller allocation lock: it reads the range gate alone,
+/// then releases it before it touches an index, owner or slot lock. Transport
+/// I/O, encoding, index flush, checkpoint persistence and worker joins happen
+/// after all foreground guards are dropped.
 pub(in crate::distributed::remote_db) struct WriteCore {
     pub config: RemoteDatabaseConfig,
     /// The caller's outcome, readable and retry deadline, fixed at open from
@@ -334,15 +331,14 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     pub write_timeline: Arc<WriteTimeline>,
     /// The publication actor's owner side: receipt inboxes, the control
-    /// channel and the thread handle. The publisher state lives behind one
-    /// publication lock shared with the owner worker's inline fast path.
+    /// channel and the thread handle. The actor thread owns the publisher
+    /// state.
     pub(in crate::distributed::remote_db) publisher: PublisherHandle,
     /// The published watermark every caller tests before it parks. Stored with
     /// `Release` by the actor after it advanced the index cut, loaded with
     /// `Acquire` by a caller that asks whether its own batch is readable, so a
     /// covering value also makes the cut it named visible. It never regresses:
-    /// every write is a publication pass under the publication lock and its
-    /// value is monotone.
+    /// only the actor advances it, and its value is monotone.
     pub(super) floor: Arc<PublishedFloor>,
     /// The fresh-`DropCells` publication barrier: owner of the deferred
     /// publication suffix and the atomic install of a range's sequence.
@@ -382,6 +378,8 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// untrimmed. Diagnostic only: relaxed, nothing is ordered against it.
     pub(crate) retirement_busy_replies: AtomicU64,
     pub value_read_ns: AtomicU64,
+    /// Stops new batches before an owner stream reaches its limits.
+    pub room: super::stream_room::StreamRoom,
     pub admission: Arc<concurrent::Admission>,
     pub concurrent_failure: Arc<AtomicBool>,
     pub first_failure: Arc<OnceLock<super::super::FirstFailure>>,
@@ -410,6 +408,16 @@ impl WriteCore {
         open: OpenState,
     ) -> Result<Arc<Self>, LocalDbError> {
         let admission = concurrent::Admission::for_open(&open);
+        // Admitted batches and the granted extents, with their padding. The
+        // owner is chosen before the admission wait, so writers blocked there
+        // add to it too: the reserve of four budgets covers about three
+        // budgets of such writers on one owner.
+        let room = super::stream_room::StreamRoom::new(
+            open.clients.len(),
+            open.config.storage.wal_file_bytes,
+            (open.config.max_pending_bytes as u64 + open.config.storage.fragment_bytes)
+                .saturating_mul(4),
+        );
         // The actor re-stores this on every advance; a reopen starts from the
         // recovered frontier (an empty epoch 0 before any publication).
         let published_next = open.publisher.published_next;
@@ -467,6 +475,7 @@ impl WriteCore {
             retirement_missing_rows: AtomicU64::new(0),
             retirement_busy_replies: AtomicU64::new(0),
             value_read_ns: AtomicU64::new(0),
+            room,
             concurrent_failure: open.concurrent_failure,
             first_failure: open.first_failure,
             stopped: AtomicBool::new(false),

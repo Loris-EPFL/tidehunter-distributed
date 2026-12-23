@@ -1052,9 +1052,10 @@ fn paused_insert_does_not_block_a_same_key_write_or_the_worker_turn() {
     db.shutdown().unwrap();
 }
 
-/// A held lower write blocks its `DropCells` and every higher write through
-/// the range barrier; the drop publishes only after the lower prefix and the
-/// higher writes publish only after the drop, with no abort escape.
+/// A held lower write blocks its `DropCells`, and through the range barrier
+/// every higher write into the dropped cells; the drop publishes only after the
+/// lower prefix and those writes publish only after the drop, with no abort
+/// escape.
 #[test]
 fn held_lower_write_orders_drop_cells_and_later_writers() {
     for no_linger in [false, true] {
@@ -2370,8 +2371,9 @@ fn write_relocated_caller_applies_and_returns_address() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    let (written, address) = on_owner(0, || core.write_relocated(vec![put(1, 1)])).unwrap();
+    let (written, address, batch) = on_owner(0, || core.write_relocated(vec![put(1, 1)])).unwrap();
     assert_eq!(written, version(&core, 0));
+    assert!(batch.is_relocated() && batch.version() == written);
     assert_eq!(core.sequencer.resolution(0), Some(Resolution::Published));
     assert!(address.len > 0, "relocation returned its owner address");
     assert_eq!(

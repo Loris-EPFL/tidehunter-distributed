@@ -361,6 +361,8 @@ fn read_ring_memory_charge_refuses_an_oversized_ring_pool() {
     );
     assert!(error.contains("256 rings x"), "{error}");
     assert!(error.contains("read_grants_per_owner"), "{error}");
+    let remedy = format!("raise read_memory_allowance_bytes to at least {need}");
+    assert!(error.contains(&remedy), "{error}");
 }
 
 /// Open keeps the caller's key shape: relocation filters and compactors are

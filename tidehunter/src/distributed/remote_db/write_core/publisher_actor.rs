@@ -4,7 +4,7 @@
 //! A harvested frame validates its receipts, checks the range barrier, claims
 //! each sequence (`Durable -> Inserting`), inserts its index rows and releases
 //! the slot (`Inserting -> Published`) with the caller outcome. Writes of one
-//! key may apply in any order: the index keeps the greatest version live. The tracker scans the resolved prefix under the publication lock
+//! key may apply in any order: the index keeps the greatest version live. The tracker scans the resolved prefix
 //! and advances the contiguous prefix, floor, durable cut and checkpoint state;
 //! callers observe the result through [`PublishedFloor`](super::floor::PublishedFloor),
 //! and cold paths (checkpoint capture, relocation freeze, trim, callback
@@ -17,9 +17,9 @@
 //! |---|---|---|---|
 //! | `control` | cold callers and harvester wakes → tracker | `CONTROL_CAPACITY` | the caller waits with its deadline (`send_control`); `Wake` is coalescing |
 //!
-//! Waiting: the tracker spins on `try_recv` for at most
-//! `PUBLICATION_ACTOR_SPIN_BUDGET` before it blocks on `control`, so a
-//! wake that arrives just after a pass does not pay the park-to-wake latency.
+//! Waiting: the tracker parks on `control`: first for the linger window, then
+//! indefinitely (`wait_control`). No caller waits on the tracker for its own
+//! write, so it does not spin.
 //!
 //! Shutdown: `ControlMsg::Stop` waits a bounded time for in-flight harvesters,
 //! crosses the resolved prefix once, fails the floor so a leftover waiter
@@ -55,7 +55,6 @@ use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::lock_metrics::ShardedCounter;
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -68,29 +67,9 @@ use tidehunter_sync_core::CacheLine;
 /// behind a burst; the producer waits with its own deadline instead of growing
 /// this queue.
 const CONTROL_CAPACITY: usize = 64;
-/// Spin budget before the actor blocks on its control channel.
-///
-/// The actor is busy only 16.0/19.2/19.4 us per pass (21% of one core), yet a
-/// receipt message waited 69.6/83.8/78.2 us from hand-off to watermark at c16
-/// 64 B native. That difference is the park-to-wake latency, not queueing, so
-/// a message that lands inside this window is cheaper to take by spinning than
-/// to park for. The budget equals the measured pass cost, so one empty spin
-/// spends at most the CPU of the pass it would have run and every later
-/// arrival still blocks.
-const PUBLICATION_ACTOR_SPIN_BUDGET: Duration = Duration::from_micros(20);
-/// Spin iterations between two clock reads of the spin budget, borrowed from
-/// `LEASED_WAIT_SPIN_CHUNK` in `tcp/live_client.rs`. That loop's basis (one
-/// `spin_loop` of a few nanoseconds, one `Instant::now` of 12 ns) does not
-/// cover this loop: each iteration also calls `mpsc::try_recv`, which takes
-/// the channel's atomics and costs tens of nanoseconds. The overshoot past the
-/// 20 us budget for this loop is therefore not measured here; one clock read
-/// per 64 iterations keeps it to a few microseconds and spends far less than
-/// the park-to-wake latency the spin is there to avoid.
-const PUBLICATION_ACTOR_SPIN_CHUNK: u32 = 64;
-
 /// The tracker's park state, published in an atomic so a harvester can wake a
 /// tracker that is parked indefinitely exactly once. `LINGERING`: the tracker
-/// is spinning or in a timed linger park, where a publish is caught by the
+/// is running or in a timed linger park, where a publish is caught by the
 /// linger timeout or the backlog/cold wakes. `PARKED_INDEFINITELY`: the tracker
 /// blocked on `recv()` after a linger window with no new publication.
 const PARK_STATE_LINGERING: usize = 0;
@@ -216,16 +195,13 @@ pub(crate) enum Offered {
 /// thread.
 ///
 /// Lock order at the types: a harvester takes only leaf locks (the sequencer
-/// slot guard and the row shards). The tracker holds `state` and takes only
-/// leaf locks relative to it. No holder of `state` may take a `Client` mutex or
-/// an owner-queue/flight lock; the tracker wakes a worker through a channel
-/// `try_send` plus `unpark`, never through the worker's `Client`.
+/// slot guard and the row shards). The publication state belongs to the tracker
+/// thread alone, so it has no lock. The tracker takes no `Client` mutex and no
+/// owner-queue or flight lock; it wakes a worker through a channel `try_send`
+/// plus `unpark`, never through the worker's `Client`.
 pub(in crate::distributed::remote_db) struct PublisherShared {
     pub(super) floor: Arc<PublishedFloor>,
     pub(super) range: Arc<RangeGate>,
-    /// The tracker's publication state, under one lock so one tracker pass
-    /// writes it at a time.
-    state: Mutex<PublisherState>,
     /// The cold fencing snapshot harvesters admit against. The tracker swaps
     /// it on fence/trim changes; harvesters load it lock-free.
     epochs: ArcSwap<FencingSnapshot>,
@@ -530,21 +506,20 @@ fn outcome_from_slot(data: &SlotData, version: BatchVersion) -> Result<BatchVers
     }
 }
 
-/// What the actor's pre-park wait returned.
+/// What the actor's wait returned.
 enum ControlWait {
-    /// A control message, taken by the spin or by the blocking receive.
+    /// A control message, or the synthetic wake of a publication that landed
+    /// while the actor committed to its park.
     Message(ControlMsg),
-    /// The owner set the shutdown flag during the spin.
-    Shutdown,
     /// Every control sender dropped.
     Closed,
 }
 
-/// The control receiver the actor thread takes at spawn. The publication state
-/// is already in [`PublisherShared`]: a harvester may publish before the actor
-/// thread starts.
+/// What the actor thread takes at spawn. A harvester may publish before the
+/// thread starts: publication reads none of this.
 struct PendingActor {
     inbox: mpsc::Receiver<ControlMsg>,
+    state: PublisherState,
 }
 
 /// The owner's side of the actor. The put path harvests its own frame
@@ -566,7 +541,7 @@ pub(in crate::distributed::remote_db) struct PublisherHandle {
 
 impl PublisherHandle {
     /// Creates the channels and the shared floor, and moves the recovered
-    /// state into the publication lock; the thread starts in [`Self::spawn`],
+    /// state to the pending actor; the thread starts in [`Self::spawn`],
     /// which needs the finished `Arc<WriteCore>` for its weak reference.
     pub(in crate::distributed::remote_db) fn new(
         config: &RemoteDatabaseConfig,
@@ -589,7 +564,6 @@ impl PublisherHandle {
         let shared = Arc::new(PublisherShared {
             floor,
             range,
-            state: Mutex::new(state),
             epochs,
             counters,
             shut: AtomicBool::new(false),
@@ -606,7 +580,7 @@ impl PublisherHandle {
             cold_waiters: AtomicUsize::new(0),
             control_wake: control.clone(),
         });
-        let pending = PendingActor { inbox };
+        let pending = PendingActor { inbox, state };
         Self {
             control,
             shared,
@@ -649,8 +623,8 @@ impl PublisherHandle {
     ///
     /// Lock order: the caller may hold its `Client` mutex and the sealer
     /// token; this takes only leaf locks — the sequencer slot guard and the row
-    /// shards — and never the publication lock or the owner `Client`. The
-    /// off-path tracker advances the global prefix, floor and cut on its own
+    /// shards — and never the owner `Client`. The off-path tracker advances the
+    /// global prefix, floor and cut on its own
     /// thread.
     pub(in crate::distributed::remote_db) fn publish_one(
         &self,
@@ -768,6 +742,30 @@ impl PublisherHandle {
         Ok(())
     }
 
+    /// Whether `sequence` must wait behind the unresolved range: its batch has
+    /// a row in a cell the range removes. Such a row applied early would lie in
+    /// a removed cell; every other batch publishes beside the range, as native
+    /// runs writes beside `drop_cells_in_range` (`db.rs`).
+    fn waits_for_range(&self, core: &WriteCore, sequence: u64) -> bool {
+        let Some(scope) = self.shared.range.scope() else {
+            return true;
+        };
+        // Cloned out of the slot: the cell mapping of a large batch runs under
+        // no lock. A slot with no payload has nothing left to publish.
+        let batch = core
+            .sequencer
+            .slot(sequence)
+            .data
+            .lock()
+            .publication
+            .as_ref()
+            .map(|publication| Arc::clone(&publication.batch));
+        batch.is_some_and(|batch| {
+            core.table
+                .touches_cells(batch.mutations(), scope.keyspace, &scope.first, &scope.last)
+        })
+    }
+
     /// Publishes one durable sequence: `DropCells` barrier check, fencing
     /// admission, claim, insert, release CAS, outcome install and wake. A
     /// waiting caller receives a handoff and applies it itself. `Ok(false)`
@@ -798,7 +796,7 @@ impl PublisherHandle {
         // harvester holds it back and wakes the tracker; the tracker
         // re-arms it (`at_barrier`) at the crossing.
         if let Some(range) = self.shared.range.sequence() {
-            if sequence > range {
+            if sequence > range && self.waits_for_range(core, sequence) {
                 match self.shared.range.defer(sequence) {
                     Deferred::Accepted => return Ok(false),
                     Deferred::NoBarrier => {}
@@ -1347,7 +1345,7 @@ impl PublisherHandle {
         };
         let join = thread::Builder::new()
             .name("value-wal-publisher".to_owned())
-            .spawn(move || actor.run(pending.inbox))
+            .spawn(move || actor.run(pending.inbox, pending.state))
             .map_err(LocalDbError::component)?;
         *self
             .running
@@ -1482,26 +1480,21 @@ impl PublisherActor {
     /// The service loop. Every wait is a bounded spin followed by the blocking
     /// receive of the control channel (a coalescing wake), so it is bounded by
     /// the configured timeout and exits on the shutdown flag.
-    fn run(self, control: mpsc::Receiver<ControlMsg>) {
+    fn run(self, control: mpsc::Receiver<ControlMsg>, mut state: PublisherState) {
         // Every way out of this function, panic included, confirms the exit.
         let _exit = ExitGuard(Arc::clone(&self.shared));
         loop {
             if self.shared.shut.load(Ordering::Acquire) {
                 // A stop that reached the flag: drain what is left, then exit.
-                let mut state = self.shared.state.lock();
                 self.drain_and_stop(None, &mut state);
                 break;
             }
             let mut drained: SmallVec<[ControlMsg; 8]> = SmallVec::new();
             match self.wait_control(&control) {
                 ControlWait::Message(message) => drained.push(message),
-                // The shutdown flag is checked again at the loop top, which
-                // runs the drain-and-stop path.
-                ControlWait::Shutdown => continue,
                 // Every control sender dropped: the owner is gone.
                 ControlWait::Closed => break,
             }
-            let mut state = self.shared.state.lock();
             #[cfg(test)]
             self.test_pause();
             while drained.len() < CONTROL_CAPACITY {
@@ -1638,55 +1631,19 @@ impl PublisherActor {
             for reply in capture_replies {
                 let _ = reply.send(capture(&state));
             }
-            drop(state);
         }
         // The owner is gone or stopped: nothing else can be published.
         self.shared.floor.fail();
     }
 
-    /// Waits for one control message: a bounded spin, then the blocking
-    /// receive exactly as before. The spin skips the park-to-wake latency (see
-    /// [`PUBLICATION_ACTOR_SPIN_BUDGET`]) and consumes nothing but a message,
-    /// so it is cancellation safe.
-    fn wait_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
-        let started = Instant::now();
-        let mut spins = 0u32;
-        loop {
-            match control.try_recv() {
-                Ok(message) => {
-                    if let Some(counters) = &self.shared.counters {
-                        counters.record_actor_spin_hit();
-                    }
-                    return ControlWait::Message(message);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => return ControlWait::Closed,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-            // The owner sets this before it wakes the actor, so a stop never
-            // waits out the budget.
-            if self.shared.shut.load(Ordering::Acquire) {
-                return ControlWait::Shutdown;
-            }
-            if spins == PUBLICATION_ACTOR_SPIN_CHUNK {
-                if started.elapsed() >= PUBLICATION_ACTOR_SPIN_BUDGET {
-                    return self.block_control(control);
-                }
-                spins = 0;
-            }
-            spins += 1;
-            std::hint::spin_loop();
-        }
-    }
-
-    /// The pre-spin behaviour: a timed linger park first, then a blocking park.
-    /// After a pass that left the backlog empty the tracker parks with the
+    /// Waits for one control message: a timed linger park first, then a
+    /// blocking park. After a pass that left the backlog empty the tracker parks with the
     /// linger timeout rather than blocking immediately, so a lone write on an
     /// idle database is crossed within about the window with no waiter
     /// registered. Only a linger window with no new publication commits to the
     /// indefinite park, which the harvester's CAS then wakes exactly once. Zero
-    /// linger keeps the single blocking receive. Counted as a park fallback
-    /// because the spin found nothing.
-    fn block_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
+    /// linger keeps the single blocking receive, which is counted as a park.
+    fn wait_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
         // A timed park bounds floor/cut/checkpoint staleness without a
         // per-write wake. The park-state stores and loads below and the
         // harvester's published_seq-increment/CAS form a Dekker pair under one
@@ -1744,8 +1701,7 @@ impl PublisherActor {
         }
     }
 
-    /// Test rendezvous, taken after the wake and under the publication lock,
-    /// before anything is consumed. The hook is one-shot, so the actor runs
+    /// Test rendezvous, taken after the wake, before anything is consumed. The hook is one-shot, so the actor runs
     /// free afterwards.
     #[cfg(test)]
     fn test_pause(&self) {
@@ -1936,7 +1892,7 @@ fn apply_crossed_extent(
 }
 
 /// The off-path tracker's pass over the resolved prefix (parallel
-/// publication), under the publication lock. Scans from `published_next`,
+/// publication). Scans from `published_next`,
 /// bounded by the sequencer capacity: a `Published` sequence is crossed under
 /// its slot guard — the harvester installed its outcome and wrote `pending`
 /// before the Release CAS, and the guard
@@ -2002,7 +1958,7 @@ struct TrackerOutcome {
     credits: usize,
 }
 
-/// One off-path tracker pass, under the publication lock: advance the cursor
+/// One off-path tracker pass: advance the cursor
 /// over the resolved prefix and honor the `DropCells` barrier (release and
 /// publish the deferred suffix, re-arm of the range's own sequence). Bounded:
 /// at most three barrier passes, each bounded by the sequencer capacity.
@@ -2061,6 +2017,7 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
         if let Some((keyspace, _, _)) = batch.drop_cells() {
             core.read_cache.evict_dropped(keyspace, batch.version());
         } else if !batch.is_relocated() {
+            let mut fills = SmallVec::<[_; 1]>::with_capacity(batch.mutations().len());
             for (operation, mutation) in batch.mutations().iter().enumerate() {
                 let Mutation::Put {
                     keyspace, value, ..
@@ -2076,11 +2033,12 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
                     batch: batch.version(),
                     operation_index: descriptor.operation_index,
                 };
-                let prepared = core
-                    .read_cache
-                    .prepare_post_publish(identity, keyspace.0, value);
-                core.read_cache.insert_prepared(prepared);
+                fills.push(
+                    core.read_cache
+                        .prepare_post_publish(identity, keyspace.0, value),
+                );
             }
+            core.read_cache.insert_batch(fills);
         }
     }
     #[cfg(test)]

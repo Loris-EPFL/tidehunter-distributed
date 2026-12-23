@@ -106,6 +106,20 @@ impl Client {
             .as_ref()
             .filter(|archive| archive.epoch == epoch)
     }
+    /// WAL files this session can attach at `epoch`: the owner's current
+    /// exports and the archived files.
+    pub(crate) fn attachable_wal_files(&self, epoch: u64) -> u64 {
+        let current = self
+            .live_exports
+            .as_ref()
+            .filter(|(known, ..)| *known == epoch)
+            .map_or(0, |(.., count)| *count);
+        let archived = self
+            .live_archive(epoch)
+            .map_or(0, |archive| archive.entries().count() as u64);
+        current + archived
+    }
+
     pub(crate) fn live_transport(&self) -> Option<crate::distributed::nvmeof::NvmeofTransport> {
         self.live_exports
             .as_ref()
