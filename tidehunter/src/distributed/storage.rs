@@ -1229,16 +1229,19 @@ impl PartitionLog {
         if request != Some(granted) {
             return None;
         }
-        let usable = authority.epoch == self.config().inventory.epoch
-            && state.poison.is_none()
-            && !state.sealed
-            && !state.is_sealing()
-            && state.live;
+        // The grant path names why such a log grants nothing.
+        if authority.epoch != self.config().inventory.epoch
+            || state.poison.is_some()
+            || state.sealed
+            || state.is_sealing()
+            || !state.live
+        {
+            return None;
+        }
         // The request's only writer retries it before it binds a queue, so an
         // extent with nothing adopted has no write of it in flight either.
         let answer = state.open_live_extent.as_ref().filter(|open| {
-            usable
-                && open.extent.token == token
+            open.extent.token == token
                 && !open.closing
                 && open.adoption.adopted_end == open.extent.start
         });
