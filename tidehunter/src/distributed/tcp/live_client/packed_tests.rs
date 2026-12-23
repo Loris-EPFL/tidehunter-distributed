@@ -500,6 +500,20 @@ fn a_frame_of_several_writes_takes_the_deadline_of_the_latest() {
     assert_eq!(released.len(), 1);
 }
 
+/// A frame packs batches up to one page write; a larger batch goes alone.
+#[test]
+fn a_frame_packs_up_to_one_page_write() {
+    use crate::distributed::tcp::LiveGroupBudget;
+    let fixture = Fixture::large_values(32 << 20);
+    let budget = fixture.writer().live_group_budget();
+    let empty = LiveGroupBudget::EMPTY_PAYLOAD;
+    let batch = |mib: usize| fixture.value_batch(1, mib << 20);
+    let (count, payload) = budget.extend(0, empty, &[batch(10)]).expect("first");
+    assert!(budget.extend(count, payload, &[batch(5)]).is_some());
+    assert!(budget.extend(count, payload, &[batch(10)]).is_none());
+    assert!(budget.extend(0, empty, &[batch(20)]).is_some());
+}
+
 /// A large frame is on the owner once its own write lands, whether or not the
 /// frame after it in its last page was written too.
 #[test]
