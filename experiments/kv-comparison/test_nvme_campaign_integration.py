@@ -464,6 +464,33 @@ class ControllerBoundaryTests(unittest.TestCase):
             self.c.owner_batch('nvme_owner_stop', 'case')
         self.assertEqual({call.args[0] for call in self.c.request.call_args_list}, set(range(5)))
 
+    def test_call_every_runs_queued_calls_after_a_failure_and_notes_the_others(self):
+        called = []
+        def call(item):
+            called.append(item)
+            if item in (0, 3):
+                raise ValueError(item)
+            return item
+        # One worker: the later calls are still queued when the first one fails.
+        with self.assertRaises(ValueError) as raised:
+            controller.call_every(call, range(5), workers=1)
+        self.assertEqual(called, list(range(5)))
+        self.assertEqual(raised.exception.args, (0,))
+        self.assertEqual(raised.exception.__notes__, ['also failed: ValueError(3)'])
+
+    def test_a_failed_stop_still_reaches_every_host(self):
+        def request(index, *a, **kw):
+            if index == -1:
+                raise controller.InfrastructureError('coordinator stop failed')
+            return {'complete': True}
+        self.c.request.side_effect = request
+        pool = controller.ThreadPoolExecutor
+        # One worker: every later host is still queued when the first one fails.
+        with patch.object(controller, 'ThreadPoolExecutor', lambda max_workers: pool(max_workers=1)):
+            with self.assertRaises(controller.InfrastructureError):
+                self.c.all_hosts({'action': 'thread_cpu_stop', 'case_id': 'case'}, case='case')
+        self.assertEqual(sorted(call.args[0] for call in self.c.request.call_args_list), list(range(-1, 5)))
+
     def test_guest_owner_cleanup_accepts_only_exact_s3_proof_location(self):
         import nvme_campaign_owner
         config = {'prefix': 'run', 'spec': {'mode': 'nvmeof-focused'},
