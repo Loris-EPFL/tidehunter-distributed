@@ -5,6 +5,7 @@ use super::super::{
 use super::core::WriteCore;
 use super::owner_queue::OwnerQueue;
 use super::publisher_actor::ColdWaiterGuard;
+use super::range::DropScope;
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::native_publication::UnboundNativePublicationRouting;
@@ -730,7 +731,21 @@ impl WriteCore {
                         // entirely in a release build, leaving the range
                         // unbarriered and letting a higher sequence publish
                         // ahead of the drop.
-                        let installed = allocation.install(sequence);
+                        let scope = match plan.validated.mutations() {
+                            [
+                                Mutation::DropCells {
+                                    keyspace,
+                                    first_cell,
+                                    last_cell,
+                                },
+                            ] => Some(DropScope {
+                                keyspace: *keyspace,
+                                first: first_cell.clone(),
+                                last: last_cell.clone(),
+                            }),
+                            _ => None,
+                        };
+                        let installed = allocation.install(sequence, scope);
                         debug_assert!(installed, "a fresh range lost the barrier it reserved");
                     }
                 }

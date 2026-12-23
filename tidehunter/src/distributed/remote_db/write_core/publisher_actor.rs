@@ -767,6 +767,30 @@ impl PublisherHandle {
         Ok(())
     }
 
+    /// Whether `sequence` must wait behind the unresolved range: its batch has
+    /// a row in a cell the range removes. Such a row applied early would lie in
+    /// a removed cell; every other batch publishes beside the range, as native
+    /// runs writes beside `drop_cells_in_range` (`db.rs`).
+    fn waits_for_range(&self, core: &WriteCore, sequence: u64) -> bool {
+        let Some(scope) = self.shared.range.scope() else {
+            return true;
+        };
+        // Cloned out of the slot: the cell mapping of a large batch runs under
+        // no lock. A slot with no payload has nothing left to publish.
+        let batch = core
+            .sequencer
+            .slot(sequence)
+            .data
+            .lock()
+            .publication
+            .as_ref()
+            .map(|publication| Arc::clone(&publication.batch));
+        batch.is_some_and(|batch| {
+            core.table
+                .touches_cells(batch.mutations(), scope.keyspace, &scope.first, &scope.last)
+        })
+    }
+
     /// Publishes one durable sequence: `DropCells` barrier check, fencing
     /// admission, claim, insert, release CAS, outcome install and wake. A
     /// waiting caller receives a handoff and applies it itself. `Ok(false)`
@@ -797,7 +821,7 @@ impl PublisherHandle {
         // harvester holds it back and wakes the tracker; the tracker
         // re-arms it (`at_barrier`) at the crossing.
         if let Some(range) = self.shared.range.sequence() {
-            if sequence > range {
+            if sequence > range && self.waits_for_range(core, sequence) {
                 match self.shared.range.defer(sequence) {
                     Deferred::Accepted => return Ok(false),
                     Deferred::NoBarrier => {}
