@@ -21,8 +21,8 @@ mod drop_cells;
 mod relocated;
 
 pub(crate) use super::types::{
-    BatchId, BatchVersion, MutationVersion, PayloadDigest, PhysicalValueAddress, RecordDescriptor,
-    RecordKind, ValueRecordReference,
+    BatchId, BatchVersion, MutationVersion, PhysicalValueAddress, RecordDescriptor, RecordKind,
+    ValueRecordReference,
 };
 use crate::cell::CellId;
 use crate::crc::IntoBytesFixed;
@@ -38,9 +38,8 @@ const MAGIC: &[u8; 8] = b"THBATCH3";
 pub const FORMAT_VERSION: u16 = 3;
 /// Format of a singleton `DropCells` batch. Point batches keep version 3.
 pub(crate) const DROP_CELLS_FORMAT_VERSION: u16 = 4;
-// magic, format, reserved, stable identity, original version, count, payload digest.
-const DIGEST_OFFSET: usize = 8 + 2 + 2 + 32 + 16 + 4;
-pub(crate) const HEADER_LEN: usize = DIGEST_OFFSET + 32;
+// magic, format, reserved, stable identity, original version, count.
+pub(crate) const HEADER_LEN: usize = 8 + 2 + 2 + 32 + 16 + 4;
 pub(crate) const MEMBER_HEADER_LEN: usize = 4 + 4;
 const MIN_MEMBER_LEN: usize = MEMBER_HEADER_LEN + 2;
 const NATIVE_FRAME_MAX_EXCLUSIVE: usize = 1 << 30;
@@ -174,7 +173,6 @@ fn canonical_mutations(encoded: &Bytes, descriptors: &[RecordDescriptor]) -> Poi
 pub struct CompleteBatch {
     id: BatchId,
     version: BatchVersion,
-    digest: PayloadDigest,
     /// Point members slice `encoded`: no constructor retains caller buffers.
     mutations: PointMutations,
     descriptors: BatchDescriptors,
@@ -380,16 +378,12 @@ impl CompleteBatch {
         encoded.put_u64(version.epoch);
         encoded.put_u64(version.sequence);
         encoded.put_u32(mutations.len() as u32);
-        encoded.put_slice(&[0; 32]);
         if let Some((keyspace, first_cell, last_cell)) = range {
             let descriptor =
                 drop_cells::encode_member(keyspace, first_cell, last_cell, &mut encoded)?;
-            let digest = record_digest(&encoded);
-            encoded[DIGEST_OFFSET..HEADER_LEN].copy_from_slice(&digest.0);
             return Ok(Self {
                 id,
                 version,
-                digest,
                 // A DropCells member owns its cell identities.
                 mutations: mutations.iter().cloned().collect(),
                 descriptors: BatchDescriptors::DropCells(descriptor),
@@ -410,7 +404,7 @@ impl CompleteBatch {
                     .ok_or(CodecError::DropCellsNotSingleton)?,
             );
         }
-        // Each entry is hashed here once. The record header, the batch digest
+        // Each entry is hashed here once. The record header, the encoding CRC
         // and the index payload CRC reuse that value.
         let member_crcs: MemberCrcs = descriptors
             .iter()
@@ -440,10 +434,6 @@ impl CompleteBatch {
             body_crc.is_none_or(|crc| crc == crc32fast::hash(body)),
             "members do not tile the batch body"
         );
-        let mut digest_crc = digest_prefix(&encoded);
-        append_bytes(&mut digest_crc, body, body_crc);
-        let digest = digest_from(digest_crc.finalize());
-        encoded[DIGEST_OFFSET..HEADER_LEN].copy_from_slice(&digest.0);
         let mut encoded_crc = Hasher::new();
         encoded_crc.update(&encoded[..HEADER_LEN]);
         append_bytes(&mut encoded_crc, &encoded[HEADER_LEN..], body_crc);
@@ -451,7 +441,6 @@ impl CompleteBatch {
         Ok(Self {
             id,
             version,
-            digest,
             mutations: canonical_mutations(&encoded, &descriptors),
             descriptors: BatchDescriptors::Points(descriptors),
             encoded,
@@ -549,10 +538,6 @@ impl CompleteBatch {
         if count > (encoded.len() - HEADER_LEN) / MIN_MEMBER_LEN {
             return Err(CodecError::Truncated);
         }
-        let digest = PayloadDigest(cursor.take_array::<32>()?);
-        if digest != record_digest(&encoded) {
-            return Err(CodecError::DigestMismatch);
-        }
         if format == DROP_CELLS_FORMAT_VERSION {
             if count != 1 {
                 return Err(CodecError::DropCellsNotSingleton);
@@ -576,7 +561,6 @@ impl CompleteBatch {
             return Ok(Self {
                 id,
                 version,
-                digest,
                 mutations: smallvec::smallvec![mutation],
                 descriptors: BatchDescriptors::DropCells(descriptor),
                 encoded,
@@ -609,7 +593,6 @@ impl CompleteBatch {
         Ok(Self {
             id,
             version,
-            digest,
             mutations,
             descriptors: BatchDescriptors::Points(descriptors),
             encoded,
@@ -623,9 +606,6 @@ impl CompleteBatch {
     }
     pub fn version(&self) -> BatchVersion {
         self.version
-    }
-    pub fn digest(&self) -> PayloadDigest {
-        self.digest
     }
     pub fn mutations(&self) -> &[Mutation] {
         &self.mutations
@@ -685,7 +665,6 @@ impl CompleteBatch {
         let reference = ValueRecordReference {
             batch_id: self.id,
             batch_version: self.version,
-            batch_digest: self.digest,
             batch_address: address,
             descriptor,
         };
@@ -880,30 +859,6 @@ fn native_member<'a>(encoded: &'a [u8], descriptor: &RecordDescriptor) -> &'a [u
         ..descriptor.offset as usize + descriptor.len as usize]
 }
 
-/// Complete-batch IEEE CRC-32, the same accidental-corruption check native
-/// TideHunter uses for its WAL frames. Identity comes from the batch id, version
-/// and address generation that every comparison of this value also checks; the
-/// remaining 28 bytes of the field stay zero.
-fn record_digest(encoded: &[u8]) -> PayloadDigest {
-    let mut crc = digest_prefix(encoded);
-    crc.update(&encoded[HEADER_LEN..]);
-    digest_from(crc.finalize())
-}
-
-/// The digest's domain and the batch header before the digest field.
-fn digest_prefix(encoded: &[u8]) -> Hasher {
-    let mut crc = Hasher::new();
-    crc.update(b"tidehunter-complete-batch-v3\0");
-    crc.update(&encoded[..DIGEST_OFFSET]);
-    crc
-}
-
-fn digest_from(crc: u32) -> PayloadDigest {
-    let mut digest = [0; 32];
-    digest[..4].copy_from_slice(&crc.to_be_bytes());
-    PayloadDigest(digest)
-}
-
 fn check_count(count: usize, limits: BatchLimits) -> Result<(), CodecError> {
     if count == 0 || count > limits.max_operations as usize {
         Err(CodecError::InvalidOperationCount)
@@ -1016,9 +971,7 @@ pub enum CodecError {
     InvalidFormat,
     InvalidMutation,
     InvalidReference,
-    /// Whole-batch CRC-32 payload digest mismatch.
-    DigestMismatch,
-    /// Per-member canonical CRC-32 mismatch.
+    /// A member's entry does not match its CRC.
     ChecksumMismatch,
     TrailingBytes,
     UnknownKeySpace(u8),

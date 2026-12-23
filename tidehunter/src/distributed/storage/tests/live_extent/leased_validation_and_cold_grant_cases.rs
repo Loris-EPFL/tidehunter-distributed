@@ -338,19 +338,6 @@ fn cold_grant_rejects_foreign_exact_membership_and_torn_native_frames() {
     let (reference, frame) = cold_record(&config, &extent, 0);
     let mut invalid = Vec::new();
     let mut changed = reference;
-    changed.batch_digest.0[0] ^= 1;
-    let mut member = vec![0; reference.descriptor.len as usize];
-    File::open(&extent.segment.path)
-        .unwrap()
-        .read_exact_at(
-            &mut member,
-            reference.batch_address.offset + 8 + u64::from(reference.descriptor.offset),
-        )
-        .unwrap();
-    // Scalar checksums do not authenticate the complete-batch digest.
-    assert!(CompleteBatch::decode_record(&shape(), &changed, member.into()).is_ok());
-    invalid.push(changed);
-    let mut changed = reference;
     changed.batch_id.operation[0] ^= 1;
     invalid.push(changed);
     let mut changed = reference;

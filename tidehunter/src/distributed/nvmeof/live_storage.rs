@@ -17,7 +17,7 @@
 
 use crate::distributed::group::{CompleteGroup, GroupError};
 use crate::distributed::storage::AppendedBatch;
-use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
+use crate::distributed::types::{BatchId, BatchVersion};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -181,7 +181,6 @@ pub fn wal_export_name(
 pub struct LiveBatchSummary {
     pub id: BatchId,
     pub version: BatchVersion,
-    pub digest: PayloadDigest,
     pub encoded_len: u32,
     pub descriptor_count: u32,
 }
@@ -206,7 +205,6 @@ impl LiveGroupDescriptor {
                 Ok(LiveBatchSummary {
                     id: batch.id(),
                     version: batch.version(),
-                    digest: batch.digest(),
                     encoded_len: u32::try_from(batch.encoded().len())
                         .map_err(|_| GroupError::TooLarge)?,
                     descriptor_count: u32::try_from(batch.record_descriptors().len())

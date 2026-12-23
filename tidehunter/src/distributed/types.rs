@@ -92,14 +92,6 @@ pub struct PhysicalValueAddress {
     pub len: u32,
 }
 
-/// IEEE CRC-32 of the complete canonical authority record, excluding this field,
-/// in the first four bytes (big endian); the other bytes are zero. It detects
-/// accidental corruption of the whole batch. Identity comes from the batch id,
-/// version and address that every comparison of this value also checks. It
-/// authenticates neither a caller nor its current fencing authority.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub struct PayloadDigest(pub [u8; 32]);
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum RecordKind {
     Put,
@@ -127,13 +119,12 @@ pub struct RecordDescriptor {
 ///
 /// Accepting self-consistent bytes alone cannot prove batch membership. Storage
 /// must compare this reference to metadata retained from validated append/replay
-/// before serving it, including address generation and complete-batch digest.
+/// before serving it, including address generation.
 /// Possessing a reference does not prove durability, publication or a GC lease.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct ValueRecordReference {
     pub batch_id: BatchId,
     pub batch_version: BatchVersion,
-    pub batch_digest: PayloadDigest,
     pub batch_address: PhysicalValueAddress,
     pub descriptor: RecordDescriptor,
 }

@@ -3,8 +3,8 @@
 //! exhaustive corruption. No input below may panic the decoder.
 
 use super::super::{
-    BatchLimits, CodecError, CompleteBatch, DIGEST_OFFSET, DROP_CELLS_FORMAT_VERSION,
-    FORMAT_VERSION, HEADER_LEN, MEMBER_HEADER_LEN, Mutation, record_digest,
+    BatchLimits, CodecError, CompleteBatch, DROP_CELLS_FORMAT_VERSION, FORMAT_VERSION, HEADER_LEN,
+    MEMBER_HEADER_LEN, Mutation,
 };
 use crate::cell::CellId;
 use crate::distributed::types::{BatchId, BatchVersion, PhysicalValueAddress};
@@ -85,20 +85,12 @@ fn integer_drop(first: usize, last: usize) -> CompleteBatch {
     .unwrap()
 }
 
-/// Reseal the whole-batch digest after a forgery, so decoding reaches the
-/// structural and semantic checks behind it.
-fn redigest(bytes: &mut [u8]) {
-    let digest = record_digest(bytes);
-    bytes[DIGEST_OFFSET..HEADER_LEN].copy_from_slice(&digest.0);
-}
-
-/// Replace the native member bytes, fix the member length and reseal.
+/// Replace the native member bytes and reseal the record.
 fn forge_native(batch: &CompleteBatch, native: &[u8]) -> Vec<u8> {
     let mut bytes = batch.encoded()[..HEADER_LEN].to_vec();
     bytes.extend_from_slice(&(native.len() as u32).to_be_bytes());
     bytes.extend_from_slice(&crc32fast::hash(native).to_be_bytes());
     bytes.extend_from_slice(native);
-    redigest(&mut bytes);
     bytes
 }
 
@@ -131,7 +123,6 @@ fn uniform_and_prefixed_members_round_trip_without_descriptors() {
         assert_eq!(mutation.point_key(), None);
         let decoded = decode(batch.encoded().to_vec()).unwrap();
         assert_eq!(decoded.mutations(), batch.mutations());
-        assert_eq!(decoded.digest(), batch.digest());
         assert!(decoded.record_descriptors().is_empty());
         let address = PhysicalValueAddress {
             partition: 0,
@@ -275,29 +266,22 @@ fn forged_native_members_fail_closed() {
     // Bytes after the member, outside its declared length.
     let mut trailing = batch.encoded().to_vec();
     trailing.push(0);
-    redigest(&mut trailing);
     assert!(matches!(decode(trailing), Err(CodecError::TrailingBytes)));
     // A second declared member.
     let mut count = batch.encoded().to_vec();
-    count[DIGEST_OFFSET - 4..DIGEST_OFFSET].copy_from_slice(&2u32.to_be_bytes());
-    redigest(&mut count);
+    count[HEADER_LEN - 4..HEADER_LEN].copy_from_slice(&2u32.to_be_bytes());
     assert!(decode(count).is_err());
 }
 
 #[test]
-fn checksum_digest_and_version_mismatches_are_rejected() {
+fn checksum_and_format_mismatches_are_rejected() {
     let batch = integer_drop(0, 3);
     let mut crc = batch.encoded().to_vec();
     crc[HEADER_LEN + 4] ^= 1;
-    redigest(&mut crc);
     assert!(matches!(decode(crc), Err(CodecError::ChecksumMismatch)));
-    let mut digest = batch.encoded().to_vec();
-    digest[DIGEST_OFFSET] ^= 1;
-    assert!(matches!(decode(digest), Err(CodecError::DigestMismatch)));
     // Point format 3 never accepts tag 6; range format 4 never a point.
     let mut as_point = batch.encoded().to_vec();
     as_point[8..10].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
-    redigest(&mut as_point);
     assert!(decode(as_point).is_err());
     let point = encode(vec![Mutation::Delete {
         keyspace: UNIFORM,
@@ -306,14 +290,12 @@ fn checksum_digest_and_version_mismatches_are_rejected() {
     .unwrap();
     let mut as_range = point.encoded().to_vec();
     as_range[8..10].copy_from_slice(&DROP_CELLS_FORMAT_VERSION.to_be_bytes());
-    redigest(&mut as_range);
     assert!(decode(as_range).is_err());
     // Format 5 is the relocated-copy format (`RELOCATED_FORMAT_VERSION`) and
     // decodes through its own checks, so the unknown versions are 2 and 6+.
     for unknown in [2u16, 6, u16::MAX] {
         let mut format = batch.encoded().to_vec();
         format[8..10].copy_from_slice(&unknown.to_be_bytes());
-        redigest(&mut format);
         assert!(matches!(decode(format), Err(CodecError::InvalidFormat)));
     }
 }
@@ -334,22 +316,17 @@ fn every_single_byte_corruption_and_truncation_decodes_without_panic() {
             for flip in [0x01u8, 0x80, 0xff] {
                 let mut forged = encoded.clone();
                 forged[at] ^= flip;
-                assert!(decode(forged.clone()).is_err(), "unsealed byte {at}");
-                // Resealed forgeries reach the member parser; outside the
-                // digest field they may only fail closed or decode canonically.
-                if !(DIGEST_OFFSET..HEADER_LEN).contains(&at) {
-                    redigest(&mut forged);
-                    if let Ok(decoded) = decode(forged.clone()) {
-                        assert_eq!(decoded.encoded().as_ref(), forged.as_slice());
-                    }
+                // The record CRC covers the member; the header is covered by
+                // the frame around the batch.
+                if at >= HEADER_LEN {
+                    assert!(decode(forged).is_err(), "member byte {at}");
+                } else if let Ok(decoded) = decode(forged.clone()) {
+                    assert_eq!(decoded.encoded().as_ref(), forged.as_slice());
                 }
             }
         }
         for len in 0..encoded.len() {
-            let mut truncated = encoded[..len].to_vec();
-            if len >= HEADER_LEN {
-                redigest(&mut truncated);
-            }
+            let truncated = encoded[..len].to_vec();
             assert!(decode(truncated).is_err(), "truncated to {len}");
         }
     }

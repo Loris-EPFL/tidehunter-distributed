@@ -40,10 +40,7 @@ pub(crate) fn publish(
     // The receipt must name this batch and this version: anything else is a
     // substitution.
     let version = batch.version();
-    if receipt.id() != batch.id()
-        || receipt.version() != version
-        || receipt.digest() != batch.digest()
-    {
+    if receipt.id() != batch.id() || receipt.version() != version {
         return Err(NativePublicationError::ReceiptMismatch);
     }
     // Every flush and promotion cut is at most the applied prefix, so a

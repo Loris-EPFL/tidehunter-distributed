@@ -2,7 +2,7 @@ use super::super::{CompleteBatch, MutationVersion};
 use super::core::PendingExtent;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
-use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
+use crate::distributed::types::{BatchId, BatchVersion};
 use crate::lock_metrics::{LockClass, ProbedMutex};
 use parking_lot::Condvar;
 use std::sync::Arc;
@@ -42,7 +42,6 @@ pub(super) struct SlotPublication {
 
 pub(super) struct SlotData {
     pub(super) id: BatchId,
-    pub(super) digest: Option<PayloadDigest>,
     /// Parallel publication only: the extent this generation recorded at its
     /// insert, written by the harvester under the slot guard before its
     /// `Inserting -> Published` Release CAS and consumed by the tracker's
@@ -146,7 +145,6 @@ impl Sequencer {
                                 database: [0; 16],
                                 operation: [0; 16],
                             },
-                            digest: None,
                             receipt: None,
                             outcome: None,
                             publication: None,
@@ -182,7 +180,6 @@ impl Sequencer {
         let slot = self.slot(sequence);
         let mut data = slot.data.lock();
         data.id = BatchId::of_version(database, BatchVersion { epoch, sequence });
-        data.digest = None;
         data.pending = None;
         data.receipt = None;
         data.outcome = None;

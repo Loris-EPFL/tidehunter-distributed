@@ -3001,7 +3001,6 @@ impl ControlContext {
                             receipts.push(Receipt {
                                 id: receipt.id(),
                                 version: receipt.version(),
-                                digest: receipt.digest(),
                                 address: receipt.address(),
                             });
                         }

@@ -239,27 +239,27 @@ fn golden_batches_and_frames_keep_their_bytes() {
 /// Written by `14e98f8d`: the batches, then per group the block and the packed
 /// frame.
 const GOLDEN: [(usize, u64); 21] = [
-    (140, 0xdbc1_2981_8465_0254),
-    (157, 0x99d4_90c9_fcc1_e1aa),
-    (651, 0x0ee8_fa23_cfaf_1272),
-    (1164, 0x1602_df85_5a75_4c01),
-    (4236, 0xb182_7e3e_6dd0_616a),
-    (4235, 0xb55e_2ff7_5dca_cfde),
-    (16524, 0x1355_6744_d6c8_eabf),
-    (70140, 0x0ac6_cc71_6edc_b478),
-    (69912, 0x5afd_e6b2_2610_abb0),
-    (222, 0x3387_f47b_abcc_d70f),
-    (124, 0x2c32_3e4a_7832_4d17),
-    (4096, 0x6677_1f94_b1c6_007b),
-    (176, 0x4692_f846_db82_3d80),
-    (4096, 0x68e8_4c22_c17e_b019),
-    (2032, 0x4da2_6514_b639_bf48),
-    (28672, 0x992d_8797_b6d7_c7cb),
-    (25056, 0x1c5e_8a21_d122_d26c),
-    (73728, 0x70f0_08a3_f3f3_a9f2),
-    (70176, 0x4af2_58a5_87da_95b8),
-    (73728, 0x5d9b_be03_1419_d60f),
-    (70312, 0x8b00_71f4_a8e8_3e93),
+    (108, 0xb9ae_c231_5ad0_25f9),
+    (125, 0xdb6c_9e8c_bba1_bdb6),
+    (619, 0x2432_41be_026b_d6df),
+    (1132, 0xf849_4063_09e5_55ec),
+    (4204, 0xb044_cd60_1ec8_094c),
+    (4203, 0x2fb5_2c5a_3148_864c),
+    (16492, 0xab17_1fb7_24fc_dd1f),
+    (70108, 0x68db_58bd_ea56_9b18),
+    (69880, 0x0aab_bb51_d3f7_63fc),
+    (190, 0xad54_1721_7c71_6a31),
+    (92, 0x5d25_a072_694f_49fb),
+    (4096, 0x993f_ec9c_7daf_4721),
+    (144, 0xb2e4_49dd_b381_aecc),
+    (4096, 0x56c0_a9d3_932e_0592),
+    (1936, 0xaa4b_7f95_caf6_15a5),
+    (28672, 0xf002_e299_e0f9_2ff9),
+    (24960, 0x06a1_ba2a_37eb_47ec),
+    (73728, 0x2eac_22bb_c233_03d7),
+    (70144, 0x2c5c_91a4_4eca_9e4e),
+    (73728, 0x2e0c_2691_8b87_1ee4),
+    (70216, 0x544d_0997_c5b7_f7fa),
 ];
 
 #[test]
@@ -327,7 +327,6 @@ fn complete_group_roundtrips_and_exposes_native_inner_frames() {
         let inner =
             CrcFrame::read_from_slice(outer.as_ref(), *offset as usize + FRAME_HEADER_LEN).unwrap();
         assert_eq!(inner, recovered.batches()[i].encoded().as_ref());
-        assert_eq!(recovered.batches()[i].digest(), group.batches()[i].digest());
         assert_eq!(
             recovered.batches()[i].mutations(),
             group.batches()[i].mutations()
@@ -383,7 +382,6 @@ fn direct_member_encoding_is_byte_identical_to_native_crc_frames() {
     .unwrap();
     for (actual, expected) in recovered.batches().iter().zip(group.batches()) {
         assert_eq!(actual.mutations(), expected.mutations());
-        assert_eq!(actual.digest(), expected.digest());
     }
 }
 
@@ -626,7 +624,7 @@ fn immutable_groups_can_be_decoded_concurrently() {
                 for _ in 0..16 {
                     let decoded =
                         CompleteGroup::decode(&shape(), group.encoded().clone(), bl, gl).unwrap();
-                    assert_eq!(decoded.batches()[1].digest(), group.batches()[1].digest());
+                    assert_eq!(decoded.encoded(), group.encoded());
                 }
             });
         }
@@ -755,11 +753,6 @@ fn owned_decode_is_byte_identical_to_the_copied_member_path() {
                         "version changed for {context}"
                     );
                     assert_eq!(
-                        decoded.digest(),
-                        copied.digest(),
-                        "digest changed for {context}"
-                    );
-                    assert_eq!(
                         decoded.mutations(),
                         copied.mutations(),
                         "mutations changed for {context}"
@@ -801,28 +794,24 @@ fn owned_decode_rejects_every_corrupted_member_byte() {
     }
 }
 
-/// The per-batch digest check still runs on the zero-copy path. The stored
-/// digest is repaired underneath a recomputed inner frame CRC, so only the
-/// digest can catch the corruption.
+/// The record CRC check runs on the zero-copy path too. The inner frame CRC is
+/// recomputed over the changed entry, so only the record CRC can catch it.
 #[test]
-fn owned_decode_still_checks_the_stored_member_digest() {
+fn owned_decode_still_checks_the_record_crc() {
     let (bl, gl) = limits();
     let group = CompleteGroup::new(&shape(), vec![batch(3, 1)], bl, gl).unwrap();
     let mut payload = group.encoded().as_ref().to_vec();
     let member = group.batch_offsets()[0] as usize;
     let batch_start = member + FRAME_HEADER_LEN;
-    // Batch header: magic(8) + format(2) + reserved(2) + identity(32) +
-    // version(16) + count(4) before the 32-byte stored digest.
-    let digest = batch_start + 64;
-    payload[digest] ^= 1;
     let batch_end = batch_start + group.batches()[0].encoded().len();
+    payload[batch_end - 1] ^= 1;
     let crc = crc32fast::hash(&payload[batch_start..batch_end]);
     payload[member + 4..member + 8].copy_from_slice(&crc.to_be_bytes());
     assert!(
         matches!(
             CompleteGroup::decode_owned(&shape(), Bytes::from(payload), bl, gl),
-            Err(GroupError::Batch(CodecError::DigestMismatch))
+            Err(GroupError::Batch(CodecError::ChecksumMismatch))
         ),
-        "a corrupted stored member digest must fail the owned decode path"
+        "a corrupted entry must fail the owned decode path"
     );
 }

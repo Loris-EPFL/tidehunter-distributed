@@ -319,7 +319,6 @@ impl MemberBatch {
         Ok(ValueRecordReference {
             batch_id: self.receipt.id(),
             batch_version: self.receipt.version(),
-            batch_digest: self.receipt.digest(),
             batch_address: self.receipt.address(),
             descriptor,
         })
@@ -1629,7 +1628,6 @@ impl PartitionLog {
                         || tail.crc != crc32fast::hash(decoded.group.encoded())
                         || tail.id != last.id()
                         || tail.version != last.version()
-                        || tail.digest != last.digest()
                     {
                         return Err(StorageError::Invalid("live frontier tail mismatch"));
                     }
@@ -1656,7 +1654,6 @@ impl PartitionLog {
                     crc: crc32fast::hash(decoded.group.encoded()),
                     id: batch.id(),
                     version: batch.version(),
-                    digest: batch.digest(),
                 });
             }
             // Owner-RPC streams scan fragments independently: a group adopted after an

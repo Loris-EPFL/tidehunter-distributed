@@ -940,7 +940,6 @@ impl WriteCore {
                     let slot = self.sequencer.slot(allocation.sequence);
                     {
                         let mut data = slot.data.lock();
-                        data.digest = Some(batch.digest());
                         data.last_mutation = Some(publication.last_mutation);
                         data.publication = Some(publication);
                         data.caller_applies = caller_applies;

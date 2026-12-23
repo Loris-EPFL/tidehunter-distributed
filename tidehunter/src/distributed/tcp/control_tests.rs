@@ -1823,7 +1823,6 @@ pub(super) mod live_fencing {
         Receipt {
             id: appended.id(),
             version: appended.version(),
-            digest: appended.digest(),
             address: appended.address(),
         }
     }

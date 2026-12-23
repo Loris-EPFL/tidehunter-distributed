@@ -78,12 +78,7 @@ fn the_adoption_chain_notices_order_changed_fields_and_a_missing_batch() {
             vec![
                 a,
                 (
-                    AppendedBatch::from_parts(
-                        receipt.id(),
-                        version,
-                        receipt.digest(),
-                        receipt.address(),
-                    ),
+                    AppendedBatch::from_parts(receipt.id(), version, receipt.address()),
                     crc,
                 ),
             ],
@@ -93,12 +88,7 @@ fn the_adoption_chain_notices_order_changed_fields_and_a_missing_batch() {
             vec![
                 a,
                 (
-                    AppendedBatch::from_parts(
-                        receipt.id(),
-                        receipt.version(),
-                        receipt.digest(),
-                        address,
-                    ),
+                    AppendedBatch::from_parts(receipt.id(), receipt.version(), address),
                     crc,
                 ),
             ],

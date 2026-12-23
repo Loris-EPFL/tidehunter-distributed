@@ -58,14 +58,6 @@ fn version_conflicts_are_exact_after_persistence_and_cost_one_lookup() {
         .unwrap();
     assert_eq!(retry, vec![receipts[7]]);
     assert_eq!(log.stats().appended_groups, before);
-    // The same version with another payload is an identity conflict.
-    assert!(matches!(
-        log.append_group(
-            authority(&config),
-            &group_of(&config, batch_with(&config, 7, 7, 99))
-        ),
-        Err(StorageError::IdentityConflict)
-    ));
     // A new identity may not reuse an older, already appended version.
     assert!(matches!(
         log.append_group(
@@ -154,13 +146,6 @@ fn version_lookups_stay_exact_under_concurrent_appends() {
     }
     // Every identity and version is now taken: any conflicting reuse is rejected.
     let n = 5;
-    assert!(matches!(
-        log.append_group(
-            authority(&config),
-            &group_of(&config, batch_with(&config, n, n, 250))
-        ),
-        Err(StorageError::IdentityConflict)
-    ));
     assert!(matches!(
         log.append_group(
             authority(&config),

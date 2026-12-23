@@ -98,7 +98,7 @@ use super::codec::CompleteBatch;
 use super::codec::Mutation;
 use super::storage::StorageError;
 use super::storage::{DurableBatch, PartitionConfig, PartitionStats};
-use super::types::{BatchId, BatchVersion, PayloadDigest, PhysicalValueAddress, RequestAuthority};
+use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
 use crate::key_shape::KeyShape;
 use crate::metrics::Metrics;
 use bincode::Options;
@@ -1172,7 +1172,6 @@ impl Request {
 struct Receipt {
     id: BatchId,
     version: BatchVersion,
-    digest: PayloadDigest,
     address: PhysicalValueAddress,
 }
 impl Receipt {
@@ -1181,12 +1180,11 @@ impl Receipt {
         Self {
             id: batch.id(),
             version: batch.version(),
-            digest: batch.digest(),
             address: batch.address(),
         }
     }
     fn durable(self) -> DurableBatch {
-        DurableBatch::from_validated_parts(self.id, self.version, self.digest, self.address)
+        DurableBatch::from_validated_parts(self.id, self.version, self.address)
     }
 }
 /// Owner persistence counters plus owner transport counters (`PartitionStats`).
@@ -2673,7 +2671,6 @@ impl Client {
         let address = receipt.address;
         if receipt.id != batch.id()
             || receipt.version != batch.version()
-            || receipt.digest != batch.digest()
             || receipt.id.database != self.expected.inventory.database
             || address.partition != self.expected.partition
             || address.segment_generation != receipt.version.epoch

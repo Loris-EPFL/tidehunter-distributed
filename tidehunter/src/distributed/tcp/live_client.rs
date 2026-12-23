@@ -5356,7 +5356,6 @@ impl super::Client {
                 super::Receipt {
                     id: appended.id(),
                     version: appended.version(),
-                    digest: appended.digest(),
                     address: appended.address(),
                 },
             )?;

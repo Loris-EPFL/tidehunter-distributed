@@ -1,11 +1,10 @@
 //! Format 5 (relocated copies): round trip, byte identity of members, and the
 //! members a relocated batch refuses.
 
-use super::super::{DIGEST_OFFSET, HEADER_LEN, MEMBER_HEADER_LEN, record_digest};
+use super::super::MEMBER_HEADER_LEN;
 use super::*;
 use crate::cell::CellId;
 use crate::key_shape::{KeySpace, KeyType};
-use minibytes::Bytes;
 
 fn shape() -> KeyShape {
     KeyShape::new_single(4, 1, KeyType::uniform(1))
@@ -31,12 +30,6 @@ fn put(key: &'static [u8; 4], value: &'static [u8]) -> Mutation {
         key: key[..].into(),
         value: value.into(),
     }
-}
-
-fn with_valid_digest(mut bytes: Vec<u8>) -> Bytes {
-    let digest = record_digest(&bytes);
-    bytes[DIGEST_OFFSET..HEADER_LEN].copy_from_slice(&digest.0);
-    bytes.into()
 }
 
 /// The member payload after its 8-byte header: what `payload_crc` covers.
@@ -78,14 +71,12 @@ fn the_flag_survives_encode_decode_and_canonical_ownership() {
     let decoded = CompleteBatch::decode(&shape(), copy.encoded().clone(), limits()).unwrap();
     assert!(decoded.is_relocated());
     assert_eq!(decoded.mutations(), mutations.as_slice());
-    assert_eq!(decoded.digest(), copy.digest());
     assert!(decoded.is_relocated());
     let owned = CompleteBatch::decode_owned(&shape(), copy.encoded().to_vec(), limits()).unwrap();
     assert!(owned.is_relocated());
-    // The marker is part of the digest: the same members as a point batch differ.
+    // The same members as a point batch carry no marker.
     let plain = CompleteBatch::new(&shape(), id(), version, mutations, limits()).unwrap();
     assert!(!plain.is_relocated());
-    assert_ne!(plain.digest(), copy.digest());
     assert!(
         !CompleteBatch::decode(&shape(), plain.encoded().clone(), limits())
             .unwrap()
@@ -163,13 +154,13 @@ fn only_put_members_are_accepted() {
         CompleteBatch::new_relocated(&shape(), id(), version, vec![], limits()).unwrap_err(),
         CodecError::InvalidOperationCount
     );
-    // Forged: a point batch with a tombstone whose header says "relocated" and
-    // whose digest is valid is refused at decode, not skipped.
+    // Forged: a point batch with a tombstone whose header says "relocated" is
+    // refused at decode, not skipped.
     let plain = CompleteBatch::new(&shape(), id(), version, vec![delete], limits()).unwrap();
     let mut bytes = plain.encoded().to_vec();
     bytes[8..10].copy_from_slice(&RELOCATED_FORMAT_VERSION.to_be_bytes());
     assert_eq!(
-        CompleteBatch::decode(&shape(), with_valid_digest(bytes), limits()).unwrap_err(),
+        CompleteBatch::decode(&shape(), bytes.into(), limits()).unwrap_err(),
         CodecError::InvalidMutation
     );
 }
@@ -186,7 +177,7 @@ fn an_unknown_format_is_refused() {
         let mut bytes = plain.encoded().to_vec();
         bytes[8..10].copy_from_slice(&format.to_be_bytes());
         assert_eq!(
-            CompleteBatch::decode(&shape(), with_valid_digest(bytes), limits()).unwrap_err(),
+            CompleteBatch::decode(&shape(), bytes.into(), limits()).unwrap_err(),
             CodecError::InvalidFormat,
             "format {format}"
         );

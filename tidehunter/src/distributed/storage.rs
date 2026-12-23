@@ -10,8 +10,7 @@ use super::durability::frontier::FrontierError;
 use super::group::{CompleteGroup, GROUP_HEADER_LEN, GroupError, GroupLimits};
 use super::reference_directory::{DirectoryError, ReferenceDirectory, ReferenceDirectoryWriter};
 use super::types::{
-    BatchId, BatchVersion, PayloadDigest, PhysicalValueAddress, RequestAuthority,
-    ValueRecordReference,
+    BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority, ValueRecordReference,
 };
 use crate::crc::CrcFrame;
 use crate::key_shape::KeyShape;
@@ -257,7 +256,6 @@ struct LiveFrontierTail {
     crc: u32,
     id: BatchId,
     version: BatchVersion,
-    digest: PayloadDigest,
 }
 
 impl LiveFrontier {
@@ -278,7 +276,6 @@ impl LiveFrontier {
 pub struct AppendedBatch {
     id: BatchId,
     version: BatchVersion,
-    digest: PayloadDigest,
     address: PhysicalValueAddress,
 }
 
@@ -287,13 +284,11 @@ impl AppendedBatch {
     pub(crate) fn from_parts(
         id: BatchId,
         version: BatchVersion,
-        digest: PayloadDigest,
         address: PhysicalValueAddress,
     ) -> Self {
         Self {
             id,
             version,
-            digest,
             address,
         }
     }
@@ -302,9 +297,6 @@ impl AppendedBatch {
     }
     pub fn version(self) -> BatchVersion {
         self.version
-    }
-    pub fn digest(self) -> PayloadDigest {
-        self.digest
     }
     pub fn address(self) -> PhysicalValueAddress {
         self.address
@@ -322,19 +314,17 @@ impl DurableBatch {
     }
 
     /// Only the validated transport boundary may reconstruct this proof.
-    /// It must first bind the reply to the requested database, version, digest,
+    /// It must first bind the reply to the requested database, version,
     /// registered partition/generation and physical bounds. Deserializing an
     /// arbitrary peer receipt is not evidence of persistence.
     pub(crate) fn from_validated_parts(
         id: BatchId,
         version: BatchVersion,
-        digest: PayloadDigest,
         address: PhysicalValueAddress,
     ) -> Self {
         Self(AppendedBatch {
             id,
             version,
-            digest,
             address,
         })
     }
@@ -2785,7 +2775,6 @@ impl PartitionLog {
             crc,
             id: tail.id(),
             version: tail.version(),
-            digest: tail.digest(),
         });
         state.stats.appended_groups += 1;
         adoption.receipt_digest = receipt_digest;
@@ -2877,9 +2866,6 @@ impl PartitionLog {
             match found {
                 Some(receipt) if receipt.id != batch.id() => {
                     return Err(StorageError::VersionConflict);
-                }
-                Some(receipt) if receipt.digest != batch.digest() => {
-                    return Err(StorageError::IdentityConflict);
                 }
                 Some(receipt) => previous.push(receipt),
                 None => {}
@@ -3627,10 +3613,7 @@ impl PartitionLog {
         let reference = self
             .load_member(appended.address)?
             .reference(operation_index)?;
-        if reference.batch_id != appended.id
-            || reference.batch_version != appended.version
-            || reference.batch_digest != appended.digest
-        {
+        if reference.batch_id != appended.id || reference.batch_version != appended.version {
             return Err(StorageError::Invalid("unknown or foreign address"));
         }
         Ok(reference)
@@ -4805,7 +4788,6 @@ pub(crate) fn receipt_for(
     AppendedBatch {
         id: batch.id(),
         version: batch.version(),
-        digest: batch.digest(),
         address: PhysicalValueAddress {
             partition: config.partition,
             segment_generation: config.inventory.segment_generation,
@@ -5132,7 +5114,6 @@ pub enum StorageError {
     WrongDatabase,
     Fenced,
     Sealed,
-    IdentityConflict,
     VersionConflict,
     Capacity,
     NeedsPersistence,

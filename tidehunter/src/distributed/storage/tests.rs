@@ -1631,21 +1631,6 @@ fn retries_are_idempotent_and_conflicts_reject_before_authority() {
             .unwrap(),
         receipt
     );
-    let conflicting = CompleteBatch::new(
-        &shape(),
-        first.id(),
-        first.version(),
-        vec![Mutation::Delete {
-            keyspace: KeySpace(0),
-            key: b"key1"[..].into(),
-        }],
-        config.batch_limits,
-    )
-    .unwrap();
-    assert!(matches!(
-        log.append_complete_batch(authority(&config), &conflicting),
-        Err(StorageError::IdentityConflict)
-    ));
     let duplicate_version = CompleteBatch::new(
         &shape(),
         id_for(&config, 4),

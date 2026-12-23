@@ -124,7 +124,6 @@ impl ScriptedPages {
                 let receipt = DurableBatch::from_validated_parts(
                     batch.id(),
                     batch.version(),
-                    batch.digest(),
                     address(partition, offset, &batch),
                 );
                 (batch, receipt)
