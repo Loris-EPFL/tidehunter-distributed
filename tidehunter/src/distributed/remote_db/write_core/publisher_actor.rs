@@ -951,7 +951,14 @@ impl PublisherHandle {
                 "claimed publication lost its apply guard",
             ));
         };
-        self.apply_claimed(core, sequence, durable, publication, apply_guard, returns)?;
+        self.apply_claimed(
+            core,
+            sequence,
+            (durable, publication),
+            &[],
+            apply_guard,
+            returns,
+        )?;
         Ok(true)
     }
 
@@ -1011,8 +1018,8 @@ impl PublisherHandle {
         &self,
         core: &WriteCore,
         sequence: u64,
-        durable: DurableBatch,
-        publication: SlotPublication,
+        (durable, publication): (DurableBatch, SlotPublication),
+        source: &[Mutation],
         mut guard: ApplyGuard<'_>,
         returns: &mut ChargeToken<'_>,
     ) -> Result<BatchVersion, LocalDbError> {
@@ -1028,7 +1035,7 @@ impl PublisherHandle {
                 let _ = resume.recv();
             }
         }
-        match self.apply_claimed_inner(core, sequence, durable, publication, returns) {
+        match self.apply_claimed_inner(core, sequence, durable, publication, source, returns) {
             Ok(version) => {
                 guard.disarm();
                 Ok(version)
@@ -1069,6 +1076,7 @@ impl PublisherHandle {
         sequence: u64,
         durable: DurableBatch,
         SlotPublication { batch, .. }: SlotPublication,
+        source: &[Mutation],
         returns: &mut ChargeToken<'_>,
     ) -> Result<BatchVersion, LocalDbError> {
         let _timer = self
@@ -1101,7 +1109,7 @@ impl PublisherHandle {
             }
         }
         // (5) Insert. `DurableBatch` is `Copy`, so `durable` stays usable.
-        native_publication::publish(&batch, durable, &core.table)
+        native_publication::publish(&batch, durable, &core.table, source)
             .map_err(LocalDbError::component)?;
         #[cfg(test)]
         crate::failpoints::write_model::boundary("publication_after");
@@ -1230,10 +1238,13 @@ impl PublisherHandle {
     }
 
     /// Wait for a caller-owned generation and apply its batch on this thread.
+    /// `source` is the caller's mutation list of the batch at `version`, in
+    /// member order, or empty; the caller's own apply indexes its keys.
     pub(super) fn wait_owning_caller(
         &self,
         core: &WriteCore,
         version: BatchVersion,
+        source: &[Mutation],
         deadline: Instant,
         spin: std::time::Duration,
         counters: Option<&LiveNvmeCounters>,
@@ -1336,7 +1347,14 @@ impl PublisherHandle {
                     return Err(LocalDbError::unknown(version, "claim lost its payload"));
                 };
                 let returns = &mut ChargeToken::new(core);
-                self.apply_claimed(core, version.sequence, durable, publication, guard, returns)?;
+                self.apply_claimed(
+                    core,
+                    version.sequence,
+                    (durable, publication),
+                    source,
+                    guard,
+                    returns,
+                )?;
                 Ok(version)
             }
             CallerWaitStep::Failed(error) => {
@@ -1394,7 +1412,8 @@ impl PublisherHandle {
         match (claimed, apply_guard) {
             (Ok(Some((durable, publication))), Some(guard)) => {
                 let returns = &mut ChargeToken::new(core);
-                let _ = self.apply_claimed(core, sequence, durable, publication, guard, returns);
+                let _ =
+                    self.apply_claimed(core, sequence, (durable, publication), &[], guard, returns);
             }
             (Err(error), _) => {
                 let failure = LocalDbError::unknown(

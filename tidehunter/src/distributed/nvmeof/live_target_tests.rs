@@ -9,6 +9,14 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 use tempdir::TempDir;
 
+impl LiveTargetManager {
+    /// Test shorthand for the archive open's unpublish and deferred teardown.
+    fn revoke_except_subsystems(&mut self, keep_nqns: &[String]) -> io::Result<()> {
+        let old = self.owned_subsystem_nqns_except(keep_nqns)?;
+        self.revoke_subsystems(&old)
+    }
+}
+
 fn wal(database: [u8; 16], partition: u32) -> (LiveTargetConfig, PathBuf) {
     let state = PathBuf::from(format!("state-{}-{partition}", uuid(database)));
     (
@@ -1916,7 +1924,7 @@ fn crash_at_every_configfs_step_of_deferred_archive_teardown_recovers() {
         let count = Arc::new(AtomicUsize::new(0));
         manager.set_configfs_hook(counting_hook(count.clone()));
         manager
-            .revoke_archive_subsystems(std::slice::from_ref(&old_nqn))
+            .revoke_subsystems(std::slice::from_ref(&old_nqn))
             .unwrap();
         count.load(AtomicOrdering::Relaxed)
     };
@@ -1933,13 +1941,13 @@ fn crash_at_every_configfs_step_of_deferred_archive_teardown_recovers() {
         manager.set_configfs_hook(fail_at(step));
         assert!(
             manager
-                .revoke_archive_subsystems(std::slice::from_ref(&old_nqn))
+                .revoke_subsystems(std::slice::from_ref(&old_nqn))
                 .is_err(),
             "teardown step {step} did not reach the injected crash"
         );
         manager.set_configfs_hook(Box::new(|_| Ok(())));
         manager
-            .revoke_archive_subsystems(std::slice::from_ref(&old_nqn))
+            .revoke_subsystems(std::slice::from_ref(&old_nqn))
             .unwrap();
         assert!(
             !f.configfs.join("subsystems").join(&old_nqn).exists(),
@@ -2032,7 +2040,7 @@ fn crash_at_every_configfs_step_of_archive_staging_recovers() {
 }
 
 #[test]
-fn archive_shard_commissions_readonly_and_reads_back() {
+fn archive_shard_exports_marked_files_without_commissioning() {
     let f = Fixture::new();
     let mut manager = f.open().unwrap();
     let items = archive_items(&f);
@@ -2048,41 +2056,10 @@ fn archive_shard_commissions_readonly_and_reads_back() {
             .all(|binding| binding.readonly && binding.permanent),
         "archive bindings must be read-only and permanent"
     );
-    let recorded = steps.lock().unwrap().clone();
-    assert_eq!(
-        recorded.first(),
-        Some(&AdminStep::Connect {
-            nqn: items[0].0.nqn.clone(),
-            host: format!("{}commission", f.scope()),
-        }),
-        "the archive shard must commission through one private controller"
+    assert!(
+        steps.lock().unwrap().is_empty(),
+        "sealed files need no commissioning controller"
     );
-    assert_eq!(
-        recorded.last(),
-        Some(&AdminStep::Disconnect),
-        "the commissioning controller must disconnect"
-    );
-    for (name, _) in &items {
-        assert!(
-            recorded.contains(&AdminStep::IdentifyDescriptors { nsid: name.nsid }),
-            "namespace {} must prove its UUID",
-            name.nsid
-        );
-        assert!(
-            recorded.contains(&AdminStep::SetFeatures {
-                nsid: name.nsid,
-                fid: 0x84,
-                value: 1,
-            }),
-            "namespace {} must be write-protected",
-            name.nsid
-        );
-        assert!(
-            recorded.contains(&AdminStep::IdentifyNamespace { nsid: name.nsid }),
-            "namespace {} must be read back read-only",
-            name.nsid
-        );
-    }
     for (_, file) in &items {
         assert_eq!(
             manager.sealed_file(&file.path).unwrap().as_ref(),
@@ -2101,6 +2078,33 @@ fn archive_shard_commissions_readonly_and_reads_back() {
         "a write attempt on an archived file must fail: {error}"
     );
     manager.shutdown().unwrap();
+}
+
+#[test]
+fn a_file_is_retired_while_its_old_export_waits_for_teardown() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let items = archive_items(&f);
+    let nqns = [items[0].0.nqn.clone()];
+    manager.export_archive_shard(&nqns[0], &items).unwrap();
+    manager.publish_archive_shard(&nqns[0]).unwrap();
+    manager.unpublish_subsystems(&nqns).unwrap();
+    assert!(
+        !manager.teardown_step(&nqns, 1).unwrap(),
+        "one step of one namespace leaves the other"
+    );
+    for (_, file) in &items {
+        fs::remove_file(&file.path).unwrap();
+        manager.retire_deleted_file(file).unwrap();
+    }
+    assert!(manager.teardown_step(&nqns, usize::MAX).unwrap());
+    assert!(manager.owned_subsystem_nqns_except(&[]).unwrap().is_empty());
+    // A marker a dead process staged is removed by the next open.
+    let staged = f.config.state_dir.join("sealed/.pending-left");
+    fs::write(&staged, b"partial").unwrap();
+    drop(manager);
+    let _manager = f.open().unwrap();
+    assert!(!staged.exists(), "a staged marker survived the open");
 }
 
 #[test]

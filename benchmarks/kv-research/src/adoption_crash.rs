@@ -220,7 +220,6 @@ fn audit(input: &Input) -> BackendResult<()> {
         "owner": storage.map(|stats| json!({
             "appended_groups": stats.appended_groups,
             "persistence_barriers": stats.persistence_barriers,
-            "live_frontier_installs": stats.live_frontier_installs,
         })),
         "rows": {
             "expected": RowDigest { rows: expected.len() as u64, sha256: expected_digest.clone() },

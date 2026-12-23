@@ -40,8 +40,14 @@ fn online_trim_recovers_from_each_crash_point_and_repeats() {
         let root = temporary.path().join("node");
         let node = StorageNode::open(config(&root), metrics()).unwrap();
         for epoch in 1..=3 {
-            node.handle(Request::Fence { epoch }, TcpLimits::default())
-                .unwrap();
+            node.handle(
+                Request::Fence {
+                    epoch,
+                    starts: Vec::new(),
+                },
+                TcpLimits::default(),
+            )
+            .unwrap();
         }
         node.fail_next_generation_trim(point);
         let error = node
@@ -77,8 +83,14 @@ fn online_trim_recovers_from_each_crash_point_and_repeats() {
             "{point:?}"
         );
         // The coordinator resends the same trim under its next fence.
-        node.handle(Request::Fence { epoch: 4 }, TcpLimits::default())
-            .unwrap();
+        node.handle(
+            Request::Fence {
+                epoch: 4,
+                starts: Vec::new(),
+            },
+            TcpLimits::default(),
+        )
+        .unwrap();
         assert!(
             matches!(
                 node.handle(trim_request(4, 2), TcpLimits::default()),
@@ -132,7 +144,7 @@ impl LiveFixture {
 
 fn fence(node: &StorageNode, epoch: u64) {
     node.with_lifecycle(|inventory, slot| {
-        NodeInventory::fence(inventory, slot, epoch, false, |_| Ok(()))
+        NodeInventory::fence(inventory, slot, epoch, &[], false, |_| Ok(()))
     })
     .unwrap();
 }
@@ -406,7 +418,6 @@ fn gated_deletion_retires_sealed_files_and_the_marker_above_the_present_set() {
         format: u32,
         epoch: u64,
         generation: u64,
-        frame_count: usize,
         physical_end: u64,
     }
 
@@ -445,10 +456,9 @@ fn gated_deletion_retires_sealed_files_and_the_marker_above_the_present_set() {
     fs::remove_file(&stray).unwrap();
     // One byte of sealed data puts file 0 below the first lookahead file.
     let seal = Seal {
-        format: 5,
+        format: 6,
         epoch: 1,
         generation: 1,
-        frame_count: 0,
         physical_end: 1,
     };
     install_metadata(

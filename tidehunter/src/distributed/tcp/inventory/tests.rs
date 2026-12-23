@@ -174,6 +174,47 @@ fn interrupted_preparing_epoch_is_retained_and_never_activated() {
 }
 
 #[test]
+fn a_restarted_owner_serves_an_unsealed_epoch_only_after_a_fence() {
+    let temporary = tempdir::TempDir::new("node-deferred-scan").unwrap();
+    let config = config(&temporary.path().join("node"));
+    let mut inventory = NodeInventory::open(config.clone(), metrics()).unwrap();
+    inventory.fence_to(1).unwrap();
+    let batch = crate::distributed::tcp::tests::batch(&config, 1, 0);
+    let source = inventory.active(1).unwrap();
+    let receipt = source
+        .append_complete_batch(RequestAuthority { epoch: 1 }, &batch)
+        .unwrap();
+    source.persist_through(receipt).unwrap();
+    drop(source);
+    drop(inventory);
+
+    let mut inventory = NodeInventory::open(config, metrics()).unwrap();
+    assert_eq!(inventory.status().unwrap().active_epoch, None);
+    assert!(inventory.active(1).is_err(), "not scanned yet");
+    assert!(inventory.seal(1).is_err(), "not scanned yet");
+    assert!(inventory.fence_to(1).is_err(), "not an idempotent fence");
+
+    // A coordinator that saw more synced than the stream holds gets no SEAL.
+    let lost = ScanStart {
+        replay_from: 0,
+        synced_end: 1 << 30,
+    };
+    let refused = NodeInventory::fence(
+        &mut &mut inventory,
+        &mut LifecycleSlot::default(),
+        2,
+        &[(1, lost)],
+        false,
+        |_| Ok(()),
+    );
+    assert!(refused.is_err());
+    assert!(inventory.active(1).is_err());
+
+    inventory.fence_to(2).unwrap();
+    assert!(inventory.logs[&1].read_batch(receipt).is_ok());
+}
+
+#[test]
 fn surviving_log_retains_node_root_lock() {
     let temporary = tempdir::TempDir::new("node-root-lock").unwrap();
     let config = config(&temporary.path().join("node"));

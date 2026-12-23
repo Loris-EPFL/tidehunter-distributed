@@ -203,6 +203,7 @@ fn allocation_fronts_are_the_minimum_of_front_tail_and_floor() {
             partition: 0,
             generation: 7,
             replay_from: 10,
+            synced_end: 0,
         }],
     );
 
@@ -231,6 +232,7 @@ fn an_empty_stream_replays_from_its_tail() {
             partition: 0,
             generation: 3,
             replay_from: 40,
+            synced_end: 0,
         }],
     );
 }

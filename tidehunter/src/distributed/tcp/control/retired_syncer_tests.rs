@@ -110,7 +110,13 @@ fn retiring_the_syncer_adopts_a_written_frame_before_the_seal_and_fence() {
             let sealed = node.inventory.lock().sealed_log_for_test(1);
             values(&sealed);
         } else {
-            let Response::Status(_) = extent_exchange(&node, Request::Fence { epoch: 2 }) else {
+            let Response::Status(_) = extent_exchange(
+                &node,
+                Request::Fence {
+                    epoch: 2,
+                    starts: Vec::new(),
+                },
+            ) else {
                 panic!("expected a higher-epoch fence")
             };
             // The fence reopens the retired stream from disk.

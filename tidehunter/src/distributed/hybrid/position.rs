@@ -794,9 +794,10 @@ impl IndexCut for BatchVersion {
         sequence: 0,
     };
 
-    /// Hybrid control-region format V7: adds `stored_head` (native
+    /// Hybrid control-region format V8: stream rows add `synced_end`; V7 added
+    /// `stored_head` (native
     /// `LastProcessed` keeps 3).
-    const CONTROL_REGION_VERSION: u32 = 7;
+    const CONTROL_REGION_VERSION: u32 = 8;
 
     fn saturating_lag(self, _later: Self) -> u64 {
         // Metrics only. Sequences restart per fencing generation, so a

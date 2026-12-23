@@ -151,9 +151,10 @@ fn empty_generation_trim_is_durable_idempotent_and_never_refenced() {
     assert!(inventory.fence_to(2).is_err());
     drop(inventory);
     let mut reopened = NodeInventory::open(config(&root), metrics()).unwrap();
+    // Epoch 3 stays unsealed until the next fence scans it.
     assert_eq!(
         ledger(&reopened),
-        vec![(2, EpochState::Sealed), (3, EpochState::Sealed)]
+        vec![(2, EpochState::Sealed), (3, EpochState::Active)]
     );
     assert_eq!(reopened.highest_fenced_generation(), 3);
     assert!(reopened.fence_to(3).is_err());
@@ -179,7 +180,7 @@ fn interrupted_trim_resumes_from_the_durable_intent_at_open() {
         assert_eq!(reopened.manifest.trim_pending, None);
         assert_eq!(
             ledger(&reopened),
-            vec![(1, EpochState::Sealed), (3, EpochState::Sealed)]
+            vec![(1, EpochState::Sealed), (3, EpochState::Active)]
         );
         // The coordinator resends the same trim under its next fence.
         reopened.fence_to(4).unwrap();
@@ -192,7 +193,7 @@ fn interrupted_trim_resumes_from_the_durable_intent_at_open() {
             vec![
                 (1, EpochState::Sealed),
                 (3, EpochState::Sealed),
-                (4, EpochState::Sealed)
+                (4, EpochState::Active)
             ]
         );
     }
@@ -213,13 +214,25 @@ fn generation_with_accepted_data_is_blocked() {
     let temporary = tempdir::TempDir::new("owner-generation-data").unwrap();
     let config = config(&temporary.path().join("node"));
     let node = StorageNode::open(config.clone(), metrics()).unwrap();
-    node.handle(Request::Fence { epoch: 1 }, TcpLimits::default())
-        .unwrap();
+    node.handle(
+        Request::Fence {
+            epoch: 1,
+            starts: Vec::new(),
+        },
+        TcpLimits::default(),
+    )
+    .unwrap();
     node.stream_log_for_test(1)
         .append_complete_batch(RequestAuthority { epoch: 1 }, &batch(&config, 1, 0))
         .unwrap();
-    node.handle(Request::Fence { epoch: 2 }, TcpLimits::default())
-        .unwrap();
+    node.handle(
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+        },
+        TcpLimits::default(),
+    )
+    .unwrap();
     let check = node
         .handle(
             Request::CheckTrimGeneration(
@@ -419,7 +432,7 @@ fn trim_live_gap(next_fragment: bool) {
     };
     let node = open();
     node.with_lifecycle(|inventory, slot| {
-        NodeInventory::fence(inventory, slot, 1, false, |_| Ok(()))
+        NodeInventory::fence(inventory, slot, 1, &[], false, |_| Ok(()))
     })
     .unwrap();
     let log = node.inventory.lock().logs.get(&1).unwrap().clone();
@@ -465,7 +478,7 @@ fn trim_live_gap(next_fragment: bool) {
     drop(node);
     let node = open();
     node.with_lifecycle(|inventory, slot| {
-        NodeInventory::fence(inventory, slot, 2, false, |_| Ok(()))
+        NodeInventory::fence(inventory, slot, 2, &[], false, |_| Ok(()))
     })
     .unwrap();
     let log = node.inventory.lock().logs.get(&1).unwrap().clone();
@@ -669,7 +682,7 @@ fn trim_lookahead_marker_survives_each_crash_boundary() {
         };
         let node = open();
         node.with_lifecycle(|inventory, slot| {
-            NodeInventory::fence(inventory, slot, 1, false, |_| Ok(()))
+            NodeInventory::fence(inventory, slot, 1, &[], false, |_| Ok(()))
         })
         .unwrap();
         let log = node.inventory.lock().logs.get(&1).unwrap().clone();
@@ -695,7 +708,7 @@ fn trim_lookahead_marker_survives_each_crash_boundary() {
         }
         drop(log);
         node.with_lifecycle(|inventory, slot| {
-            NodeInventory::fence(inventory, slot, 2, false, |_| Ok(()))
+            NodeInventory::fence(inventory, slot, 2, &[], false, |_| Ok(()))
         })
         .unwrap();
         let directory = epoch_path(&config.root, 1);
@@ -748,7 +761,7 @@ fn trim_lookahead_marker_survives_each_crash_boundary() {
         assert!(!reopened.inventory.lock().logs.contains_key(&1));
         reopened
             .with_lifecycle(|inventory, slot| {
-                NodeInventory::fence(inventory, slot, 3, false, |_| Ok(()))
+                NodeInventory::fence(inventory, slot, 3, &[], false, |_| Ok(()))
             })
             .unwrap();
         reopened
@@ -775,7 +788,7 @@ fn trim_refuses_an_outstanding_generation_snapshot() {
     let (config, configfs) = trim_live_fixture(temporary.path());
     let node = StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs).unwrap();
     node.with_lifecycle(|inventory, slot| {
-        NodeInventory::fence(inventory, slot, 1, false, |_| Ok(()))
+        NodeInventory::fence(inventory, slot, 1, &[], false, |_| Ok(()))
     })
     .unwrap();
     let log = node.inventory.lock().logs.get(&1).unwrap().clone();
@@ -798,7 +811,7 @@ fn trim_refuses_an_outstanding_generation_snapshot() {
     });
     drop(log);
     node.with_lifecycle(|inventory, slot| {
-        NodeInventory::fence(inventory, slot, 2, false, |_| Ok(()))
+        NodeInventory::fence(inventory, slot, 2, &[], false, |_| Ok(()))
     })
     .unwrap();
     let address = crate::distributed::types::PhysicalValueAddress {
@@ -843,7 +856,7 @@ fn detached_generation_is_unavailable_to_new_reader_snapshots() {
     let (config, configfs) = trim_live_fixture(temporary.path());
     let node = StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs).unwrap();
     node.with_lifecycle(|inventory, slot| {
-        NodeInventory::fence(inventory, slot, 1, false, |_| Ok(()))
+        NodeInventory::fence(inventory, slot, 1, &[], false, |_| Ok(()))
     })
     .unwrap();
     let log = node.inventory.lock().logs.get(&1).unwrap().clone();
@@ -853,7 +866,7 @@ fn detached_generation_is_unavailable_to_new_reader_snapshots() {
         .0;
     drop(log);
     node.with_lifecycle(|inventory, slot| {
-        NodeInventory::fence(inventory, slot, 2, false, |_| Ok(()))
+        NodeInventory::fence(inventory, slot, 2, &[], false, |_| Ok(()))
     })
     .unwrap();
     let address = crate::distributed::types::PhysicalValueAddress {

@@ -78,14 +78,11 @@ fn process_crash_with_no_root_progress_recovers_all_frames() {
 }
 
 #[test]
-fn adopted_suffix_is_covered_by_the_frontier_root_and_recovers_again() {
+fn a_recovered_suffix_reads_back_after_another_reopen() {
     let (_temp, path, config, receipts) = crashed(1, 3);
     drop(recover(&path, &config).unwrap());
-    // The root now covers every adopted frame, so history never outruns it.
-    let root: LiveFrontier = read_metadata(&path.join(LIVE_FRONTIER)).unwrap();
-    assert_eq!(root.end, receipts.len() as u64 * 4096);
     let again = recover(&path, &config).unwrap();
-    assert_eq!(again.receipt_count(), receipts.len());
+    assert_eq!(again.appended_frontier(), receipts.len() as u64 * 4096);
     for receipt in receipts {
         assert_eq!(again.read_batch(receipt).unwrap().id(), receipt.id());
     }
@@ -112,11 +109,15 @@ fn replay_stops_at_the_first_invalid_frame_even_if_a_later_one_is_valid() {
 }
 
 #[test]
-fn a_defect_below_the_synced_root_stays_fatal() {
+fn a_defect_below_the_synced_end_stays_fatal() {
     let (_temp, path, config, _) = crashed(3, 1);
     damage(&path, &config, 1, 100, 200);
+    let start = ScanStart {
+        replay_from: 0,
+        synced_end: 3 * 4096,
+    };
     assert!(matches!(
-        recover(&path, &config),
+        PartitionLog::recover_from(&path, &config, metrics(), true, start),
         Err(StorageError::Invalid(_))
     ));
 }
@@ -325,8 +326,11 @@ fn syncer_shutdown_drains_only_the_validated_prefix_after_an_incomplete_live_fra
     syncer.shutdown().unwrap();
     assert_eq!(frontier.synced(), 4096);
     assert_eq!(log.synced_frontier(), 4096);
-    let root: LiveFrontier = read_metadata(&log.path.join(LIVE_FRONTIER)).unwrap();
-    assert_eq!(root.end, 4096, "the unwritten frame is never covered");
+    assert_eq!(
+        log.durable_progress().synced_end,
+        4096,
+        "the unwritten frame is never covered"
+    );
     assert!(matches!(
         log.lease_live_extent(authority(&config)),
         Err(StorageError::Poisoned)

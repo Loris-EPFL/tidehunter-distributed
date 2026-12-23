@@ -95,7 +95,7 @@ use super::codec::CompleteBatch;
 #[cfg(test)]
 use super::codec::Mutation;
 use super::storage::StorageError;
-use super::storage::{DurableBatch, PartitionConfig, PartitionStats};
+use super::storage::{DurableBatch, PartitionConfig, PartitionStats, ScanStart};
 use super::types::{BatchId, BatchVersion, PayloadDigest, PhysicalValueAddress, RequestAuthority};
 use crate::key_shape::KeyShape;
 use crate::metrics::Metrics;
@@ -179,7 +179,13 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// (payload change in place).
 /// 48 removes `lease_next` from AdoptLiveExtent and the successor lease from
 /// its reply (payloads change in place).
-const PROTOCOL: u32 = 48;
+/// 49 removes the old attached controllers from the Fence report and the
+/// read-only commissioning counter from the live target statistics (payloads
+/// change in place). An owner no longer write-protects its archive exports,
+/// which an older coordinator refuses.
+/// 50 adds to Fence the scan start of each retained generation and removes the
+/// live-frontier counters of the statistics replies (payloads change in place).
+const PROTOCOL: u32 = 50;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -340,6 +346,10 @@ pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
 /// (`delete_keep_alive_tmo`). This timeout does not stop a drain: the request
 /// fails and the owner goes on with the fence.
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_millis(34_500);
+/// What `OpenLiveArchive` gets on top of `LIFECYCLE_TIMEOUT` for each archive
+/// shard it asks for (up to 1024 files), about 30 ms per file. A request to an
+/// owner that makes no progress still ends with a timeout error.
+const ARCHIVE_SHARD_BUDGET: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TcpLimits {
@@ -885,8 +895,12 @@ enum Request {
         protocol: u32,
         database: Option<[u8; 16]>,
     },
-    /// Tag 2.
-    Fence { epoch: u64 },
+    /// Tag 2. `starts` says, per generation, where the scan of an unsealed
+    /// stream may start and what it must reach.
+    Fence {
+        epoch: u64,
+        starts: Vec<(u64, ScanStart)>,
+    },
     /// Tag 3.
     Seal { epoch: u64 },
     /// Tag 4.
@@ -1125,9 +1139,15 @@ impl Request {
                 return data_timeout
                     .saturating_add(archive_retirement_wait::capped_wait(*max_wait_ms));
             }
+            // The owner exports every retained file before it replies.
+            Self::OpenLiveArchive { archive_shards, .. } => {
+                return data_timeout.max(
+                    LIFECYCLE_TIMEOUT
+                        .saturating_add(ARCHIVE_SHARD_BUDGET.saturating_mul(*archive_shards)),
+                );
+            }
             Self::ShutdownLiveTarget { .. }
             | Self::OpenLiveExports { .. }
-            | Self::OpenLiveArchive { .. }
             | Self::LiveArchiveMapPage { .. }
             | Self::RetireArchiveFiles { .. }
             | Self::LiveArchiveRetirementStatus { .. }
@@ -1259,8 +1279,6 @@ enum Response {
         barriers: u64,
         namespace_syncs: u64,
         inventory_witnesses: u64,
-        live_frontier_file_syncs: u64,
-        live_frontier_namespace_syncs: u64,
         records: usize,
         metadata: usize,
     },
@@ -2640,8 +2658,12 @@ impl Client {
             response => self.wrong_variant("SessionProbe", &response, "Status(Database)"),
         }
     }
-    pub fn fence_to(&mut self, epoch: u64) -> Result<NodeStatus, TcpError> {
-        match self.request(Request::Fence { epoch })? {
+    pub fn fence_to(
+        &mut self,
+        epoch: u64,
+        starts: Vec<(u64, ScanStart)>,
+    ) -> Result<NodeStatus, TcpError> {
+        match self.request(Request::Fence { epoch, starts })? {
             Response::Status(StatusReply::Database(status))
                 if status.active_epoch == Some(epoch) =>
             {
