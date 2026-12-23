@@ -736,8 +736,9 @@ pub(crate) enum RelocationApply<'a> {
     ///
     /// Only entries the cell holds in memory are dropped: native's cutoff
     /// prunes the L0 it rebuilds (`flusher.rs` `handle_command`,
-    /// `RelocationFlush::Cutoff`) and never a deeper level, so a key that
-    /// lives only in a promoted L1 blob stays readable, as it does natively.
+    /// `RelocationFlush::Cutoff`) and never a deeper level. A key that lives
+    /// only in a promoted L1 blob keeps its entry, which reads absent once its
+    /// file is deleted and leaves at the next promotion, as natively.
     Drop,
 }
 
@@ -2040,6 +2041,11 @@ impl Loader for TableInner {
 
     fn min_position(&self) -> BatchVersion {
         self.loader.min_position()
+    }
+
+    fn reclaimed(&self, position: VersionPosition) -> bool {
+        self.locations
+            .below_retired_start(position.location_id(), position.offset())
     }
 
     fn current_position(&self) -> VersionPosition {

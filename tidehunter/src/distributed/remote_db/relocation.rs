@@ -73,7 +73,7 @@
 use super::dead_wal_files::core_retire_dead_wal_files;
 use super::file_inventory::{OwnerSpan, span_budget_end};
 use super::owner_sessions::OwnerSessions;
-use super::pending_read::PositionHashBuilder;
+use super::pending_read::{PositionHashBuilder, member_read_is_retired};
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::hybrid::RelocationApply;
@@ -925,6 +925,14 @@ impl ConcurrentRemoteDatabase {
                 // its stream's start will not advance this pass.
                 let (member, source_crc) = match member {
                     Ok(member) => member,
+                    // An entry whose record an earlier pass reclaimed is stale:
+                    // there is nothing to copy, as in native.
+                    Err(error)
+                        if member_read_is_retired(&error)
+                            && self.value_reader().may_be_reclaimed(position) =>
+                    {
+                        continue;
+                    }
                     Err(_) => {
                         *rejected += 1;
                         let entry = locations.resolve(position.location_id()).ok_or_else(|| {

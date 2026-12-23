@@ -22,6 +22,8 @@ use crate::{Decision, RelocationObservation, RelocationTestError};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+mod reclaimed;
+
 const KIB: u64 = 1024;
 const FILE: u64 = 1024 * KIB;
 const FRAGMENT: u64 = 512 * KIB;

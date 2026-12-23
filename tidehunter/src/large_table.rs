@@ -3209,6 +3209,14 @@ pub trait Loader {
     /// Returns the control-region frontier (the relocation floor).
     fn min_position(&self) -> <Self::Position as IndexPosition>::Cut;
 
+    /// Whether a relocation pass reclaimed the record at `position` of a key
+    /// space with a relocation filter, so that an L1 promotion drops the entry.
+    /// Native needs only [`Self::min_position`], its one floor; an engine with
+    /// one floor per value stream answers here.
+    fn reclaimed(&self, _position: Self::Position) -> bool {
+        false
+    }
+
     /// A valid position at the current tail, used as the sharded-promote
     /// tombstone placeholder. Native: `WalPosition::new(position.max(1), 1)`.
     fn current_position(&self) -> Self::Position;

@@ -904,17 +904,11 @@ fn a_closed_counter_makes_the_value_path_retry_to_the_relocated_value() {
             let table = db.hybrid_table();
             let resolved = db
                 .value_reader()
-                .read_with_resolve(
-                    KeySpace(0),
-                    &key(0),
-                    stale,
-                    || {
-                        Ok(table
-                            .get(KeySpace(0), &key(0), table.live_cut())?
-                            .map(crate::distributed::hybrid::table::ResolvedValue::Position))
-                    },
-                    false,
-                )
+                .read_with_resolve(KeySpace(0), &key(0), stale, || {
+                    Ok(table
+                        .get(KeySpace(0), &key(0), table.live_cut())?
+                        .map(crate::distributed::hybrid::table::ResolvedValue::Position))
+                })
                 .unwrap()
                 .expect("the re-resolve names the relocated value");
             assert_eq!(
