@@ -876,8 +876,9 @@ impl PartitionLog {
     /// every batch below that end is covered too.
     ///
     /// The walk ([`Self::frame_start_at_or_below`]) reads frame headers only, so
-    /// damage below `from` does not refuse a replay; the page scan checks the
-    /// group at the returned start.
+    /// a damaged frame body below `from` does not refuse a replay (a damaged
+    /// header length still does); the page scan checks the group at the returned
+    /// start.
     fn replay_start_at_or_below(
         &self,
         from: u64,
@@ -1241,17 +1242,15 @@ impl PartitionLog {
             .last_key_value()
             .map_or(root.scan_from, |(offset, len)| offset + len);
         let recorded = if path.join(SEAL).exists() {
-            Some(read_metadata::<SealedEnd>(&path.join(SEAL))?)
+            Some(read_seal(
+                &path,
+                expected.inventory.epoch,
+                expected.inventory.segment_generation,
+            )?)
         } else {
             None
         };
         if let Some(sealed) = &recorded {
-            if sealed.format != SEAL_FORMAT
-                || sealed.epoch != expected.inventory.epoch
-                || sealed.generation != expected.inventory.segment_generation
-            {
-                return Err(StorageError::Invalid("sealed WAL identity mismatch"));
-            }
             // A sealed stream is not read here, so only its last file is checked.
             let last_file = sealed.physical_end.saturating_sub(1) / expected.wal_file_bytes
                 * expected.wal_file_bytes;
@@ -1377,7 +1376,7 @@ impl PartitionLog {
         // A sealed stream was synced whole before its SEAL, and nothing behind
         // the SEAL belongs to it: it is loaded without reading a frame.
         let (end, recovery_hole) = match recorded {
-            Some(sealed) => (sealed.physical_end, false),
+            Some(sealed) => (sealed.physical_end, sealed.recovery_hole),
             None => {
                 let (end, recovery_hole) = log.scan_unsealed(&root, start, scan_end)?;
                 let expected = log.config();
@@ -1386,6 +1385,7 @@ impl PartitionLog {
                     epoch: expected.inventory.epoch,
                     generation: expected.inventory.segment_generation,
                     physical_end: end,
+                    recovery_hole,
                 };
                 install_metadata(&log.path, SEAL, &encode_metadata(&seal)?)?;
                 (end, recovery_hole)

@@ -23,7 +23,6 @@ sequenceDiagram
     C->>O: Complete token
     O->>W: Read and validate exact native frame
     O->>W: Persist WAL and required file witnesses
-    O->>O: Persist captured durable-frontier root
     O-->>C: Durable receipts and owner timing profile
     C->>C: Publish through existing visibility rules
 ```
@@ -104,32 +103,28 @@ The native `Db` WAL format and ordinary native append path are not replaced. The
 
 Each live stream has one unresolved external reservation at a time. In leased mode the stream holds one open extent and at most one pre-leased next extent; see "Lease-ahead" below. A timeout, failed completion or invalid external frame is not proof that nothing was written. The stream cannot allocate a later frame behind that uncertainty.
 
-A live-only, CRC-protected durable-frontier root records the captured completed end and terminal-frame identity. Persistence captures that prefix under the state lock, persists the WAL and required file witnesses, then writes and fsyncs a small new root, atomically renames it, and fsyncs the containing directory. Durable receipts follow all required barriers. A concurrent later append cannot extend the captured root.
-
-This root is necessary because a file-level existence witness does not distinguish an unacknowledged torn tail from corruption of an acknowledged, not-yet-checkpointed frame. Recovery:
+Persistence captures the completed prefix under the state lock and persists the WAL and required file witnesses. Durable receipts follow all required barriers; a concurrent later append cannot extend the captured prefix. The owner keeps no separate frontier file: the coordinator's control region records each stream's synced end, so a damaged frame below it is told apart from a torn tail. Recovery:
 
 1. Revokes and drains old target capabilities.
 2. Releases old live pins and reader-authority handles; it does not bypass the partition lock.
-3. Validates every frame inside the persisted durable frontier (the **synced** frontier). A bad CRC, invalid geometry, corrupt root, missing fragment or inconsistent terminal frame there is fatal.
-4. Continues past the root, frame by frame, and adopts a frame only if it is complete and valid: outer CRC, 4 KiB geometry, group decode with inner CRCs and digests, owner epoch, batch validation, no identity or version already present. The first missing, torn or invalid frame (or a skip-marker suffix that is not zero-filled) ends the scan without error, the same rule as native WAL replay. Adopted frames are appended, not yet synced; recovery syncs them before sealing.
+3. Scans the unsealed stream from the fence's start. A bad CRC, invalid geometry, missing fragment or corrupt root below the required end (the root's `synced_end`, the replay front and the region's `synced_end`) is fatal.
+4. Above that end, adopts a frame only if it is complete and valid: outer CRC, 4 KiB geometry, group decode with inner CRCs and digests, owner epoch, batch validation, no identity or version already present. The first missing, torn or invalid frame (or a skip-marker suffix that is not zero-filled) ends the scan without error, the same rule as native WAL replay. Recovery syncs the adopted files before sealing.
 5. Seals the old stream and durably adopts a new authority epoch.
 
-The root adds a file and directory persistence barrier. Its cost is measured separately; this document does not claim that NVMe writes are faster than the existing RPC append path. Native frame alignment is not a claim of power-fail atomic 4 KiB writes.
+Native frame alignment is not a claim of power-fail atomic 4 KiB writes.
 
-A typed incomplete-external-frame outcome permits only status and a strictly higher recovery fence while the owner is unhealthy. Actual I/O, persistence and internal failures remain fail-stop. A failed seal cannot become a successful acknowledgement merely because an in-memory `sealed` flag was set before its failed barriers. Missing live registration with a remaining frontier is an error, never permission to reopen as an ordinary stream.
+A typed incomplete-external-frame outcome permits only status and a strictly higher recovery fence while the owner is unhealthy. Actual I/O, persistence and internal failures remain fail-stop. A failed seal cannot become a successful acknowledgement merely because an in-memory `sealed` flag was set before its failed barriers. The live registration is installed before the stream accepts a write.
 
 ### Durability tiers on the live path
 
 | Tier | Completion RPC replies | Persistence |
 |---|---|---|
-| `synchronous` | after validation **and** the covering sync (WAL fdatasync, frontier file sync, rename, directory sync) | the owner's single flusher waits on the log's synced frontier once for every completion queued behind one sync |
-| `native` (default) | after validation; the group is already in the owner's page cache and in the contiguous *appended* frontier | the log's syncer thread runs the same barrier sequence in the background, on demand or at a fragment boundary |
+| `synchronous` | after validation **and** the covering sync (WAL fdatasync, plus the directory for a new file) | the owner's single flusher waits on the log's synced frontier once for every completion queued behind one sync |
+| `native` (default) | after validation; the group is already in the owner's page cache and in the contiguous *appended* frontier | the log's syncer thread runs the same sync in the background, on demand or at a fragment boundary |
 
-The root is the **synced** frontier and the checkpoint cut. It is written only by the barrier sequence above, never on the acknowledgement path of the native tier.
+**Why the native tier keeps acknowledged writes across an owner process crash.** A live completion publishes its group into the appended frontier only after owner validation, in WAL order, under the partition state lock, and a stream has at most one unresolved reservation. So no acknowledged frame lies beyond a missing or unfinished frame: an unfinished reservation also blocks every later reservation, hence every later acknowledgement. After a process crash the frames are in the target's or the owner's page cache (or on the device for a direct-I/O target) even though no sync covered them yet. Recovery rule 4 above replays them in order and stops at the first frame that is not complete, which by the previous sentence cannot precede an acknowledged one. Nothing is acknowledged that rule 4 would reject.
 
-**Why the native tier keeps acknowledged writes across an owner process crash.** A live completion publishes its group into the appended frontier only after owner validation, in WAL order, under the partition state lock, and a stream has at most one unresolved reservation. So no acknowledged frame lies beyond a missing or unfinished frame: an unfinished reservation also blocks every later reservation, hence every later acknowledgement. After a process crash the frames are in the target's or the owner's page cache (or on the device for a direct-I/O target) even though the root is older. Recovery rule 4 above replays them in order and stops at the first frame that is not complete, which by the previous sentence cannot precede an acknowledged one. Nothing is acknowledged that rule 4 would reject.
-
-**After a kernel or power crash** the unsynced suffix may be partly or wholly absent, and page write-back order is arbitrary: a later frame can survive while an earlier one is lost. Rule 4 stops at the first invalid frame, so recovery yields a valid prefix, never a corruption error and never a gap. The loss window is the unsynced suffix, as in native Tidehunter. A defect *below* the root remains fatal, because every frame there was covered by a completed barrier.
+**After a kernel or power crash** the unsynced suffix may be partly or wholly absent, and page write-back order is arbitrary: a later frame can survive while an earlier one is lost. Rule 4 stops at the first invalid frame, so recovery yields a valid prefix, never a corruption error and never a gap. The loss window is the unsynced suffix, as in native Tidehunter. A defect below the region's synced end remains fatal, because every frame there was covered by a completed sync.
 
 **No abandoned reservation is ever skipped.** The owner never allocates a frame behind an unresolved reservation and fails stop on any unknown outcome, so a recoverable stream never contains a valid frame beyond a hole. This keeps the format unchanged: no hole or skip record is needed. Allowing several outstanding reservations would need such a record (or the contiguous-tracker proof above applied to each hole) and is not done here.
 
@@ -142,7 +137,7 @@ The root is the **synced** frontier and the checkpoint cut. It is written only b
 - The owner keeps the receipts of the newest 4,096 batches in memory for exact retries and version conflicts. It writes no history file and starts no history thread. No put waits for a spill.
 - A reference outside the window is served from WAL bytes: the owner reads the member frame at the address, checks length and CRC, and decodes the descriptors. The coordinator index is the authority for a read.
 - The owner root file `partition-wal-root-v1` (fixed-integer bincode with a CRC32; file sync, rename, directory sync) holds the scan start (`scan_from`, a fragment start), the largest synced position (`synced_end`) and the retired WAL files. The storage position barrier (`PartitionLog::persist_wal_through`) syncs the WAL file data through a position and writes the root; it needs no adoption and no settle of a leased extent. Protocol 42 retires the owner wire step `CheckpointPosition`; request tag 9 and response tag 0 stay reserved.
-- An owner restart scans from `scan_from`. An invalid frame below `max(synced_end, live frontier end)` is fatal. Beyond that bound a live stream stops at the first invalid frame; an ordinary owner RPC stream stops inside that fragment and continues at the next fragment (a complete group in a later fragment survives a lost skip marker). Bytes before `scan_from` are not read again.
+- The coordinator's fence gives each unsealed stream its scan start and the synced end of its control region; the scan reads from the start. An invalid frame below `max(root synced_end, replay_from, region synced_end)` is fatal. Beyond that bound a live stream stops at the first invalid frame; an ordinary owner RPC stream stops inside that fragment and continues at the next fragment (a complete group in a later fragment survives a lost skip marker). Bytes before `scan_from` are not read again.
 - `ReplayWal` and `ReplayLiveWal` return whole groups in WAL order from a WAL offset; `next` is a WAL offset. The owner decides the page end (receipt count and byte budget) and remembers the returned cursor, so paging a fragment decodes each group once.
 - The coordinator image (format 3) holds, for each stream, `replay_from`, the offset of the last covered receipt, the durable end and a `complete` flag, plus the 4,096 most recent checkpointed identities. Reopen replays each sealed stream with `ReplayWal` (owner RPC route) or `ReplayLiveWal` (NVMe-oF route). A sealed WAL that ends below the durable end of the image fails the reopen.
 - Retry rule: an exact retry gets its old version only inside the replay suffix or the recent 4,096 identities. An older retry is written again; the higher WAL position wins.
@@ -177,7 +172,7 @@ The per-owner coordinator worker merges the append groups already queued for one
 
 ### Leased extents (`write_mode: leased`, opt-in, not power-loss qualified)
 
-The `reserved` mode above needs two control exchanges for each group (reserve, complete), an owner read-back and the frontier-root barrier before the reply. The `leased` mode removes the owner from the acknowledgement path. It follows the split of the Tidehunter paper (section 3.1): the coordinator is the synchronous controller of the stream (it allocates positions and writes), the owner is the asynchronous controller (it allocates extents, validates, persists the root, retains and recovers). `reserved` stays the default. There is no fallback between the modes.
+The `reserved` mode above needs two control exchanges for each group (reserve, complete), an owner read-back and a sync before the reply. The `leased` mode removes the owner from the acknowledgement path. It follows the split of the Tidehunter paper (section 3.1): the coordinator is the synchronous controller of the stream (it allocates positions and writes), the owner is the asynchronous controller (it allocates extents, validates, syncs, retains and recovers). `reserved` stays the default. There is no fallback between the modes.
 
 ```mermaid
 sequenceDiagram
@@ -203,12 +198,12 @@ sequenceDiagram
 
 **Acknowledgement.** One write is in flight for each stream. A command is acknowledged when its frame's write and every earlier write of the stream completed. Any failed, short, timed-out or cancelled write is an unknown outcome: the authority is poisoned, the write is never retried and the range is never reused. An operation whose acknowledgement was lost can be present after recovery.
 
-| Tier | Acknowledged when | Owner frontier root |
+| Tier | Acknowledged when | Owner sync |
 |---|---|---|
 | `native` | the NVMe write completed: the frame is in the owner host's page cache | follows through adoption and the background sync |
 | `synchronous` | an FUA write (`RWF_DSYNC`) completed: the nvmet file backend ran a data sync of the written range on the final inode | NOT yet updated; follows through adoption |
 
-**Frontiers.** Four positions stay distinct: the coordinator's written end (acknowledged), the owner's adopted end (its appended frontier), the owner's synced frontier (the root) and the checkpoint cut. Adoption, including the owner's own forward scan (self-adoption), publishes to the appended frontier only. A synchronous-tier read, a checkpoint proof and the durable frontier still need the owner's barrier. The checkpoint invariant above is unchanged.
+**Frontiers.** Four positions stay distinct: the coordinator's written end (acknowledged), the owner's adopted end (its appended frontier), the owner's synced frontier and the checkpoint cut. Adoption, including the owner's own forward scan (self-adoption), publishes to the appended frontier only. A synchronous-tier read, a checkpoint proof and the durable frontier still need the owner's barrier. The checkpoint invariant above is unchanged.
 
 **What the owner checks, and when.** The coordinator enforces batch and group limits, the epoch and unique identity and version before it writes. The owner repeats the full frame validation at adoption (CRC, v3 geometry, group decode, batch validation, fresh identity and version). A violation poisons the stream. Each adoption reply carries the cumulative receipt count and a running CRC-32 over each batch's version, address and member-frame CRC at the owner's adopted end; the coordinator compares them with the receipts it acknowledged and fails stop on a difference or a shortfall.
 
@@ -224,7 +219,7 @@ sequenceDiagram
 
 **Tier binding.** The coordinator configuration names the tier it requires (`leased_durability`, mandatory with `write_mode: leased`). Each lease reply carries the owner's tier for that stream, fixed when the stream's frontier started. A reply with another tier is refused before any write. The coordinator never infers the tier from a connect-time status and never defaults to a plain write.
 
-**Recovery** is the existing rule: after revocation and drain, validate everything inside the root (a defect there is fatal), then adopt complete valid frames beyond the root, across skip markers, and stop at the first invalid frame. An open extent is in-memory state only. Limit to state in every report: in the synchronous tier an acknowledged frame can lie beyond the root. If such a frame is corrupt after a kernel or power crash, the owner cannot tell it from a torn tail, as in native Tidehunter replay. A live coordinator detects the shortfall.
+**Recovery** is the existing rule: after revocation and drain, validate everything below the required end (a defect there is fatal), then adopt complete valid frames above it, across skip markers, and stop at the first invalid frame. An open extent is in-memory state only. Limit to state in every report: in the synchronous tier an acknowledged frame can lie above the region's synced end. If such a frame is corrupt after a kernel or power crash, the owner cannot tell it from a torn tail, as in native Tidehunter replay. A live coordinator detects the shortfall.
 
 **Commands on the writer.** A checkpoint first settles (a synchronous adoption through the written end; the extent stays open). A seal and every control closure first close the extent, which wastes the rest of the fragment. A clean shutdown closes a healthy open extent.
 
@@ -289,7 +284,7 @@ A durable owned-object journal precedes exposure. Startup reconciliation runs un
 
 Initiator controller intents are published atomically. Hidden native-multipath path devices are not mistaken for usable namespace heads. Every uncertain connection outcome retains its bounded pool slot and durable intent, including non-timeout failures. Teardown operates on exact owned controllers and namespaces; it never performs a global disconnect or deletes another run's objects.
 
-Ordinary database close is reopenable. Final target shutdown is a separate operation. The owner process writes a private, atomically installed shutdown receipt bound by BLAKE2b-512 to the exact loaded launch bytes, node identity, PID and process start ticks. Hardware cleanup proof requires non-fixture statistics, no target errors and zero remaining owned namespaces. An unresolved client or owner drain prevents successful cleanup admission.
+Ordinary database close is reopenable. Final target shutdown is a separate operation. After an owner restart it is refused until a coordinator fences the owner, which seals the latest epoch. The owner process writes a private, atomically installed shutdown receipt bound by BLAKE2b-512 to the exact loaded launch bytes, node identity, PID and process start ticks. Hardware cleanup proof requires non-fixture statistics, no target errors and zero remaining owned namespaces. An unresolved client or owner drain prevents successful cleanup admission.
 
 The trust model is an isolated network with authorized, non-Byzantine privileged initiators. NQN ACLs are not cryptographic authentication, and privileged root can alter namespace protection or backing files. This is not Byzantine fault tolerance or protection against malicious root.
 

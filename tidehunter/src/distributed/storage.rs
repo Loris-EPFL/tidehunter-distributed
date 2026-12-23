@@ -221,10 +221,29 @@ struct SealedEnd {
     epoch: u64,
     generation: u64,
     physical_end: u64,
+    /// The scan that sealed the stream left a valid frame above a hole (see
+    /// [`PartitionLog::recovery_found_hole`]). Older formats lack it and are
+    /// refused by their `format`.
+    #[serde(default)]
+    recovery_hole: bool,
 }
 
-/// Version 6: without the frame count.
+/// Version 6: without the frame count, with `recovery_hole`.
 const SEAL_FORMAT: u32 = 6;
+
+/// The stored SEAL of stream `(epoch, generation)` in `path`.
+fn read_seal(path: &Path, epoch: u64, generation: u64) -> Result<SealedEnd, StorageError> {
+    let seal: SealedEnd = read_metadata(&path.join(SEAL))?;
+    if seal.format != SEAL_FORMAT {
+        return Err(StorageError::Invalid(
+            "sealed WAL of an older format: load the database again into a new directory",
+        ));
+    }
+    if seal.epoch != epoch || seal.generation != generation {
+        return Err(StorageError::Invalid("sealed WAL identity mismatch"));
+    }
+    Ok(seal)
+}
 
 /// What the coordinator's stored index says about a stream to recover. The
 /// default reads the whole stream.
@@ -247,11 +266,7 @@ pub(crate) fn trim_sealed_end(path: &Path, generation: u64) -> Result<Option<u64
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    let seal: SealedEnd = read_metadata(&seal_path)?;
-    if seal.format != SEAL_FORMAT || seal.epoch != generation || seal.generation != generation {
-        return Err(StorageError::Invalid("sealed WAL identity mismatch"));
-    }
-    Ok(Some(seal.physical_end))
+    Ok(Some(read_seal(path, generation, generation)?.physical_end))
 }
 
 /// Persist the zero end for a never-activated generation before trim intent.
@@ -272,6 +287,7 @@ pub(crate) fn install_empty_trim_seal(path: &Path, generation: u64) -> Result<()
         epoch: generation,
         generation,
         physical_end: 0,
+        recovery_hole: false,
     };
     install_metadata(path, SEAL, &encode_metadata(&seal)?)?;
     Ok(())
@@ -4491,6 +4507,7 @@ impl PartitionLog {
                 epoch: authority.epoch,
                 generation: self.config().inventory.segment_generation,
                 physical_end: physical_end(&state),
+                recovery_hole: self.recovery_hole,
             };
             if let Some(root) = state.wal_root.as_mut().map(Arc::make_mut) {
                 root.generation = root
