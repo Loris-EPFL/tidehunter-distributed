@@ -4914,6 +4914,7 @@ fn a_fence_and_its_archive_open_list_and_stat_each_retained_file_once() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
