@@ -1039,8 +1039,10 @@ impl<P: IndexPosition> LargeTable<P> {
                         .remove(reduced_key.clone(), *position, transaction);
                 }
             }
-            context.pending_table_len.add(1);
         }
+        // One update of the shared gauge per group, under the row lock: every
+        // decrement of these entries takes that lock too.
+        context.pending_table_len.add(ops.len() as i64);
         self.ks_table(&context.ks_config).pending_dirty[mutex_idx].store(true, Ordering::Release);
     }
 
