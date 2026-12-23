@@ -194,7 +194,8 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// (payloads change in place).
 /// 54 sends each replayed batch without its values, and no export grant or
 /// pin with the page.
-const PROTOCOL: u32 = 54;
+/// 55 adds the optional scan cut of RelocationPage (payload change in place).
+const PROTOCOL: u32 = 55;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -1016,6 +1017,9 @@ enum Request {
         source_generation: u64,
         from: u64,
         end: u64,
+        /// The scan cut of a pass without a relocation filter: the page then
+        /// names only the first batch at or above it.
+        cut: Option<BatchVersion>,
         limit: u16,
     },
     /// Tag 29. Host scope only; idempotent for an identical request.
