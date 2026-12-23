@@ -8,16 +8,17 @@
 //! granularity cannot lose an acknowledged byte (design `local://ParLeased.md`
 //! §15 and §16).
 //!
-//! Recovery parses frames by exact length from the durable root and stops at
-//! the first shape-invalid frame. The caller applies the outer CRC and group
-//! decode, which stops the same scan at the first integrity failure. Zero bytes
-//! are not a frame (`len == 0` fails the `>= 24` bound), so the unwritten tail
-//! of a page terminates the scan exactly as the block layout's zero padding
-//! did.
+//! Adoption and recovery parse frames by exact length and stop at the first
+//! shape-invalid frame ([`frame_len_is_valid`]). The caller applies the outer
+//! CRC and group decode, which stop the same walk at the first integrity
+//! failure. Zero bytes are not a frame (`len == 0` fails the `>= 24` bound), so
+//! the unwritten tail of a page terminates the walk exactly as the block
+//! layout's zero padding did.
 //!
-//! This module holds no state: [`scan`] is a pure reader-driven parser and
-//! [`page_floor`]/[`page_ceil`] are the page geometry the lease path shares.
+//! This module holds no state: it is the shape rule and the page geometry the
+//! lease path shares ([`page_floor`]/[`page_ceil`]).
 
+#[cfg(test)]
 use std::io;
 
 #[cfg(test)]
@@ -90,6 +91,7 @@ pub(crate) fn frame_geometry_is_valid(start: u64, len: usize, header: &[u8]) -> 
 }
 
 /// One frame the scan accepted, as a physical offset and exact length.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PlacedFrame {
     pub(crate) start: u64,
@@ -97,6 +99,7 @@ pub(crate) struct PlacedFrame {
 }
 
 /// Why a packed scan stopped.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ScanStop {
     /// The scan reached the declared frontier.
@@ -110,6 +113,7 @@ pub(crate) enum ScanStop {
 }
 
 /// The frames a packed scan accepted and the first byte it did not.
+#[cfg(test)]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PackedScan {
     pub(crate) frames: Vec<PlacedFrame>,
@@ -118,6 +122,7 @@ pub(crate) struct PackedScan {
     pub(crate) stop: ScanStop,
 }
 
+#[cfg(test)]
 impl Default for ScanStop {
     fn default() -> Self {
         Self::Frontier
@@ -126,12 +131,8 @@ impl Default for ScanStop {
 
 /// Parse packed frames from `start` while the shape rule accepts them and the
 /// declared frontier allows them. `read` must fill the requested slice at the
-/// requested absolute offset.
-///
-/// The scan reads four bytes per frame, not a page: the caller's `through`
-/// bounds the read, so a frame that is not fully declared is never read.
-/// Integrity beyond the shape rule (outer CRC and group decode) belongs to the
-/// caller and stops the same walk at the first failure.
+/// requested absolute offset. Tests use it to name the frames a client wrote.
+#[cfg(test)]
 pub(crate) fn scan<R>(
     mut read: R,
     start: u64,

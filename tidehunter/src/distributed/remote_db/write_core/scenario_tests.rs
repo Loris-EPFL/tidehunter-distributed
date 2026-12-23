@@ -1821,6 +1821,9 @@ fn one_owner_admits_every_pending_batch() {
         .map(|key| spawn_write(&core, 0, vec![put(key, 1)]))
         .collect();
     wait_for("every write is allocated", || core.next_sequence() == 128);
+    wait_for("the held owner frame is in flight", || {
+        core.clients[0].client.lock().leased_flights_in_flight() >= 1
+    });
     release_held(&core);
     for writer in writers {
         writer.recv_timeout(WAIT).unwrap().unwrap();
@@ -2249,6 +2252,10 @@ fn the_owning_caller_wakes_once() {
     // Taking the slot lock after a park count proves that the waiter released
     // it.
     drop(core.sequencer.slot(0).data.lock());
+    // The caller can park before the worker submits its frame.
+    wait_for("the held owner frame is in flight", || {
+        core.clients[0].client.lock().leased_flights_in_flight() == 1
+    });
     core.clients[0].client.lock().leased_test_release_held();
     claimed.recv_timeout(WAIT).unwrap();
     resume.send(()).unwrap();

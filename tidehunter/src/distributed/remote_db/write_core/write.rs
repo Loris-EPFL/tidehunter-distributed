@@ -202,8 +202,6 @@ impl WriteCore {
         // put's batch, so all of them describe the same put.
         drop(queued);
         let ack_started = staged.map(|_| Instant::now());
-        // The installed slot outcome wins: a fail-stop after Published must
-        // not turn this caller's own Ok version into a second error.
         if let (Some(started), Some(counters)) = (ack_started, staged) {
             counters.record_timing(LiveTimingStage::LeasedPutAck, elapsed(started), 1);
         }
@@ -213,6 +211,8 @@ impl WriteCore {
         self.stats
             .storage_wait_ns
             .fetch_add(elapsed(started), Ordering::Relaxed);
+        // The installed slot outcome wins: a fail-stop after Published must
+        // not turn this caller's own Ok version into a second error.
         result
     }
 

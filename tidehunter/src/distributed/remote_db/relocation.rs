@@ -432,7 +432,7 @@ impl ConcurrentRemoteDatabase {
             .collect();
         // Relocation pages and the pass's retirements share one session per
         // owner; neither uses the owner worker's control lane.
-        let mut sessions = OwnerSessions::new(core);
+        let mut sessions = OwnerSessions::new(core.as_ref());
         // One page per stream first: the per-owner budget needs the stream's
         // current oldest unretired offset, and a kept survivor must never fall
         // outside a budget the pass later reclaims against.

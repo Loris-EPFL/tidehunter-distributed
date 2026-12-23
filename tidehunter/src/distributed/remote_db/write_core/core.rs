@@ -306,11 +306,11 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub retirement_unstable_inventory: bool,
 }
 
-/// Lock order for the final engine: fresh-range gate → ascending key shards →
-/// owner order, release all, then slot data. Admission is never held with these
-/// locks. A publication pass takes the publication lock and no caller
-/// allocation lock: it reads the range gate alone, then releases it before it
-/// touches an index, owner or slot lock. The inline fast path takes the
+/// Lock order for the final engine: fresh-range gate → owner order → slot data,
+/// taken nested at allocation. Admission is never held with these locks. A
+/// publication pass takes the publication lock and no caller allocation lock:
+/// it reads the range gate alone, then releases it before it touches an index,
+/// owner or slot lock. The inline fast path takes the
 /// publication lock after its `Client` mutex; no holder of the publication
 /// lock takes a `Client`, owner-queue or flight lock. Transport I/O, encoding,
 /// index flush, checkpoint persistence and worker joins happen after all
@@ -614,7 +614,7 @@ impl WriteCore {
     /// writer → publisher, so after the published prefix covers `next` this
     /// also waits, per slot, until each generation below `next` has its
     /// outcome or has been reused. The outcome is installed before the
-    /// publication tail (dependency removal, retry receipt, cache warm), which
+    /// publication tail (dependency removal, cache warm), which
     /// this does not wait for.
     fn wait_published_inner(&self, next: u64) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
@@ -695,6 +695,7 @@ impl WriteCore {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::distributed::remote_db) fn control_owner<T: Send + 'static>(
         &self,
         owner: usize,
@@ -704,11 +705,25 @@ impl WriteCore {
         + Send
         + 'static,
     ) -> Result<T, LocalDbError> {
+        super::super::receive(self.start_owner_control(owner, operation)?)
+    }
+
+    /// [`Self::control_owner`] without the wait: a caller that asks every
+    /// owner queues all requests before it receives the first reply.
+    pub(in crate::distributed::remote_db) fn start_owner_control<T: Send + 'static>(
+        &self,
+        owner: usize,
+        operation: impl FnOnce(
+            &mut crate::distributed::tcp::Client,
+        ) -> Result<T, crate::distributed::tcp::TcpError>
+        + Send
+        + 'static,
+    ) -> Result<super::super::Pending<T>, LocalDbError> {
         self.owner_controls
             .get(owner)
             .ok_or_else(|| LocalDbError::new("unknown checkpoint owner"))?
             .1
-            .control(operation)
+            .start_control(operation)
     }
 
     /// Called before dropping publisher and slot guards on a publication failure.

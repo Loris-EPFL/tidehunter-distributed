@@ -128,6 +128,23 @@ fn open_write_reopen_read_on_the_native_tier() {
     open_write_reopen_read(Fixture::new());
 }
 
+/// The open starts flat promotion once recovery is done, as native `Db::open`:
+/// without it the overlay of a written cell is never compacted.
+#[test]
+fn an_open_database_runs_flat_promotion() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    write_keys(&fixture, &db, 1);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
+    while db.core.table.metrics().flat_promotion_job_time_mcs.get() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no flat promotion pass ran"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The previous serving generation is still Active at the crash: no shutdown
 /// snapshot, so the reopen has no stored front for it and replays it from its
 /// start. The owner seals it at the new fence; asking for its pages before
