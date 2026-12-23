@@ -67,6 +67,7 @@ pub(crate) use authority_lifecycle::drop_db;
 pub use authority_lifecycle::{AuthorityLifecycle, OwnerControlConfig};
 mod concurrent;
 mod dead_wal_files;
+mod owner_sessions;
 mod r1_events;
 mod relocation;
 pub use concurrent::ConcurrentRemoteDatabase;

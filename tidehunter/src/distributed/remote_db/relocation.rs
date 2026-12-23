@@ -71,6 +71,7 @@
 use super::concurrent::RelocatedCopies;
 use super::dead_wal_files::core_retire_dead_wal_files;
 use super::file_inventory::{OwnerSpan, span_budget_end};
+use super::owner_sessions::OwnerSessions;
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::hybrid::RelocationApply;
@@ -422,12 +423,14 @@ impl ConcurrentRemoteDatabase {
                 above_cut: false,
             })
             .collect();
-        let mut clients = self.relocation_clients()?;
+        // Relocation pages and the pass's retirements share one session per
+        // owner; neither uses the owner worker's control lane.
+        let mut sessions = OwnerSessions::new(core);
         // One page per stream first: the per-owner budget needs the stream's
         // current oldest unretired offset, and a kept survivor must never fall
         // outside a budget the pass later reclaims against.
         for cursor in &mut cursors {
-            self.fill_cursor(&mut clients[cursor.scan.node], cursor, q, cancel)?;
+            self.fill_cursor(sessions.get(cursor.scan.node)?, cursor, q, cancel)?;
         }
         let mut callbacks = Vec::new();
         let mut stop: Option<(usize, BatchVersion, u64)> = None;
@@ -437,7 +440,7 @@ impl ConcurrentRemoteDatabase {
                 return Err(cancelled());
             }
             for cursor in &mut cursors {
-                self.fill_cursor(&mut clients[cursor.scan.node], cursor, q, cancel)?;
+                self.fill_cursor(sessions.get(cursor.scan.node)?, cursor, q, cancel)?;
             }
             let Some(index) = (0..cursors.len())
                 .filter(|&index| !cursors[index].buffer.is_empty())
@@ -538,7 +541,7 @@ impl ConcurrentRemoteDatabase {
             // is copied, dropped or stored.
             if reports.iter().any(|stream| stream.rounded_target > 0) || any_adopted_start {
                 let _retirement = core.retirement.lock();
-                core_retire_dead_wal_files(core)?;
+                core_retire_dead_wal_files(core, &mut sessions)?;
             }
             return Ok(empty(reports, callbacks, q));
         }
@@ -730,7 +733,7 @@ impl ConcurrentRemoteDatabase {
             // page) is taken by a later retirement.
             {
                 let _retirement = core.retirement.lock();
-                core_retire_dead_wal_files(core)?;
+                core_retire_dead_wal_files(core, &mut sessions)?;
             }
             core.table.metrics().relocation_stripes.inc();
             for &(partition, generation, end) in &plan {
@@ -1138,38 +1141,6 @@ impl ConcurrentRemoteDatabase {
         }
         streams.sort_by_key(|stream| (stream.partition, stream.generation));
         Ok((q, streams, any_adopted_start))
-    }
-
-    /// One dedicated authenticated session per owner: relocation pages never
-    /// use the owner worker's control lane.
-    fn relocation_clients(&self) -> Result<Vec<Client>, LocalDbError> {
-        let config = &self.write_core().config;
-        let tls_config = config
-            .tls
-            .client_config_with_identity()
-            .map_err(LocalDbError::component)?;
-        config
-            .endpoints
-            .iter()
-            .map(|endpoint| {
-                let mut tls = config.tls.clone();
-                tls.server_name = endpoint.server_name.clone();
-                Client::connect_shared(
-                    &endpoint.address,
-                    &tls,
-                    tls_config.clone(),
-                    config.timeout,
-                    config.partition_config(1, endpoint.partition),
-                    &self.shape,
-                )
-                .map_err(|error| {
-                    LocalDbError::new(format!(
-                        "relocation session to partition {} failed: {error}",
-                        endpoint.partition
-                    ))
-                })
-            })
-            .collect()
     }
 
     /// Give `cursor` a head batch or mark it ended. Batches above `Q` end
