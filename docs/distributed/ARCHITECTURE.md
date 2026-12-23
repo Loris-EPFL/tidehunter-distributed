@@ -346,6 +346,18 @@ no degraded mode.
   `tcp/inventory.rs`; no `max_epochs` limit).
 - **Owner inventory:** partition high-water, generation seals and file
   inventory pages (`tcp/inventory.rs`).
+- **Drain at fence and seal:** after write protection the owner disables and
+  enables each namespace of the epoch it seals, so every command the target had
+  admitted ends before the recovery scan. A host still attached to that
+  subsystem may see the block device removed and added again. The new
+  coordinator opens no namespace before every owner answered the fence: only
+  then does it build the archive exports (new NQNs), replay and attach its read
+  files. A drain waits for a write that still waits for its data until that
+  controller is torn down, at most twice the 5 s keep-alive; the fence request
+  waits `LIFECYCLE_TIMEOUT` (34.5 s) and retries once. The drain costs one
+  disable and enable per exported file of the epoch. With thousands of files
+  this can pass the request deadline (not measured); the owner still finishes
+  the fence.
 - **Export revoke/drain and retirement:** a live file retires only when it has
   no lease and no retained reference. The allocator must also be past the file
   (`storage/{file_seal,file_retirement,retired_files}.rs`).
@@ -356,15 +368,16 @@ no degraded mode.
 
 ### Stream bound and the residual case
 
-The control region names one stream per owner and retained generation. The
-bound is 4096 streams (`remote_db/stream_positions.rs`): `owners x (retained
-generations + 1)` must not exceed it. The bound is a failure boundary, not a
-quota. Sizes: at 2 owners, 2047 retained generations per owner; at 16 owners,
-255.
+The control region names one stream per owner and served retained generation.
+The bound is 65,536 streams (`hybrid/region.rs` `MAX_REGION_STREAMS`): `owners
+x (served generations + 1)` must not exceed it. The bound is a failure
+boundary, not a quota. Sizes: at 2 owners, 32,767 served generations; at 16
+owners, 4,095. A reservation that never served (a failed open) holds no data,
+gets no stream and does not count; the next open trims it.
 
 The open runs these steps in this order:
 
-1. Check the bound (`check_stream_bound`). The check counts the retained
+1. Check the bound (`check_stream_bound`). The check counts the served
    generations of the manifest, not the seeded positions.
 2. Reserve the new generation.
 3. Run the fence sweep.
@@ -388,7 +401,7 @@ request's own bookkeeping, is what the owner's lifecycle deadline must cover.
 - An open at bound−1 reserves its generation and trims what is eligible.
 - A coordinator that finds the database at the bound refuses the open with a
   typed error. The error names the owner count, the retained count and the
-  4096-stream bound. The manifest stays unchanged and no owner is fenced.
+  stream bound. The manifest stays unchanged and no owner is fenced.
   There is no in-band recovery: a refused open runs no relocation and no trim.
   The open refuses even when some generations became eligible for trim after
   the last open, because the trim needs the new fenced generation.
@@ -440,7 +453,7 @@ file. It never deletes.
 Gauges of the capacity path (exported by `sui.rs`, with `snapshot_latch_deferrals`):
 
 - `retained_streams`: the number of owner streams in the table (section 7).
-  `retained_stream_pressure`: 0 or 1. It is 1 from 75 % of the 4096-stream bound.
+  `retained_stream_pressure`: 0 or 1. It is 1 from 75 % of the stream bound.
 - `relocation_files_left`: files below an adopted start that the last
   retirement could not delete (a pin, a seal in progress, an unstable page).
   The next retirement takes them: a relocation stripe, the snapshot cadence,
