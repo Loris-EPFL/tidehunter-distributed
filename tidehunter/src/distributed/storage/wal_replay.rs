@@ -300,10 +300,6 @@ pub struct ReplayPage {
     pub next: Option<u64>,
 }
 
-fn position_lifecycle(state: &State) -> (bool, bool, bool) {
-    (state.sealed, state.writer.is_some(), state.is_sealing())
-}
-
 impl PartitionLog {
     pub(super) fn is_retired(&self, offset: u64) -> Result<bool, StorageError> {
         Ok(self
@@ -328,172 +324,29 @@ impl PartitionLog {
             .is_some_and(|retired_end| retired_end > last_start)
     }
 
-    /// Sync the fixed acknowledged cut without blocking leases on the file barrier.
-    /// Lifecycle callers keep the log alive and exclude seal/fence/retirement.
-    /// The position root is separate from the adopted-receipt sync frontier:
-    /// checkpoint capture/recovery use this root and its proof reply, while
-    /// acknowledgements and owner reads obtain their own receipt barriers.
-    pub fn persist_wal_through(&self, through: u64) -> Result<u64, StorageError> {
-        self.persist_wal_through_profiled(through, None)
-    }
-
-    pub(crate) fn persist_wal_through_profiled(
-        &self,
-        through: u64,
-        profile: Option<&mut StorageWriteProfile>,
-    ) -> Result<u64, StorageError> {
-        let proof_span = super::super::owner_events::OwnerEventSpan::new(
-            super::super::owner_events::OwnerEventKind::ProofStart,
-            super::super::owner_events::OwnerEventKind::ProofEnd,
-            self.config().partition,
-            through,
-            0,
-        );
-        let mut timing = WriteTiming::new(profile);
-        timing.stage(Some(WriteStage::Validation));
-        let (snapshot, lifecycle) = {
-            let state = self.state.lock();
-            // Fail closed: after a Fatal poison the in-memory root may lag a
-            // durable root (a seal or retirement root installed without its
-            // publish). Nothing may be synced or rewritten from RAM.
-            if matches!(state.poison, Some(WriterPoison::Fatal)) {
-                return Err(StorageError::Poisoned);
-            }
-            let allocated = state
-                .writer
-                .as_ref()
-                .map_or(state.appended_end, WalWriter::position);
-            if through > allocated {
-                return Err(StorageError::Invalid(
-                    "checkpoint position beyond allocated WAL",
-                ));
-            }
-            let leased = state.open_live_extent.is_some();
-            // Owner-RPC cuts must be below the owner's completed-write frontier.
-            // An open lease has no owner-visible CQE; only its coordinator may
-            // name a fully written acknowledged cut above that frontier.
-            if through > state.appended_end && !leased {
-                return Err(StorageError::Invalid(
-                    "checkpoint position beyond completed owner writes",
-                ));
-            }
-            let root = state
-                .wal_root
-                .clone()
-                .ok_or(StorageError::Invalid("request requires WAL replay history"))?;
-            (root, position_lifecycle(&state))
-        };
-        timing.stage(None);
-        #[cfg(test)]
-        if let Some(pause) = self.before_persist.take_covering(through) {
-            pause.park();
-        }
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::PositionBeforeData);
-        #[cfg(test)]
-        self.fail_position_at(4)?;
-        let size = self.config().wal_file_bytes;
-        // Required files cannot retire while this stream operation is active.
-        // WAL bytes below through are immutable; later writes may be synced too.
-        if through > snapshot.synced_end {
-            for id in snapshot.scan_from / size..=through.saturating_sub(1) / size {
-                let start = id * size;
-                if !snapshot.retired.contains(start) {
-                    timing.stage(Some(WriteStage::File));
-                    timing.record(|profile| profile.file_persist_calls += 1);
-                    let proof_file_sync_span = super::super::owner_events::OwnerEventSpan::new(
-                        super::super::owner_events::OwnerEventKind::ProofFileSyncStart,
-                        super::super::owner_events::OwnerEventKind::ProofFileSyncEnd,
-                        self.config().partition,
-                        id,
-                        0,
-                    );
-                    self.wal.persist_frame_file(WalPosition::new(start, 1))?;
-                    proof_file_sync_span.end_at(id);
-                    timing.record(|profile| profile.file_persist_successes += 1);
-                    timing.stage(None);
-                }
-            }
-            timing.stage(Some(WriteStage::Namespace));
-            timing.record(|profile| profile.namespace_persist_calls += 1);
-            let proof_namespace_sync_span = super::super::owner_events::OwnerEventSpan::new(
-                super::super::owner_events::OwnerEventKind::ProofNamespaceSyncStart,
-                super::super::owner_events::OwnerEventKind::ProofNamespaceSyncEnd,
-                self.config().partition,
-                0,
-                0,
-            );
-            self.wal.persist_namespace()?;
-            proof_namespace_sync_span.end_at(0);
-            timing.record(|profile| profile.namespace_persist_successes += 1);
-            timing.stage(None);
-        }
-        #[cfg(test)]
-        self.fail_position_at(5)?;
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::PositionBeforeRoot);
-        timing.stage(Some(WriteStage::SerializationLock));
-        let _persistence = self.persistence.lock();
-        timing.stage(Some(WriteStage::Validation));
-        let current = {
-            let state = self.state.lock();
-            // Recheck under `persistence`: every root writer sets a Fatal
-            // poison while it still holds `persistence`.
-            if matches!(state.poison, Some(WriterPoison::Fatal)) {
-                return Err(StorageError::Poisoned);
-            }
-            // The node and session stream guards must prevent these lifecycle
-            // transitions. Never return a proof if a direct caller broke that rule.
-            if position_lifecycle(&state) != lifecycle {
-                return Err(StorageError::Invalid(
-                    "position proof lifecycle changed during sync",
-                ));
-            }
-            state
-                .wal_root
-                .clone()
-                .ok_or(StorageError::Invalid("position root removed during sync"))?
-        };
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::PositionRootLocked);
-        let scan_from =
-            through.saturating_sub(1) / self.config().fragment_bytes * self.config().fragment_bytes;
-        if through > current.synced_end || scan_from > current.scan_from {
-            // Copy the root without the state lock: its seal set is O(sealed files).
-            let mut root = WalRoot::clone(&current);
-            root.synced_end = root.synced_end.max(through);
-            root.scan_from = root.scan_from.max(scan_from);
-            root.generation = root
-                .generation
-                .checked_add(1)
-                .ok_or(StorageError::Capacity)?;
-            timing.stage(Some(WriteStage::Publication));
-            self.install_wal_root(&root)?;
-            let synced_end = root.synced_end;
-            self.state.lock().wal_root = Some(Arc::new(root));
-            #[cfg(test)]
-            self.fail_position_at(6)?;
-            #[cfg(test)]
-            self.pause_live_at(LivePausePoint::PositionAfterRoot);
-            timing.success(0);
-            proof_span.end_at(through);
-            return Ok(synced_end);
-        }
-        timing.success(0);
-        proof_span.end_at(through);
-        Ok(current.synced_end)
-    }
-
+    /// Test helper: sync every WAL file and raise the root to `through` as
+    /// the synced end, with its fragment as the scan start. Production raises
+    /// the synced end only with a file seal.
     #[cfg(test)]
-    fn fail_position_at(&self, phase: u8) -> Result<(), StorageError> {
-        if self
-            .fail_wal_root
-            .compare_exchange(phase, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Err(StorageError::Invalid("injected position persistence crash"));
-        }
-        Ok(())
+    pub(crate) fn persist_wal_through(&self, through: u64) -> Result<u64, StorageError> {
+        self.wal.persist_registered_files()?;
+        let _persistence = self.persistence.lock();
+        let current = self.state.lock().wal_root.clone();
+        let mut root = WalRoot::clone(
+            current
+                .as_deref()
+                .ok_or(StorageError::Invalid("request requires WAL replay history"))?,
+        );
+        let fragment = self.config().fragment_bytes;
+        root.synced_end = root.synced_end.max(through);
+        root.scan_from = root
+            .scan_from
+            .max(through.saturating_sub(1) / fragment * fragment);
+        root.generation += 1;
+        self.install_wal_root(&root)?;
+        let synced_end = root.synced_end;
+        self.state.lock().wal_root = Some(Arc::new(root));
+        Ok(synced_end)
     }
 
     pub(super) fn install_wal_root(&self, root: &WalRoot) -> Result<(), StorageError> {
@@ -1420,14 +1273,13 @@ impl PartitionLog {
         scan_end: u64,
     ) -> Result<(u64, bool), StorageError> {
         let expected = self.config();
-        let live = self.live_stream;
         let strict_end = root.synced_end.max(start.replay_from).max(start.synced_end);
         let scan_bound = scan_end.max(strict_end);
         let floor = root
             .scan_from
             .max(start.replay_from / expected.fragment_bytes * expected.fragment_bytes);
         let mut cursor =
-            self.frame_start_at_or_below(floor, start.replay_from, Some(&root.retired), live)?;
+            self.frame_start_at_or_below(floor, start.replay_from, Some(&root.retired), true)?;
         let mut physical_end = cursor.min(start.replay_from.max(root.scan_from));
         let mut file = None;
         // Continuity evidence: a scan that ends early (lost, torn or invalid frame, or
@@ -1440,9 +1292,8 @@ impl PartitionLog {
         // where it costs nothing to tell: the header is read already.
         let mut damaged_at = None;
         let mut last_sequence = None;
-        // Live streams stop globally at an invalid tail. Ordinary owner-RPC
-        // streams scan fragments independently, including after a lost skip.
-        // In both cases only present WAL files bound the uncheckpointed suffix.
+        // The scan stops at the first invalid record. Only present WAL files
+        // bound the uncheckpointed suffix.
         while cursor < scan_bound {
             let file_start = cursor / expected.wal_file_bytes * expected.wal_file_bytes;
             if let Some(skip) = root.retired.skip_end(file_start) {
@@ -1467,19 +1318,14 @@ impl PartitionLog {
                 },
                 Err(_) => None,
             };
-            // Live packed extent tail: zeros pad the last page and the tail
-            // marker or the fragment end proves the padding (design §15.4).
+            // Packed extent tail: zeros pad the last page and the tail marker
+            // or the fragment end proves the padding (design §15.4).
             // `packed_tail_crossing` refuses a torn page, an unproven tail and
             // any fragment-end crossing above the durable end. A marker
             // crossing may pass the durable end up to the scanned bound: the
-            // extent close proved every earlier frame completed first. An
-            // ordinary stream (live or not) stops a fragment at the exact
-            // append end, where a zero header is a lost skip marker and the
-            // fragment gap rule below must advance to `fragment_end`; a
-            // block-layout live frame ends page-aligned and never takes this
-            // branch.
-            if live
-                && let Some(header) = header.as_ref()
+            // extent close proved every earlier frame completed first. A
+            // block-layout frame ends page-aligned and never takes this branch.
+            if let Some(header) = header.as_ref()
                 && let Ok(current) = current_file.as_ref()
                 && crate::distributed::group::packed::packed_tail_skip(cursor, header).is_some()
             {
@@ -1516,9 +1362,7 @@ impl PartitionLog {
                     }
                     gap = true;
                     damaged_at.get_or_insert(cursor);
-                    if live {
-                        break;
-                    }
+                    break;
                 }
                 cursor = fragment_end;
                 continue;
@@ -1535,31 +1379,24 @@ impl PartitionLog {
                         if written {
                             damaged_at.get_or_insert(cursor);
                         }
-                        if live {
-                            break;
-                        }
-                        cursor = fragment_end;
-                        continue;
+                        break;
                     }
                 };
             // Only the version names a batch; a late retry repeats an
-            // operation id under a new one. A live stream also keeps the order
-            // rule that adoption applies.
-            let duplicate = (live
-                && last_sequence.is_some_and(|last| {
-                    decoded
-                        .group
-                        .batches()
-                        .first()
-                        .is_some_and(|batch| batch.version().sequence <= last)
-                }))
-                || decoded
+            // operation id under a new one. The order rule is adoption's.
+            let duplicate = last_sequence.is_some_and(|last| {
+                decoded
                     .group
                     .batches()
-                    .iter()
-                    .any(|batch| self.references.lookup_version(batch.version()).is_some());
+                    .first()
+                    .is_some_and(|batch| batch.version().sequence <= last)
+            }) || decoded
+                .group
+                .batches()
+                .iter()
+                .any(|batch| self.references.lookup_version(batch.version()).is_some());
             if duplicate {
-                if cursor >= strict_end && live {
+                if cursor >= strict_end {
                     gap = true;
                     damaged_at.get_or_insert(cursor);
                     break;
@@ -1573,11 +1410,6 @@ impl PartitionLog {
                 .batches()
                 .last()
                 .map(|batch| batch.version().sequence);
-            // Owner-RPC streams scan fragments independently: a group adopted after an
-            // early fragment end lies above a hole.
-            if gap {
-                hole_at.get_or_insert(cursor);
-            }
             self.state
                 .lock()
                 .references
@@ -1590,11 +1422,11 @@ impl PartitionLog {
                 & !7;
         }
         self.state.lock().last_sequence = last_sequence;
-        // A live scan stops at its first defect; probe the first frame of every later
+        // The scan stops at its first defect; probe the first frame of every later
         // fragment (bounded by the scan end) for a valid frame above it. An I/O error
         // leaves continuity unknown, so it fails recovery instead of reading as clean.
         let mut probe = (cursor / expected.fragment_bytes + 1) * expected.fragment_bytes;
-        while live && gap && hole_at.is_none() && probe < scan_end {
+        while gap && hole_at.is_none() && probe < scan_end {
             let file_start = probe / expected.wal_file_bytes * expected.wal_file_bytes;
             if !root.retired.contains(file_start) && self.probe_valid_frame(&mut file, probe)? {
                 hole_at = Some(probe);

@@ -172,7 +172,7 @@ fn last_touches(last: &RetiredRange, next: &RetiredRange) -> bool {
 /// Durable proof that the whole passed file `[start, end)` is lease-closed:
 /// the allocator passed it, no extent or reservation owns it, every byte is a
 /// complete validated group or a validated skip marker plus zeros, and the
-/// position root covers `end`. The writable target namespace stays installed
+/// WAL root's synced end covers `end`. The writable target namespace stays installed
 /// for live reads; the owner permanently refuses any new grant inside it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FileSeal {

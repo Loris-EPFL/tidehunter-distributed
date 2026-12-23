@@ -44,8 +44,7 @@ fn wal_replay_checkpointed_dataset_owner_restart_reads_all_keys() {
         on_owner(0, || db.write_batch(vec![checkpoint_put(id, id as u8)])).unwrap();
         if id == 2499 {
             db.flush_index().unwrap();
-            // The position proof persists the owner root at this fragment.
-            // Thus the restart window no longer starts at WAL offset zero: the
+            // The restart window no longer starts at WAL offset zero: the
             // stored region row of this stream is the owner's tail, a byte start
             // above zero.
             let fronts = db.core.table.stored_fronts();
@@ -286,8 +285,8 @@ fn wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position
     on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     // A native-tier checkpoint never forces an owner sync and `flush_index`
     // stores at `min(durable, applied, held)`. Make the batch durable first:
-    // the checkpoint then stores the position root that the zero-filled WAL is
-    // checked against.
+    // the checkpoint then stores a position above the batch that the
+    // zero-filled WAL is checked against.
     db.core.flush_durable().unwrap();
     db.flush_index().unwrap();
     let position = db

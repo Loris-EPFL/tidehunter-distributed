@@ -118,7 +118,7 @@ impl NodeInventory {
     }
 
     /// Serving stream: retire durably sealed files proved dead by `witness`.
-    /// No foreground grant, adoption or position proof waits for this call:
+    /// No foreground grant or adoption waits for this call:
     /// it holds the lifecycle gate only for the scoped revoke, never across
     /// the root, unlink or directory syncs.
     pub(in crate::distributed::tcp) fn retire_active_files(

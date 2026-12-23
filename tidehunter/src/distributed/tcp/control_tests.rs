@@ -667,69 +667,6 @@ fn durability_cannot_change_after_the_first_stream_frontier() {
     assert_eq!(node.durability(), DurabilityConfig::default());
 }
 
-#[test]
-fn position_root_does_not_replace_read_barriers() {
-    use crate::distributed::storage::PartitionLog;
-    use crate::distributed::types::RequestAuthority;
-    {
-        let temp = tempdir::TempDir::new("position-receipt-consumers").unwrap();
-        let mut config = config(&temp.path().join("node"));
-        config.partition.fragment_bytes = 128 * 1024;
-        config.partition.wal_file_bytes = 256 * 1024;
-        let node = open_live_node(&mut config, temp.path());
-        fence_live(&node, 1);
-        let log = node.inventory.lock().active(1).unwrap();
-        // Seed completely written bytes without a receipt barrier. The
-        // position barrier must leave this adopted frontier behind even in
-        // synchronous policy.
-        let first = batch(&config, 1, 0);
-        let receipt =
-            append_frame(&log, RequestAuthority { epoch: 1 }, vec![first.clone()]).unwrap()[0];
-        node.control.shared.frontier_for(&log).unwrap();
-        let cut = log.appended_frontier();
-        let reference = first.record_reference(receipt.address(), 0).unwrap();
-        let durable_end = log.persist_wal_through(cut).unwrap();
-        assert!(durable_end >= cut);
-        assert_eq!(log.position_frontier_for_test(), durable_end);
-        assert!(log.synced_frontier() < durable_end);
-        assert_eq!(log.stats().persistence_barriers, 0);
-
-        // Copy the quiescent image BEFORE any read or receipt sync. Recovery
-        // must therefore use the position root, not a later receipt frontier.
-        let image = tempdir::TempDir::new("position-root-only-image").unwrap();
-        for entry in std::fs::read_dir(config.root.join("epoch_0000000000000001")).unwrap() {
-            let entry = entry.unwrap();
-            assert!(entry.file_type().unwrap().is_file());
-            std::fs::copy(entry.path(), image.path().join(entry.file_name())).unwrap();
-        }
-        let recovered = PartitionLog::recover_live_sealed(
-            image.path(),
-            &config.partition,
-            metrics(),
-            || Ok(()),
-        )
-        .unwrap();
-        assert_eq!(
-            recovered.read_record(&reference).unwrap(),
-            first.mutations()[0]
-        );
-        assert!(
-            !recovered
-                .replay_page(0, 1, 64 * 1024, durable_end)
-                .unwrap()
-                .groups
-                .is_empty()
-        );
-
-        assert_eq!(log.read_record(&reference).unwrap(), first.mutations()[0]);
-        assert_eq!(log.stats().persistence_barriers, 0);
-        assert_eq!(
-            log.read_batch(receipt).unwrap().mutations(),
-            first.mutations()
-        );
-    }
-}
-
 pub(super) mod live_fencing {
     use super::*;
     use crate::distributed::group::CompleteGroup;
@@ -1138,8 +1075,8 @@ pub(super) mod live_fencing {
     }
 
     /// A grant whose export is paused inside a configfs mutation holds only
-    /// the lifecycle gate: an inventory reader and a position proof on another
-    /// control worker complete while the export is still paused.
+    /// the lifecycle gate: an inventory reader and a stream progress poll on
+    /// another control worker complete while the export is still paused.
     #[test]
     fn foreground_work_proceeds_while_a_target_export_is_paused() {
         let temp = tempdir::TempDir::new("paused-target-export").unwrap();

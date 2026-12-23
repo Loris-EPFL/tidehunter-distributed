@@ -347,12 +347,11 @@ fn progress_nudge_syncs_the_appended_prefix_once() {
         let log = live_log_for(&path, &config);
         append_live_fixture(&log, &config, 0);
         log.sync_for_frontier().unwrap();
-        assert!(log.persist_live_progress().unwrap());
         let first_end = log.appended_frontier();
         // Unsynced: the barrier syncs the WAL.
         let appended = append_live_fixture(&log, &config, 1);
         let syncs = log.stats().wal_file_syncs;
-        assert!(log.persist_live_progress().unwrap());
+        log.sync_for_frontier().unwrap();
         let end = log.appended_frontier();
         assert!(end > first_end);
         assert_eq!(log.stats().wal_file_syncs, syncs + 1);
@@ -362,12 +361,12 @@ fn progress_nudge_syncs_the_appended_prefix_once() {
             (Some(version(&config, 1)), end, 2)
         );
         // Current report: no further sync.
-        assert!(log.persist_live_progress().unwrap());
+        log.sync_for_frontier().unwrap();
         assert_eq!(log.stats().wal_file_syncs, syncs + 1);
         drop(log);
         let recovered =
             PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
-        assert!(recovered.persist_live_progress().unwrap());
+        recovered.sync_for_frontier().unwrap();
         assert_eq!(recovered.stats().wal_file_syncs, 0);
         let progress = recovered.durable_progress();
         assert_eq!(
@@ -376,11 +375,6 @@ fn progress_nudge_syncs_the_appended_prefix_once() {
         );
         assert_eq!(recovered.lookup(appended.id()).unwrap(), Some(appended));
     }
-    let temp = tempdir::TempDir::new("progress-nudge-not-live").unwrap();
-    let config = config(vec![3], 3);
-    let log =
-        PartitionLog::create(&temp.path().join("stream"), config, &shape(), metrics()).unwrap();
-    assert!(!log.persist_live_progress().unwrap());
 }
 
 /// A barrier demand queued while the syncer is stopping must be consumed by

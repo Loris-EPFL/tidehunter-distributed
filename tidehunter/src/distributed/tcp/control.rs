@@ -1687,12 +1687,12 @@ fn run(shared: &Shared) {
             request => request,
         };
 
-        // Position proofs and cold record grants establish their own covering
-        // data barriers. A grant must not join the flusher: that barrier may
+        // Cold record grants establish their own covering data barrier. A grant
+        // must not join the flusher: that barrier may
         // self-adopt an unrelated predecessor or wait for durable metadata.
         // Lifecycle controls other than pin release still drain the ordered flush queue.
         // File maintenance needs no flush: a sealed file's bytes are already
-        // covered by the durable position root.
+        // covered by the WAL root's synced end.
         // Live export creation reads file names and inodes and grants no
         // bytes: an owner-wide flush would only delay a read. So despite its
         // name, `read_owned_barrier` means "takes no owner-wide flush".

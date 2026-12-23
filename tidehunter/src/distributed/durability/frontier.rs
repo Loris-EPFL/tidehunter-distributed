@@ -302,8 +302,6 @@ impl Frontier {
     /// Highest position below which every position is durable (fsynced). Lock-free.
     ///
     /// Receipt-checkpoint capture bounds its persisted index cut by this frontier.
-    /// WAL-position checkpoint capture instead uses the installed position root
-    /// and its proof reply; that root can be ahead without publishing receipts.
     #[must_use]
     pub fn synced(&self) -> u64 {
         self.synced.load(Ordering::Acquire)

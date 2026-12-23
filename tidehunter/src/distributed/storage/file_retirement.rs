@@ -1075,8 +1075,8 @@ fn pending_outcome(current: &WalRoot, entries: &[PendingRetirement]) -> Retireme
 }
 
 /// Owner-side recheck of the coordinator witness for one sealed file. Only the
-/// two watermark terms are rechecked: the owner has no position root and no
-/// reference information, exactly as native's `Wal::gc` has none.
+/// two watermark terms are rechecked: the owner keeps no reference
+/// information, exactly as native's `Wal::gc` keeps none.
 fn check_witness(seal: &FileSeal, witness: &RetirementWitness) -> Result<(), StorageError> {
     let end = seal.end;
     // The two watermark terms are independent proofs: `replay_from` says the
