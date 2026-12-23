@@ -222,13 +222,17 @@ fn a_record_damaged_before_the_copy_rejects_the_frame() {
         let mut sources = sources();
         sources[0].records[at] ^= 0x01;
         let batches: Vec<_> = sources.iter().map(Source::borrowed).collect();
-        // `encode` asserts on such a frame in a debug build.
         let mut bytes = vec![0; encoded_len(&batches)];
-        write_frame(&stream(), OFFSET, &batches, &mut bytes).expect("write");
-        assert!(
-            accept(&bytes, &stream(), OFFSET).is_err(),
-            "accepted with record byte {at} damaged before encode"
-        );
+        match write_frame(&stream(), OFFSET, &batches, &mut bytes) {
+            // A damaged record header differs from the one in memory.
+            Err(error) => assert_eq!(error, FrameError::Malformed, "byte {at}"),
+            // A damaged entry differs from its CRC. `encode` asserts on such a
+            // frame in a debug build.
+            Ok(_) => assert!(
+                accept(&bytes, &stream(), OFFSET).is_err(),
+                "accepted with record byte {at} damaged before encode"
+            ),
+        }
     }
 }
 
@@ -349,6 +353,24 @@ fn encode_needs_a_batch_and_room_for_the_frame() {
         encode(&stream(), OFFSET, &[], &mut out),
         Err(FrameError::Malformed)
     );
+    // Headers that do not describe the records: a wrong length, two records'
+    // headers swapped (the lengths add up), one header too few.
+    let right = &sources[0].headers;
+    let mut short = right.clone();
+    short[0].len -= 1;
+    let swapped = vec![right[1], right[0]];
+    let fewer = right[..1].to_vec();
+    out.fill(0xaa);
+    for headers in [short, swapped, fewer] {
+        let mut batch = sources[0].borrowed();
+        batch.headers = &headers;
+        assert_eq!(
+            encode(&stream(), OFFSET, &[batch], &mut out),
+            Err(FrameError::Malformed),
+            "{headers:?}"
+        );
+    }
+    assert!(out.iter().all(|&byte| byte == 0xaa), "bytes were written");
 }
 
 /// What holds for every accepted frame, whatever its bytes came from.

@@ -160,6 +160,7 @@ fn write_frame(
             || count > COUNT_MASK as usize
             || (batch.kind == Kind::DropCells && count != 1)
             || previous.is_some_and(|previous| batch.sequence <= previous)
+            || !records_match(batch.records, batch.headers)
         {
             return Err(FrameError::Malformed);
         }
@@ -175,16 +176,6 @@ fn write_frame(
     let mut crc = FrameCrc::new(stream, offset, body);
     let mut at = FRAME_HEADER_LEN;
     for batch in batches {
-        debug_assert_eq!(
-            batch.records.len(),
-            batch
-                .headers
-                .iter()
-                .map(|record| RECORD_HEADER_LEN + record.len as usize)
-                .sum::<usize>(),
-            "record headers do not describe the records of sequence {}",
-            batch.sequence
-        );
         let mut header = [0; BATCH_HEADER_LEN];
         header[..8].copy_from_slice(&batch.sequence.to_be_bytes());
         // At most `COUNT_MASK`, checked above.
@@ -207,6 +198,24 @@ fn write_frame(
     out[..4].copy_from_slice(&body.to_be_bytes());
     out[4..FRAME_HEADER_LEN].copy_from_slice(&crc.finish().to_be_bytes());
     Ok(len)
+}
+
+/// True when `records` is exactly the records that `headers` describe. A
+/// writer whose two copies differ must fail before the write: the native tier
+/// confirms the bytes, and [`accept`] would refuse them later.
+fn records_match(records: &[u8], headers: &[RecordHeader]) -> bool {
+    let mut rest = records;
+    let matched = headers.iter().all(|&header| {
+        let Some((stored, after)) = rest.split_first_chunk::<RECORD_HEADER_LEN>() else {
+            return false;
+        };
+        let Some(next) = after.get(header.len as usize..) else {
+            return false;
+        };
+        rest = next;
+        record_header(stored) == header
+    });
+    matched && rest.is_empty()
 }
 
 /// An accepted frame.
