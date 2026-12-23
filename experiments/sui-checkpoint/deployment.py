@@ -24,6 +24,9 @@ PAPER_WAL_FILE_BYTES = 10 * PAPER_FRAGMENT_BYTES
 # one fragment.
 MAX_BATCH_BYTES = 128 * MIB + 4096
 MAX_GROUP_BYTES = MAX_BATCH_BYTES + 4096
+# Native takes up to 1,000,000 writes in a batch; the distributed format stops
+# one short of that.
+MAX_BATCH_OPERATIONS = 999_999
 VALUE_FRAGMENT_BYTES = 160 * MIB
 HARDWARE_TRANSPORTS = ('efa', 'efa-direct', 'efa-native')
 SOFTWARE_TRANSPORTS = ('fabric-tcp', 'fabric-tcp-native')
@@ -290,7 +293,8 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             'paper': (PAPER_FRAGMENT_BYTES, PAPER_WAL_FILE_BYTES),
         }[owner_wal]
         storage = dict(partitions=list(range(owners)),
-            batch_limits=dict(max_operations=65536, max_encoded_bytes=MAX_BATCH_BYTES),
+            batch_limits=dict(max_operations=MAX_BATCH_OPERATIONS,
+                              max_encoded_bytes=MAX_BATCH_BYTES),
             group_limits=dict(max_batches=64, max_encoded_bytes=MAX_GROUP_BYTES),
             fragment_bytes=owner_geometry[0],
             wal_file_bytes=owner_geometry[1],

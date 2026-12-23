@@ -87,6 +87,8 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
             self.assertGreaterEqual(
                 database['storage']['batch_limits']['max_encoded_bytes'],
                 128 * deployment.MIB + 12)
+            self.assertEqual(database['storage']['batch_limits']['max_operations'],
+                             deployment.MAX_BATCH_OPERATIONS)
             expected_live = 'rdma' if canonical['kind'] == 'ofi' and \
                 canonical['fabric']['backend'] == 'verbs' else 'tcp'
             for node in (row for row in nodes if row['namespace'] == namespace):
