@@ -69,7 +69,15 @@ pub(crate) fn publish(
             .insert_published(&[], u64::from(receipt.address().len))
             .map_err(NativePublicationError::Install);
     }
-    let members = published_members(batch, version, receipt.address(), table.locations())?;
+    // Filled in place: returning the inline rows would copy them twice.
+    let mut members = SmallVec::new();
+    published_members(
+        &mut members,
+        batch,
+        version,
+        receipt.address(),
+        table.locations(),
+    )?;
     table
         .insert_published(&members, u64::from(receipt.address().len))
         .map_err(NativePublicationError::Install)
@@ -81,11 +89,12 @@ pub(crate) fn publish(
 /// CRC-32 of its payload computed at encode time, which a reader verifies
 /// without the `BatchId` that the member's identity checksum needs.
 fn published_members<'a, E>(
+    members: &mut SmallVec<[PublishedMutation<'a>; 16]>,
     batch: &'a CompleteBatch,
     version: BatchVersion,
     address: PhysicalValueAddress,
     locations: &LocationTable,
-) -> Result<SmallVec<[PublishedMutation<'a>; 16]>, NativePublicationError<E>> {
+) -> Result<(), NativePublicationError<E>> {
     let location_id = locations
         .location_id(address.partition, address.segment_generation)
         .ok_or_else(|| {
@@ -94,7 +103,7 @@ fn published_members<'a, E>(
                 address.partition, address.segment_generation
             )))
         })?;
-    let mut members = SmallVec::with_capacity(batch.mutations().len());
+    members.reserve(batch.mutations().len());
     for (index, mutation) in batch.mutations().iter().enumerate() {
         let reference = batch
             .record_reference(address, index)
@@ -123,7 +132,7 @@ fn published_members<'a, E>(
             },
         });
     }
-    Ok(members)
+    Ok(())
 }
 
 /// The index positions the members of `batch` take when it is stored at

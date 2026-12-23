@@ -2356,13 +2356,15 @@ impl RemoteDatabase {
                             }
                         }
                     };
-                // A final tail at or below the stored front: every batch of the
-                // stream is in the stored index, so no page is asked for it.
+                // A final tail at the stored front: every batch of the stream
+                // is in the stored index, so no page is asked for it. A tail
+                // below the front means the owner lost bytes the index covers;
+                // the page request then refuses the open.
                 let covered = owner_tails.iter().any(|tail| {
                     tail.partition == *partition
                         && tail.generation == generation
                         && tail.complete
-                        && tail.durable_end <= front.replay_from
+                        && tail.durable_end == front.replay_from
                 });
                 if !covered {
                     pending_streams.push((*partition, generation));
