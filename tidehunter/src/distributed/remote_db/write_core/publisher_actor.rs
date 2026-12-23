@@ -457,27 +457,42 @@ enum CallerWaitStep {
     Wait,
 }
 
-/// Returns the admission charge copied under the slot guard. It owns only a
-/// local value and a reference to the core, so slot reuse cannot change it.
+/// The admission charges of the versions one pass made terminal, copied under
+/// their slot guards and returned in one release when dropped. It owns only
+/// local values and a reference to the core, so slot reuse cannot change them.
+/// Drop it outside every slot lock.
 pub(super) struct ChargeToken<'a> {
     core: &'a WriteCore,
-    charge: Option<WriteGrant>,
+    charge: WriteGrant,
 }
 
 impl<'a> ChargeToken<'a> {
-    pub(super) fn new(core: &'a WriteCore, charge: WriteGrant) -> Self {
+    pub(super) fn new(core: &'a WriteCore) -> Self {
         Self {
             core,
-            charge: Some(charge),
+            charge: WriteGrant::default(),
         }
     }
-}
 
-impl Drop for ChargeToken<'_> {
-    fn drop(&mut self) {
-        let Some(charge) = self.charge.take() else {
+    /// Adds one version's charge. A charge of another owner returns the held
+    /// ones first, so call it outside every slot lock.
+    pub(super) fn add(&mut self, more: WriteGrant) {
+        if let Some(owner) = more.owner
+            && !self.charge.add_owner(owner)
+        {
+            self.release();
+            self.charge.owner = Some(owner);
+        }
+        self.charge.requests += more.requests;
+        self.charge.bytes += more.bytes;
+        self.charge.slots += more.slots;
+    }
+
+    fn release(&mut self) {
+        let charge = std::mem::take(&mut self.charge);
+        if charge.is_empty() {
             return;
-        };
+        }
         #[cfg(test)]
         if let Some(owner) = charge.owner {
             self.core
@@ -486,12 +501,17 @@ impl Drop for ChargeToken<'_> {
                 .terminal_returns
                 .push((owner.owner, owner.batches));
         }
-        // The charge token is dropped outside every slot lock, so a fail-stop
-        // here cannot deadlock.
+        // Outside every slot lock, so a fail-stop here cannot deadlock.
         if let Err(error) = self.core.admission.release(&charge) {
             self.core.begin_failure(&error);
             self.core.finish_failure();
         }
+    }
+}
+
+impl Drop for ChargeToken<'_> {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -609,7 +629,7 @@ impl PublisherHandle {
         core: &WriteCore,
         sequence: u64,
     ) -> Result<bool, LocalDbError> {
-        self.publish_sequence(core, sequence, false)
+        self.publish_sequence(core, sequence, false, &mut ChargeToken::new(core))
     }
 
     /// Publishes one harvested frame on the calling thread (parallel mode):
@@ -673,13 +693,15 @@ impl PublisherHandle {
             return PublishOutcome::Discarded;
         }
         let mut worker_applied = false;
+        // The frame's terminal charges return together.
+        let mut returns = ChargeToken::new(core);
         for (sequence, durable) in receipts {
             if let Err(error) = self.validate_one(core, owner, sequence, durable) {
                 core.begin_failure(&error);
                 core.finish_failure();
                 return PublishOutcome::Discarded;
             }
-            match self.publish_sequence(core, sequence, false) {
+            match self.publish_sequence(core, sequence, false, &mut returns) {
                 Ok(applied) => worker_applied |= applied,
                 Err(error) => {
                     core.begin_failure(&error);
@@ -785,6 +807,7 @@ impl PublisherHandle {
         core: &WriteCore,
         sequence: u64,
         at_barrier: bool,
+        returns: &mut ChargeToken<'_>,
     ) -> Result<bool, LocalDbError> {
         // (1) `DropCells` barrier, read as `publish_pass` reads it: a
         // sequence above a fresh range is deferred to the tracker, which
@@ -848,7 +871,7 @@ impl PublisherHandle {
                 "claimed publication lost its apply guard",
             ));
         };
-        self.apply_claimed(core, sequence, durable, publication, apply_guard)?;
+        self.apply_claimed(core, sequence, durable, publication, apply_guard, returns)?;
         Ok(true)
     }
 
@@ -911,6 +934,7 @@ impl PublisherHandle {
         durable: DurableBatch,
         publication: SlotPublication,
         mut guard: ApplyGuard<'_>,
+        returns: &mut ChargeToken<'_>,
     ) -> Result<BatchVersion, LocalDbError> {
         let version = BatchVersion {
             epoch: core.epoch,
@@ -924,7 +948,7 @@ impl PublisherHandle {
                 let _ = resume.recv();
             }
         }
-        match self.apply_claimed_inner(core, sequence, durable, publication) {
+        match self.apply_claimed_inner(core, sequence, durable, publication, returns) {
             Ok(version) => {
                 guard.disarm();
                 Ok(version)
@@ -965,6 +989,7 @@ impl PublisherHandle {
         sequence: u64,
         durable: DurableBatch,
         SlotPublication { batch, .. }: SlotPublication,
+        returns: &mut ChargeToken<'_>,
     ) -> Result<BatchVersion, LocalDbError> {
         let _timer = self
             .shared
@@ -1058,7 +1083,9 @@ impl PublisherHandle {
             slot.done.notify_all();
             (charge, published)
         };
-        let token = charge.map(|charge| ChargeToken::new(core, charge));
+        if let Some(charge) = charge {
+            returns.add(charge);
+        }
         #[cfg(test)]
         {
             let hook = core.test_hooks.lock().before_terminal_drop.take();
@@ -1074,7 +1101,6 @@ impl PublisherHandle {
                 .is_some();
             assert!(!panic_here, "injected panic before the charge drop");
         }
-        drop(token);
         #[cfg(test)]
         if core.test_hooks.lock().panic_after_published == Some(sequence) {
             panic!("injected post-publication panic");
@@ -1248,7 +1274,15 @@ impl PublisherHandle {
                     else {
                         return Err(LocalDbError::unknown(version, "claim lost its payload"));
                     };
-                    self.apply_claimed(core, version.sequence, durable, publication, guard)?;
+                    let returns = &mut ChargeToken::new(core);
+                    self.apply_claimed(
+                        core,
+                        version.sequence,
+                        durable,
+                        publication,
+                        guard,
+                        returns,
+                    )?;
                     return Ok(version);
                 }
                 CallerWaitStep::Failed(error) => {
@@ -1306,7 +1340,8 @@ impl PublisherHandle {
         };
         match (claimed, apply_guard) {
             (Ok(Some((durable, publication))), Some(guard)) => {
-                let _ = self.apply_claimed(core, sequence, durable, publication, guard);
+                let returns = &mut ChargeToken::new(core);
+                let _ = self.apply_claimed(core, sequence, durable, publication, guard, returns);
             }
             (Err(error), _) => {
                 let failure = LocalDbError::unknown(
@@ -1981,8 +2016,10 @@ fn tracker_pass(
                     if deferred.is_empty() {
                         break;
                     }
+                    let mut returns = ChargeToken::new(core);
                     for sequence in deferred {
-                        core.publisher.publish_sequence(core, sequence, false)?;
+                        core.publisher
+                            .publish_sequence(core, sequence, false, &mut returns)?;
                     }
                 }
                 // The lower prefix became contiguous with the range
@@ -1991,7 +2028,9 @@ fn tracker_pass(
                     if state.published_next == range
                         && core.sequencer.resolution(range) == Some(Resolution::Durable) =>
                 {
-                    core.publisher.publish_sequence(core, range, true)?;
+                    let returns = &mut ChargeToken::new(core);
+                    core.publisher
+                        .publish_sequence(core, range, true, returns)?;
                 }
                 _ => break,
             }

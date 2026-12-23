@@ -29,7 +29,6 @@ fn fixture() -> DirectFixture {
     let metrics = LiveNvmeMetrics::new();
     client.live_counters = Some(metrics.register().unwrap());
     client.live_config = Some(LiveClientConfig {
-        lease_ahead: true,
         polled_writes: false,
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [1; 16],
@@ -299,10 +298,37 @@ fn a_full_grant_cache_goes_over_its_capacity_rather_than_refuse() {
         .expect("a busy grant is no refusal");
     assert_eq!(cache.grants.len(), 1, "the busy grant is kept");
     slot.release().expect("reference releases");
+    // The grants an overshoot left behind, now idle.
+    for subsystem in [1, 2] {
+        let grant = Grant {
+            id: subsystem + 1,
+            scope: GrantScope {
+                generation: 1,
+                partition: 2,
+                subsystem,
+                files_per_subsystem: 1,
+                file_bytes: 8192,
+                slots: vec![None],
+                archive_slots: None,
+            },
+            authority: 1,
+            session: 1,
+            active: 0,
+            last_used: 0,
+            broken: false,
+            controller_lost: None,
+            lease: None,
+        };
+        cache.grants.push(grant);
+    }
+    cache.rebuild_grant_lookup();
     cache
         .make_grant_room(&mut fixture.client)
         .expect("eviction");
-    assert!(cache.grants.is_empty(), "the idle grant makes the room");
+    assert!(
+        cache.grants.is_empty(),
+        "every idle grant over capacity goes"
+    );
 }
 
 #[test]

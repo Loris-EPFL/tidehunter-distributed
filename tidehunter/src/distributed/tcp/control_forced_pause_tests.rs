@@ -30,7 +30,6 @@ fn close_empty(
                 token: extent.token,
                 through: extent.start,
                 close: true,
-                lease_next: false,
             },
         ),
         Response::LiveAdopted(_)

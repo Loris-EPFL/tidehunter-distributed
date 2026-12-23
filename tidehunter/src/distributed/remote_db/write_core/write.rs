@@ -639,7 +639,11 @@ impl WriteCore {
             };
             // Each new version charges its owner until its terminal state.
             for plan in plans.iter() {
-                grant.add_owner(plan.owner_charge())?;
+                if !grant.add_owner(plan.owner_charge()) {
+                    return Err(LocalDbError::new(
+                        "a write segment names two owners or overflows",
+                    ));
+                }
             }
             if let Some(sample) = sample {
                 self.write_timeline

@@ -773,15 +773,8 @@ METRICS_URL = "http://127.0.0.1:9092/metrics"
 # Live-engine counters bracketed at the same open-complete/RAW markers as the
 # device counters.
 READ_COUNTER_METRICS = {
-    "grant_hits": "tidehunter_nvmeof_live_grant_hits_total",
     "grant_misses": "tidehunter_nvmeof_live_grant_misses_total",
     "grant_evictions": "tidehunter_nvmeof_live_grant_evictions_total",
-    "lane_inflight_samples":
-        "tidehunter_nvmeof_live_lane_inflight_samples_total",
-    "lane_inflight_requests_sum":
-        "tidehunter_nvmeof_live_lane_inflight_requests_sum_total",
-    "lane_inflight_operations_sum":
-        "tidehunter_nvmeof_live_lane_inflight_operations_sum_total",
     "submit_samples": "tidehunter_nvmeof_live_submit_samples_total",
     "submit_seconds": "tidehunter_nvmeof_live_submit_seconds_total",
     "read_enters": "tidehunter_nvmeof_live_read_enters_total",
@@ -963,9 +956,7 @@ def _read_counter_deltas(before, after):
         delta = after[field] - before[field]
         if field.endswith("_seconds"):
             output[field[:-len("_seconds")] + "_ns"] = int(round(delta * 1e9))
-        elif field in ("grant_hits", "grant_misses", "grant_evictions",
-                       "lane_inflight_samples", "lane_inflight_requests_sum",
-                       "lane_inflight_operations_sum", "submit_samples",
+        elif field in ("grant_misses", "grant_evictions", "submit_samples",
                        "read_enters", "read_io_samples",
                        "read_io_inline_samples", "copy_bytes_avoided",
                        "read_eio_retries", "read_eio_exhausted",
@@ -3092,13 +3083,11 @@ PARALLEL_REPORT_COLUMNS = (
     "leased_window_bound", "leased_window_frames_mean",
     "leased_window_frames_max", "leased_window_samples",
     "frame_packing",
-    "grant_hits", "grant_misses", "grant_evictions",
+    "grant_misses", "grant_evictions",
     "lane_cpu_share", "lane_cpu_seconds", "submit_samples", "submit_ns",
     "read_enters", "read_io_samples", "read_io_ns",
     "read_io_inline_samples", "read_io_inline_ns", "copy_bytes_avoided",
     "read_eio_retries", "read_eio_exhausted",
-    "lane_inflight_samples", "lane_inflight_requests_sum",
-    "lane_inflight_operations_sum",
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits",
     "leased_packed_page_overlap_wait_ns",
@@ -3330,7 +3319,6 @@ def _paper_phase_rows(result, spec, job):
             "leased_window_frames_max": phase.get("leased_window_frames_max"),
             "leased_window_samples": phase.get("leased_window_samples"),
             "frame_packing": job.get("frame_packing", "off"),
-            "grant_hits": phase.get("grant_hits"),
             "grant_misses": phase.get("grant_misses"),
             "grant_evictions": phase.get("grant_evictions"),
             "lane_cpu_share": phase.get("lane_cpu_share"),
@@ -3345,11 +3333,6 @@ def _paper_phase_rows(result, spec, job):
             "copy_bytes_avoided": phase.get("copy_bytes_avoided"),
             "read_eio_retries": phase.get("read_eio_retries"),
             "read_eio_exhausted": phase.get("read_eio_exhausted"),
-            "lane_inflight_samples": phase.get("lane_inflight_samples"),
-            "lane_inflight_requests_sum":
-                phase.get("lane_inflight_requests_sum"),
-            "lane_inflight_operations_sum":
-                phase.get("lane_inflight_operations_sum"),
             "leased_packed_page_deferrals":
                 phase.get("leased_packed_page_deferrals"),
             "leased_packed_page_deferral_ns":

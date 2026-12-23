@@ -197,6 +197,32 @@ fn locations_for(fronts: &[StreamFront], live_streams: &[(u32, u64)]) -> Locatio
     LocationTable::from_stored(&streams, &partitions).expect("location table")
 }
 
+/// Replay holds the pages of one fencing generation at a time, so its memory
+/// does not grow with the number of retained generations.
+#[test]
+fn a_later_generation_is_not_read_before_the_earlier_one_is_merged() {
+    let fronts = [front(0, 1, 0), front(1, 1, 0), front(0, 2, 0)];
+    // No page for generation 2: any read of it fails.
+    let pages = ScriptedPages::new()
+        .page(0, 1, 0, vec![(batch(1, &[([0; 4], b"a")]), 0)], None)
+        .page(1, 1, 0, vec![(batch(2, &[([1; 4], b"b")]), 0)], None);
+    let mut replay = source(pages, |_| true, &fronts).expect("open reads generation 1 only");
+    let mut entries = 0;
+    let error = loop {
+        match replay.next() {
+            Ok(Some(ReplayFrame::Entry { .. })) => entries += 1,
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("generation 2 was not read"),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(entries, 2, "generation 1 was merged before the read");
+    assert!(
+        error.to_string().contains("unexpected page request"),
+        "{error}"
+    );
+}
+
 /// A source with every front live, a page limit of 8 and no region cut.
 fn source<P: OwnerPages, K: FnMut(BatchVersion) -> bool>(
     pages: P,
@@ -544,12 +570,12 @@ fn the_replay_plan_serves_a_partitions_generations_in_version_order() {
         .collect();
     assert_eq!(
         order,
-        vec![(0, 9), (1, 6), (1, 7)],
-        "plan groups by owner and ascends within one"
+        vec![(1, 6), (1, 7), (0, 9)],
+        "plan groups by generation, in version order"
     );
     assert_eq!(
         starts.iter().map(|stream| stream.from).collect::<Vec<_>>(),
-        vec![4096, 4096, 8192],
+        vec![4096, 8192, 4096],
         "each stream keeps its own stored start"
     );
 }

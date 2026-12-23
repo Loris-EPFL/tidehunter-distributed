@@ -668,7 +668,7 @@ fn close_done_with_lost_reply_then_break_skips_closed_extent() {
         let marker_before = scenario.marker_bytes();
         let closed = scenario
             .client
-            .adopt_live_extent(epoch, token, cursor, true, false)
+            .adopt_live_extent(epoch, token, cursor, true)
             .expect("the owner closes the closing extent");
         assert!(
             closed.adoption.closed,

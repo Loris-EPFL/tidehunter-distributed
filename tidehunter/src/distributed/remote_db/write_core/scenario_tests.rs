@@ -103,16 +103,12 @@ fn version(core: &WriteCore, sequence: u64) -> BatchVersion {
     }
 }
 
-/// Terminal charges returned so far; every allocated version owes one batch,
-/// returned once.
+/// Batches returned by terminal charges so far; every allocated version owes
+/// one, returned once.
 fn returned(core: &WriteCore) -> usize {
     let hooks = core.test_hooks.lock();
     let returns = &hooks.terminal_returns;
-    assert!(
-        returns.iter().all(|&(_, batches)| batches == 1),
-        "{returns:?}"
-    );
-    returns.len()
+    returns.iter().map(|&(_, batches)| batches).sum()
 }
 
 /// A single in-flight frame per owner, so a held completion holds the owner.
