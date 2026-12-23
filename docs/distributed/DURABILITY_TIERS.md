@@ -83,6 +83,11 @@ end, fails the open: synced data is lost (`storage/wal_replay.rs`). Recovery
 syncs the files it keeps before it seals the stream, as native's next region
 store syncs its value WAL.
 
+A missing WAL file between two present ones fails the open too. A new file is
+not synced at creation, so this assumes that the filesystem does not lose the
+directory entry of an earlier file in a power loss that keeps a later one. ext4
+and XFS are expected to behave so; no test cuts power.
+
 A directory with a `commit-<partition>.log` ledger is refused at open.
 
 ## Failures
@@ -92,7 +97,7 @@ A directory with a `commit-<partition>.log` ledger is refused at open.
 | Coordinator process crash | Confirmed writes are in the owners' page cache. Recovery replays them up to the first missing version |
 | Owner process crash, kernel up | Completed writes stay in that host's page cache; recovery keeps the prefix |
 | Owner kernel crash or power loss | Writes above its synced end can be lost, and every later version with them |
-| Connection break, same owner incarnation, lease valid | Resumed; a data-path break of the `pack` layout stops the database (`tcp/live_client/resume.rs`) |
+| Connection break, same owner incarnation, lease valid | Resumed; a data path lost with writes outstanding stops the database (`tcp/live_client/resume.rs`) |
 | New owner incarnation, lapsed lease, owner not recovery-clean | The database stops; reopen |
 | fsync error | Sticky; reopen |
 | Lost owner disk | The owner has the only copy of its WAL (runbook below) |
