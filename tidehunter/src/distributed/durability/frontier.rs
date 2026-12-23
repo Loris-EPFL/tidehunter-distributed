@@ -21,12 +21,12 @@
 //!   fsync that made `x` durable.
 //! * Queue: the out-of-order completion buffer. Owner: the frontier. Capacity:
 //!   [`FrontierConfig::max_pending`] entries of 24 bytes. Full-queue policy: **wait**. A
-//!   completion that does not start at the frontier blocks until the buffer drains.
-//!   This cannot deadlock on a full buffer because the completion that starts at the
-//!   frontier never needs a slot, so the writer that owns the lowest unfinished position
-//!   always makes progress. The contract on callers: that writer must not wait on a
-//!   writer blocked in [`Frontier::complete`]. Shutdown or failure wakes every blocked writer
-//!   with an error.
+//!   completion that does not start at the frontier blocks until the buffer drains or
+//!   the frontier reaches its start. This cannot deadlock on a full buffer because the
+//!   completion that starts at the frontier never needs a slot, so the writer that owns
+//!   the lowest unfinished position always makes progress. The contract on callers:
+//!   that writer must not wait on a writer blocked in [`Frontier::complete`].
+//!   Shutdown or failure wakes every blocked writer with an error.
 //! * Waiters block on condition variables. No per-request queue exists. The number of
 //!   waiters is bounded by the number of caller threads.
 //!
@@ -433,10 +433,10 @@ impl Frontier {
                 if st.pending.front().is_some_and(|next| next.start < end) {
                     return Err(FrontierError::Overlap);
                 }
-                let drained = self.advance(st, completion);
-                if drained {
-                    self.space_cv.notify_all();
-                }
+                self.advance(st, completion);
+                // A blocked writer proceeds when the buffer drains or when the
+                // frontier reaches its start, so every advance wakes them.
+                self.space_cv.notify_all();
                 self.appended_cv.notify_all();
                 self.syncer_cv.notify_one();
                 return Ok(());
@@ -466,13 +466,12 @@ impl Frontier {
     }
 
     /// Apply a completion that starts at the frontier, then absorb every pending
-    /// completion made contiguous by it. Returns whether the pending buffer shrank.
+    /// completion made contiguous by it.
     /// Loop bound: at most `pending.len()` pops.
-    fn advance(&self, st: &mut State, first: Completion) -> bool {
+    fn advance(&self, st: &mut State, first: Completion) {
         let was_synced = st.appended_end == st.synced_end;
         st.appended_end = first.end;
         st.appended_batches += first.batches;
-        let mut drained = false;
         while st
             .pending
             .front()
@@ -481,7 +480,6 @@ impl Frontier {
             if let Some(next) = st.pending.pop_front() {
                 st.appended_end = next.end;
                 st.appended_batches += next.batches;
-                drained = true;
             }
         }
         if was_synced {
@@ -489,7 +487,6 @@ impl Frontier {
         }
         // Release: pairs with the Acquire in `appended()`.
         self.appended.store(st.appended_end, Ordering::Release);
-        drained
     }
 
     /// Wait until the appended frontier reaches `end`.

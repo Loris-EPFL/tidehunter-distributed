@@ -480,6 +480,24 @@ fn full_completion_buffer_blocks_non_head_writers_only() {
 }
 
 #[test]
+fn a_blocked_writer_wakes_when_the_frontier_reaches_its_start() {
+    let f = Frontier::with_config(lazy(0, 1)).unwrap();
+    f.complete(20, 30, 1).unwrap();
+    let (done_tx, done) = mpsc::channel();
+    let blocked = {
+        let f = Arc::clone(&f);
+        thread::spawn(move || done_tx.send(f.complete(10, 20, 1)).unwrap())
+    };
+    f.wait_full_waits(1, soon_instant());
+    // Advances to 10 and drains nothing: the buffer stays full, and the
+    // blocked writer now starts at the frontier.
+    f.complete(0, 10, 1).unwrap();
+    assert_eq!(done.recv_timeout(LIMIT).unwrap(), Ok(()));
+    blocked.join().unwrap();
+    assert_eq!(f.appended(), 30);
+}
+
+#[test]
 fn stop_and_failure_release_blocked_writers() {
     for fail in [false, true] {
         let f = Frontier::with_config(lazy(0, 1)).unwrap();
