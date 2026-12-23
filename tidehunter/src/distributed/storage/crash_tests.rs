@@ -70,14 +70,19 @@ fn batch(config: &PartitionConfig, sequence: u64) -> CompleteBatch {
     .unwrap()
 }
 
+/// The geometry of [`config`] with room for a stream of three files.
+fn several_files() -> PartitionConfig {
+    let mut config = config(vec![3], 3);
+    config.max_batches = 256;
+    config
+}
+
 /// A stream of several files whose durable end lies inside a later one.
 fn durable_inside_a_later_file(path: &Path, config: &PartitionConfig) -> (PartitionLog, u64) {
-    let log = PartitionLog::create(path, config.clone(), &shape(), metrics()).unwrap();
+    let log = create(path, config);
     let mut persisted = false;
-    for n in 0..48 {
-        let receipt = log
-            .append_complete_batch(authority(config), &batch(config, n))
-            .unwrap();
+    for n in 0..200 {
+        let receipt = append(&log, config, n);
         if !persisted && receipt.address().offset >= config.wal_file_bytes {
             log.persist_through(receipt).unwrap();
             persisted = true;
@@ -90,25 +95,29 @@ fn durable_inside_a_later_file(path: &Path, config: &PartitionConfig) -> (Partit
     (log, durable)
 }
 
-/// A seal or a recovery that started its sync above the durable end would name
-/// unsynced frames as durable, and the page cache would hide it from any read.
+/// The seal persists the whole appended tail first; its sync of the registered
+/// files starts at the file holding the end it names.
 #[test]
-fn seal_syncs_from_the_file_holding_the_durable_end() {
+fn seal_syncs_from_the_file_holding_the_sealed_end() {
     let temp = tempdir::TempDir::new("seal-sync-floor").unwrap();
-    let config = config(vec![3], 3);
+    let config = several_files();
     let (log, durable) = durable_inside_a_later_file(&temp.path().join("stream"), &config);
     crate::wal::FIRST_SYNCED.set(None);
-    log.seal_epoch(authority(&config)).unwrap();
+    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
+    let sealed = log.state.lock().durable_end;
+    assert!(sealed / config.wal_file_bytes > durable / config.wal_file_bytes);
     assert_eq!(
         crate::wal::FIRST_SYNCED.get(),
-        Some(durable / config.wal_file_bytes)
+        Some(sealed / config.wal_file_bytes)
     );
 }
 
+/// A recovery that started its sync above the durable end would seal unsynced
+/// frames as durable, and the page cache would hide it from any read.
 #[test]
 fn recovery_syncs_from_the_file_holding_the_durable_end() {
     let temp = tempdir::TempDir::new("recovery-sync-floor").unwrap();
-    let config = config(vec![3], 3);
+    let config = several_files();
     let path = temp.path().join("stream");
     let (log, durable) = durable_inside_a_later_file(&path, &config);
     drop(log);
@@ -117,7 +126,7 @@ fn recovery_syncs_from_the_file_holding_the_durable_end() {
         replay_from: 0,
         synced_end: durable,
     };
-    PartitionLog::recover_from(&path, &config, metrics(), false, start).unwrap();
+    PartitionLog::recover_from(&path, &config, metrics(), true, start).unwrap();
     assert_eq!(
         crate::wal::FIRST_SYNCED.get(),
         Some(durable / config.wal_file_bytes)
