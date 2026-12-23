@@ -107,7 +107,7 @@ class CapsuleLayoutTests(unittest.TestCase):
                 nqn = 'nqn.2014-08.org.nvmexpress:uuid:01234567-89ab-4def-8123-456789abcdef'
                 keys = ('max_inflight_requests', 'max_inflight_bytes', 'connect_timeout_ms',
                         'io_timeout_ms', 'queue_geometry',
-                        'lease_ahead', 'polled_writes', 'leased_write_window')
+                        'polled_writes', 'leased_write_window')
                 live_client = {key: prep[key] for key in keys}
                 live_client.update(host_nqn=nqn, host_id=cloud.live_host_identity(nqn))
                 (prepared / 'remote.json').write_text(json.dumps(
@@ -175,7 +175,6 @@ class AdmissionConfigTests(unittest.TestCase):
                         live = cloud.live_nvme_preparation(cfg, job['case_id'], 'rdma')
                         live.update(
                                     inline_reads=job['live_inline_reads'],
-                                    lease_ahead=job['live_lease_ahead'],
                                     polled_writes=job['live_polled_writes'],
                                     queue_geometry={'io_queues': job['live_io_queues'],
                                         'queue_size': job['live_io_queue_size'],

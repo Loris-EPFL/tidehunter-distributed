@@ -1185,24 +1185,27 @@ fn caller_middle_failure_allocates_nothing_or_fail_stops_after_allocation() {
 
 fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
     Arc::new(Admission {
-        budget: crate::lock_metrics::ProbedMutex::new(
-            WriteBudget::default(),
+        ledger: Ledger::new(0),
+        queue: crate::lock_metrics::ProbedMutex::new(
+            WaitQueues::default(),
             crate::lock_metrics::LockClass::AdmissionBudget,
         ),
         drained: parking_lot::Condvar::new(),
+        limits: Limits {
+            requests,
+            bytes,
+            slots: requests,
+            share: requests,
+            owner_bytes: bytes,
+        },
         bounds: WriteBounds {
             share: requests,
             unfinished: requests,
             ring: requests,
             owner_bytes: bytes,
         },
-        max_bytes: bytes,
         partition_batches: 1024,
         reference_bytes: 1024 * 1024,
-        // The ledger of this fixture has no partitions, exactly as before:
-        // the cached width equals `partition_batches.len()`.
-        partitions: 0,
-        loads: Arc::default(),
         timeout: Duration::from_secs(30),
         first_failure: Arc::new(std::sync::OnceLock::new()),
     })
@@ -1210,7 +1213,7 @@ fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
 
 fn await_waiters(admission: &Admission, expected: usize) {
     let deadline = Instant::now() + HANG_GUARD;
-    while admission.budget.lock().queued() != expected {
+    while admission.queue.lock().queued() != expected {
         assert!(Instant::now() < deadline, "admission waiters did not queue");
         thread::yield_now();
     }
@@ -1221,14 +1224,27 @@ fn owner_admission(share: usize, unfinished: usize) -> Arc<Admission> {
     let mut admission = fifo_admission(unfinished, 4096);
     let fields = Arc::get_mut(&mut admission).expect("a fresh ledger has one owner");
     fields.bounds.share = share;
-    fields.partitions = 3;
-    let mut budget = fields.budget.lock();
-    budget.checkpoint.partition_batches = vec![0; 3];
-    budget.checkpoint.partition_records = vec![0; 3];
-    budget.checkpoint.partition_bytes = vec![0; 3];
-    budget.owner_waiters = vec![VecDeque::new(); 3];
-    drop(budget);
+    fields.limits.share = share;
+    fields.ledger = Ledger::new(3);
+    fields.queue.lock().owner_waiters = vec![VecDeque::new(); 3];
     admission
+}
+
+/// Requests, bytes and live waiters.
+fn held(admission: &Admission) -> (usize, usize, usize) {
+    let live_waiters = admission.queue.lock().live_waiters;
+    let (requests, bytes, _) = admission.ledger.held();
+    (requests, bytes, live_waiters)
+}
+
+/// Queues one request of `bytes` as a caller that raised the gate for it.
+fn enqueue<'a>(
+    admission: &'a Admission,
+    queues: &mut WaitQueues,
+    bytes: usize,
+) -> WaitingReservation<'a> {
+    admission.ledger.raise();
+    admission.enqueue_grant(queues, one_request(bytes))
 }
 
 fn owner_grant(owner: usize, batches: usize) -> WriteGrant {
@@ -1241,7 +1257,7 @@ fn owner_grant(owner: usize, batches: usize) -> WriteGrant {
             records: batches,
             bytes: 1,
         }),
-        ..WriteGrant::request(1)
+        ..one_request(1)
     }
 }
 
@@ -1250,7 +1266,9 @@ fn reserve_now(admission: &Arc<Admission>, grant: WriteGrant) -> Option<WriteCre
 }
 
 fn queue<'a>(admission: &'a Admission, grant: WriteGrant) -> WaitingReservation<'a> {
-    admission.enqueue_grant(&mut admission.budget.lock(), grant)
+    let mut queues = admission.queue.lock();
+    admission.ledger.raise();
+    admission.enqueue_grant(&mut queues, grant)
 }
 
 fn state(waiting: &WaitingReservation<'_>) -> u8 {
@@ -1302,7 +1320,7 @@ fn a_waiter_stopped_by_its_share_leaves_the_queue_of_all_owners() {
 #[test]
 fn a_full_ring_parks_a_write_until_the_prefix_frees_a_slot() {
     let mut admission = owner_admission(8, 32);
-    Arc::get_mut(&mut admission).unwrap().bounds.ring = 3;
+    Arc::get_mut(&mut admission).unwrap().limits.slots = 3;
     let mut versions = reserve_now(&admission, owner_grant(1, 3)).unwrap();
     versions.hand_to_slot(&owner_grant(1, 3));
     assert!(reserve_now(&admission, owner_grant(2, 1)).is_none());
@@ -1335,7 +1353,7 @@ fn a_waiter_moved_to_its_owner_queue_keeps_its_arrival_order() {
 #[test]
 fn an_owner_leaves_bytes_for_the_others_but_takes_one_grant_when_it_holds_none() {
     let mut admission = owner_admission(8, 32);
-    Arc::get_mut(&mut admission).unwrap().bounds.owner_bytes = 3;
+    Arc::get_mut(&mut admission).unwrap().limits.owner_bytes = 3;
     let grant = |owner, bytes| {
         let mut grant = owner_grant(owner, 1);
         grant.bytes = bytes;
@@ -1379,58 +1397,54 @@ fn release_validates_all_dimensions_before_returning_any_credit() {
 #[test]
 fn fifo_admission_heterogeneous_head_blocks_smaller_reservations() {
     let admission = fifo_admission(4, 10);
-    let mut budget = admission.budget.lock();
-    Admission::charge(&mut budget, 8);
-    let first = admission.enqueue(&mut budget, 5);
-    let second = admission.enqueue(&mut budget, 2);
-    let third = admission.enqueue(&mut budget, 1);
-    assert!(admission.grant_waiters(&mut budget).is_empty());
-    assert_eq!(budget.bytes, 8);
-    assert_eq!(budget.waiters.len(), 3);
+    assert!(admission.take(&one_request(8)));
+    let mut queues = admission.queue.lock();
+    let first = enqueue(&admission, &mut queues, 5);
+    let second = enqueue(&admission, &mut queues, 2);
+    let third = enqueue(&admission, &mut queues, 1);
+    assert!(admission.grant_waiters(&mut queues).is_empty());
+    assert_eq!(admission.ledger.held().1, 8);
+    assert_eq!(queues.waiters.len(), 3);
     // Make the existing credit available, then inspect actual grant order. The
     // caller guards below cancel the unclaimed grants and return their credits.
-    budget.requests -= 1;
-    budget.bytes -= 8;
-    let granted = admission.grant_waiters(&mut budget);
+    assert_eq!(admission.ledger.release(&one_request(8)), Ok(true));
+    let granted = admission.grant_waiters(&mut queues);
     assert_eq!(granted.len(), 3);
     assert!(Arc::ptr_eq(&granted[0], &first.waiter));
     assert!(Arc::ptr_eq(&granted[1], &second.waiter));
     assert!(Arc::ptr_eq(&granted[2], &third.waiter));
-    assert_eq!((budget.requests, budget.bytes), (3, 8));
-    drop(budget);
+    assert_eq!(admission.ledger.held(), (3, 8, 0));
+    drop(queues);
     wake_granted(granted);
     drop((first, second, third));
-    let budget = admission.budget.lock();
-    assert_eq!(
-        (budget.requests, budget.bytes, budget.live_waiters),
-        (0, 0, 0)
-    );
+    assert_eq!(held(&admission), (0, 0, 0));
+    assert!(admission.ledger.open(), "no waiter left the gate raised");
 }
 
 #[test]
 fn fifo_admission_cancelled_head_does_not_strand_eligible_waiter() {
     let admission = fifo_admission(4, 10);
     let credit = admission.reserve(8, || Ok(())).unwrap();
-    let mut budget = admission.budget.lock();
-    let first = admission.enqueue(&mut budget, 5);
-    let second = admission.enqueue(&mut budget, 2);
-    drop(budget);
+    let mut queues = admission.queue.lock();
+    let first = enqueue(&admission, &mut queues, 5);
+    let second = enqueue(&admission, &mut queues, 2);
+    drop(queues);
     drop(first);
     assert_eq!(second.waiter.state.load(Ordering::Acquire), WAITER_GRANTED);
-    assert_eq!(admission.budget.lock().bytes, 10);
+    assert_eq!(admission.ledger.held().1, 10);
     drop(second);
     drop(credit);
-    assert_eq!(admission.budget.lock().bytes, 0);
+    assert_eq!(admission.ledger.held().1, 0);
 }
 
 #[test]
 fn fifo_admission_cancelled_grant_hands_exact_credit_to_successor() {
     let admission = fifo_admission(1, 8);
     let credit = admission.reserve(8, || Ok(())).unwrap();
-    let mut budget = admission.budget.lock();
-    let first = admission.enqueue(&mut budget, 7);
-    let second = admission.enqueue(&mut budget, 3);
-    drop(budget);
+    let mut queues = admission.queue.lock();
+    let first = enqueue(&admission, &mut queues, 7);
+    let second = enqueue(&admission, &mut queues, 3);
+    drop(queues);
     drop(credit);
     assert_eq!(first.waiter.state.load(Ordering::Acquire), WAITER_GRANTED);
     assert_eq!(second.waiter.state.load(Ordering::Acquire), WAITER_QUEUED);
@@ -1438,13 +1452,9 @@ fn fifo_admission_cancelled_grant_hands_exact_credit_to_successor() {
     // the reserved bytes, not merely remove the caller's queue node.
     drop(first);
     assert_eq!(second.waiter.state.load(Ordering::Acquire), WAITER_GRANTED);
-    assert_eq!(admission.budget.lock().bytes, 3);
+    assert_eq!(admission.ledger.held().1, 3);
     drop(second);
-    let budget = admission.budget.lock();
-    assert_eq!(
-        (budget.requests, budget.bytes, budget.live_waiters),
-        (0, 0, 0)
-    );
+    assert_eq!(held(&admission), (0, 0, 0));
 }
 
 #[test]
@@ -1472,22 +1482,20 @@ fn fifo_admission_close_wakes_every_blocked_caller() {
         thread.join().unwrap();
     }
     drop(credit);
-    let budget = admission.budget.lock();
-    assert!(budget.waiters.is_empty());
-    assert_eq!(
-        (budget.requests, budget.bytes, budget.live_waiters),
-        (0, 0, 0)
-    );
+    assert!(admission.queue.lock().waiters.is_empty());
+    assert_eq!(held(&admission), (0, 0, 0));
 }
 
 #[test]
 fn fifo_admission_concurrent_reserve_release_has_no_lost_wakeup() {
     let admission = fifo_admission(2, 7);
     let start = Arc::new(std::sync::Barrier::new(9));
+    let holding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (finished, received) = mpsc::sync_channel(8);
     let threads: Vec<_> = (0..8)
         .map(|writer| {
             let admission = admission.clone();
+            let holding = holding.clone();
             let start = start.clone();
             let finished = finished.clone();
             thread::spawn(move || {
@@ -1496,11 +1504,15 @@ fn fifo_admission_concurrent_reserve_release_has_no_lost_wakeup() {
                     let bytes = (writer + index) % 7 + 1;
                     let credit = admission.reserve(bytes, || Ok(())).unwrap();
                     {
-                        let budget = admission.budget.lock();
-                        assert!(budget.requests <= 2 && budget.bytes <= 7);
-                        assert!(budget.waiters.len() <= budget.live_waiters);
+                        // A take that will be taken back can show for a
+                        // moment, so only the held credit bounds the counts.
+                        let queues = admission.queue.lock();
+                        assert!(queues.waiters.len() <= queues.live_waiters);
                     }
+                    let taken = holding.fetch_add(bytes, Ordering::SeqCst) + bytes;
+                    assert!(taken <= 7, "{taken} bytes granted");
                     thread::yield_now();
+                    holding.fetch_sub(bytes, Ordering::SeqCst);
                     drop(credit);
                 }
                 finished.send(()).unwrap();
@@ -1517,12 +1529,9 @@ fn fifo_admission_concurrent_reserve_release_has_no_lost_wakeup() {
     for thread in threads {
         thread.join().unwrap();
     }
-    let budget = admission.budget.lock();
-    assert!(budget.waiters.is_empty());
-    assert_eq!(
-        (budget.requests, budget.bytes, budget.live_waiters),
-        (0, 0, 0)
-    );
+    assert!(admission.queue.lock().waiters.is_empty());
+    assert_eq!(held(&admission), (0, 0, 0));
+    assert!(admission.ledger.open(), "no waiter left the gate raised");
 }
 
 #[test]
@@ -1553,11 +1562,7 @@ fn fifo_admission_serves_blocked_callers_in_order() {
     for thread in threads {
         thread.join().unwrap();
     }
-    let budget = admission.budget.lock();
-    assert_eq!(
-        (budget.requests, budget.bytes, budget.live_waiters),
-        (0, 0, 0)
-    );
+    assert_eq!(held(&admission), (0, 0, 0));
 }
 
 #[test]
@@ -1592,11 +1597,7 @@ fn fifo_admission_failed_claim_returns_grant_and_wakes_successor() {
     }
     first.join().unwrap();
     second.join().unwrap();
-    let budget = admission.budget.lock();
-    assert_eq!(
-        (budget.requests, budget.bytes, budget.live_waiters),
-        (0, 0, 0)
-    );
+    assert_eq!(held(&admission), (0, 0, 0));
 }
 #[test]
 fn all_invalid_writes_release_budget_and_keep_owner_healthy() {

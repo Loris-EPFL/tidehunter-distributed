@@ -215,7 +215,7 @@ fn an_expired_lease_refuses_the_closing_skip_frame() {
     use crate::distributed::tcp::leased_tests::Fixture;
 
     let fixture = Fixture::new(16384);
-    let mut client = fixture.writer_without_ahead();
+    let mut client = fixture.writer();
     let leased = client
         .lease_live_extent(1)
         .expect("the fixture owner grants a lease");

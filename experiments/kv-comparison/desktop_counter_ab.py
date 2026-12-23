@@ -450,11 +450,11 @@ def verify_rows(case, job, rows, phases):
         raise RuntimeError(f"{case}: post-write plain read missing")
     checks = {"row_order": True, "rows": []}
     for row, phase in zip(rows, phases):
-        for name in ("grant_hits", "grant_misses", "grant_evictions",
+        for name in ("grant_misses", "grant_evictions",
                      "submit_samples", "read_enters", "lane_cpu_share"):
             if name not in row:
                 raise RuntimeError(f"{case}/{row['workload']}: missing {name}")
-        if row.get("grant_hits") is None or row.get("submit_samples") is None:
+        if row.get("grant_misses") is None or row.get("submit_samples") is None:
             raise RuntimeError(f"{case}/{row['workload']}: counter bracket missing")
         snapshots = phase.get("read_counters")
         if not isinstance(snapshots, dict) or "before" not in snapshots \

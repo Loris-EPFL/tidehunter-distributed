@@ -3,14 +3,6 @@
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-/// Opt-in diagnostic timings. Ordinary reads do not take these timestamps.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RecordReadProfile {
-    pub membership_ns: u64,
-    pub wal_range_ns: u64,
-    pub verification_decode_ns: u64,
-}
-
 /// Snapshot under the existing serialized persistence state lock, not an ACK.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistenceCapture {
