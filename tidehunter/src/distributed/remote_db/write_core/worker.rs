@@ -11,7 +11,7 @@ use tidehunter_sync_core::wake::WaitAt;
 /// A frame is written contiguously by one worker, so reservation order is
 /// offset order. A frame whose reservation is not yet recorded only makes the
 /// next snapshot's `replay_from` over-wide (its `tail` is the end of the last
-/// recorded extent, which is where the unrecorded frame starts), never narrow;
+/// recorded extent, which is at or below the unrecorded frame), never narrow;
 /// a reservation is what lets the queue drop an extent the snapshot's stored
 /// cut already covers.
 ///
@@ -24,7 +24,13 @@ fn record_lease_reservations(
     accounting: &WorkerAccounting,
 ) {
     client.take_lease_reservations(|version, address| {
-        let end = address.offset.saturating_add(u64::from(address.len));
+        // The next member starts on the frame grid, so the tail rounded up to
+        // it skips no batch. A tail at the raw member end is below the sealed
+        // stream end and off the grid, which replays the whole fragment.
+        let end = address
+            .offset
+            .saturating_add(u64::from(address.len))
+            .next_multiple_of(8);
         queue.reserve(version, address.offset, end);
     });
     accounting.record_allocation_cap_hits(queue.cap_hits());
