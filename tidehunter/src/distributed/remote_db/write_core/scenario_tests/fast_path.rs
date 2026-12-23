@@ -1,6 +1,6 @@
 //! The two write-path overlaps: a frame submitted before the previous frame's
 //! receipts publish (F1a), and a caller whose batch already published reading
-//! the lock-free floor instead of any publication lock (F1b).
+//! the lock-free floor (F1b).
 //!
 //! Ordering comes from one-shot test hooks, the held-completion seam and the
 //! write timeline's recorded instants, never from elapsed-time bounds.
