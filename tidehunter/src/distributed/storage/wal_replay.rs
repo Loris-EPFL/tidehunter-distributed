@@ -291,15 +291,6 @@ pub struct DecodedGroup {
     pub receipts: Vec<AppendedBatch>,
     pub position: WalPosition,
     pub frame_end: u64,
-    /// The frame's bytes.
-    pub frame: minibytes::Bytes,
-}
-
-impl DecodedGroup {
-    /// The CRC the frame header carries, which acceptance checked.
-    pub(crate) fn frame_crc(&self) -> u32 {
-        u32::from_be_bytes([self.frame[4], self.frame[5], self.frame[6], self.frame[7]])
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -663,10 +654,15 @@ impl PartitionLog {
             shape.as_ref(),
             &log_stream(self.config()),
             offset,
-            bytes.clone(),
+            bytes,
             BatchLimits::UNBOUNDED,
             GroupLimits::UNBOUNDED,
-        )?;
+        )
+        .map_err(|error| match error {
+            // Not a frame: the same verdict as an invalid boundary.
+            GroupError::Frame(_) => StorageError::Invalid(FRAME_BOUNDARY),
+            error => error.into(),
+        })?;
         let position = WalPosition::new(offset, frame_len as u32);
         let mut receipts = Vec::with_capacity(group.batches().len());
         for (batch, member) in group.batches().iter().zip(group.batch_offsets()) {
@@ -684,7 +680,6 @@ impl PartitionLog {
             receipts,
             position,
             frame_end: offset + frame_len as u64,
-            frame: bytes,
         })
     }
 

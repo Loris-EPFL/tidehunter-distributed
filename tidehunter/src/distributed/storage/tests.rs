@@ -704,7 +704,7 @@ fn a_persist_covers_its_capture_not_a_later_append() {
     resume.send(()).unwrap();
     let durable = writer.join().unwrap().unwrap();
     assert_eq!(durable.appended(), first);
-    assert_eq!(log.durable_progress().synced_end, 4096);
+    assert_eq!(log.durable_progress().synced_end, frame_end(first));
     assert!(matches!(
         log.validate_durable_receipt(DurableBatch(later)),
         Err(StorageError::NeedsPersistence)

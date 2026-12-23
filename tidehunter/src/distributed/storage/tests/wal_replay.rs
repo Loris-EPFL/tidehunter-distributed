@@ -694,7 +694,7 @@ fn a_root_of_an_earlier_format_is_refused_without_rewrite() {
     let config = live_config();
     let path = temp.path().join("stream");
     drop(PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap());
-    let root = path.join(ROOT);
+    let root = path.join(crate::distributed::storage::wal_replay::ROOT);
     let mut old = fs::read(&root).unwrap();
     old[..4].copy_from_slice(&2u32.to_le_bytes());
     let body = old.len() - 4;

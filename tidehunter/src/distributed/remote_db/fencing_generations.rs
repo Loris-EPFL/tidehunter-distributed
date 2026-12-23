@@ -46,7 +46,7 @@ pub(super) const AUTHORITY_FORMAT: u32 = 11;
 /// The authority manifest formats of the Exact-index engine (`archive/multi-design`):
 /// 6 (unlimited fencing generations), 7 (`DropCells`), 8 (asynchronous
 /// relocation), 9 (multi-database owner host). Format 5 is the removed per-cell
-/// mode (`PER_CELL_MANIFEST_FORMAT`). Formats below 5 and above 10 get the
+/// mode (`PER_CELL_MANIFEST_FORMAT`). Formats below 5 and above 11 get the
 /// generic refusal.
 const EXACT_ERA_FORMATS: std::ops::RangeInclusive<u32> = 6..=9;
 

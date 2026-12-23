@@ -294,7 +294,9 @@ fn a_data_break_at_the_marker_keeps_every_confirmed_frame() {
     );
     drop(client);
     let mut recovery = fixture.client();
-    recovery.fence_to(2, Vec::new()).expect("fence the dead coordinator");
+    recovery
+        .fence_to(2, Vec::new())
+        .expect("fence the dead coordinator");
     let log = fixture
         .node
         .inventory
