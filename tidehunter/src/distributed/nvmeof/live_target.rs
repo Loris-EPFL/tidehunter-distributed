@@ -1066,6 +1066,15 @@ impl LiveTargetManager {
             ));
         }
         let mut bindings = Vec::with_capacity(items.len());
+        // One pass over the exports: a search of all of them for every item
+        // made the reuse of a large archive quadratic.
+        let exports: HashMap<u32, &Export> = self
+            .exports
+            .iter()
+            .filter(|export| export.binding.nqn == nqn)
+            .map(|export| (export.binding.nsid, export))
+            .collect();
+        let mut pin = (nqn.to_owned(), 0);
         for (name, file) in items {
             if name.nqn != nqn {
                 return Err(invalid("archive namespace NQN differs from shard"));
@@ -1091,23 +1100,17 @@ impl LiveTargetManager {
                     "archive shard namespace identity differs",
                 ));
             }
-            let export = self
-                .exports
-                .iter()
-                .find(|export| export.binding.nqn == nqn && export.binding.nsid == name.nsid)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "archive shard export is missing",
-                    )
-                })?;
+            let export = exports.get(&name.nsid).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "archive shard export is missing",
+                )
+            })?;
+            pin.1 = name.nsid;
             if !export.readonly
                 || export.binding.uuid != name.uuid
                 || export.file != *file
-                || !self
-                    .pins
-                    .keys()
-                    .any(|(pin_nqn, pin_nsid)| pin_nqn == nqn && *pin_nsid == name.nsid)
+                || !self.pins.contains_key(&pin)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
