@@ -2744,8 +2744,8 @@ impl RemoteDatabase {
 
     /// One key: an index lookup, then either the value the native per-cell LRU
     /// holds or the owner read of the member frame the position names. The owner
-    /// may retire the file between the two, so the value path re-resolves exactly
-    /// once (see `ValueReader`).
+    /// may retire the file between the two, so the value path looks a missing
+    /// record up again (see `ValueReader`).
     ///
     /// `refill` is the caller's statement that this is a live read which may
     /// seed the LRU (see [`Self::read_value`]); a checkpoint view passes `false`.
@@ -2871,7 +2871,7 @@ impl RemoteDatabase {
     }
 
     /// Both batch reads. A failed owner page is re-read through the scalar path
-    /// per slot, which re-resolves each key exactly once and reports the error
+    /// per slot, which looks each missing record up again and reports the error
     /// only on the slot whose member failed, matching native `multi_get`. A
     /// page deadline fails only the keys that needed the read that missed it.
     fn get_many_with<K: AsRef<[u8]>>(

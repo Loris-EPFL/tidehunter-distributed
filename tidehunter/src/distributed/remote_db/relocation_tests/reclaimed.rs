@@ -3,6 +3,7 @@
 //! position, while a record missing above the retired start stays an error.
 
 use super::*;
+use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::sui::DbIterator;
 use std::ops::Range;
 
@@ -154,6 +155,47 @@ fn a_reclaimed_l1_entry_reads_as_absent() {
         "premise: the open trimmed the old generation"
     );
     assert_removed_below(&db, WRITES, WRITES + 3, "after the trim");
+    db.wait_for_background_threads_to_finish().unwrap();
+    drop(fixture);
+}
+
+/// A key moved twice during one read: the second address is reclaimed before it
+/// is read, so only the third lookup finds the live copy. Native answers absent
+/// only after a lookup repeats the position.
+#[test]
+fn a_key_moved_again_during_a_read_is_not_absent() {
+    let policy = Policy::new();
+    let fixture = promoting_fixture(&policy, &["a"]);
+    let db = fixture.open();
+    let a = db.ks("a");
+    write_and_promote(&db, 0..WRITES);
+    let stop = first_of_file_one(&db);
+    let table = db.remote_for_test().hybrid_table();
+    let position = |sequence| {
+        table
+            .get(a, &key(sequence, 0), table.live_cut())
+            .unwrap()
+            .expect("the written key is indexed")
+    };
+    // Two addresses the pass reclaims, and the live one of the key read.
+    let (first, second, live) = (position(0), position(1), position(stop));
+    policy.set(Some((stop, 0)), stop);
+    observe(&db);
+
+    let reader = db.remote_for_test().value_reader();
+    let mut lookups = [second, live].into_iter();
+    let read = reader
+        .read_with_resolve(a, &key(stop, 0), first, || {
+            Ok(lookups.next().map(ResolvedValue::Position))
+        })
+        .unwrap();
+    assert_eq!(read.map(|read| read.to_vec()), Some(value(stop, 0)));
+    let repeated = reader
+        .read_with_resolve(a, &key(stop, 0), first, || {
+            Ok(Some(ResolvedValue::Position(second)))
+        })
+        .unwrap();
+    assert_eq!(repeated, None, "a reclaimed address the lookup repeats");
     db.wait_for_background_threads_to_finish().unwrap();
     drop(fixture);
 }
