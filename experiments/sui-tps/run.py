@@ -1060,8 +1060,7 @@ class Run:
             # Production geometry: 1 GiB fragments everywhere. The native arm
             # keeps TH_FRAG_SIZE unset (prod default 1 GiB); a remote store is
             # refused at >= 1 GiB, so it uses the largest 4 KiB-aligned value
-            # below it. durable_cut is left unset: the engine default is
-            # owners x fragment_bytes with lag_ms 1000.
+            # below it.
             config_path = directory / 'config.json'
             document = json.loads(config_path.read_text())
             for database in document['databases'].values():
@@ -1079,9 +1078,7 @@ class Run:
                 remote_fragment_bytes=planning.REMOTE_FRAGMENT_BYTES,
                 remote_fragment_reason='engine rejects fragment_bytes >= 1 GiB',
                 wal_file_bytes=planning.OWNER_WAL_FILE_BYTES,
-                durable_cut=dict(lag_bytes='unset: owners x fragment_bytes',
-                                  lag_ms=planning.DURABLE_CUT_LAG_MS,
-                                  owners=planning.DEFAULT_OWNERS),
+                owners=planning.DEFAULT_OWNERS,
                 provision_timeout_seconds=120)
             # The owner state lives under a root-owned tree, where this process
             # cannot create the stop marker. The marker stays in the
