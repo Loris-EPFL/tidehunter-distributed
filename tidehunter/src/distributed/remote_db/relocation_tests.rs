@@ -205,7 +205,6 @@ impl Fixture {
             coordinator_lease_ms: 5_000,
             resume_transient_writes: true,
             live_nvme: LiveClientConfig {
-                lease_ahead: true,
                 polled_writes: false,
                 host_nqn: "nqn.2026-01.test:r1-relocation".into(),
                 host_id: [5; 16],

@@ -263,7 +263,6 @@ fn remote_config(db: u8, addresses: &[String]) -> BackendResult<RemoteDatabaseCo
             "connect_timeout_ms": 10_000,
             "io_timeout_ms": 60_000,
             "leased_write_window": 1,
-            "lease_ahead": true,
             "polled_writes": false
         }
     });

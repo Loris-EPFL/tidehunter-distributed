@@ -699,7 +699,6 @@ impl OwnerHost {
         for node in self.core.routes.read().values() {
             let next = node.live_inline_export_stats();
             total.lease += next.lease;
-            total.rollover += next.rollover;
             total.prelease += next.prelease;
             total.resolve += next.resolve;
             total.replay += next.replay;

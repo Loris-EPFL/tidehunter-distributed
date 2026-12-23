@@ -243,7 +243,7 @@ impl FixtureSpec {
             "host_nqn": self.host_nqn, "host_id": self.host_id,
             "max_inflight_requests": 16, "max_inflight_bytes": 2 * frame + 4 * PAGE,
             "connect_timeout_ms": 10_000, "io_timeout_ms": 60_000,
-            "lease_ahead": true, "polled_writes": false,
+            "polled_writes": false,
         });
         if let Some(window) = self.live.write_window {
             live["leased_write_window"] = json!(window);
