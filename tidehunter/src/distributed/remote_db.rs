@@ -2206,7 +2206,7 @@ impl RemoteDatabase {
         // A grant caches one subsystem: each archive shard, and each current
         // shard this generation can grow to. `read_grants_per_owner` is a
         // wish; a database that needs more gets it, within the allowance.
-        let current_shards = super::nvmeof::MAX_CURRENT_FILES_PER_OWNER
+        let current_shards = super::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER
             .div_ceil(super::nvmeof::live_storage::FILES_PER_SUBSYSTEM);
         let needed = archive_plans
             .iter()
