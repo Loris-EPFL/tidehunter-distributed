@@ -84,7 +84,7 @@ fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
         num_pending_promotion_threads: 1,
         ..HybridIndexConfig::default()
     };
-    let (dir, table, cuts) = open(name, shape, config);
+    let (dir, table, _) = open(name, shape, config);
     let ks = single_ks(&table);
     let lower_keys = [[0u8, 0, 0, 1], [0u8, 0, 0, 2]];
     let upper_keys = [[0u8, 0, 0, 3], [0u8, 0, 0, 4]];
@@ -120,7 +120,6 @@ fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
         .expect("the lower batch pauses after staging");
 
     table.advance_applied(version(4));
-    cuts.set_durable(version(4));
     let upper_position = position(5, 2000);
     let upper_value = Bytes::from_static(b"v");
     let upper_mutations: Vec<PublishedMutation<'_>> = upper_keys
@@ -284,7 +283,7 @@ fn anchor_bound_holds_through_the_flusher_callback() {
         num_flusher_threads: 1,
         ..HybridIndexConfig::default()
     };
-    let (_dir, table, cuts) = open(
+    let (_dir, table, _) = open(
         "hybrid-anchor-flusher-callback",
         single_cell_shape(),
         config,
@@ -368,7 +367,6 @@ fn anchor_bound_holds_through_the_flusher_callback() {
         .recv_timeout(WAIT)
         .expect("the lower batch pauses after staging");
     table.advance_applied(version(4));
-    cuts.set_durable(version(4));
     let upper_value = Bytes::from_static(b"v");
     let upper_mutations: Vec<PublishedMutation<'_>> = upper_keys
         .iter()
@@ -450,7 +448,7 @@ fn anchor_bound_holds_through_the_flusher_callback() {
 
 #[test]
 fn snapshot_clean_cell_advance_replays_a_staged_batch() {
-    let (dir, table, cuts) = open(
+    let (dir, table, _) = open(
         "hybrid-snapshot-clean-advance",
         single_cell_shape(),
         HybridIndexConfig::default(),
@@ -471,7 +469,6 @@ fn snapshot_clean_cell_advance_replays_a_staged_batch() {
         )
         .expect("seed publishes");
     table.advance_applied(version(3));
-    cuts.set_durable(version(3));
     let first = table
         .snapshot_for_relocation(version(3))
         .expect("seed snapshot flushes the cell clean");
@@ -512,7 +509,6 @@ fn snapshot_clean_cell_advance_replays_a_staged_batch() {
         .recv_timeout(WAIT)
         .expect("the lower batch pauses after staging");
     table.advance_applied(version(4));
-    cuts.set_durable(version(4));
     let stored = table
         .snapshot()
         .expect("snapshot stores while the clean cell advances");
@@ -768,7 +764,7 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
         num_pending_promotion_threads: 2,
         ..HybridIndexConfig::default()
     };
-    let (dir, table, cuts) = open("hybrid-commit-pool-concurrent", shape.clone(), config());
+    let (dir, table, _) = open("hybrid-commit-pool-concurrent", shape.clone(), config());
     let ks_ids: Vec<KeySpace> = shape.iter_ks().map(|ks| ks.id()).collect();
     let shared_keys: Vec<[u8; 4]> = ks_ids
         .iter()
@@ -965,7 +961,6 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
     }
 
     table.advance_applied(cut);
-    cuts.set_durable(cut);
     let stored = table
         .snapshot_for_relocation(cut)
         .expect("forced snapshot flushes every sampled cell");

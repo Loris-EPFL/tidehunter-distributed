@@ -3,8 +3,8 @@
 //!
 //! The pending-read byte budget bounds the block bytes of the reads in flight.
 //! Each ring holds up to `free` of them without asking, and a call with more
-//! takes all of its block bytes from the gate before it claims a ring. The
-//! gate holds what the rings do not: `budget - rings * free`. So the blocks in
+//! takes the rest from the gate before it claims a ring. The gate holds what
+//! the rings do not: `budget - rings * free`. So the blocks in
 //! flight stay within the budget, or within it plus one value larger than the
 //! gate, which runs there alone. A pooled ring keeps at most
 //! `READ_RING_RETAIN_BYTES` of idle blocks and as much again of returned ones;

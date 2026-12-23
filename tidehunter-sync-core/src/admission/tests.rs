@@ -10,8 +10,9 @@ fn later() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
 
-/// Poll step of a wait for a queued waiter. A spinning poll would advance
-/// Miri's clock past the deadlines of tests that run beside this one.
+/// Poll step of a wait for a queued waiter. Miri interprets every thread on one
+/// host thread and reads the host clock here, so a spinning poll takes time
+/// from the deadlines of tests that run beside this one.
 const POLL: Duration = Duration::from_millis(1);
 
 /// Start a waiter for `bytes` and return once it is queued.
@@ -96,6 +97,17 @@ fn a_waiter_held_by_the_limit_is_passed_by_nobody() {
 }
 
 #[test]
+fn one_owner_takes_the_whole_limit() {
+    let gate = ByteGate::new(1);
+    let now = Admit::Granted { waited: false };
+    assert_eq!(gate.acquire(&[(0, 60)], 100, later()), now);
+    assert_eq!(gate.acquire(&[(0, 40)], 100, later()), now);
+    gate.release(&[(0, 60)], 100);
+    gate.release(&[(0, 40)], 100);
+    assert_eq!(gate.used(), 0);
+}
+
+#[test]
 fn a_waiter_that_times_out_lets_the_next_one_run() {
     let gate = Arc::new(ByteGate::new(1));
     let now = Admit::Granted { waited: false };
@@ -173,6 +185,11 @@ fn every_owner_keeps_its_reserve() {
 
 #[test]
 fn few_slots_stay_shared() {
+    assert_eq!(
+        RingPools::new(10, 5).reserve_slots(),
+        1,
+        "two slots per owner"
+    );
     let pools = RingPools::new(1, 5);
     assert_eq!(pools.reserve_slots(), 0);
     let free = || false;

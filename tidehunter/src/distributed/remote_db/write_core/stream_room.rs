@@ -55,12 +55,16 @@ impl StreamRoom {
         let Some(stream) = self.owners.get(owner) else {
             return false;
         };
-        let end = granted_end.saturating_add(self.reserve.load(Relaxed) >> u32::from(cold));
-        let files = end
-            .div_ceil(self.wal_file_bytes)
-            .saturating_sub(stream.retired_files.load(Relaxed));
+        let reserve = self.reserve.load(Relaxed) >> u32::from(cold);
+        let end = granted_end.saturating_add(reserve);
         let byte_limit = self.byte_limit.load(Relaxed);
         let file_limit = self.file_limit.load(Relaxed);
+        // With small files the reserve alone would fill the file limit, so it
+        // counts for at most a quarter of it.
+        let files = granted_end
+            .div_ceil(self.wal_file_bytes)
+            .saturating_add(reserve.div_ceil(self.wal_file_bytes).min(file_limit / 4))
+            .saturating_sub(stream.retired_files.load(Relaxed));
         if (end > byte_limit / 5 * 4 || files.saturating_mul(5) > file_limit.saturating_mul(4))
             && !stream.warned.load(Relaxed)
             && !stream.warned.swap(true, Relaxed)

@@ -120,6 +120,11 @@ fn old_data_reads_after_reopen_use_only_archive_controllers_across_generations()
 fn a_database_needing_more_grants_than_the_setting_still_opens() {
     let mut fixture = fixture();
     fixture.config.read_grants_per_owner = 1;
+    fixture.config.read_cache_bytes = 1 << 20;
+    // An allowance sized for exactly the configured grant: the cache pays for
+    // the rest.
+    fixture.config.read_memory_allowance_bytes =
+        fixture.config.read_memory_needed().expect("read memory");
     let db = fixture.open();
     write_generation(&db, 1);
     db.shutdown().expect("shutdown");

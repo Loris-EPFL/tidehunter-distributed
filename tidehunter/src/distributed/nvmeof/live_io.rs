@@ -25,7 +25,7 @@ pub use buffers::LiveWriteBuffer;
 use buffers::*;
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_MERGE_MEMBERS: usize = 32;
+pub(crate) const MAX_MERGE_MEMBERS: usize = 32;
 /// Idle buffer bytes one private read ring may retain. Active calls are
 /// bounded by the global pending-read byte credit; this bounds only the
 /// blocks left in a ring between calls.

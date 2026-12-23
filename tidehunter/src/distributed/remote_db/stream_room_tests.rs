@@ -3,8 +3,10 @@
 use super::RemoteDatabase;
 use super::copy_durable_pass_tests as relocation;
 use super::pipeline_tests::Fixture;
+use super::write_core::stream_room::StreamRoom;
 use super::write_core::write::owner_pin::on_owner;
 use crate::distributed::codec::Mutation;
+use crate::distributed::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use minibytes::Bytes;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +25,14 @@ fn present(db: &mut RemoteDatabase, key: u32) -> bool {
     db.get(KeySpace(0), &key.to_be_bytes())
         .expect("read")
         .is_some()
+}
+
+#[test]
+fn small_wal_files_do_not_make_an_empty_stream_full() {
+    // A reserve of 1 GiB is 262,144 files of 4 KiB, far above the file cap.
+    let room = StreamRoom::new(1, 4096, 1 << 30);
+    assert!(!room.full(0, 0, false));
+    assert!(room.full(0, 4096 * MAX_UNRETIRED_FILES_PER_OWNER, false));
 }
 
 #[test]

@@ -12,7 +12,6 @@
 //! native-routed index references and bounded in-flight complete batches.
 
 use super::codec::{CompleteBatch, Mutation};
-use super::durability::DurableCutConfig;
 use super::group::FrameBatches;
 pub use super::hybrid::HybridIndexConfig;
 use super::hybrid::StoredSnapshot;
@@ -491,9 +490,6 @@ pub struct RemoteDatabaseConfig {
     /// The leased live owner-WAL NVMe-oF route; required. Remote databases have
     /// no other data path.
     pub live_nvme: super::tcp::LiveClientConfig,
-    /// The durable cut of Native-tier recovery. Absent means the default lags.
-    #[serde(default, skip_serializing_if = "DurableCutConfig::is_default")]
-    pub durable_cut: DurableCutConfig,
     /// Physical frame layout of the leased owner-WAL stream. An explicit value
     /// wins. An absent key resolves to `pack`, whose exact-length frames match
     /// the single-host WAL append.
@@ -514,9 +510,9 @@ enum RemovedConfigKey {
     Named(&'static str),
 }
 
-/// The named removal of the serial publication mode and its two companion
-/// settings. A present key fails at parse, before the unknown-field pass can
-/// turn it into a generic error; a new document never writes any of them.
+/// The named removals of configuration keys. A present key fails at parse,
+/// before the unknown-field pass can turn it into a generic error; a new
+/// document never writes any of them.
 fn removed_config_key(key: &str) -> Option<RemovedConfigKey> {
     match key {
         "parallel_publication" => Some(RemovedConfigKey::ParallelPublication),
@@ -531,6 +527,9 @@ fn removed_config_key(key: &str) -> Option<RemovedConfigKey> {
         )),
         "recovery" => Some(RemovedConfigKey::Named(
             "remote_db.recovery was removed from the main line; the only recovery contract is native. Remove the key. The stronger contract is on feat/nvmeof-extras.",
+        )),
+        "durable_cut" => Some(RemovedConfigKey::Named(
+            "remote_db.durable_cut was removed: owners sync per finished fragment, before each control-region store and on flush, as single-node; remove the key",
         )),
         "read_lanes" => Some(RemovedConfigKey::Named(
             "remote_db.read_lanes was removed: every calling thread reads directly on its own ring; remove the key",
@@ -609,8 +608,6 @@ struct RemoteDatabaseConfigDef {
     #[serde(default = "default_resume_transient_writes")]
     resume_transient_writes: bool,
     live_nvme: super::tcp::LiveClientConfig,
-    #[serde(default)]
-    durable_cut: DurableCutConfig,
     #[serde(default)]
     frame_packing: Option<FramePacking>,
     #[serde(default)]
@@ -869,25 +866,33 @@ impl RemoteDatabaseConfig {
         Ok(())
     }
 
-    /// This configuration with at least `grants` read grants per owner, checked
-    /// against the read memory allowance.
+    /// This configuration with at least `grants` read grants per owner. An
+    /// allowance sized for the configured grants must not stop a database from
+    /// opening, so the value cache gives up what the added grant tables need.
     fn with_read_grants(mut self, grants: usize) -> Result<Self, LocalDbError> {
         if grants > self.read_grants_per_owner {
             self.read_grants_per_owner = grants;
+            let short = self
+                .read_memory_needed()?
+                .saturating_sub(self.read_memory_allowance_bytes);
+            if short != 0 && short <= self.read_cache_bytes {
+                self.read_cache_bytes -= short;
+                eprintln!(
+                    "{grants} read grants per owner do not fit the read memory allowance: the value cache is {short} bytes smaller"
+                );
+            }
             self.validate_read_memory()?;
         }
         Ok(self)
     }
 
-    /// Refuse a ring pool whose read memory does not fit the coordinator read
-    /// memory allowance, so a high concurrency bound fails at open instead of
-    /// over-committing read memory.
-    fn validate_read_memory(&self) -> Result<(), LocalDbError> {
-        let owners = self.endpoints.len();
-        let rings = self.max_pending_reads;
-        // Kernel ring state plus the idle block cache and return channel, both
-        // bounded by READ_RING_RETAIN_BYTES per ring.
-        let ring_bytes = 32 * 1024 + 2 * super::nvmeof::live_io::READ_RING_RETAIN_BYTES;
+    /// Kernel ring state plus the idle block cache and return channel, both
+    /// bounded by `READ_RING_RETAIN_BYTES`, per ring.
+    const READ_RING_CHARGE_BYTES: usize =
+        32 * 1024 + 2 * super::nvmeof::live_io::READ_RING_RETAIN_BYTES;
+
+    /// The coordinator read memory this configuration can use.
+    fn read_memory_needed(&self) -> Result<usize, LocalDbError> {
         let grant_bytes = self
             .read_grants_per_owner
             .saturating_mul(super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES);
@@ -896,15 +901,25 @@ impl RemoteDatabaseConfig {
             .saturating_mul(super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES);
         let owner_bytes = grant_bytes
             .checked_add(owner_pin_bytes)
-            .and_then(|bytes| bytes.checked_mul(owners))
+            .and_then(|bytes| bytes.checked_mul(self.endpoints.len()))
             .ok_or_else(|| LocalDbError::new("read memory charge overflows"))?;
-        let needed = rings
-            .checked_mul(ring_bytes)
+        self.max_pending_reads
+            .checked_mul(Self::READ_RING_CHARGE_BYTES)
             .and_then(|bytes| bytes.checked_add(owner_bytes))
             .and_then(|bytes| bytes.checked_add(self.read_cache_bytes))
             .and_then(|bytes| bytes.checked_add(self.max_pending_read_bytes))
-            .ok_or_else(|| LocalDbError::new("read memory charge overflows"))?;
+            .ok_or_else(|| LocalDbError::new("read memory charge overflows"))
+    }
+
+    /// Refuse a ring pool whose read memory does not fit the coordinator read
+    /// memory allowance, so a high concurrency bound fails at open instead of
+    /// over-committing read memory.
+    fn validate_read_memory(&self) -> Result<(), LocalDbError> {
+        let needed = self.read_memory_needed()?;
         if needed > self.read_memory_allowance_bytes {
+            let owners = self.endpoints.len();
+            let rings = self.max_pending_reads;
+            let ring_bytes = Self::READ_RING_CHARGE_BYTES;
             return Err(LocalDbError::new(format!(
                 "read rings exceed the coordinator read memory allowance: {rings} rings x {ring_bytes} bytes, plus {} read_grants_per_owner x {} bytes and {} owner pins x {} bytes metadata per owner over {owners} owners, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes; raise read_memory_allowance_bytes to at least {needed}",
                 self.read_grants_per_owner,
@@ -994,7 +1009,6 @@ impl RemoteDatabaseConfig {
     /// inventories.
     pub fn validate(&self) -> Result<(), LocalDbError> {
         self.index.validate()?;
-        self.durable_cut.validate().map_err(LocalDbError::new)?;
         if !(1_000..=30_000).contains(&self.coordinator_lease_ms) {
             return Err(LocalDbError::new(format!(
                 "coordinator_lease_ms {} outside 1000..=30000",
@@ -2047,7 +2061,12 @@ impl RemoteDatabase {
         // untouched and no owner fenced. Trimming first is not possible: an
         // owner trim is fenced by the reserved generation itself. The soft
         // pressure signal after open is what keeps databases from getting here.
-        check_stream_bound(config.endpoints.len(), manifest.generations.len())?;
+        // Only generations that served get a stream (see `seed_positions`), so
+        // any number of failed opens leaves the bound alone.
+        check_stream_bound(
+            config.endpoints.len(),
+            fencing_generations::served_below(&manifest, manifest.next_generation).len(),
+        )?;
         // One durable replacement folds a previous reservation into Aborted,
         // appends Reserved(g) and advances the never-reused counter before ANY
         // owner may activate g. A failed partial fence is aborted by the next open.
@@ -2066,6 +2085,9 @@ impl RemoteDatabase {
             Some(OpenInterruption::AfterFences(count)) => Some(count),
             _ => None,
         };
+        // The authority's served retained generations: the streams this open
+        // loads and replays, and one recovery entry per served epoch.
+        let served_retained = fencing_generations::served_below(&manifest, epoch);
         #[cfg(not(any(test, feature = "test-utils")))]
         let fence_count = clients.len();
         #[cfg(any(test, feature = "test-utils"))]
@@ -2089,7 +2111,7 @@ impl RemoteDatabase {
                 .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("inventory sweep: {error}"))
                 })?;
-            let history =
+            let mut history =
                 fencing_generations::owner_history(partition, &entries, &manifest, epoch)?;
             // The tail of each retained older stream is what its owner reports;
             // nothing is derived from replay (see `seed_positions`).
@@ -2108,6 +2130,9 @@ impl RemoteDatabase {
                     ),
                 })
                 .collect();
+            // The tails above cover aborted reservations too, so that data in
+            // one fails the open. They hold none and get no stream.
+            history.retain(|generation| served_retained.binary_search(generation).is_ok());
             if let Some(metrics) = &live_metrics {
                 metrics.record_fence(super::nvmeof::live_metrics::LiveFenceEvidence {
                     partition: config.endpoints[node].partition,
@@ -2235,6 +2260,11 @@ impl RemoteDatabase {
             pool.raise_capacity(
                 clients.saturating_mul(config.read_grants_per_owner.saturating_add(1)),
             );
+            let archived = reports
+                .iter()
+                .map(|report| report.archive_owner_files)
+                .sum();
+            pending_read::warn_low_fd_limit(archived, reports.len());
         }
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
@@ -2256,9 +2286,6 @@ impl RemoteDatabase {
                 retained_streams.push((*partition, generation));
             }
         }
-        // The authority's served retained generations: the recovery plan writes
-        // one entry per served epoch older than this open's epoch.
-        let served_retained = fencing_generations::served_below(&manifest, epoch);
         // The cut record is checked before the table opens, so an old format
         // reports its named refusal before a region-version mismatch.
         let loaded_record = durable_cut::CutRecord::load(&path, config.storage.database, epoch)?;
@@ -2634,8 +2661,6 @@ impl RemoteDatabase {
         ));
         // The durable-cut actor starts only after offline trim maintenance below:
         // trim may rewrite the open-time record, which the actor then owns.
-        let durable_cut_config = config.durable_cut;
-        let fragment_bytes = config.storage.fragment_bytes;
         let durable_cut_targets: Vec<durable_cut::PollTarget> = config
             .endpoints
             .iter()
@@ -2800,10 +2825,7 @@ impl RemoteDatabase {
         )?;
         let cut = durable_cut::DurableCut::start(
             epoch,
-            durable_cut_config,
-            fragment_bytes,
             durable_cut_targets,
-            database.core.table.cuts().clone(),
             Some(Arc::clone(&database.core.publisher.shared)),
         )?;
         database
