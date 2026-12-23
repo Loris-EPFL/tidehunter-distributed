@@ -168,7 +168,7 @@ const PADDING: u64 = 120;
 const PAD_BASE: u64 = 1000;
 
 /// Value bytes of `sequence`: the fixture's one value shape for both sets.
-fn fill_value(sequence: u64) -> Vec<u8> {
+pub(super) fn fill_value(sequence: u64) -> Vec<u8> {
     vec![(sequence % 251) as u8; VALUE]
 }
 

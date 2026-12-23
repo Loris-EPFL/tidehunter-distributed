@@ -3742,7 +3742,7 @@ impl WalEntry {
 /// Decode one native WAL entry payload taken from a distributed member frame.
 ///
 /// The distributed value path verifies the member frame itself (its length
-/// header and the payload CRC the index carries) and then needs the native
+/// header and its CRC) and then needs the native
 /// entry decode. It is gated because only the distributed build has a caller, so
 /// native code generation is unchanged. A distributed member is a put
 /// (`Record`) or a delete (`Remove`); anything else — including a compressed

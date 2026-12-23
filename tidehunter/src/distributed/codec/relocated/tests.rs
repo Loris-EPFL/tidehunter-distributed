@@ -53,7 +53,7 @@ fn put(key: &'static [u8; 4], value: &'static [u8]) -> Mutation {
     }
 }
 
-/// The member payload after its 8-byte header: what `payload_crc` covers.
+/// The member payload after its 8-byte header: what the record CRC covers.
 fn payload(batch: &CompleteBatch, operation: usize) -> Vec<u8> {
     let descriptor = batch.record_descriptors()[operation];
     let start = descriptor.offset as usize + MEMBER_HEADER_LEN;

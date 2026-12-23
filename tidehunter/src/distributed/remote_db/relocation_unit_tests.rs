@@ -87,7 +87,6 @@ fn position(location_id: u32, offset: u64) -> VersionPosition {
         offset,
         4096,
         0,
-        0,
     )
     .expect("valid test position")
 }
