@@ -2571,20 +2571,8 @@ impl ControlContext {
                 // A rollover that would start past the cap is refused before
                 // the adoption is applied, so the request is all or nothing.
                 if lease_next {
-                    let next_file = log
-                        .next_live_grant_file_index()
-                        .map_err(TcpError::component)?;
-                    if next_file >= super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
-                        let config = log.config();
-                        return Err(TcpError::current_file_cap(
-                            super::super::nvmeof::CurrentFileCapExhausted {
-                                database: config.inventory.database,
-                                partition: config.partition,
-                                current_files: next_file,
-                                cap: super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
-                            },
-                        ));
-                    }
+                    log.check_next_grant_file_cap()
+                        .map_err(|error| self.map_lease_error(error))?;
                 }
                 let (adoption, profile) = log
                     .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
