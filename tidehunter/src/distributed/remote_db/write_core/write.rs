@@ -513,11 +513,14 @@ impl WriteCore {
                 !self.room.full(candidate, end, cold)
             })
             .ok_or_else(|| {
-                LocalDbError::with_kind(
+                let full = LocalDbError::with_kind(
                     std::io::ErrorKind::StorageFull,
                     "every owner WAL stream is full; relocation frees files, a reopen starts \
                      new streams",
-                )
+                );
+                // A refused copy ends the relocation pass; it must not stop
+                // the database, which still serves reads.
+                if cold { full.defer_relocation() } else { full }
             })
     }
 

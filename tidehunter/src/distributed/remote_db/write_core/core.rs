@@ -411,7 +411,10 @@ impl WriteCore {
         open: OpenState,
     ) -> Result<Arc<Self>, LocalDbError> {
         let admission = concurrent::Admission::for_open(&open);
-        // Admitted batches and the granted extents, with their padding.
+        // Admitted batches and the granted extents, with their padding. The
+        // owner is chosen before the admission wait, so writers blocked there
+        // add to it too: the reserve of four budgets covers about three
+        // budgets of such writers on one owner.
         let room = super::stream_room::StreamRoom::new(
             open.clients.len(),
             open.config.storage.wal_file_bytes,

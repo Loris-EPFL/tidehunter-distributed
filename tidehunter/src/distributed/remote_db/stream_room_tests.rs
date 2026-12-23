@@ -1,12 +1,13 @@
 //! Writes stop going to an owner whose WAL stream has no room left.
 
 use super::RemoteDatabase;
+use super::copy_durable_pass_tests as relocation;
 use super::pipeline_tests::Fixture;
 use super::write_core::write::owner_pin::on_owner;
 use crate::distributed::codec::Mutation;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use minibytes::Bytes;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const BYTE_LIMIT: u64 = 1 << 30;
 
@@ -69,4 +70,40 @@ fn a_full_owner_stream_gets_no_new_batch_and_a_full_database_refuses_without_sto
         .store(owner_1, Ordering::Relaxed);
     on_owner(1, || db.write_batch(vec![put(3)])).expect("write after room returns");
     assert!(present(&mut db, 3));
+}
+
+#[test]
+fn a_relocation_pass_with_every_owner_full_ends_without_stopping_the_database() {
+    let fixture = relocation::fixture_with_batch_bytes(relocation::shape(), 64 * 1024);
+    let db = relocation::open(&fixture);
+    let ks = relocation::fill(&db);
+    let read_survivors = || -> Vec<_> {
+        (0..relocation::SURVIVORS)
+            .map(|sequence| db.get(ks, &relocation::key(sequence)).expect("read"))
+            .collect()
+    };
+    let before = read_survivors();
+    assert!(before.iter().all(Option::is_some));
+    db.remote_for_test()
+        .write_core()
+        .room
+        .set_limits_for_test(1, u64::MAX / 8, 0);
+
+    let cancel = AtomicBool::new(false);
+    let refused = db
+        .remote_for_test()
+        .relocation_pass(false, &cancel)
+        .expect_err("the pass has live data to copy and no owner has room");
+    assert!(refused.defers_relocation(), "{refused}");
+    db.remote_for_test().background_relocation_pass(&cancel);
+    assert_eq!(read_survivors(), before);
+
+    // The database is healthy: it takes writes again once there is room.
+    db.remote_for_test()
+        .write_core()
+        .room
+        .set_limits_for_test(u64::MAX / 8, u64::MAX / 8, 0);
+    let mut batch = db.write_batch();
+    batch.write(ks, relocation::key(2000), vec![1; relocation::VALUE]);
+    batch.commit().expect("write after a deferred pass");
 }
