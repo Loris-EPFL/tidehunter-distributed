@@ -4014,9 +4014,8 @@ LIVE_NVME_COUNTERS = ("completed_read_ops", "completed_read_bytes", "completed_w
                       "metadata_requests", "namespace_connects",
                       "unknown_writes", "errors", "queue_ns", "queue_samples",
                       "submit_ns", "submit_samples", "cq_ns", "cq_samples",
-                      "control_ns", "control_samples", "validation_ns", "validation_samples",
-                      "publication_ns", "publication_samples",
-                      "namespace_setup_ns", "namespace_setup_samples", "read_io_ns", "read_io_samples",
+                      "control_ns", "control_samples",
+                      "namespace_setup_ns", "namespace_setup_samples",
                       "route_evidence_dropped", "fence_evidence_dropped")
 
 

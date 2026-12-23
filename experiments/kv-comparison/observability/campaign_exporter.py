@@ -52,8 +52,7 @@ LIVE_NVMEOF_FIELDS = (
     "completed_write_bytes", "recovery_read_ops", "recovery_read_bytes",
     "metadata_requests", "namespace_connects",
     "unknown_writes", "errors", "route_evidence_dropped", "fence_evidence_dropped")
-LIVE_NVMEOF_STAGES = (
-    "queue", "submit", "cq", "control", "validation", "publication", "namespace_setup", "read_io")
+LIVE_NVMEOF_STAGES = ("queue", "submit", "cq", "control", "namespace_setup")
 LIVE_NVMEOF_EXTRA_FIELDS = (
     "grant_misses", "grant_evictions", "copy_bytes_avoided",
     "lease_exchanges", "leased_frames",
@@ -141,11 +140,10 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
 # intervals, not nested.
 LEASED_PUT_STAGES = ("leased_put_admission", "leased_put_encode", "leased_put_submit",
                      "leased_put_completion", "leased_put_ack")
-# M2 inline stage: exported when a measured artifact carries it. It is not in the
-# required set, because artifacts recorded before the stage existed lack it, the
-# same compatibility rule as `nvme_completed` in the read diagnostic coverage.
-LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline", "grant_resolve",
-                            "delivery", "controller_connect", "controller_disconnect", "leased_write",
+# Exported when a measured artifact carries them, not required: artifacts
+# recorded before a stage existed lack it, the same compatibility rule as
+# `nvme_completed` in the read diagnostic coverage.
+LIVE_NVMEOF_EXTRA_STAGES = ("controller_connect", "controller_disconnect", "leased_write",
                             *LEASED_PUT_STAGES,
                             "extent_switch", "adoption_async", "adoption_settle")
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
@@ -177,7 +175,9 @@ ARCHIVE_LIVE_NVME_FIELDS = ("reserve_exchanges", "complete_exchanges", "payload_
                             "lane_poll_unsupported_grants")
 ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
                             "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace",
-                            "leased_put_readable_own", "leased_put_readable_prefix")
+                            "leased_put_readable_own", "leased_put_readable_prefix",
+                            "validation", "publication", "grant_resolve", "read_io",
+                            "read_io_inline", "delivery")
 ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth", "max_leased_flush_covered_frames",
                            "max_native_commits_in_flight", "lane_inflight_request_max",
                            "lane_inflight_op_max")
@@ -1181,9 +1181,7 @@ LIVE_NVME_WRITE_COUNTERS = {
     "read_enters",
     "adopt_close_scan_bytes", "extent_preleases", "extent_switch_waits",
     *LIVE_NVME_WRITE_SHARED_CLOCKS, *LIVE_NVME_WRITE_SHARED_SAMPLES,
-    *(stage + suffix for stage in ("queue", "submit", "cq", "control", "validation",
-                                   "publication", "namespace_setup", "read_io", "read_io_inline",
-                                   "delivery",
+    *(stage + suffix for stage in ("queue", "submit", "cq", "control", "namespace_setup",
                                    "controller_connect", "controller_disconnect", "leased_write",
                                    *LEASED_PUT_STAGES,
                                    "extent_switch", "adoption_async", "adoption_settle")

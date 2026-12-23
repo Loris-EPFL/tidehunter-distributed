@@ -777,12 +777,6 @@ READ_COUNTER_METRICS = {
     "submit_samples": "tidehunter_nvmeof_live_submit_samples_total",
     "submit_seconds": "tidehunter_nvmeof_live_submit_seconds_total",
     "read_enters": "tidehunter_nvmeof_live_read_enters_total",
-    "read_io_samples": "tidehunter_nvmeof_live_read_io_samples_total",
-    "read_io_seconds": "tidehunter_nvmeof_live_read_io_seconds_total",
-    "read_io_inline_samples":
-        "tidehunter_nvmeof_live_read_io_inline_samples_total",
-    "read_io_inline_seconds":
-        "tidehunter_nvmeof_live_read_io_inline_seconds_total",
     "copy_bytes_avoided": "tidehunter_nvmeof_live_copy_bytes_avoided_total",
     "read_eio_retries": "tidehunter_nvmeof_live_read_eio_retries_total",
     "read_eio_exhausted": "tidehunter_nvmeof_live_read_eio_exhausted_total",
@@ -956,8 +950,7 @@ def _read_counter_deltas(before, after):
         if field.endswith("_seconds"):
             output[field[:-len("_seconds")] + "_ns"] = int(round(delta * 1e9))
         elif field in ("grant_misses", "grant_evictions", "submit_samples",
-                       "read_enters", "read_io_samples",
-                       "read_io_inline_samples", "copy_bytes_avoided",
+                       "read_enters", "copy_bytes_avoided",
                        "read_eio_retries", "read_eio_exhausted",
                        "leased_packed_page_deferrals",
                        "leased_packed_page_overlap_waits"):
@@ -3096,8 +3089,7 @@ PARALLEL_REPORT_COLUMNS = (
     "frame_packing",
     "grant_misses", "grant_evictions",
     "lane_cpu_share", "lane_cpu_seconds", "submit_samples", "submit_ns",
-    "read_enters", "read_io_samples", "read_io_ns",
-    "read_io_inline_samples", "read_io_inline_ns", "copy_bytes_avoided",
+    "read_enters", "copy_bytes_avoided",
     "read_eio_retries", "read_eio_exhausted",
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits",
@@ -3337,10 +3329,6 @@ def _paper_phase_rows(result, spec, job):
             "submit_samples": phase.get("submit_samples"),
             "submit_ns": phase.get("submit_ns"),
             "read_enters": phase.get("read_enters"),
-            "read_io_samples": phase.get("read_io_samples"),
-            "read_io_ns": phase.get("read_io_ns"),
-            "read_io_inline_samples": phase.get("read_io_inline_samples"),
-            "read_io_inline_ns": phase.get("read_io_inline_ns"),
             "copy_bytes_avoided": phase.get("copy_bytes_avoided"),
             "read_eio_retries": phase.get("read_eio_retries"),
             "read_eio_exhausted": phase.get("read_eio_exhausted"),

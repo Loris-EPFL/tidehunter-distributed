@@ -1358,13 +1358,6 @@ impl RemoteDatabase {
         &self.keyspaces
     }
 
-    pub fn live_nvmeof_stats(&self) -> Option<super::nvmeof::live_metrics::LiveNvmeStats> {
-        self.core
-            .live_metrics
-            .as_ref()
-            .map(|metrics| metrics.snapshot())
-    }
-
     /// Summed byte tail of the serving owner streams, the snapshot cadence
     /// current position.
     pub(crate) fn owner_stream_tail_bytes(&self) -> u64 {
@@ -2535,17 +2528,9 @@ impl RemoteDatabase {
         Ok(database)
     }
 
-    pub fn epoch(&self) -> u64 {
-        self.core.epoch
-    }
-
     /// The database identity provisioned at this path's first open.
     pub fn database_id(&self) -> [u8; 16] {
         self.core.config.storage.database
-    }
-
-    pub fn validate_cached_read(&self) -> Result<(), LocalDbError> {
-        self.ensure_healthy()
     }
 
     fn ensure_healthy(&self) -> Result<(), LocalDbError> {
@@ -2566,12 +2551,6 @@ impl RemoteDatabase {
 
     pub fn drain(&self) -> Result<(), LocalDbError> {
         self.core.drain()
-    }
-
-    /// Write one batch and wait for its publication. Each call is a new write:
-    /// a repeat after an unknown outcome is a second write with a later version.
-    pub fn write_batch(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
-        self.core.write(mutations, None)
     }
 
     /// The value of `key` at `cut`, given what the index names for it.
@@ -3157,27 +3136,6 @@ impl RemoteDatabase {
         }
     }
 
-    /// The live read: a scalar lookup at the live cut (every inserted entry
-    /// behind the batch fence), which may fill the native per-cell LRU from the
-    /// member it fetched.
-    pub fn get(&mut self, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>, LocalDbError> {
-        self.get_at_cut(ks, key, self.core.table.live_cut(), true)
-    }
-
-    pub fn get_many(
-        &mut self,
-        ks: KeySpace,
-        keys: &[Vec<u8>],
-    ) -> Result<Vec<Option<Bytes>>, LocalDbError> {
-        self.get_many_at_cut(ks, keys, self.core.table.live_cut(), None, true)?
-            .into_iter()
-            .collect()
-    }
-
-    pub fn exists(&mut self, ks: KeySpace, key: &[u8]) -> Result<bool, LocalDbError> {
-        self.exists_at_cut(ks, key, self.core.table.live_cut())
-    }
-
     /// One native snapshot pass: flushes the cells that are stale by value-byte
     /// distance and stores one control region when the flush frontier advanced.
     /// The pass outcome ([`StoredSnapshot`]) is crate-internal; callers outside
@@ -3185,31 +3143,8 @@ impl RemoteDatabase {
     pub fn flush_index(&self) -> Result<(), LocalDbError> {
         self.core.flush_index().map(|_| ())
     }
-    pub fn pipeline_stats(&self) -> PipelineStats {
-        self.core.pipeline_stats()
-    }
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.core.stats.recovery()
-    }
-    /// Durable-cut progress of this epoch; `enabled` is false after shutdown.
-    pub fn durable_cut_stats(&self) -> DurableCutStats {
-        self.core.durable_cut_stats()
-    }
-    pub fn authority_write_stats(&self) -> AuthorityWriteStats {
-        self.core.authority_write_stats()
-    }
-    /// Arm a fresh bounded write profile after warm-up, once the admitted
-    /// writes have drained.
-    pub fn arm_write_profile(&self, limit: usize) -> Result<(), LocalDbError> {
-        self.core.arm_write_profile(limit)
-    }
-    /// Capture partial opt-in write profiles after all admitted writes have drained.
-    /// With a zero limit, this returns without issuing any diagnostic RPC.
-    pub fn finish_write_profile(&self) -> Result<(), LocalDbError> {
-        self.core.finish_write_profile()
-    }
-    pub fn read_cache_stats(&self) -> ReadCacheStats {
-        self.core.read_cache.stats()
     }
     /// Enable private Sui checkpoint cache policy using live shape names.
     pub(super) fn configure_sui_read_cache(&mut self) {
@@ -3271,9 +3206,6 @@ impl RemoteDatabase {
             .collect()
     }
 
-    pub fn stats(&self) -> LocalDbStats {
-        self.core.database_stats()
-    }
     pub fn storage_stats(&self) -> Result<PartitionStats, LocalDbError> {
         let mut total = PartitionStats::default();
         for (_, stats) in self.storage_stats_by_partition()? {
@@ -3941,6 +3873,8 @@ fn receive<T>(pending: Pending<T>) -> Result<T, LocalDbError> {
 mod sui_adapter_tests;
 #[cfg(test)]
 mod sui_write_gate_tests;
+#[cfg(test)]
+mod test_access;
 #[cfg(test)]
 mod tests;
 

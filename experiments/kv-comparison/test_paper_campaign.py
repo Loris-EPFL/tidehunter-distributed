@@ -2168,8 +2168,6 @@ class PerPhaseReadCounterTest(unittest.TestCase):
             "tidehunter_nvmeof_live_submit_samples_total 500",
             "tidehunter_nvmeof_live_submit_seconds_total 1.0",
             "tidehunter_nvmeof_live_read_enters_total 20",
-            "tidehunter_nvmeof_live_read_io_samples_total 30",
-            "tidehunter_nvmeof_live_read_io_seconds_total 2.5",
             "tidehunter_nvmeof_live_max_leased_in_flight 9",
         ])
         response = mock.MagicMock()
@@ -2190,7 +2188,6 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         self.assertEqual(deltas["grant_misses"], 5)
         self.assertNotIn("write_inline_fallbacks", deltas)
         self.assertEqual(deltas["submit_ns"], 5_000_000_000)
-        self.assertEqual(deltas["read_io_ns"], 5_000_000_000)
         self.assertEqual(deltas["submit_samples"], 5)
 
     def test_thread_cpu_delta_reports_lane_share(self):
