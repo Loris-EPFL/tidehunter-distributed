@@ -19,6 +19,12 @@ MIB = 1024 * 1024
 # the live-extent headroom used by the paper windows.
 PAPER_FRAGMENT_BYTES = 1024 * MIB - 4096
 PAPER_WAL_FILE_BYTES = 10 * PAPER_FRAGMENT_BYTES
+# Every value and batch native takes with its default 128 MiB fragment, with the
+# distributed batch and frame headers around it, fits one batch, one group and
+# one fragment.
+MAX_BATCH_BYTES = 128 * MIB + 4096
+MAX_GROUP_BYTES = MAX_BATCH_BYTES + 4096
+VALUE_FRAGMENT_BYTES = 160 * MIB
 HARDWARE_TRANSPORTS = ('efa', 'efa-direct', 'efa-native')
 SOFTWARE_TRANSPORTS = ('fabric-tcp', 'fabric-tcp-native')
 TRUSTED_TRANSPORTS = ('efa-native', 'fabric-tcp-native')
@@ -279,13 +285,13 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
         database = uuid.uuid4()
         slug = hashlib.sha256(namespace.encode()).hexdigest()[:16]
         owner_geometry = {
-            'harness': (16 * MIB, 256 * MIB),
-            'engine_default': (128 * MIB, 10240 * MIB),
+            'harness': (VALUE_FRAGMENT_BYTES, 2 * VALUE_FRAGMENT_BYTES),
+            'engine_default': (VALUE_FRAGMENT_BYTES, 10240 * MIB),
             'paper': (PAPER_FRAGMENT_BYTES, PAPER_WAL_FILE_BYTES),
         }[owner_wal]
         storage = dict(partitions=list(range(owners)),
-            batch_limits=dict(max_operations=65536, max_encoded_bytes=8*MIB),
-            group_limits=dict(max_batches=64, max_encoded_bytes=12*MIB),
+            batch_limits=dict(max_operations=65536, max_encoded_bytes=MAX_BATCH_BYTES),
+            group_limits=dict(max_batches=64, max_encoded_bytes=MAX_GROUP_BYTES),
             fragment_bytes=owner_geometry[0],
             wal_file_bytes=owner_geometry[1],
             max_batches_per_partition=1000000,

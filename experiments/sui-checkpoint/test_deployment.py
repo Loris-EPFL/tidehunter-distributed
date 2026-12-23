@@ -74,15 +74,19 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
                 self.assertTrue(value['host_nqn'].startswith('nqn.'))
             self.assertFalse(REMOVED & set(database))
             self.assertEqual(database['storage']['fragment_bytes'], {
-                'harness': 16 * deployment.MIB,
-                'engine_default': 128 * deployment.MIB,
+                'harness': deployment.VALUE_FRAGMENT_BYTES,
+                'engine_default': deployment.VALUE_FRAGMENT_BYTES,
                 'paper': deployment.PAPER_FRAGMENT_BYTES,
             }[wal])
             self.assertEqual(database['storage']['wal_file_bytes'], {
-                'harness': 256 * deployment.MIB,
+                'harness': 2 * deployment.VALUE_FRAGMENT_BYTES,
                 'engine_default': 10240 * deployment.MIB,
                 'paper': deployment.PAPER_WAL_FILE_BYTES,
             }[wal])
+            # A native default fragment's largest entry fits a batch.
+            self.assertGreaterEqual(
+                database['storage']['batch_limits']['max_encoded_bytes'],
+                128 * deployment.MIB + 12)
             expected_live = 'rdma' if canonical['kind'] == 'ofi' and \
                 canonical['fabric']['backend'] == 'verbs' else 'tcp'
             for node in (row for row in nodes if row['namespace'] == namespace):
