@@ -190,13 +190,20 @@ pub(crate) fn encode(
     Ok(len)
 }
 
+/// The CRC field of an encoded frame's header.
+pub(crate) fn header_crc(frame: &[u8]) -> u32 {
+    u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]])
+}
+
 /// Write bytes `from..from + out.len()` of the frame [`encode`] writes for
 /// these batches, so a frame larger than one write buffer goes out in pieces.
-/// The range ends inside the frame. Nothing is written on an error.
+/// `crc` is [`frame_crc`] of this frame at `offset`; the caller computes it
+/// once for all pieces. The range ends inside the frame. Nothing is written on
+/// an error.
 pub(crate) fn encode_range(
-    stream: &Stream,
     offset: u64,
     batches: &[BatchSource<'_>],
+    crc: u32,
     from: usize,
     out: &mut [u8],
 ) -> Result<(), FrameError> {
@@ -215,7 +222,7 @@ pub(crate) fn encode_range(
     // At most `MAX_BODY_BYTES`, so it fits.
     let body = (len - FRAME_HEADER_LEN) as u32;
     put(0, &body.to_be_bytes());
-    put(4, &frame_crc(stream, offset, body, batches).to_be_bytes());
+    put(4, &crc.to_be_bytes());
     let mut at = FRAME_HEADER_LEN;
     for batch in batches {
         // At most `COUNT_MASK`, checked by `check_frame`.

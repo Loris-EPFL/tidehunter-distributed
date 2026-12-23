@@ -219,7 +219,7 @@ impl LiveGroupDescriptor {
             .collect::<Result<Vec<_>, GroupError>>()?;
         let descriptor = Self {
             frame_len: u32::try_from(frame.len()).map_err(|_| GroupError::TooLarge)?,
-            frame_crc: u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]),
+            frame_crc: crate::distributed::frame::header_crc(&frame),
             batches,
         };
         Ok((descriptor, frame))

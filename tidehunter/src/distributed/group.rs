@@ -191,16 +191,16 @@ impl LiveFrame {
         Ok(())
     }
 
-    /// Fill `out` with bytes `from..from + out.len()` of the frame at `offset`
-    /// of `stream`.
+    /// Fill `out` with bytes `from..from + out.len()` of the frame at `offset`,
+    /// whose [`Self::crc`] is `crc`.
     pub(crate) fn encode_range_into(
         &self,
-        stream: &Stream,
         offset: u64,
+        crc: u32,
         from: usize,
         out: &mut [u8],
     ) -> Result<(), GroupError> {
-        frame::encode_range(stream, offset, &sources(&self.batches), from, out)?;
+        frame::encode_range(offset, &sources(&self.batches), crc, from, out)?;
         Ok(())
     }
 
