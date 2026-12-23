@@ -120,7 +120,7 @@ impl WriteCore {
 /// and stores that count in `core.retirement_left`. A later call takes them.
 pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     core: &WriteCore,
-    sessions: &mut OwnerSessions<'_>,
+    sessions: &mut OwnerSessions<&WriteCore>,
 ) -> Result<u64, LocalDbError> {
     let snapshot = take_snapshot(core)?;
     if snapshot.callback_starts.values().all(|&from| from == 0) {

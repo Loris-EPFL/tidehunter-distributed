@@ -1641,6 +1641,10 @@ pub struct RemoteDatabase {
     /// The one DMA reaper of detached live write queues (W1), joined by
     /// `Drop::drop`.
     resume_reaper: super::tcp::ResumeReaper,
+    /// The sessions of the owner counter reads, opened at the first read and
+    /// dropped by the engine close.
+    stats_sessions:
+        Mutex<Option<owner_sessions::OwnerSessions<Arc<write_core::core::WriteCore>>>>,
     // The shared core joins every worker before this directory lock is dropped.
     _lock: DbLock,
 }
@@ -2758,6 +2762,7 @@ impl RemoteDatabase {
             reader,
             lease,
             resume_reaper,
+            stats_sessions: Mutex::new(None),
             _lock: lock,
         };
         // Offline fencing-generation maintenance (L1): no handle escaped, no
@@ -3492,8 +3497,7 @@ impl RemoteDatabase {
     }
     pub fn storage_stats(&self) -> Result<PartitionStats, LocalDbError> {
         let mut total = PartitionStats::default();
-        for owner in self.owner_storage_stats() {
-            let (_, stats) = owner?;
+        for (_, stats) in self.storage_stats_by_partition()? {
             total.appended_groups += stats.appended_groups;
             total.persistence_barriers += stats.persistence_barriers;
             total.namespace_syncs += stats.namespace_syncs;
@@ -3515,24 +3519,32 @@ impl RemoteDatabase {
 
     /// Owner persistence counters of each owner, in endpoint order.
     pub fn storage_stats_by_partition(&self) -> Result<Vec<(u32, PartitionStats)>, LocalDbError> {
-        self.owner_storage_stats().collect()
-    }
-
-    fn owner_storage_stats(
-        &self,
-    ) -> impl Iterator<Item = Result<(u32, PartitionStats), LocalDbError>> + '_ {
         // Sessions of their own: a counter read never waits for the frames and
-        // adoptions in flight on the write workers.
-        let mut sessions = owner_sessions::OwnerSessions::new(&self.core);
-        self.core
+        // adoptions in flight on the write workers. The set is taken out, so no
+        // lock is held during the requests; a concurrent read opens its own.
+        let kept = self.stats_sessions.lock().take();
+        let mut sessions = kept.unwrap_or_else(|| {
+            owner_sessions::OwnerSessions::new(Arc::clone(&self.core))
+        });
+        let read = self
+            .core
             .config
             .endpoints
             .iter()
             .enumerate()
-            .map(move |(node, endpoint)| {
+            .map(|(node, endpoint)| {
                 let stats = sessions.get(node)?.stats();
-                Ok((endpoint.partition, stats.map_err(LocalDbError::component)?))
+                match stats {
+                    Ok(stats) => Ok((endpoint.partition, stats)),
+                    Err(error) => {
+                        sessions.close(node);
+                        Err(LocalDbError::component(error))
+                    }
+                }
             })
+            .collect();
+        let _replaced = self.stats_sessions.lock().replace(sessions);
+        read
     }
     pub fn shutdown(&self) -> Result<(), LocalDbError> {
         // Renewals run through the Seal; see `close_engine`.
