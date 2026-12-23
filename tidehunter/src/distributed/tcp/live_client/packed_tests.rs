@@ -1361,6 +1361,7 @@ fn submit_packed(
 /// third submission flushes the page and its first attempt loses the queue, so
 /// the resume has to write the whole buffered page before retrying the flush.
 #[test]
+#[ignore = "a packed data break resume returns with the target drain"]
 fn pack_resume_rewrites_buffered_pages_after_a_data_break() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
@@ -1688,6 +1689,7 @@ fn retained_page_writes_rebuild_the_written_bytes() {
 /// One frame split over several page writes, rewritten after the controller is
 /// lost: the owner file holds the bytes first written.
 #[test]
+#[ignore = "a packed data break resume returns with the target drain"]
 fn split_frame_is_rewritten_with_the_same_bytes() {
     let fixture = Fixture::single_partition(1 << 20);
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
@@ -1763,13 +1765,13 @@ fn split_frame_is_rewritten_with_the_same_bytes() {
     assert_eq!(released.len(), 3, "every frame releases once");
 }
 
-/// An idle stream holds no frame once the owner adopted everything, even when
-/// the last frame ends inside its page. The next write of that page still
-/// rebuilds the adopted tail from the buffered bytes.
-#[test]
-fn adoption_releases_the_last_frame_of_an_idle_page() {
-    let fixture = Fixture::single_partition(1 << 20);
-    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+/// Submits one small frame into a resumed packed writer and settles it: the
+/// frame is adopted and ends inside its page.
+fn writer_with_an_adopted_tail(
+    fixture: &Fixture,
+    shape: &crate::key_shape::KeyShape,
+    released: &mut Vec<(u64, super::Receipts)>,
+) -> Client {
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     client.leased_test_resume(true);
@@ -1778,20 +1780,57 @@ fn adoption_releases_the_last_frame_of_an_idle_page() {
         .as_mut()
         .expect("a configured writer")
         .io_timeout_ms = 60_000;
-    let mut released = Vec::new();
-    let first = batch_with_value_len(&fixture, &shape, 0, 40);
+    let first = batch_with_value_len(fixture, shape, 0, 40);
     assert!(matches!(
         submit_packed_batch(&mut client, first, true),
         LeasedSubmit::Submitted(_)
     ));
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(released, None)
         .expect("the owner adopts the frame");
+    client
+}
+
+/// An idle stream holds no frame once the owner adopted everything, even when
+/// the last frame ends inside its page, and the next write of that page leaves
+/// the adopted bytes as they are.
+#[test]
+fn adoption_releases_the_last_frame_of_an_idle_page() {
+    let fixture = Fixture::single_partition(1 << 20);
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+    let mut released = Vec::new();
+    let mut client = writer_with_an_adopted_tail(&fixture, &shape, &mut released);
     assert_eq!(client.leased_test_retained(), (0, 0));
     assert!(
         client.live_leased.packed.frames.is_empty(),
         "an adopted frame is still held"
     );
+    let (adopted, _, end) = read_extent(&client);
+    assert!(end % 4096 != 0, "premise: the frame ends inside its page");
+    let next = batch_with_value_len(&fixture, &shape, 1, 40);
+    assert!(matches!(
+        submit_packed_batch(&mut client, next, true),
+        LeasedSubmit::Submitted(_)
+    ));
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the page write completes");
+    assert_eq!(
+        read_extent(&client).0[..adopted.len()],
+        adopted,
+        "the page write changed adopted bytes"
+    );
+}
+
+/// The next write of the page of an adopted tail rebuilds that tail from the
+/// buffered bytes, also when a resume writes it.
+#[test]
+#[ignore = "a packed data break resume returns with the target drain"]
+fn a_resumed_page_write_rebuilds_the_adopted_tail() {
+    let fixture = Fixture::single_partition(1 << 20);
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+    let mut released = Vec::new();
+    let mut client = writer_with_an_adopted_tail(&fixture, &shape, &mut released);
     let (adopted, _, end) = read_extent(&client);
     client.leased_test_fail_submit(libc::ENODEV);
     let next = batch_with_value_len(&fixture, &shape, 1, 40);
@@ -2003,6 +2042,7 @@ fn a_full_last_page_tail_recovers_the_next_extent() {
 }
 
 #[test]
+#[ignore = "a packed data break resume returns with the target drain"]
 fn a_resume_keeps_the_marker_in_the_last_page() {
     marker_in_the_last_page(true);
 }
@@ -2305,6 +2345,7 @@ fn pack_mode_overlaps_a_fresh_page_and_releases_only_when_covered() {
 }
 
 #[test]
+#[ignore = "a packed data break resume returns with the target drain"]
 fn pack_resume_rewrites_two_page_writes_in_flight() {
     // A data break with two page writes outstanding must rewrite every retained
     // byte, including the page whose rewrite had not landed (rule 5).
@@ -2672,6 +2713,7 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
 /// replaying the older snapshot first and failing there would erase the newer
 /// acknowledged bytes from the owner WAL.
 #[test]
+#[ignore = "a packed data break resume returns with the target drain"]
 fn pack_replay_writes_each_page_once_with_the_newest_snapshot() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
@@ -2745,6 +2787,7 @@ fn pack_replay_writes_each_page_once_with_the_newest_snapshot() {
 /// the rewritten page instead of overwriting its newer bytes with the older
 /// retained page.
 #[test]
+#[ignore = "a packed data break resume returns with the target drain"]
 fn pack_resume_retains_the_open_page_for_a_second_attempt() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();

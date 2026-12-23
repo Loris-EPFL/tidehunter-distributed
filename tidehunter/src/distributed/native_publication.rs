@@ -18,7 +18,7 @@ use super::hybrid::location::LocationTable;
 use super::hybrid::position::VersionPosition;
 use super::hybrid::table::{HybridTable, PublishedMutation};
 use super::storage::{DurableBatch, LocalDbError};
-use super::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
+use super::types::{BatchVersion, PhysicalValueAddress};
 use smallvec::SmallVec;
 use std::convert::Infallible;
 use std::fmt;
@@ -69,7 +69,15 @@ pub(crate) fn publish(
             .insert_published(&[], u64::from(receipt.address().len))
             .map_err(NativePublicationError::Install);
     }
-    let members = published_members(batch, version, receipt.address(), table.locations())?;
+    // Filled in place: returning the inline rows would copy them twice.
+    let mut members = SmallVec::new();
+    published_members(
+        &mut members,
+        batch,
+        version,
+        receipt.address(),
+        table.locations(),
+    )?;
     table
         .insert_published(&members, u64::from(receipt.address().len))
         .map_err(NativePublicationError::Install)
@@ -81,11 +89,12 @@ pub(crate) fn publish(
 /// CRC-32 of its payload computed at encode time, which a reader verifies
 /// without the `BatchId` that the member's identity checksum needs.
 fn published_members<'a, E>(
+    members: &mut SmallVec<[PublishedMutation<'a>; 16]>,
     batch: &'a CompleteBatch,
     version: BatchVersion,
     address: PhysicalValueAddress,
     locations: &LocationTable,
-) -> Result<SmallVec<[PublishedMutation<'a>; 16]>, NativePublicationError<E>> {
+) -> Result<(), NativePublicationError<E>> {
     let location_id = locations
         .location_id(address.partition, address.segment_generation)
         .ok_or_else(|| {
@@ -94,13 +103,15 @@ fn published_members<'a, E>(
                 address.partition, address.segment_generation
             )))
         })?;
-    let mut members = SmallVec::with_capacity(batch.mutations().len());
+    members.reserve(batch.mutations().len());
     for (index, mutation) in batch.mutations().iter().enumerate() {
         let reference = batch
             .record_reference(address, index)
             .map_err(NativePublicationError::Codec)?;
         let descriptor = reference.descriptor;
-        let payload_crc = member_payload_crc(batch, &descriptor)?;
+        let payload_crc = batch
+            .member_payload_crc(&descriptor)
+            .ok_or(NativePublicationError::InvalidRouting)?;
         let key = mutation
             .point_key()
             .ok_or(NativePublicationError::InvalidRouting)?;
@@ -123,7 +134,7 @@ fn published_members<'a, E>(
             },
         });
     }
-    Ok(members)
+    Ok(())
 }
 
 /// The index positions the members of `batch` take when it is stored at
@@ -142,35 +153,15 @@ pub(crate) fn member_positions(
             .record_reference(address, index)
             .map_err(NativePublicationError::Codec)?
             .descriptor;
-        let crc = member_payload_crc(batch, &descriptor)?;
+        let crc = batch
+            .member_payload_crc(&descriptor)
+            .ok_or(NativePublicationError::InvalidRouting)?;
         let member_address =
             crate::distributed::types::OwnerPosition::member_address(address, descriptor)
                 .ok_or(NativePublicationError::InvalidRouting)?;
         positions.push((member_address, crc));
     }
     Ok(positions)
-}
-
-/// CRC-32 over one member's native entry bytes, after its member header.
-fn member_payload_crc<E>(
-    batch: &CompleteBatch,
-    descriptor: &RecordDescriptor,
-) -> Result<u32, NativePublicationError<E>> {
-    // A batch built in this process already hashed the entry.
-    if let Some(crc) = batch.member_crc(descriptor.operation_index) {
-        return Ok(crc);
-    }
-    // `[len u32][identity checksum u32]`, codec member header.
-    const MEMBER_HEADER_LEN: usize = 4 + 4;
-    let start = descriptor.offset as usize + MEMBER_HEADER_LEN;
-    let end = descriptor.offset as usize + descriptor.len as usize;
-    let payload = batch
-        .encoded()
-        .get(start..end)
-        .ok_or(NativePublicationError::InvalidRouting)?;
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(payload);
-    Ok(crc.finalize())
 }
 
 #[derive(Debug)]

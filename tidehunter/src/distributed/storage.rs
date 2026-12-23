@@ -37,12 +37,14 @@ use std::time::{Duration, Instant};
 const REGISTRATION: &str = "partition-registration-v5";
 const OLD_REGISTRATION: &str = "partition-registration-v4";
 const SEAL: &str = "partition-seal-v5";
-const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+/// Bound of one metadata file. The largest is the authority manifest at the
+/// stream bound: about 8 MiB.
+const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const LIVE_REGISTRATION: &str = "partition-live-nvmeof-v1";
 const LIVE_FRONTIER: &str = "partition-live-frontier-v1";
 /// Exclusive end of the 45-bit stream offset space: a frame must end below
 /// this bound so its start offset fits the V5 packed address.
-const MAX_STREAM_END: u64 = 1u64 << 45;
+pub(crate) const MAX_STREAM_END: u64 = 1u64 << 45;
 
 /// Refuses a frame whose exclusive end reaches the 45-bit offset bound.
 fn check_stream_end(start: u64, len: u64) -> Result<(), StorageError> {
@@ -88,8 +90,7 @@ use write_profile::{WriteStage, WriteTiming, duration_ns};
 
 /// Full static inventory for one database epoch, copied durably to every node.
 /// The caller must hold the unique database authority; this is not a consensus
-/// service. Placement is deterministic by original operation identity, so a retry
-/// cannot silently choose a different partition in this inventory.
+/// service. A batch may be on any partition of the inventory.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StaticInventory {
     pub database: [u8; 16],
@@ -109,26 +110,6 @@ impl StaticInventory {
             ));
         }
         Ok(())
-    }
-
-    /// The owner an operation id hashes to. A write may instead go to a second
-    /// owner the writer picks, so this is not where an existing batch lives.
-    pub fn partition_for(&self, id: BatchId) -> Result<u32, StorageError> {
-        self.validate()?;
-        self.partition_for_validated(id)
-    }
-
-    /// Reuse an inventory whose immutable partition ordering was validated on
-    /// open; foreign identities remain rejected on every placement.
-    pub(crate) fn partition_for_validated(&self, id: BatchId) -> Result<u32, StorageError> {
-        if id.database != self.database {
-            return Err(StorageError::WrongDatabase);
-        }
-        // Stable across hosts/restarts; not std::hash's process-specific seed.
-        let hash = id.operation.iter().fold(0xcbf29ce484222325u64, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-        });
-        Ok(self.partitions[(hash % self.partitions.len() as u64) as usize])
     }
 }
 
@@ -395,12 +376,8 @@ const ADOPTION_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// request.
 pub(crate) const ADOPTION_ROUND_FRAMES: usize = 32;
 const ADOPTION_ROUND_BYTES: u64 = 8 * 1024 * 1024;
-
-struct PlannedLiveFrame {
-    start: u64,
-    len: u64,
-    probe: Result<u32, StorageError>,
-}
+/// First fill of a round's read; it doubles while the round wants more frames.
+const ADOPTION_READ_STEP: usize = 256 * 1024;
 
 struct ValidatedLiveFrame {
     group: CompleteGroup,
@@ -422,7 +399,7 @@ enum LiveFrameStep {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum LivePausePoint {
     ScanSnapshot,
-    FrameProbe,
+    RoundRead,
     ValidateUnlocked,
     ValidatedBeforePublish,
     CloseSuffix,
@@ -574,12 +551,16 @@ pub(crate) struct LiveTestDiagnostics {
     exports: Vec<LiveTestExport>,
     dropped_exports: u64,
     pub adoption: LiveTestAdoption,
+    /// Replaces `MAX_UNRETIRED_FILES_PER_OWNER`.
+    pub file_cap: Option<u64>,
 }
 
 #[cfg(test)]
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct LiveTestAdoption {
     pub bytes: u64,
+    /// File bytes the rounds read.
+    pub read_bytes: u64,
     pub frames: u64,
     pub rounds: u64,
     pub validate_wall_ns: u64,
@@ -928,10 +909,6 @@ impl PartitionLog {
             || !config.wal_file_bytes.is_multiple_of(4096)
             || config.wal_file_bytes > i64::MAX as u64
             || config.wal_file_bytes >= MAX_STREAM_END
-            || config
-                .wal_file_bytes
-                .checked_mul(super::nvmeof::MAX_CURRENT_FILES_PER_OWNER)
-                .is_none_or(|end| end >= MAX_STREAM_END)
             || max_frame >= (1 << 30)
             || max_frame as u64 > config.fragment_bytes
         {
@@ -1281,11 +1258,9 @@ impl PartitionLog {
             let Some(writer) = state.writer.as_ref() else {
                 return Ok(None);
             };
+            self.check_file_cap(&state, target)?;
             (target, previous, writer.external_file_preparer())
         };
-        if target >= super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
-            return Err(Self::current_file_cap_exhausted(config, target));
-        }
         let prepare_ensure_span = super::owner_events::OwnerEventSpan::new(
             super::owner_events::OwnerEventKind::PrepareEnsureStart,
             super::owner_events::OwnerEventKind::PrepareEnsureEnd,
@@ -1573,16 +1548,36 @@ impl PartitionLog {
         Ok((extent, profile, true))
     }
 
-    /// Typed refusal for a current-generation file at or beyond the per-owner
-    /// cap. `file_index` is the refused file, so the owner already holds
-    /// `file_index` current files (indices `0..file_index`).
-    fn current_file_cap_exhausted(config: &PartitionConfig, file_index: u64) -> StorageError {
-        StorageError::CurrentFileCapExhausted(super::nvmeof::CurrentFileCapExhausted {
-            database: config.inventory.database,
-            partition: config.partition,
-            current_files: file_index,
-            cap: super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
-        })
+    /// Refuses current-generation file `file` when the files below it that are
+    /// not retired already fill the per-owner cap. Every retired file lies
+    /// below the allocator.
+    fn check_file_cap(&self, state: &State, file: u64) -> Result<(), StorageError> {
+        let config = self.config();
+        let retired = state
+            .wal_root
+            .as_ref()
+            .map_or(0, |root| root.retired.file_count(config.wal_file_bytes));
+        let held = file.saturating_sub(retired);
+        let cap = super::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER;
+        #[cfg(test)]
+        let cap = state.live_test_diagnostics.file_cap.unwrap_or(cap);
+        if held < cap {
+            return Ok(());
+        }
+        Err(StorageError::CurrentFileCapExhausted(
+            super::nvmeof::CurrentFileCapExhausted {
+                database: config.inventory.database,
+                partition: config.partition,
+                current_files: held,
+                cap,
+            },
+        ))
+    }
+
+    /// [`Self::check_file_cap`] of the file the next live grant would start in.
+    pub(crate) fn check_next_grant_file_cap(&self) -> Result<(), StorageError> {
+        let file = self.next_live_grant_file_index()?;
+        self.check_file_cap(&self.state.lock(), file)
     }
 
     /// Validate without changing the allocator; both grant paths use this check.
@@ -1648,9 +1643,7 @@ impl PartitionLog {
         check_stream_end(start, len)?;
         let end = start + len;
         let file = crate::wal::position::WalFileId::from_u64(start / config.wal_file_bytes);
-        if file.as_u64() >= super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
-            return Err(Self::current_file_cap_exhausted(config, file.as_u64()));
-        }
+        self.check_file_cap(state, file.as_u64())?;
         let preparer = state
             .writer
             .as_ref()
@@ -1905,10 +1898,9 @@ impl PartitionLog {
                     )
                 };
                 // One reusable read buffer, 64 MiB maximum capacity. The round
-                // hands it to the decoders as the owner of its frames, so at
-                // most 32 validated groups (<= 8 MiB of frames, or one
-                // oversized frame <= 64 MiB) slice that allocation instead of
-                // holding detached copies of it.
+                // reads its window into it once and hands it to the decoders as
+                // the owner of its frames, so at most 32 validated groups slice
+                // that allocation instead of holding detached copies of it.
                 #[cfg(test)]
                 let wall_started = Instant::now();
                 #[cfg(test)]
@@ -1923,88 +1915,19 @@ impl PartitionLog {
                     cursor,
                     0,
                 );
-                let mut plans = self.plan_adoption_round(
+                #[cfg(test)]
+                self.pause_live_at(LivePausePoint::ValidateUnlocked);
+                // The buffer must not be refilled while decoded slices live, so
+                // it is returned here and reclaimed after publication drops
+                // those slices.
+                let (frames, prepared) = self.prepare_adoption_round(
                     &file,
-                    &mut round.buffer,
+                    std::mem::take(&mut round.buffer),
                     cursor,
                     through,
                     end,
                     file_bytes,
                 );
-                let mut prepared: [Option<PreparedLiveFrame>; ADOPTION_ROUND_FRAMES] =
-                    std::array::from_fn(|_| None);
-                #[cfg(test)]
-                self.pause_live_at(LivePausePoint::ValidateUnlocked);
-                // Every planned frame is read into its own window of the buffer,
-                // then decoded as a slice of it: no frame or member payload is
-                // copied. The buffer must not be refilled while decoded slices
-                // live, so it is returned here and reclaimed after publication
-                // drops those slices.
-                let frames = {
-                    let mut owned = std::mem::take(&mut round.buffer);
-                    let mut filled = 0usize;
-                    let mut consumed = 0usize;
-                    let mut read_failed = None;
-                    for (index, plan) in plans.iter().enumerate() {
-                        let Some(plan) = plan.as_ref() else {
-                            break;
-                        };
-                        consumed = index + 1;
-                        if plan.probe.is_err() {
-                            break;
-                        }
-                        let offset = filled;
-                        let end = offset + plan.len as usize;
-                        if owned.len() < end {
-                            owned.resize(end, 0);
-                        }
-                        if file
-                            .read_exact_at(&mut owned[offset..end], plan.start % file_bytes)
-                            .is_err()
-                        {
-                            read_failed = Some(index);
-                            break;
-                        }
-                        filled = end;
-                    }
-                    let frames = Bytes::from(owned);
-                    let mut offset = 0usize;
-                    for (index, (plan, result)) in plans.iter_mut().zip(&mut prepared).enumerate() {
-                        if index >= consumed {
-                            break;
-                        }
-                        let Some(plan) = plan.take() else {
-                            break;
-                        };
-                        let len = plan.len as usize;
-                        let validated = match plan.probe {
-                            Ok(probe_crc) if Some(index) != read_failed => {
-                                let frame = frames.slice(offset..offset + len);
-                                self.decode_live_frame(&frame).and_then(|validated| {
-                                    // Re-read the full frame, but never attach
-                                    // authority to a different CRC than the
-                                    // boundary probe saw.
-                                    if validated.crc != probe_crc {
-                                        return Err(StorageError::IncompleteLiveFrame);
-                                    }
-                                    Ok(validated)
-                                })
-                            }
-                            _ => Err(StorageError::IncompleteLiveFrame),
-                        };
-                        offset += len;
-                        let failed = validated.is_err();
-                        *result = Some(PreparedLiveFrame {
-                            start: plan.start,
-                            len: plan.len,
-                            validated,
-                        });
-                        if failed {
-                            break;
-                        }
-                    }
-                    frames
-                };
                 #[cfg(test)]
                 {
                     round.active.fetch_sub(1, Ordering::Relaxed);
@@ -2201,157 +2124,167 @@ impl PartitionLog {
         Ok(None)
     }
 
-    fn plan_adoption_round(
+    /// The longest frame adoption accepts: the group limit rounded up to a
+    /// block, capped at `ADOPTION_MAX_FRAME_BYTES`.
+    fn max_live_frame(&self) -> u64 {
+        ((self.config().group_limits.max_encoded_bytes as u64 + 8).div_ceil(4096) * 4096)
+            .min(ADOPTION_MAX_FRAME_BYTES as u64)
+    }
+
+    /// The exact length the header at `start` declares, if the shape rule
+    /// accepts a frame of that length there.
+    fn live_frame_len(&self, header: &[u8], start: u64, through: u64, end: u64) -> Option<u64> {
+        let len = u64::from(u32::from_be_bytes(header.try_into().ok()?)) + 8;
+        crate::distributed::group::packed::frame_len_is_valid(
+            len,
+            start,
+            through,
+            end,
+            self.max_live_frame(),
+        )
+        .then_some(len)
+    }
+
+    /// Read the declared bytes of one adoption round once and validate its
+    /// frames in memory, so the header that places a frame and the bytes that
+    /// are checked are the same bytes. See [`Self::fill_adoption_round`] for
+    /// what is read. A frame that the read cuts waits for the next round, and
+    /// the first failing frame ends the round.
+    fn prepare_adoption_round(
         &self,
         file: &File,
-        buffer: &mut Vec<u8>,
-        mut cursor: u64,
+        mut buffer: Vec<u8>,
+        cursor: u64,
         through: u64,
         end: u64,
         file_bytes: u64,
-    ) -> [Option<PlannedLiveFrame>; ADOPTION_ROUND_FRAMES] {
-        let mut plans = std::array::from_fn(|_| None);
-        if cursor >= through {
-            return plans;
+    ) -> (Bytes, [Option<PreparedLiveFrame>; ADOPTION_ROUND_FRAMES]) {
+        let filled =
+            self.fill_adoption_round(file, &mut buffer, cursor, through, end, cursor % file_bytes);
+        #[cfg(test)]
+        {
+            self.state.lock().live_test_diagnostics.adoption.read_bytes += filled as u64;
         }
-        // The block layout always starts a frame on a page boundary with a
-        // page-multiple length. Any other first frame is packed, and the round
-        // is planned by the exact-length scanner instead of one block probe per
-        // frame. This probe is also the round's first plan: the block path must
-        // keep exactly one header read per frame, because the CRC it publishes
-        // is the CRC of the header bytes that probe read, and re-reading the
-        // header would let a rewrite between the two reads publish a tail CRC
-        // the probed frame never had.
-        let first = self.probe_adoption_frame(file, buffer, cursor, through, end, file_bytes);
-        let block_shaped =
-            cursor.is_multiple_of(4096) && first.as_ref().is_ok_and(|len| len.is_multiple_of(4096));
-        if !block_shaped {
-            return self.plan_packed_round(file, buffer, cursor, through, end, file_bytes);
-        }
-        let mut bytes = 0;
-        // `block_shaped` just proved this probe succeeded, so slot 0 is the
-        // probe the loop would have run, not a re-read.
-        let len = first.as_ref().copied().unwrap_or(0);
-        plans[0] = Some(PlannedLiveFrame {
-            start: cursor,
-            len,
-            probe: first.map(|_| u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]])),
-        });
-        cursor += len;
-        bytes += len;
-        for slot in &mut plans[1..] {
-            if cursor >= through || bytes >= ADOPTION_ROUND_BYTES {
+        let frames = Bytes::from(buffer);
+        let mut prepared: [Option<PreparedLiveFrame>; ADOPTION_ROUND_FRAMES] =
+            std::array::from_fn(|_| None);
+        let mut offset = 0usize;
+        for slot in &mut prepared {
+            let start = cursor + offset as u64;
+            if start >= through || offset as u64 >= ADOPTION_ROUND_BYTES {
                 break;
             }
-            let start = cursor;
-            let probe = self.probe_adoption_frame(file, buffer, start, through, end, file_bytes);
-            let len = probe.as_ref().copied().unwrap_or(0);
-            let failed = probe.is_err();
-            if bytes != 0 && len > ADOPTION_ROUND_BYTES - bytes {
-                break;
-            }
-            *slot = Some(PlannedLiveFrame {
+            let len = frames[..filled]
+                .get(offset..offset + 4)
+                .map(|header| self.live_frame_len(header, start, through, end));
+            let (len, validated) = match len {
+                Some(Some(len)) if offset + len as usize <= filled => {
+                    #[cfg(test)]
+                    if offset == 0 {
+                        self.pause_live_at(LivePausePoint::RoundRead);
+                    }
+                    let frame = frames.slice(offset..offset + len as usize);
+                    (len, self.decode_live_frame(&frame))
+                }
+                // A refused header, or a frame the file does not hold.
+                Some(None) => (0, Err(StorageError::IncompleteLiveFrame)),
+                _ if offset == 0 => (0, Err(StorageError::IncompleteLiveFrame)),
+                // The read ended inside this frame: the next round starts at it.
+                _ => break,
+            };
+            let failed = validated.is_err();
+            *slot = Some(PreparedLiveFrame {
                 start,
                 len,
-                probe: probe
-                    .map(|_| u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]])),
+                validated,
             });
             if failed {
                 break;
             }
-            cursor += len;
-            bytes += len;
+            offset += len as usize;
         }
-        plans
+        (frames, prepared)
     }
 
-    /// Plan one adoption round of packed frames by their exact lengths. The
-    /// scanner reads four header bytes per frame; the frame body and its CRC
-    /// are validated by the round's existing readers. A shape break is
-    /// reported as the failing plan the block path would also produce, so the
-    /// round publishes exactly the valid prefix.
-    fn plan_packed_round(
+    /// Read what one round can use: up to `ADOPTION_ROUND_BYTES` from `cursor`,
+    /// never past `through` or the extent end, and a first frame longer than
+    /// that whole. The fill doubles from `ADOPTION_READ_STEP` and stops once it
+    /// holds `ADOPTION_ROUND_FRAMES` frames, so a backlog of small frames is not
+    /// read again by every round. Returns the filled length.
+    fn fill_adoption_round(
         &self,
         file: &File,
         buffer: &mut Vec<u8>,
         cursor: u64,
         through: u64,
         end: u64,
-        file_bytes: u64,
-    ) -> [Option<PlannedLiveFrame>; ADOPTION_ROUND_FRAMES] {
-        let mut plans = std::array::from_fn(|_| None);
-        let max_frame =
-            (self.config().group_limits.max_encoded_bytes as u64 + 8).div_ceil(4096) * 4096;
-        let max_frame = max_frame.min(ADOPTION_MAX_FRAME_BYTES as u64);
-        let scan = crate::distributed::group::packed::scan(
-            |offset, out| file.read_exact_at(out, offset % file_bytes),
-            cursor,
-            through,
-            end,
-            max_frame,
-            ADOPTION_ROUND_FRAMES,
-        );
-        let scan = match scan {
-            Ok(scan) => scan,
-            Err(error) => {
-                plans[0] = Some(PlannedLiveFrame {
-                    start: cursor,
-                    len: 0,
-                    probe: Err(StorageError::Io(error)),
-                });
-                return plans;
+        offset_in_file: u64,
+    ) -> usize {
+        let window = through
+            .min(end)
+            .saturating_sub(cursor)
+            .min(ADOPTION_ROUND_BYTES) as usize;
+        let mut want = window.min(ADOPTION_READ_STEP);
+        let mut filled = Self::fill_adoption_buffer(file, buffer, 0, want, offset_in_file);
+        let first = buffer[..filled]
+            .get(..4)
+            .and_then(|header| self.live_frame_len(header, cursor, through, end));
+        let limit = first.map_or(window, |len| window.max(len as usize));
+        let (mut walked, mut count) = (0, 0);
+        // A short read ends the fill: the file holds no more.
+        while filled == want && want < limit {
+            while count < ADOPTION_ROUND_FRAMES
+                && let Some(header) = buffer[..filled].get(walked..walked + 4)
+            {
+                let start = cursor + walked as u64;
+                // A refused header ends the round: it is already read.
+                let Some(len) = self.live_frame_len(header, start, through, end) else {
+                    return filled;
+                };
+                if walked + len as usize > filled {
+                    break;
+                }
+                walked += len as usize;
+                count += 1;
             }
-        };
-        let mut bytes = 0u64;
-        let mut index = 0usize;
-        let mut next = cursor;
-        for placed in &scan.frames {
-            if index == ADOPTION_ROUND_FRAMES || bytes >= ADOPTION_ROUND_BYTES {
+            if count == ADOPTION_ROUND_FRAMES {
                 break;
             }
-            let len = u64::from(placed.len);
-            if bytes != 0 && len > ADOPTION_ROUND_BYTES - bytes {
-                break;
+            want = (want * 2).min(limit);
+            filled = Self::fill_adoption_buffer(file, buffer, filled, want, offset_in_file);
+        }
+        filled
+    }
+
+    /// Read `[offset_in_file + from, offset_in_file + to)` into
+    /// `buffer[from..to]` and return the bytes now filled. A short file or a
+    /// read error stops the fill; the frames beyond it then fail to validate.
+    fn fill_adoption_buffer(
+        file: &File,
+        buffer: &mut Vec<u8>,
+        from: usize,
+        to: usize,
+        offset_in_file: u64,
+    ) -> usize {
+        // Grow only, geometrically up to the frame cap: a refill overwrites the
+        // bytes it uses, so no zero fill.
+        if buffer.len() < to {
+            if buffer.capacity() < to {
+                let capacity = to.max(buffer.capacity() * 2).min(ADOPTION_MAX_FRAME_BYTES);
+                buffer.reserve_exact(capacity - buffer.len());
             }
-            if buffer.len() < 8 {
-                buffer.resize(8, 0);
-            }
-            let probe = file
-                .read_exact_at(&mut buffer[..8], placed.start % file_bytes)
-                .map_err(Self::adoption_read_error)
-                .map(|()| u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]));
-            #[cfg(test)]
-            self.pause_live_at(LivePausePoint::FrameProbe);
-            let failed = probe.is_err();
-            plans[index] = Some(PlannedLiveFrame {
-                start: placed.start,
-                len,
-                probe,
-            });
-            bytes += len;
-            index += 1;
-            next = placed.start + len;
-            if failed {
-                return plans;
+            buffer.resize(to, 0);
+        }
+        let mut filled = from;
+        while filled < to {
+            match file.read_at(&mut buffer[filled..to], offset_in_file + filled as u64) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
         }
-        if index == scan.frames.len()
-            && index < ADOPTION_ROUND_FRAMES
-            && next < through
-            && bytes < ADOPTION_ROUND_BYTES
-            && matches!(
-                scan.stop,
-                crate::distributed::group::packed::ScanStop::Zero
-                    | crate::distributed::group::packed::ScanStop::Invalid
-            )
-        {
-            plans[index] = Some(PlannedLiveFrame {
-                start: next,
-                len: 0,
-                probe: Err(StorageError::IncompleteLiveFrame),
-            });
-        }
-        plans
+        filled
     }
 
     fn probe_adoption_frame(
@@ -2378,23 +2311,8 @@ impl PartitionLog {
         }
         file.read_exact_at(&mut buffer[..read_len], start % file_bytes)
             .map_err(Self::adoption_read_error)?;
-        let len = u64::from(u32::from_be_bytes([
-            buffer[0], buffer[1], buffer[2], buffer[3],
-        ])) + 8;
-        let max_frame =
-            (self.config().group_limits.max_encoded_bytes as u64 + 8).div_ceil(4096) * 4096;
-        if !crate::distributed::group::packed::frame_len_is_valid(
-            len,
-            start,
-            through,
-            end,
-            max_frame.min(ADOPTION_MAX_FRAME_BYTES as u64),
-        ) {
-            return Err(StorageError::IncompleteLiveFrame);
-        }
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::FrameProbe);
-        Ok(len)
+        self.live_frame_len(&buffer[..4], start, through, end)
+            .ok_or(StorageError::IncompleteLiveFrame)
     }
 
     /// Read one complete frame into `buffer` and hand the allocation to the
@@ -4065,6 +3983,12 @@ impl PartitionLog {
         }
         state.namespace_synced_file =
             Some(crate::wal::position::WalFileId::from_u64(namespace_synced));
+    }
+
+    /// Test hook: replace the unretired file cap.
+    #[cfg(test)]
+    pub(crate) fn set_file_cap_for_test(&self, cap: u64) {
+        self.state.lock().live_test_diagnostics.file_cap = Some(cap);
     }
 
     /// Path of one live WAL file.

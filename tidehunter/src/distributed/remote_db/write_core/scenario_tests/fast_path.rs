@@ -1,6 +1,6 @@
 //! The two write-path overlaps: a frame submitted before the previous frame's
 //! receipts publish (F1a), and a caller whose batch already published reading
-//! the lock-free floor instead of any publication lock (F1b).
+//! the lock-free floor (F1b).
 //!
 //! Ordering comes from one-shot test hooks, the held-completion seam and the
 //! write timeline's recorded instants, never from elapsed-time bounds.
@@ -23,12 +23,11 @@ fn single_flight_fixture() -> Fixture {
 /// Admits one traced write on its own thread.
 fn spawn_traced(
     core: &Arc<WriteCore>,
-    operation: [u8; 16],
     mutations: Vec<Mutation>,
     sample: Option<crate::distributed::write_timeline::WriteTimelineSample>,
 ) -> mpsc::Receiver<Result<BatchVersion, LocalDbError>> {
     spawn(core, move |core| {
-        let result = core.write(operation, mutations, sample);
+        let result = on_owner(0, || core.write(mutations, sample));
         if let Some(sample) = sample {
             core.write_timeline
                 .complete(sample, result.as_ref().err().map(ToString::to_string));
@@ -101,45 +100,57 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     core.write_timeline.arm(32, 1).unwrap();
-    let operation = |seed: u64| fixture.operation(0, seed);
-    let warmup = core.write(operation(90), vec![put(90, 0)], None).unwrap();
+    let warmup = on_owner(0, || core.write(vec![put(90, 0)], None)).unwrap();
     let base = warmup.sequence + 1;
-    let _hold = core.clients[0]
-        .client
-        .lock()
-        .leased_test_hold(HeldWrite::Frame(0));
-    {
+    let (first_frame, next_frame) = {
+        let mut client = core.clients[0].client.lock();
+        (
+            client.leased_test_hold(HeldWrite::Frame(0)),
+            client.leased_test_hold(HeldWrite::Frame(1)),
+        )
+    };
+    // The caller of `base` applies it, so holding that caller before its claim
+    // lets the worker submit the successor first, on any host.
+    let (hook, claiming, resume_claim) = gate();
+    let parks = {
         let mut hooks = core.test_hooks.lock();
         hooks.fail_publication = Some(base);
         // The successor's frame goes out, but its publication is held, so it
         // cannot apply before the failure of `base` is recorded.
         hooks.hold_publication = Some(base + 1);
-    }
-    let first_operation = operation(91);
-    let next_operation = operation(92);
+        hooks.before_handoff_claim = Some(hook);
+        hooks.caller_parks
+    };
     let first_sample = core.write_timeline.begin(1);
-    if let Some(sample) = first_sample {
-        core.write_timeline.operation(sample, first_operation);
-    }
-    let first = spawn_traced(&core, first_operation, vec![put(1, 11)], first_sample);
+    let first = spawn_traced(&core, vec![put(1, 11)], first_sample);
     wait_for("the first frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
     });
+    wait_for("the first caller parks", || {
+        core.test_hooks.lock().caller_parks > parks
+    });
+    // Taking the slot lock after the park count proves that the caller released
+    // it, so the worker sees a waiting caller and hands `base` to it.
+    drop(core.sequencer.slot(base).data.lock());
     let formed = core.clients[0].accounting.formed_groups.lock().len();
     let next_sample = core.write_timeline.begin(2);
-    if let Some(sample) = next_sample {
-        core.write_timeline.operation(sample, next_operation);
-    }
-    let next = spawn_traced(
-        &core,
-        next_operation,
-        vec![put(1, 12), put(2, 12)],
-        next_sample,
-    );
+    let next = spawn_traced(&core, vec![put(1, 12), put(2, 12)], next_sample);
     wait_for("the second batch reached the worker's local queue", || {
         core.clients[0].accounting.formed_groups.lock().len() == formed + 1
     });
-    core.clients[0].client.lock().leased_test_release_held();
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_release(first_frame);
+    claiming.recv_timeout(WAIT).unwrap();
+    wait_for("the successor's frame completed", || {
+        core.clients[0].client.lock().leased_test_held_completions() == 1
+    });
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_release(next_frame);
+    resume_claim.send(()).unwrap();
     let error = first.recv_timeout(WAIT).unwrap().unwrap_err();
     assert_eq!(
         error.uncertain_version,
@@ -188,8 +199,7 @@ fn a_publication_failure_below_a_confirmed_successor_keeps_it() {
     let fixture = single_flight_fixture();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    let operation = |seed: u64| fixture.operation(0, seed);
-    let warmup = core.write(operation(90), vec![put(90, 0)], None).unwrap();
+    let warmup = on_owner(0, || core.write(vec![put(90, 0)], None)).unwrap();
     let base = warmup.sequence + 1;
     let (entered_sender, entered) = mpsc::sync_channel(1);
     let (resume, resume_receiver) = mpsc::sync_channel(1);
@@ -198,10 +208,10 @@ fn a_publication_failure_below_a_confirmed_successor_keeps_it() {
         hooks.pause_after_claim = Some((entered_sender, resume_receiver));
         hooks.fail_publication = Some(base);
     }
-    let first = spawn_traced(&core, operation(91), vec![put(1, 11)], None);
+    let first = spawn_traced(&core, vec![put(1, 11)], None);
     // The caller of `base` holds its claim, before the index insert.
     entered.recv_timeout(WAIT).unwrap();
-    let next = spawn_traced(&core, operation(92), vec![put(1, 12), put(2, 12)], None);
+    let next = spawn_traced(&core, vec![put(1, 12), put(2, 12)], None);
     let confirmed = next.recv_timeout(WAIT).unwrap().unwrap();
     assert_eq!(confirmed, version(&core, base + 1));
     resume.send(()).unwrap();
