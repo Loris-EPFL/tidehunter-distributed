@@ -86,23 +86,15 @@ impl PublisherState {
 /// writers do not share a cache line. A snapshot sums the shards and loads the
 /// counters individually, so it is weakly consistent.
 pub(in crate::distributed::remote_db) struct CoreCounters {
-    // LocalDbStats
+    /// Batches with a version. A batch is one window, so every reported count
+    /// of admitted batches or windows is this one.
     pub admitted_batches: ShardedCounter,
     pub published_batches: ShardedCounter,
-    pub validation_ns: ShardedCounter,
+    // The times below are added only while a profile is armed.
     pub storage_wait_ns: ShardedCounter,
-    // AuthorityWriteStats
-    pub authority_windows: ShardedCounter,
-    pub authority_batches: ShardedCounter,
-    /// Validation and routing time of the windows. The encode time of
-    /// `prepare_ns` adds to it in `authority_prepare_ns`.
-    pub routing_ns: ShardedCounter,
-    pub authority_admit_ns: ShardedCounter,
-    // PipelineStats
-    pub prepare_calls: ShardedCounter,
-    /// Encode time of the segments: `prepare_wall_ns` and `prepare_task_ns`.
+    /// Validation, routing and encoding of the batches.
     pub prepare_ns: ShardedCounter,
-    pub concurrent_admitted: ShardedCounter,
+    pub authority_admit_ns: ShardedCounter,
     /// The open's recovery outcome; immutable after construction.
     recovery: RecoveryStats,
 }
@@ -112,15 +104,9 @@ impl CoreCounters {
         Self {
             admitted_batches: ShardedCounter::new(),
             published_batches: ShardedCounter::new(),
-            validation_ns: ShardedCounter::new(),
             storage_wait_ns: ShardedCounter::new(),
-            authority_windows: ShardedCounter::new(),
-            authority_batches: ShardedCounter::new(),
-            routing_ns: ShardedCounter::new(),
-            authority_admit_ns: ShardedCounter::new(),
-            prepare_calls: ShardedCounter::new(),
             prepare_ns: ShardedCounter::new(),
-            concurrent_admitted: ShardedCounter::new(),
+            authority_admit_ns: ShardedCounter::new(),
             recovery,
         }
     }
@@ -134,7 +120,7 @@ impl CoreCounters {
         LocalDbStats {
             admitted_batches: self.admitted_batches.load(Ordering::Relaxed),
             published_batches: self.published_batches.load(Ordering::Relaxed),
-            validation_ns: self.validation_ns.load(Ordering::Relaxed),
+            validation_ns: self.prepare_ns.load(Ordering::Relaxed),
             storage_wait_ns: self.storage_wait_ns.load(Ordering::Relaxed),
             ..LocalDbStats::default()
         }
@@ -146,22 +132,17 @@ impl CoreCounters {
             storage_wait_ns: database.storage_wait_ns,
             publication_ns: database.publication_ns,
             dispatch_ns: database.dispatch_ns,
-            authority_prepare_ns: self.routing_ns.load(Ordering::Relaxed)
-                + self.prepare_ns.load(Ordering::Relaxed),
+            authority_prepare_ns: database.validation_ns,
             authority_admit_ns: self.authority_admit_ns.load(Ordering::Relaxed),
-            authority_windows: self.authority_windows.load(Ordering::Relaxed),
-            authority_batches: self.authority_batches.load(Ordering::Relaxed),
+            authority_windows: database.admitted_batches,
+            authority_batches: database.admitted_batches,
             ..AuthorityWriteStats::default()
         }
     }
 
     pub(in crate::distributed::remote_db) fn pipeline(&self) -> super::super::PipelineStats {
-        let prepare_ns = self.prepare_ns.load(Ordering::Relaxed);
         super::super::PipelineStats {
-            prepare_calls: self.prepare_calls.load(Ordering::Relaxed),
-            prepare_wall_ns: prepare_ns,
-            prepare_task_ns: prepare_ns,
-            concurrent_admitted: self.concurrent_admitted.load(Ordering::Relaxed),
+            concurrent_admitted: self.admitted_batches.load(Ordering::Relaxed),
             ..super::super::PipelineStats::default()
         }
     }

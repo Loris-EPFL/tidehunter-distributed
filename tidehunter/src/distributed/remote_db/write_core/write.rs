@@ -465,14 +465,6 @@ impl WriteCore {
         // One read ends the preparation and starts the admission budget.
         let prepared_at = Instant::now();
         let preparation_ns = entered.map_or(0, |entered| nanos_between(entered, prepared_at));
-        {
-            // Relaxed: diagnostic counters, no decision reads them.
-            self.stats.authority_windows.fetch_add(1, Ordering::Relaxed);
-            self.stats.authority_batches.fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .routing_ns
-                .fetch_add(preparation_ns, Ordering::Relaxed);
-        }
         let queued = self.enqueue_planned(
             &mut plan,
             block,
@@ -755,12 +747,7 @@ impl WriteCore {
             let allocation =
                 allocation.ok_or_else(|| LocalDbError::new("write window lost its version"))?;
             let version = queued.version()?;
-            {
-                self.stats.admitted_batches.fetch_add(1, Ordering::Relaxed);
-                self.stats
-                    .concurrent_admitted
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+            self.stats.admitted_batches.fetch_add(1, Ordering::Relaxed);
             self.write_timeline
                 .wait_enter(WriteWait::AdmittedToAppendEnqueue, 1);
             #[cfg(test)]
@@ -781,7 +768,7 @@ impl WriteCore {
                         .map_err(|_| LocalDbError::new("write encoding test pause disconnected"))?;
                 }
                 if panic_after.is_some_and(|limit| {
-                    self.stats.concurrent_admitted.load(Ordering::Relaxed) >= limit
+                    self.stats.admitted_batches.load(Ordering::Relaxed) >= limit
                 }) {
                     panic!("injected caller allocation panic");
                 }
@@ -828,18 +815,14 @@ impl WriteCore {
             })();
             self.write_timeline
                 .block_finished(WriteBlockStage::Encode, block_started, 1);
-            {
-                // The encoded batch is queued for its owner from here.
-                queued.submitted = Instant::now();
-                let encoded_ns = allocated_at.map_or(0, |at| nanos_between(at, queued.submitted));
-                // Relaxed: diagnostic counters, no decision reads them.
-                self.stats
-                    .validation_ns
-                    .fetch_add(preparation_ns + encoded_ns, Ordering::Relaxed);
-                self.stats.prepare_calls.fetch_add(1, Ordering::Relaxed);
-                self.stats
-                    .prepare_ns
-                    .fetch_add(encoded_ns, Ordering::Relaxed);
+            // The encoded batch is queued for its owner from here.
+            queued.submitted = Instant::now();
+            if let Some(at) = allocated_at {
+                // Relaxed: a diagnostic counter, no decision reads it.
+                self.stats.prepare_ns.fetch_add(
+                    preparation_ns + nanos_between(at, queued.submitted),
+                    Ordering::Relaxed,
+                );
             }
             let publication = match encoding {
                 Ok(publication) => publication,
