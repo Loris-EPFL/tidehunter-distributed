@@ -137,9 +137,9 @@ and synced on its owner. Details: [write durability](DURABILITY_TIERS.md).
 
 ## 4. Read path
 
-The coordinator resolves a key to a position: batch version, operation index,
-member CRC-32 and the address in an owner stream (`hybrid/position.rs`,
-28 bytes on disk). Values come from:
+The coordinator resolves a key to a position: batch version, operation index
+and the address in an owner stream (`hybrid/position.rs`, 24 bytes on disk).
+Values come from:
 
 1. the per-cell value cache (`value_cache_size`), which holds the latest value
    of a key;
@@ -148,7 +148,9 @@ member CRC-32 and the address in an owner stream (`hybrid/position.rs`,
 3. one read from the owner over NVMe-oF, on the calling thread's own
    `io_uring` ring (`remote_db/pending_read/direct.rs`).
 
-- The member CRC-32 is checked on every read from an owner.
+- A read from an owner checks the record CRC, the record length against the
+  position and the key, as single-node. Addresses are never reused
+  (`hybrid/read.rs`).
 - A file that the database retires is handed over with a reader count and a
   retiring flag, so a reader and a retirement cannot miss each other
   (`tidehunter-sync-core/src/read.rs`).
@@ -159,8 +161,6 @@ member CRC-32 and the address in an owner stream (`hybrid/position.rs`,
 - A multi-key read resolves and reads pages of 256 keys.
 
 Admission and ring sizing: [read tuning](../distributed-read-tuning.md).
-
-> Open: row size 24 bytes.
 
 ### 4.1 Visibility
 
@@ -175,7 +175,7 @@ Admission and ring sizing: [read tuning](../distributed-read-tuning.md).
 
 ## 5. Recovery
 
-The coordinator loads the control region (version 8, `hybrid/region.rs`). It
+The coordinator loads the control region (version 9, `hybrid/region.rs`). It
 names, for each owner stream, where replay starts and the end the owner had
 reported synced. The fence sends both to the owner, which scans an unsealed
 stream from the fragment of the replay start and seals it; a sealed stream is
@@ -202,7 +202,7 @@ then records the seal; a failed sync poisons the stream
 
 ## 6. Control plane
 
-- Wire protocol **51** (`tcp.rs` `PROTOCOL`). A peer with another protocol or
+- Wire protocol **52** (`tcp.rs` `PROTOCOL`). A peer with another protocol or
   transport mode is refused; rebuild all processes together. Request and
   response tags are frozen (`tcp/wire_tag_tests.rs`).
 - Every control request has one deadline: the data timeout, or at least 34.5 s
@@ -268,7 +268,7 @@ subsystem, NVMe/TCP over loopback on a CI runner (run 51267020458,
 - Provision and drop of a database run over authenticated control with a
   durable drop intent (`remote_db/authority_lifecycle.rs`).
 - Old formats are refused by name: the authority manifest is format 11, the
-  control region version 8, the owner WAL root format 3, a stream SEAL format 6.
+  control region version 9, the owner WAL root format 3, a stream SEAL format 6.
   Unknown config keys fail at parse.
 
 > Open: syncs of new WAL files.

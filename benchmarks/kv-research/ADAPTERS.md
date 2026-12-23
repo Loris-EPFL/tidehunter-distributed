@@ -358,8 +358,7 @@ owner checks that each address names a range inside a live file of its own
 partition, at least one frame header long. Then it pins that range. It does not
 check member boundaries. It does not check that the range holds the batch that
 the caller expects. No batch digest travels with the request. The coordinator
-holds the expectation. It verifies the CRC-32 of the member payload that the
-index position carries.
+checks the record CRC, its length against the index position and the key.
 
 A caller that can authenticate to the owner control channel already has more
 access than one address. It can obtain whole live files of its own authority
