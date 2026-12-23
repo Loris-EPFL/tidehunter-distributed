@@ -51,6 +51,7 @@ fn a_read_archive_snapshot_survives_session_replacement() {
         poll_queues: 0,
     };
     client.set_archive_plan(crate::distributed::tcp::live_archive::ArchiveOpenPlan {
+        writer_subsystems: u64::MAX,
         geometry,
         archive_shards: 0,
         write_geometry: geometry,

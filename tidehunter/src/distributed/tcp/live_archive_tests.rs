@@ -22,18 +22,13 @@ fn config(write_geometry: LiveQueueGeometry) -> LiveClientConfig {
     }
 }
 
-fn report(
-    archive_owner_files: u64,
-    current_controllers: u32,
-    old_attached_controllers: u32,
-) -> FencePrepareReport {
+fn report(archive_owner_files: u64, current_controllers: u32) -> FencePrepareReport {
     FencePrepareReport {
         archive_owner_files,
         current_controllers,
         current_write_geometry: None,
         max_mr: 16383,
         max_qp: 2044,
-        old_attached_controllers,
     }
 }
 
@@ -52,7 +47,7 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
         queue_size: 128,
         poll_queues: 0,
     };
-    let reports: Vec<_> = (0..5).map(|_| report(1024, 1, 0)).collect();
+    let reports: Vec<_> = (0..5).map(|_| report(1024, 1)).collect();
     let plans = plan_archive_open(&reports, &config(write), irdma())
         .expect("the worked example fits irdma 16383/2044");
     assert_eq!(plans.len(), 5);
@@ -115,13 +110,27 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
 }
 
 #[test]
+fn the_writer_shares_the_controllers_left_in_the_budget() {
+    let write = LiveQueueGeometry::default();
+    let subsystems = |owners: usize| {
+        let reports: Vec<_> = (0..owners).map(|_| report(0, 1)).collect();
+        plan_archive_open(&reports, &config(write), irdma()).expect("fits")[0].writer_subsystems
+    };
+    assert_eq!(subsystems(1), 24);
+    assert_eq!(subsystems(5), 4);
+    assert_eq!(subsystems(10), 2);
+    let tcp = plan_archive_open(&[report(0, 1)], &config(write), None).expect("no budget");
+    assert_eq!(tcp[0].writer_subsystems, u64::MAX);
+}
+
+#[test]
 fn cpu_queue_count_is_a_soft_preference() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 128,
         poll_queues: 0,
     };
-    let reports: Vec<_> = (0..5).map(|_| report(1024, 1, 0)).collect();
+    let reports: Vec<_> = (0..5).map(|_| report(1024, 1)).collect();
     let plans = plan_archive_open(&reports, &config(write), irdma())
         .expect("50 connected queues over 16 CPUs is allowed when MR/QP fits");
     let queues: u32 = plans
@@ -142,7 +151,7 @@ fn polled_write_rows_keep_their_poll_queue() {
         queue_size: 128,
         poll_queues: 1,
     };
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), irdma())
+    let plans = plan_archive_open(&[report(1024, 1)], &config(write), irdma())
         .expect("polled archive geometry fits");
     assert_eq!(
         plans[0].geometry, write,
@@ -153,10 +162,10 @@ fn polled_write_rows_keep_their_poll_queue() {
 #[test]
 fn more_than_1024_archived_files_gives_two_shards() {
     let write = LiveQueueGeometry::default();
-    let plans = plan_archive_open(&[report(1025, 1, 0)], &config(write), irdma())
+    let plans = plan_archive_open(&[report(1025, 1)], &config(write), irdma())
         .expect("two archive shards fit");
     assert_eq!(plans[0].archive_shards, 2, "1025 files need two shards");
-    let plans = plan_archive_open(&[report(0, 1, 0)], &config(write), irdma())
+    let plans = plan_archive_open(&[report(0, 1)], &config(write), irdma())
         .expect("no archived files needs no archive shard");
     assert_eq!(
         plans[0].archive_shards, 0,
@@ -167,7 +176,7 @@ fn more_than_1024_archived_files_gives_two_shards() {
 #[test]
 fn budget_exhaustion_is_typed_and_names_the_geometry() {
     let write = LiveQueueGeometry::default();
-    let error = plan_archive_open(&[report(1024, 1, 0)], &config(write), Some(budget(100, 10)))
+    let error = plan_archive_open(&[report(1024, 1)], &config(write), Some(budget(100, 10)))
         .expect_err("a tiny budget must refuse the archive open");
     assert_eq!(
         error.geometry,
@@ -188,55 +197,16 @@ fn budget_exhaustion_is_typed_and_names_the_geometry() {
 }
 
 #[test]
-fn old_attached_controllers_are_charged_at_the_largest_geometry() {
-    let write = LiveQueueGeometry {
-        io_queues: 4,
-        queue_size: 128,
-        poll_queues: 0,
-    };
-    let without_old = plan_archive_open(
-        &[report(1024, 1, 0)],
-        &config(write),
-        Some(budget(100_000, 100_000)),
-    )
-    .expect("fits");
-    let with_old = plan_archive_open(
-        &[report(1024, 1, 1)],
-        &config(write),
-        Some(budget(100_000, 100_000)),
-    )
-    .expect("fits");
-    assert_eq!(without_old.len(), 1);
-    assert_eq!(with_old.len(), 1);
-    // Without the old controller the base geometry fits 2560 MR, 20 QP.
-    let without_old = plan_archive_open(
-        &[report(1024, 1, 0)],
-        &config(write),
-        Some(budget(2560, 20)),
-    )
-    .expect("the base geometry fits without the old controller");
-    assert_eq!(without_old[0].geometry, write);
-    // With one old attached controller at the write geometry (640 MR, 5 QP)
-    // the budget gate reduces io_a to 1 and still charges the old controller
-    // at the write geometry: 640 reconnect + 1280 current + 256 archive + 640
-    // old = 2816 MR; 5 + 10 + 2 + 5 = 22 QP.
-    let error = plan_archive_open(
-        &[report(1024, 1, 1)],
-        &config(write),
-        Some(budget(2560, 20)),
-    )
-    .expect_err("the old attached controller must be charged");
-    assert_eq!(
-        error.geometry,
-        LiveQueueGeometry {
-            io_queues: 1,
-            queue_size: 128,
-            poll_queues: 0,
-        },
-        "the budget gate reduces io_a to one queue"
-    );
-    assert_eq!(error.used.0, 2816, "old controller MR charge");
-    assert_eq!(error.used.1, 22, "old controller QP charge");
+fn the_open_after_a_full_share_of_subsystems_fits() {
+    let write = LiveQueueGeometry::default();
+    // A single owner wrote its 24 subsystems, all archived by the next open.
+    let plans = plan_archive_open(&[report(24 * 1024, 1)], &config(write), irdma())
+        .expect("the previous generation's controllers are retired");
+    assert_eq!(plans[0].archive_shards, 24);
+    // The gate takes three archive queues: 640 reconnect + 1280 current and
+    // spare + 24 shards of 512 MRs leave three controllers for the writer.
+    assert_eq!(plans[0].geometry.io_queues, 3);
+    assert_eq!(plans[0].writer_subsystems, 5);
 }
 
 #[test]
@@ -248,8 +218,8 @@ fn configured_archive_read_io_cap_lowers_the_geometry() {
     };
     let mut capped = config(write);
     capped.archive_read_io_cap = Some(2);
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &capped, irdma())
-        .expect("the capped geometry fits");
+    let plans =
+        plan_archive_open(&[report(1024, 1)], &capped, irdma()).expect("the capped geometry fits");
     assert_eq!(
         plans[0].geometry,
         LiveQueueGeometry {
@@ -261,7 +231,7 @@ fn configured_archive_read_io_cap_lowers_the_geometry() {
     );
     let mut above_base = config(write);
     above_base.archive_read_io_cap = Some(16);
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &above_base, irdma())
+    let plans = plan_archive_open(&[report(1024, 1)], &above_base, irdma())
         .expect("a cap above the base geometry does not raise it");
     assert_eq!(
         plans[0].geometry, write,
@@ -276,7 +246,7 @@ fn tcp_has_no_mr_qp_budget() {
         queue_size: 128,
         poll_queues: 0,
     };
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), None)
+    let plans = plan_archive_open(&[report(1024, 1)], &config(write), None)
         .expect("TCP has no MR/QP limit");
     assert_eq!(
         plans[0].geometry, write,
@@ -287,7 +257,7 @@ fn tcp_has_no_mr_qp_budget() {
 #[test]
 fn rdma_like_limit_refuses_before_any_connect() {
     let write = LiveQueueGeometry::default();
-    let error = plan_archive_open(&[report(1024, 1, 0)], &config(write), Some(budget(100, 10)))
+    let error = plan_archive_open(&[report(1024, 1)], &config(write), Some(budget(100, 10)))
         .expect_err("an RDMA-like limit refuses the archive open");
     assert_eq!(
         error.geometry,
@@ -309,7 +279,7 @@ fn archive_geometry_defaults_to_128_and_explicit_override_wins() {
         queue_size: 32,
         poll_queues: 0,
     };
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), irdma())
+    let plans = plan_archive_open(&[report(1024, 1)], &config(write), irdma())
         .expect("the default archive geometry fits the irdma budget");
     assert_eq!(
         plans[0].geometry,
@@ -322,7 +292,7 @@ fn archive_geometry_defaults_to_128_and_explicit_override_wins() {
     );
     let mut explicit = config(write);
     explicit.archive_queue_size = Some(32);
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &explicit, irdma())
+    let plans = plan_archive_open(&[report(1024, 1)], &explicit, irdma())
         .expect("an explicit archive queue size fits the irdma budget");
     assert_eq!(
         plans[0].geometry,
@@ -335,7 +305,7 @@ fn archive_geometry_defaults_to_128_and_explicit_override_wins() {
     );
     let mut explicit = config(write);
     explicit.archive_io_queues = Some(8);
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &explicit, irdma())
+    let plans = plan_archive_open(&[report(1024, 1)], &explicit, irdma())
         .expect("eight explicit archive queues fit the irdma budget");
     assert_eq!(
         plans[0].geometry,
@@ -349,7 +319,7 @@ fn archive_geometry_defaults_to_128_and_explicit_override_wins() {
     let mut explicit = config(write);
     explicit.archive_io_queues = Some(16);
     let plans =
-        plan_archive_open(&[report(1024, 1, 0)], &explicit, None).expect("TCP has no MR/QP limit");
+        plan_archive_open(&[report(1024, 1)], &explicit, None).expect("TCP has no MR/QP limit");
     assert_eq!(
         plans[0].geometry.io_queues, 16,
         "TCP applies the explicit override without a budget gate"
@@ -369,13 +339,13 @@ fn budget_gate_reduces_the_explicit_archive_geometry() {
     // At eight archive queues: 1152 reconnect + 1280 current + 1152 archive =
     // 3584 MR, 9 + 10 + 9 = 28 QP. At four queues: 640 + 1280 + 640 = 2560 MR,
     // 5 + 10 + 5 = 20 QP. At one queue: 640 + 1280 + 256 = 2176 MR, 17 QP.
-    let reduced = plan_archive_open(&[report(1024, 1, 0)], &explicit, Some(budget(2560, 20)))
+    let reduced = plan_archive_open(&[report(1024, 1)], &explicit, Some(budget(2560, 20)))
         .expect("a tight budget reduces the explicit geometry to four queues");
     assert_eq!(
         reduced[0].geometry, write,
         "the budget gate reduces the explicit archive geometry to four queues"
     );
-    let reduced = plan_archive_open(&[report(1024, 1, 0)], &explicit, Some(budget(2176, 17)))
+    let reduced = plan_archive_open(&[report(1024, 1)], &explicit, Some(budget(2176, 17)))
         .expect("the tightest budget reduces the explicit geometry to one queue");
     assert_eq!(
         reduced[0].geometry,
@@ -398,8 +368,8 @@ fn configured_cap_still_caps_the_explicit_archive_geometry() {
     let mut capped = config(write);
     capped.archive_io_queues = Some(8);
     capped.archive_read_io_cap = Some(2);
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &capped, irdma())
-        .expect("the capped geometry fits");
+    let plans =
+        plan_archive_open(&[report(1024, 1)], &capped, irdma()).expect("the capped geometry fits");
     assert_eq!(
         plans[0].geometry,
         LiveQueueGeometry {
@@ -412,7 +382,7 @@ fn configured_cap_still_caps_the_explicit_archive_geometry() {
     let mut above_base = config(write);
     above_base.archive_io_queues = Some(8);
     above_base.archive_read_io_cap = Some(16);
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &above_base, irdma())
+    let plans = plan_archive_open(&[report(1024, 1)], &above_base, irdma())
         .expect("a cap above the explicit geometry does not raise it");
     assert_eq!(
         plans[0].geometry.io_queues, 8,
@@ -429,7 +399,7 @@ fn archive_queue_size_override_sets_the_archive_queue_size() {
     };
     let mut sized = config(write);
     sized.archive_queue_size = Some(32);
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &sized, irdma())
+    let plans = plan_archive_open(&[report(1024, 1)], &sized, irdma())
         .expect("the archive queue size override fits");
     assert_eq!(
         plans[0].geometry,
@@ -449,7 +419,7 @@ fn w1a_budget_usage_is_5440_mr_and_80_qp() {
         queue_size: 32,
         poll_queues: 0,
     };
-    let reports: Vec<_> = (0..5).map(|_| report(1024, 1, 0)).collect();
+    let reports: Vec<_> = (0..5).map(|_| report(1024, 1)).collect();
     let exact = plan_archive_open(&reports, &config(write), Some(budget(5440, 80)))
         .expect("the exact W1-a total fits at four archive queues");
     assert_eq!(

@@ -172,12 +172,6 @@ pub struct LargeTableEntry<P: IndexPosition = WalPosition> {
     /// - `None`: No flush is pending
     /// - `Some(pos)`: Async flush is in progress, will update `last_processed` to `pos` when complete
     pending_last_processed: Option<<P as IndexPosition>::Cut>,
-    /// The highest version a relocation re-pointed or dropped here that no blob
-    /// holds yet. A re-point is in no WAL, so a store that relocation retires
-    /// files on must find none. Only a flush whose own cut admits it clears it:
-    /// a flush below it keeps the entry in memory only.
-    #[cfg(feature = "experimental-distributed")]
-    unflushed_repoint: Option<<P as IndexPosition>::Cut>,
     /// Cadence and memory fields that only a version-carrying position needs.
     /// Native uses a zero-sized extra and reads the cadence from the cut.
     extra: <P as IndexPosition>::Extra,
@@ -2952,7 +2946,7 @@ impl<P: IndexPosition> LargeTable<P> {
                     .lock()
                     .entries
                     .iter()
-                    .any(|entry| entry.unflushed_repoint.is_some())
+                    .any(|entry| entry.extra.unflushed_repoint() != P::Cut::NONE)
             })
         })
     }
@@ -3322,8 +3316,6 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             pending_last_processed: None,
             last_processed: P::Cut::NONE,
             extra: P::Extra::default(),
-            #[cfg(feature = "experimental-distributed")]
-            unflushed_repoint: None,
             value_lru,
             last_reported_key_bytes: 0,
             last_reported_flat_bytes: 0,
@@ -3395,10 +3387,14 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     }
 
     /// Records that relocation re-pointed or dropped entries of this cell up to
-    /// `version`, not yet in a blob.
+    /// `version`, not yet in a blob. A re-point is in no WAL, so a store that
+    /// relocation retires files on must find none; only a flush whose own cut
+    /// admits it clears it, since a flush below it keeps the entry in memory
+    /// only.
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn note_repoint(&mut self, version: P::Cut) {
-        self.unflushed_repoint = self.unflushed_repoint.max(Some(version));
+        let through = self.extra.unflushed_repoint().max(version);
+        self.extra.set_unflushed_repoint(through);
     }
 
     /// The commit half of a flush: the cell's durable frontier becomes the
@@ -3408,8 +3404,8 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     #[inline]
     fn commit_flushed_cut(&mut self, cut: P::Cut, flushed_at: u64) {
         #[cfg(feature = "experimental-distributed")]
-        if self.unflushed_repoint.is_some_and(|version| version < cut) {
-            self.unflushed_repoint = None;
+        if self.extra.unflushed_repoint() < cut {
+            self.extra.set_unflushed_repoint(P::Cut::NONE);
         }
         if P::SEPARATE_CADENCE {
             self.set_last_processed(P::committed_cut(self.last_processed, cut), flushed_at);
@@ -4737,7 +4733,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     #[cfg(feature = "experimental-distributed")]
     fn clear_repoint_mark_if_clean(&mut self) {
         if !self.state.is_dirty() {
-            self.unflushed_repoint = None;
+            self.extra.set_unflushed_repoint(P::Cut::NONE);
         }
     }
 
@@ -4775,13 +4771,10 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             .unwrap_or(0);
         self.apply_lru_change(None, -freed);
         // A cleared cell is a fresh empty one: no cadence yet, as in `new_empty`.
-        // A range drop is a logged batch, so no re-point of it is left to write.
-        #[cfg(feature = "experimental-distributed")]
-        {
-            self.unflushed_repoint = None;
-        }
         self.last_processed = P::Cut::NONE;
         if P::SEPARATE_CADENCE {
+            // A range drop is a logged batch, so no re-point is left to write.
+            self.extra.set_unflushed_repoint(P::Cut::NONE);
             self.extra.set_flushed_at(0);
             self.extra.set_pending_flushed_at(None);
         }

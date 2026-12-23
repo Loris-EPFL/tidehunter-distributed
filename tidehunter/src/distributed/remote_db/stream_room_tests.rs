@@ -3,10 +3,12 @@
 use super::RemoteDatabase;
 use super::copy_durable_pass_tests as relocation;
 use super::pipeline_tests::Fixture;
-use super::write_core::stream_room::StreamRoom;
+use super::write_core::stream_room::{Full, StreamRoom};
 use super::write_core::write::owner_pin::on_owner;
 use crate::distributed::codec::Mutation;
 use crate::distributed::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER;
+use crate::distributed::nvmeof::live_pool::ControllerResourceBudget;
+use crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use minibytes::Bytes;
@@ -33,9 +35,33 @@ fn present(db: &mut RemoteDatabase, key: u32) -> bool {
 #[test]
 fn small_wal_files_do_not_make_an_empty_stream_full() {
     // A reserve of 1 GiB is 262,144 files of 4 KiB, far above the file cap.
-    let room = StreamRoom::new(1, 4096, 1 << 30);
-    assert!(!room.full(0, 0, false));
-    assert!(room.full(0, 4096 * MAX_UNRETIRED_FILES_PER_OWNER, false));
+    let room = StreamRoom::new(1, 4096, 1 << 30, u64::MAX);
+    assert_eq!(room.full(0, 0, false), None);
+    assert_eq!(
+        room.full(0, 4096 * MAX_UNRETIRED_FILES_PER_OWNER, false),
+        Some(Full::Files)
+    );
+}
+
+#[test]
+fn a_refusal_names_the_limit_that_was_hit() {
+    let subsystem = FILES_PER_SUBSYSTEM * 4096;
+    // A controller share above the file limit, as with a single owner.
+    let room = StreamRoom::new(1, 4096, 0, 24 * subsystem);
+    let hit = room
+        .full(0, 4096 * MAX_UNRETIRED_FILES_PER_OWNER + 1, false)
+        .expect("past the file limit");
+    assert!(room.full_error(hit).contains("relocation frees files"));
+    let room = StreamRoom::new(1, 4096, 0, 2 * subsystem);
+    let hit = room
+        .full(0, 2 * subsystem + 1, false)
+        .expect("past the controller limit");
+    assert!(room.full_error(hit).contains("RDMA controller limit"));
+    // Under a small limit the reserve shrinks, but not below the 1 MiB that
+    // admitted writes may still add.
+    let room = StreamRoom::new(1, 4096, 4 << 20, 2 << 20);
+    assert_eq!(room.full(0, 0, false), None);
+    assert_eq!(room.full(0, (1 << 20) + 1, false), Some(Full::Bytes));
 }
 
 #[test]
@@ -122,6 +148,55 @@ fn a_writer_leaves_an_owner_that_filled_while_it_waited_for_admission() {
         db.core.clients[1].granted_end.load(Ordering::Relaxed) > 0,
         "the batch went to owner 1"
     );
+    assert!(present(&mut db, 2));
+}
+
+#[test]
+fn a_stream_at_the_controller_limit_refuses_without_stopping_the_database() {
+    let fixture = Fixture::new_with_budget(
+        2,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |_| {},
+        |_| {},
+        ControllerResourceBudget {
+            max_mr: 16383,
+            max_qp: 2043,
+        },
+    );
+    let mut db = fixture.open();
+    on_owner(0, || db.write_batch(vec![put(1)])).expect("write within the limit");
+
+    // 640 MRs per controller: the reconnect reserve and each owner's current
+    // one and spare leave 20, so an owner's writer can connect 12 subsystems.
+    let limit = 12 * FILES_PER_SUBSYSTEM * 8192;
+    let granted = |db: &RemoteDatabase| -> Vec<u64> {
+        db.core
+            .clients
+            .iter()
+            .map(|client| client.granted_end.load(Ordering::Relaxed))
+            .collect()
+    };
+    let before = granted(&db);
+    for client in &db.core.clients {
+        client.granted_end.store(limit, Ordering::Relaxed);
+    }
+    let refused = db
+        .write_batch(vec![put(2)])
+        .expect_err("no subsystem controller is left");
+    assert_eq!(refused.kind(), std::io::ErrorKind::StorageFull, "{refused}");
+    assert!(
+        refused.to_string().contains("RDMA controller limit"),
+        "{refused}"
+    );
+    assert!(present(&mut db, 1));
+    assert!(!present(&mut db, 2));
+    for (client, end) in db.core.clients.iter().zip(before) {
+        client.granted_end.store(end, Ordering::Relaxed);
+    }
+    db.write_batch(vec![put(2)])
+        .expect("the database takes writes within the limit");
     assert!(present(&mut db, 2));
 }
 

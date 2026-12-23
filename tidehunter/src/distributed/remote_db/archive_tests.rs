@@ -398,7 +398,6 @@ fn expected_controller_nqns_excludes_old_epoch_current_and_archive() {
         current_write_geometry: None,
         max_mr: 0,
         max_qp: 0,
-        old_attached_controllers: 0,
     };
     let epoch = 4;
     let old_current = wal_export_name(FILES_PER_SUBSYSTEM, database, 0, epoch - 1, 0).nqn;
