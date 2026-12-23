@@ -14,6 +14,7 @@ use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::distributed::write_timeline::WriteBlockStage;
+use crate::lock_metrics;
 use crate::wal::position::IndexCut;
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -146,7 +147,7 @@ impl WriteCore {
             return Ok(BatchVersion::NONE);
         }
         let inputs = [mutations];
-        let started = Instant::now();
+        let started = statistic_clock();
         // Sampled leased put stages: the caller's admission (entry to the
         // window READY) and its wait for the owner append and publication. The
         // token is taken here, once, so exactly `limit` puts are timed and each
@@ -178,7 +179,7 @@ impl WriteCore {
         // Tests use this to time a caller out without a delay.
         #[cfg(test)]
         let deadline = if std::mem::take(&mut self.test_hooks.lock().expire_next_write_deadline) {
-            started
+            queued.submitted
         } else {
             deadline
         };
@@ -229,9 +230,11 @@ impl WriteCore {
         // cache keep a key or value `Bytes` of the caller only when its buffer
         // is at most 128 bytes larger (`into_owned`). Release the inputs.
         drop(inputs);
-        self.stats
-            .storage_wait_ns
-            .fetch_add(elapsed(started), Ordering::Relaxed);
+        if let Some(started) = started {
+            self.stats
+                .storage_wait_ns
+                .fetch_add(elapsed(started), Ordering::Relaxed);
+        }
         // The installed slot outcome wins: a fail-stop after Published must
         // not turn this caller's own Ok version into a second error.
         result
@@ -258,7 +261,7 @@ impl WriteCore {
             None,
             WindowKind::DropCells,
             false,
-            Instant::now(),
+            statistic_clock(),
         )?;
         let version = *queued
             .versions
@@ -289,7 +292,7 @@ impl WriteCore {
             None,
             WindowKind::Relocated,
             false,
-            Instant::now(),
+            statistic_clock(),
         )?;
         let version = *queued
             .versions
@@ -338,7 +341,7 @@ impl WriteCore {
             None,
             WindowKind::Point,
             false,
-            Instant::now(),
+            statistic_clock(),
         )?;
         queued
             .versions
@@ -370,7 +373,7 @@ impl WriteCore {
             None,
             WindowKind::Point,
             false,
-            Instant::now(),
+            statistic_clock(),
         )?;
         Ok(std::mem::take(&mut queued.versions).into_vec())
     }
@@ -384,7 +387,7 @@ impl WriteCore {
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
         sampled: bool,
-        entered: Instant,
+        entered: Option<Instant>,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let first_allocated = Cell::new(None);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -423,7 +426,7 @@ impl WriteCore {
         kind: WindowKind,
         first_allocated: &Cell<Option<BatchVersion>>,
         sampled: bool,
-        entered: Instant,
+        entered: Option<Instant>,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let drop_cells = kind == WindowKind::DropCells;
         self.ensure_writable()?;
@@ -498,7 +501,7 @@ impl WriteCore {
         }
         // One read ends the preparation and starts the admission budget.
         let prepared_at = Instant::now();
-        let preparation_ns = nanos_between(entered, prepared_at);
+        let preparation_ns = entered.map_or(0, |entered| nanos_between(entered, prepared_at));
         {
             // Relaxed: diagnostic counters, no decision reads them.
             self.stats.authority_windows.fetch_add(1, Ordering::Relaxed);
@@ -780,7 +783,7 @@ impl WriteCore {
                 self.write_timeline
                     .event(sample, WriteTimelineStage::OwnerEnqueueStarted);
             }
-            let allocate_started = Instant::now();
+            let allocate_started = statistic_clock();
             let block_started = self.write_timeline.block_started();
             // A fresh DropCells allocation holds the range gate outside its
             // short allocate transaction and installs the barrier before it
@@ -886,11 +889,13 @@ impl WriteCore {
                 plans.len(),
             );
             // One read ends the allocation and starts the encoding.
-            let allocated_at = Instant::now();
-            self.stats.authority_admit_ns.fetch_add(
-                nanos_between(allocate_started, allocated_at),
-                Ordering::Relaxed,
-            );
+            let allocated_at = allocate_started.map(|started| {
+                let now = Instant::now();
+                self.stats
+                    .authority_admit_ns
+                    .fetch_add(nanos_between(started, now), Ordering::Relaxed);
+                now
+            });
             match allocated {
                 Ok(AllocationResult::RangeBusy) => {
                     drop(queued);
@@ -1011,7 +1016,7 @@ impl WriteCore {
             {
                 // The encoded batches are queued for their owner from here.
                 queued.submitted = Instant::now();
-                let encoded_ns = nanos_between(allocated_at, queued.submitted);
+                let encoded_ns = allocated_at.map_or(0, |at| nanos_between(at, queued.submitted));
                 // Relaxed: diagnostic counters, no decision reads them.
                 self.stats
                     .validation_ns
@@ -1109,6 +1114,11 @@ impl WriteCore {
             return Ok(queued);
         }
     }
+}
+
+/// A clock read that only feeds statistics, taken while a profile is armed.
+fn statistic_clock() -> Option<Instant> {
+    lock_metrics::armed().then(Instant::now)
 }
 
 fn nanos_between(from: Instant, to: Instant) -> u64 {

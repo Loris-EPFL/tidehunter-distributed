@@ -28,6 +28,7 @@ pub struct LocalInventoryConfig {
 pub struct LocalDbStats {
     pub admitted_batches: u64,
     pub published_batches: u64,
+    /// Counted while a profile is armed.
     pub validation_ns: u64,
     pub dispatch_ns: u64,
     /// Caller wait, not a device-service or fsync measurement.
