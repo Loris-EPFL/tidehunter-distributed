@@ -184,7 +184,8 @@ class MatchedSettingsTest(unittest.TestCase):
         self.assertEqual(document["remote_database_config"]["storage"]
                          ["fragment_bytes"], 4 * 1024 * 1024)
         self.assertEqual(document["remote_database_config"]["storage"]
-                         ["wal_file_bytes"], 8 * 1024 * 1024)
+                         ["wal_file_bytes"],
+                         settings.REHEARSAL_WAL_RATIO * 4 * 1024 * 1024)
         result = settings.compare_arm_evidence(
             native, settings.load_distributed_evidence(document),
             "desktop_rehearsal")

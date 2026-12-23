@@ -80,7 +80,8 @@ def _small_job(selection, value_size, entries, measurement_seconds):
     if job["backend"] != "native":
         job["owner_count"] = 1
         job["owner_wal_geometry"] = "research"
-        job["owner_wal_file_bytes"] = 8 * 1024 * 1024
+        job["owner_wal_file_bytes"] = matched_settings.DESKTOP_REHEARSAL_VALUES[
+            "owner_wal_file_bytes"]
         job["coordinator_cache_bytes"] = 0
         job["coordinator_read_memory_allowance_bytes"] = (
             read_allowance.coordinator_read_allowance_bytes(
