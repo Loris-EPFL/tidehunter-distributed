@@ -1296,42 +1296,34 @@ impl TableInner {
         self.table.next_cell(context, cell, reverse)
     }
 
-    /// The view of one cell at the relocation scan cut `q`, with the latch that
-    /// keeps it valid (A22/A23).
+    /// The view of one cell at the relocation scan cut `q` (A22/A23).
     ///
     /// **Guarantee: the view shows every entry at or above `q`, not the prefix
     /// `q`.** An earlier flush may already have promoted entries newer than `q`
-    /// into a flat or on-disk level before the latch landed (the flush frontier
-    /// can be above `q` until this pin), and a later overwrite of a key never
-    /// removes its older version while a latch is held. What the latch fixes is
-    /// the lower side: from the pin on no flush promotes past `q`, so the overlay
-    /// filter (`retain_processed(q)`) and the on-disk levels describe the same
-    /// prefix for every version below `q`. A pass therefore re-points an entry
-    /// only by a `same_physical` compare-and-set against the position it read
-    /// (`relocation_apply`), never by "version below `q`", so an entry above `q`
-    /// that the view happens to contain is re-pointed only when it is still the
-    /// physical entry the pass copied, and a newer overwrite is left alone.
+    /// into a flat or on-disk level. A latch at `q`, held for this read, keeps
+    /// the overlay filter (`retain_processed(q)`) and the on-disk levels on the
+    /// same prefix for every version below `q`.
     ///
-    /// Dropping the latch releases the clamp; a pass holds it for the cell it is
-    /// copying and no longer. `relocation_apply` needs the latch held until its
-    /// compare-and-set has run (the re-pointed entries are lifted into the
-    /// overlay below the flush frontier, the same hazard a request-time frontier
-    /// has).
+    /// Nothing is held after the read, as native holds nothing between its read
+    /// and its re-point (paper 4.4). `relocation_apply` re-points only by a
+    /// `same_physical` compare-and-set against the position read here, on the
+    /// latest version of the key, in whatever level a flush moved it to; a
+    /// newer write is left alone. A flush in between drops only superseded
+    /// versions, which the compare misses.
     pub(crate) fn relocation_view(
         &self,
         ks: KeySpace,
         cell: &CellId,
         q: BatchVersion,
-    ) -> Result<(IndexTable<VersionPosition>, CutLatch), LocalDbError> {
+    ) -> Result<IndexTable<VersionPosition>, LocalDbError> {
         self.check_background_health()?;
-        let latch = self.cuts.pin_cut(q);
+        let _latch = self.cuts.pin_cut(q);
         let context = self.contexts.ks_context(ks);
-        let view = self
+        Ok(self
             .table
             .get_index_for_cell(context, cell, self.loader.as_ref(), q)?
             .map(|view| view.into_table(context))
-            .unwrap_or_default();
-        Ok((view, latch))
+            .unwrap_or_default())
     }
 
     /// Applies one chunk of a relocation pass to a cell's in-memory index.
