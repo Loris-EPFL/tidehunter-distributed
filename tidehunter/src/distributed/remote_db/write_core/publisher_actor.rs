@@ -951,7 +951,14 @@ impl PublisherHandle {
                 "claimed publication lost its apply guard",
             ));
         };
-        self.apply_claimed(core, sequence, (durable, publication), &[], apply_guard, returns)?;
+        self.apply_claimed(
+            core,
+            sequence,
+            (durable, publication),
+            &[],
+            apply_guard,
+            returns,
+        )?;
         Ok(true)
     }
 
@@ -1405,14 +1412,8 @@ impl PublisherHandle {
         match (claimed, apply_guard) {
             (Ok(Some((durable, publication))), Some(guard)) => {
                 let returns = &mut ChargeToken::new(core);
-                let _ = self.apply_claimed(
-                    core,
-                    sequence,
-                    (durable, publication),
-                    &[],
-                    guard,
-                    returns,
-                );
+                let _ =
+                    self.apply_claimed(core, sequence, (durable, publication), &[], guard, returns);
             }
             (Err(error), _) => {
                 let failure = LocalDbError::unknown(
