@@ -211,12 +211,13 @@ fn sealed_and_abandoned_older_generations_both_reopen() {
         .iter()
         .map(|entry| (entry.generation, entry.state))
         .collect();
-    // The reservation was folded to Aborted at this open, and an empty Aborted
-    // generation whose owners all prove it holds nothing is retired by the same
-    // open's maintenance: it is gone or Aborted, never left Reserved.
+    // This open dropped the reservation, and trimmed its empty stream from the
+    // owner that had fenced it.
     assert!(
-        !states.contains(&(sealed + 1, GenerationState::Reserved)),
-        "the abandoned reservation is no longer Reserved: {states:?}"
+        states
+            .iter()
+            .all(|&(generation, _)| generation != sealed + 1),
+        "the abandoned reservation is gone: {states:?}"
     );
     assert!(
         states.contains(&(sealed, GenerationState::Served))

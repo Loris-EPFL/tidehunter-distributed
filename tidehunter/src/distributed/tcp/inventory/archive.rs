@@ -265,8 +265,9 @@ impl NodeInventory {
         }
         // The archive is built and verified before any old subsystem goes.
         // Keep the active epoch's current subsystem and the new archive; every
-        // other one loses its port links before ArchiveReady, which deletes
-        // its controllers, and is torn down afterwards. The old epoch is
+        // other one loses its port links before ArchiveReady, which starts the
+        // deletion of its controllers (asynchronous, so no drain), and is torn
+        // down afterwards. The old epoch is
         // fenced already: its files in use are protected and drained, and no
         // writer is left on the others.
         let mut keep_nqns: Vec<String> = shards.iter().map(|shard| shard.nqn.clone()).collect();

@@ -1802,9 +1802,10 @@ impl RemoteDatabase {
             config.endpoints.len(),
             fencing_generations::served_below(&manifest, manifest.next_generation).len(),
         )?;
-        // One durable replacement folds a previous reservation into Aborted,
-        // appends Reserved(g) and advances the never-reused counter before ANY
-        // owner may activate g. A failed partial fence is aborted by the next open.
+        // One durable replacement drops a previous reservation, appends
+        // Reserved(g) and advances the never-reused counter before ANY owner
+        // may activate g. The next successful open trims what a failed one
+        // left on owners.
         let epoch = fencing_generations::reserve(&mut manifest, config.storage.database)?;
         persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
         #[cfg(test)]
@@ -1861,7 +1862,7 @@ impl RemoteDatabase {
                 .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("inventory sweep: {error}"))
                 })?;
-            let mut history =
+            let (history, unused) =
                 fencing_generations::owner_history(partition, &entries, &manifest, epoch)?;
             // The tail of each retained older stream is what its owner reports;
             // nothing is derived from replay (see `seed_positions`).
@@ -1880,9 +1881,6 @@ impl RemoteDatabase {
                     ),
                 })
                 .collect();
-            // The tails above cover aborted reservations too, so that data in
-            // one fails the open. They hold none and get no stream.
-            history.retain(|generation| served_retained.binary_search(generation).is_ok());
             if let Some(metrics) = &live_metrics {
                 metrics.record_fence(super::nvmeof::live_metrics::LiveFenceEvidence {
                     partition: config.endpoints[node].partition,
@@ -1893,14 +1891,16 @@ impl RemoteDatabase {
                 });
             }
             let report = status.fence_prepare.clone();
-            Ok((history, tails, (report, status)))
+            Ok((history, unused, tails, (report, status)))
         })?;
         let mut histories = Vec::with_capacity(fenced.len());
+        let mut unused_generations = Vec::with_capacity(fenced.len());
         let mut owner_tails = Vec::new();
         let mut fence_reports = Vec::with_capacity(fenced.len());
         let mut owner_statuses = Vec::with_capacity(fenced.len());
-        for (history, tails, (report, served_status)) in fenced {
+        for (history, unused, tails, (report, served_status)) in fenced {
             histories.push(history);
+            unused_generations.push(unused);
             owner_tails.extend(tails);
             fence_reports.push(report);
             owner_statuses.push(served_status);
@@ -2451,11 +2451,7 @@ impl RemoteDatabase {
         // relocation scan short. Every owner and retained generation gets an
         // entry (see `stream_positions`), so a missing entry always means "no
         // proof".
-        let positions = seed_positions(
-            &partitions,
-            &fencing_generations::retained_below(&manifest, epoch),
-            &owner_tails,
-        )?;
+        let positions = seed_positions(&partitions, &served_retained, &owner_tails)?;
         let callback_starts = callback_starts::load(
             &manifest.callback_starts,
             config.storage.wal_file_bytes,
@@ -2600,6 +2596,7 @@ impl RemoteDatabase {
             &owner_statuses,
         )?;
         database.core.table.start_flat_promotion()?;
+        fencing_generations::trim_unused(&database.core, &unused_generations);
         if let Some(guard) = &mut live_open_guard {
             guard.disarm();
         }

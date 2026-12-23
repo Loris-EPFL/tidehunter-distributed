@@ -23,11 +23,11 @@ fn position(partition: u32, generation: u64) -> StreamPosition {
 
 #[test]
 fn seeding_gives_every_owner_and_served_generation_an_entry() {
-    // Generation 2 is served and reported by both owners; generation 3 is an
-    // aborted reservation only owner 0 ever fenced to.
+    // Generation 2 is served and reported by both owners; generation 3 is not
+    // retained, and only owner 0 reports it.
     let positions = seed_positions(
         &[0, 1],
-        &[(2, false), (3, true)],
+        &[2],
         &[
             tail(0, 2, 8 << 20, true),
             tail(1, 2, 4 << 20, false),
@@ -50,7 +50,7 @@ fn seeding_gives_every_owner_and_served_generation_an_entry() {
 
 #[test]
 fn a_served_generation_an_owner_did_not_report_fails_the_open() {
-    let error = seed_positions(&[0, 1], &[(2, false)], &[tail(0, 2, 4096, true)])
+    let error = seed_positions(&[0, 1], &[2], &[tail(0, 2, 4096, true)])
         .expect_err("owner 1 gave no proof");
     assert!(
         error
@@ -62,12 +62,10 @@ fn a_served_generation_an_owner_did_not_report_fails_the_open() {
 
 #[test]
 fn the_seed_never_exceeds_the_stream_bound() {
-    let retained: Vec<(u64, bool)> = (1..=(MAX_REGION_STREAMS as u64 + 1))
-        .map(|generation| (generation, false))
-        .collect();
+    let retained: Vec<u64> = (1..=(MAX_REGION_STREAMS as u64 + 1)).collect();
     let tails: Vec<OwnerTail> = retained
         .iter()
-        .map(|&(generation, _)| tail(0, generation, 0, true))
+        .map(|&generation| tail(0, generation, 0, true))
         .collect();
     let error = seed_positions(&[0], &retained, &tails).expect_err("one stream too many");
     assert!(error.to_string().contains("stream bound"), "{error}");
@@ -86,9 +84,7 @@ fn the_seed_never_exceeds_the_stream_bound() {
 /// true of the reservation path ("No generation was reserved", operator advice).
 #[test]
 fn the_seed_path_reports_the_short_invariant_and_the_reservation_the_operator_message() {
-    let retained: Vec<(u64, bool)> = (1..=(MAX_REGION_STREAMS as u64 / 2))
-        .map(|generation| (generation, false))
-        .collect();
+    let retained: Vec<u64> = (1..=(MAX_REGION_STREAMS as u64 / 2)).collect();
     let seed = seed_positions(&[0, 1], &retained, &[]).expect_err("over the bound");
     let seed = seed.to_string();
     assert!(seed.contains("exceed the"), "{seed}");

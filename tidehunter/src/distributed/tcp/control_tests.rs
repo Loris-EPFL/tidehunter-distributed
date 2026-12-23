@@ -4189,14 +4189,17 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
         node.stop_file_preparers_for_test();
         node
     };
-    // Count the configfs steps of a successful open on a twin node.
+    // Count the configfs steps a successful open takes before its reply, on a
+    // twin node; the deferred teardown runs after it.
     let twin_temp = tempdir::TempDir::new("archive-retry-twin").unwrap();
     let twin = setup(&twin_temp);
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count_hook = {
         let count = count.clone();
         Box::new(move |_| {
-            count.fetch_add(1, Ordering::Relaxed);
+            if thread::current().name() != Some("archive-revoker") {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(())
         })
     };
@@ -4216,13 +4219,17 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     assert!(total_steps > 0);
     live_fencing::shutdown(&twin, 2);
 
-    // Fail the last configfs step of the sweep, then retry the same epoch.
+    // Fail the last of them, the removal of an old port link, which the reply
+    // waits for: the open is refused. Then retry the same epoch.
     let temp = tempdir::TempDir::new("archive-retry").unwrap();
     let node = setup(&temp);
     let fail_step = total_steps - 1;
     let fail_hook = {
         let mut seen = 0usize;
         Box::new(move |_| {
+            if thread::current().name() == Some("archive-revoker") {
+                return Ok(());
+            }
             let current = seen;
             seen += 1;
             if current == fail_step {
@@ -4263,6 +4270,71 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     assert_eq!(ready.map_revision, twin_ready.map_revision);
     assert_eq!(ready.archive_shards, twin_ready.archive_shards);
     assert_eq!(ready.entry_count, twin_ready.entry_count);
+    live_fencing::shutdown(&node, 2);
+}
+
+/// The teardown of old subsystems runs after ArchiveReady: a failure there does
+/// not fail the open, is retried, and shows in the target's error count.
+#[test]
+fn a_failed_deferred_teardown_is_retried_and_counted() {
+    let temp = tempdir::TempDir::new("archive-teardown-retry").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path());
+    let Response::LiveLeased(leased) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(
+            &node,
+            Request::Fence {
+                epoch: 2,
+                starts: Vec::new()
+            }
+        ),
+        Response::Status(_)
+    ));
+    node.stop_file_preparers_for_test();
+    let errors = node
+        .with_live_target(|target| target.stats())
+        .unwrap()
+        .errors;
+    node.with_live_target(|target| {
+        let mut failed = false;
+        target.set_configfs_hook(Box::new(move |_| {
+            if !failed && thread::current().name() == Some("archive-revoker") {
+                failed = true;
+                return Err(io::Error::other("injected teardown failure"));
+            }
+            Ok(())
+        }));
+    });
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    assert!(matches!(
+        live_fencing::extent_exchange(
+            &node,
+            Request::OpenLiveArchive {
+                epoch: 2,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        ),
+        Response::LiveArchiveReady(_)
+    ));
+    node.join_archive_revoker_for_test()
+        .expect("the retry finishes the teardown");
+    let old = temp
+        .path()
+        .join("configfs/subsystems")
+        .join(&leased.binding.nqn);
+    assert!(!old.exists(), "the old subsystem was not torn down");
+    assert_eq!(
+        node.with_live_target(|target| target.stats())
+            .unwrap()
+            .errors,
+        errors + 1
+    );
     live_fencing::shutdown(&node, 2);
 }
 
