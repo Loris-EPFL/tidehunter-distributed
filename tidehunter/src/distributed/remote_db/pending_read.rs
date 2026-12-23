@@ -15,12 +15,6 @@ use crate::lock_metrics::ShardedCounter;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tidehunter_sync_core::read::RingPool;
 
-/// One member of a page: its result slot, its immutable position and its plan.
-struct PlannedMember {
-    slot: usize,
-    position: PhysicalValueAddress,
-}
-
 mod admission;
 mod diagnostics;
 mod direct;
@@ -127,45 +121,48 @@ pub(crate) fn transport_error(error: crate::distributed::tcp::TcpError) -> Local
     LocalDbError::with_kind(error.kind(), error.to_string())
 }
 
-/// One direct page read: caller-order results plus the owner-grouped members
-/// still to fetch.
+/// One direct page read: caller-order results plus the members still to fetch.
 pub(crate) struct ReadBatch {
     pub(crate) values: Vec<Option<Bytes>>,
-    groups: VecDeque<(usize, VecDeque<PlannedMember>)>,
+    /// `(owner node, address)`, the members of one owner adjacent.
+    members: Vec<(usize, PhysicalValueAddress)>,
+    /// The result slot of each member.
+    slots: Vec<usize>,
     deadline: Instant,
 }
 
 impl ReadBatch {
+    /// `wanted` holds `(owner node, result slot, address)` of each member.
     pub(crate) fn new(
         service: &ReadService,
         values: Vec<Option<Bytes>>,
-        groups: Vec<Vec<(usize, PhysicalValueAddress)>>,
+        mut wanted: Vec<(usize, usize, PhysicalValueAddress)>,
         deadline: Instant,
     ) -> Result<Self, LocalDbError> {
-        let mut planned = VecDeque::with_capacity(groups.len());
-        for (node, group) in groups.into_iter().enumerate() {
-            if group.is_empty() {
-                continue;
+        for (_, _, position) in &wanted {
+            if member_charge(position)? > service.max_bytes().saturating_sub(512) {
+                return Err(LocalDbError::new(BYTE_BUDGET));
             }
-            let mut members = VecDeque::with_capacity(group.len());
-            for (slot, position) in group {
-                if member_charge(&position)? > service.max_bytes().saturating_sub(512) {
-                    return Err(LocalDbError::new(BYTE_BUDGET));
-                }
-                members.push_back(PlannedMember { slot, position });
-            }
-            planned.push_back((node, members));
         }
-        if !planned.is_empty() {
+        if !wanted.is_empty() {
             service
                 .state
                 .diagnostics
                 .batch_pages
                 .fetch_add(1, Ordering::Relaxed);
         }
+        // The one grouping of the page: one owner's members are adjacent, in
+        // slot order, so that a wave split at an owner boundary keeps each
+        // owner's batch in one submission.
+        wanted.sort_unstable_by_key(|&(node, slot, _)| (node, slot));
+        let (members, slots) = wanted
+            .iter()
+            .map(|&(node, slot, position)| ((node, position), slot))
+            .unzip();
         Ok(Self {
             values,
-            groups: planned,
+            members,
+            slots,
             deadline,
         })
     }
@@ -174,28 +171,9 @@ impl ReadBatch {
     /// 256 members or the pending byte budget splits at member boundaries under
     /// the same absolute deadline.
     pub(crate) fn read_direct(&mut self, service: &ReadService) -> Result<(), LocalDbError> {
-        if self.groups.is_empty() {
-            return Ok(());
-        }
-        let mut members = Vec::new();
-        let mut slots = Vec::new();
-        for (node, group) in self.groups.drain(..) {
-            for member in group {
-                members.push((node, member.position));
-                slots.push(member.slot);
-            }
-        }
-        let mut index = 0;
-        while index < members.len() {
-            let end = (index + MAX_REQUEST_MEMBERS).min(members.len());
-            read_direct_wave(
-                service,
-                &members[index..end],
-                &slots[index..end],
-                self.deadline,
-                &mut self.values,
-            )?;
-            index = end;
+        let waves = self.members.chunks(MAX_REQUEST_MEMBERS);
+        for (members, slots) in waves.zip(self.slots.chunks(MAX_REQUEST_MEMBERS)) {
+            read_direct_wave(service, members, slots, self.deadline, &mut self.values)?;
         }
         Ok(())
     }
@@ -348,11 +326,6 @@ impl ReadService {
 }
 
 impl ReadService {
-    /// Number of owner endpoints this service reads from.
-    pub(crate) fn owner_count(&self) -> usize {
-        self.direct.owner_count()
-    }
-
     /// True while the finite read profile still selects reads.
     pub(crate) fn profile_timing(&self) -> bool {
         self.state.diagnostics.timing()
