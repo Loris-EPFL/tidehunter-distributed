@@ -134,7 +134,7 @@ fn open_write_reopen_read_on_the_native_tier() {
 fn an_open_database_runs_flat_promotion() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    write_keys(&fixture, &db, 1);
+    write_keys(&db);
     let deadline = std::time::Instant::now() + PROGRESS_CAP;
     while db.core.table.metrics().flat_promotion_job_time_mcs.get() == 0 {
         assert!(
