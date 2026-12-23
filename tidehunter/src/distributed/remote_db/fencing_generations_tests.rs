@@ -200,10 +200,6 @@ fn reservation_folds_the_previous_reservation_and_never_reuses_a_generation() {
                 state: GenerationState::Served,
             },
             AuthorityGeneration {
-                generation: 2,
-                state: GenerationState::Aborted,
-            },
-            AuthorityGeneration {
                 generation: 3,
                 state: GenerationState::Reserved,
             },
@@ -213,16 +209,15 @@ fn reservation_folds_the_previous_reservation_and_never_reuses_a_generation() {
     validate(&manifest).unwrap();
     assert!(mark_served(&mut manifest, 2).is_err());
     mark_served(&mut manifest, 3).unwrap();
-    assert_eq!(
-        retained_below(&manifest, 4),
-        vec![(1, false), (2, true), (3, false)]
-    );
+    assert_eq!(served_below(&manifest, 4), vec![1, 3]);
 
     let mut two_reserved = manifest.clone();
-    two_reserved.generations[1].state = GenerationState::Reserved;
+    for entry in &mut two_reserved.generations {
+        entry.state = GenerationState::Reserved;
+    }
     assert!(validate(&two_reserved).is_err());
     let mut pending_retained = manifest.clone();
-    pending_retained.trim_pending = Some(2);
+    pending_retained.trim_pending = Some(1);
     assert!(validate(&pending_retained).is_err());
     let mut unsorted = manifest.clone();
     unsorted.generations.swap(0, 1);
@@ -424,20 +419,19 @@ fn coordinator_crash_cuts_before_and_during_reservation_and_fencing() {
     assert_eq!(harness.high_waters(), vec![2, 2]);
     assert_recovered(&harness);
 
-    // Two consecutive partial fences: the first reservation is folded into
-    // Aborted by the second, so no durable manifest holds two reservations
-    // and no owner receives the same generation twice.
+    // Two consecutive partial fences: the second drops the first reservation,
+    // so no durable manifest holds two of them and no owner receives the same
+    // generation twice. It also trims the first from the owner it fenced, so
+    // failed opens do not pile up there.
     let harness = Harness::seeded();
     harness.fail_after_one_fence();
     assert_eq!(harness.high_waters(), vec![3, 2]);
     harness.fail_after_one_fence();
     let manifest = harness.manifest();
     assert_eq!(reserved(&manifest), vec![4]);
-    assert!(manifest.generations.contains(&AuthorityGeneration {
-        generation: 3,
-        state: GenerationState::Aborted,
-    }));
+    assert_eq!(ids(&manifest), vec![1, 2, 4]);
     assert_eq!(harness.high_waters(), vec![4, 2]);
+    assert_eq!(harness.owner_generations(), vec![vec![1, 2, 4], vec![1, 2]]);
     assert_recovered(&harness);
 
     // After the open-time cut record, before Served(g).
@@ -604,13 +598,13 @@ fn aborted_generation_with_accepted_data_fails_closed() {
     assert!(
         error
             .to_string()
-            .starts_with("aborted fencing generation 1 contains accepted WAL data (owner "),
+            .contains("unknown generation 1 holds accepted WAL data"),
         "{error}"
     );
 }
 
 #[test]
-fn repeated_failed_opens_leave_aborted_reservations_that_the_next_open_trims() {
+fn failed_opens_leave_one_reservation_and_the_next_open_trims_the_fenced_one() {
     let harness = Harness::seeded();
     // Two reservations that no owner saw, then one partial fence: owner 0
     // activated generation 5, owner 1 never heard of 3, 4 or 5.
@@ -635,14 +629,6 @@ fn repeated_failed_opens_leave_aborted_reservations_that_the_next_open_trims() {
                 state: GenerationState::Served,
             },
             AuthorityGeneration {
-                generation: 3,
-                state: GenerationState::Aborted,
-            },
-            AuthorityGeneration {
-                generation: 4,
-                state: GenerationState::Aborted,
-            },
-            AuthorityGeneration {
                 generation: 5,
                 state: GenerationState::Reserved,
             },
@@ -651,9 +637,8 @@ fn repeated_failed_opens_leave_aborted_reservations_that_the_next_open_trims() {
     assert_eq!(manifest.next_generation, 6);
     assert_eq!(harness.high_waters(), vec![5, 2]);
     assert_eq!(harness.owner_generations(), vec![vec![1, 2, 5], vec![1, 2]]);
-    // The next open folds 5 into Aborted, serves 6 and trims 2 to 5: the
-    // never-fenced reservations are absent on both owners, and the
-    // partially fenced one is an empty sealed stream on owner 0.
+    // The next open drops 5, serves 6 and trims it from owner 0, where it is
+    // an empty sealed stream, and 2, which needs no replay.
     assert_eq!(harness.cycle(), 6);
     let manifest = harness.manifest();
     assert_eq!(ids(&manifest), vec![1, 6]);

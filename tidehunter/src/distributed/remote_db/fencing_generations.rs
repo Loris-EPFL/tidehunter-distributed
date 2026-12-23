@@ -3,14 +3,14 @@
 //!
 //! The authority manifest allocates generations from `next_generation` and
 //! keeps only generations whose streams may still be needed: the last served
-//! one, every older one still referenced, and aborted reservations until their
-//! zero-data proof trims them. Durable order of one open:
+//! one and every older one still referenced. Durable order of one open:
 //!
-//! 1. one manifest replacement turns a previous `Reserved` into `Aborted`,
+//! 1. one manifest replacement drops a previous `Reserved` (it never served),
 //!    appends `Reserved(g)` and advances `next_generation`; only then is any
 //!    owner fenced to `g`;
-//! 2. after every fence, a frozen page sweep of every owner ledger, checkpoint
-//!    load and replay of the retained union;
+//! 2. after every fence, a frozen page sweep of every owner ledger; each owner
+//!    trims the empty generations the authority no longer names (those of
+//!    opens that failed); checkpoint load and replay of the retained union;
 //! 3. the open-time durable-cut record, then `Served(g)`;
 //! 4. offline trim of each eligible older generation `s`, one at a time:
 //!    the coordinator proves the durable control region covers every stream of
@@ -56,7 +56,8 @@ pub(super) enum GenerationState {
     Reserved,
     /// May have served: a handle could have been returned. Not "writable now".
     Served,
-    /// A reservation replaced by a later one; it never served.
+    /// A reservation that never served, folded by an earlier build; the next
+    /// reservation drops it.
     Aborted,
 }
 
@@ -137,9 +138,9 @@ pub(super) fn validate(manifest: &AuthorityManifest) -> Result<(), LocalDbError>
     Ok(())
 }
 
-/// Allocate the next generation. One durable replacement (by the caller) holds
-/// the folded `Aborted` predecessor, `Reserved(g)` and the advanced counter, so
-/// no durable manifest can hold two reservations. Overflow mutates nothing.
+/// Allocate the next generation. One durable replacement (by the caller) drops
+/// every reservation that never served and holds `Reserved(g)` and the advanced
+/// counter, so failed opens leave nothing behind here. Overflow mutates nothing.
 pub(super) fn reserve(
     manifest: &mut AuthorityManifest,
     database: [u8; 16],
@@ -157,11 +158,9 @@ pub(super) fn reserve(
             hex(&database)
         )));
     }
-    for entry in &mut manifest.generations {
-        if entry.state == GenerationState::Reserved {
-            entry.state = GenerationState::Aborted;
-        }
-    }
+    manifest
+        .generations
+        .retain(|entry| entry.state == GenerationState::Served);
     manifest.generations.push(AuthorityGeneration {
         generation,
         state: GenerationState::Reserved,
@@ -187,19 +186,8 @@ pub(super) fn mark_served(
     }
 }
 
-/// Retained generations below `current`, ascending, with `true` for an aborted
-/// reservation (whose stream must hold no accepted data).
-pub(super) fn retained_below(manifest: &AuthorityManifest, current: u64) -> Vec<(u64, bool)> {
-    manifest
-        .generations
-        .iter()
-        .filter(|entry| entry.generation < current && entry.state != GenerationState::Reserved)
-        .map(|entry| (entry.generation, entry.state == GenerationState::Aborted))
-        .collect()
-}
-
-/// Generations below `current` that may have served, ascending. A `Reserved`
-/// or `Aborted` reservation never served and gets no recovery entry.
+/// Generations below `current` that may have served, ascending: the retained
+/// ones. A reservation that never served gets no recovery entry.
 pub(super) fn served_below(manifest: &AuthorityManifest, current: u64) -> Vec<u64> {
     manifest
         .generations
@@ -229,17 +217,19 @@ pub(super) fn check_owner_status(
     Ok(())
 }
 
-/// Validate one owner's complete fenced ledger against the authority and
-/// return the owner history used for checkpoint load and replay: retained
-/// authority generations below `current` that the owner holds. A generation
-/// named by authority `trim_pending` is the only allowed unknown entry, and it
-/// never enters the history (no default WAL position is planned for it).
+/// Validate one owner's complete fenced ledger against the authority. Returns
+/// the owner history used for checkpoint load and replay (the served
+/// generations below `current`) and the unused generations the owner must
+/// trim: ones the authority does not name, which hold no accepted data (failed
+/// opens). Data in a generation the authority does not name fails the open. A
+/// generation named by authority `trim_pending` is in neither list: the
+/// pending trim removes it.
 pub(super) fn owner_history(
     partition: u32,
     entries: &[InventoryGeneration],
     manifest: &AuthorityManifest,
     current: u64,
-) -> Result<Vec<u64>, LocalDbError> {
+) -> Result<(Vec<u64>, Vec<u64>), LocalDbError> {
     let Some((last, older)) = entries.split_last() else {
         return Err(disagrees(partition, "the fenced generation is absent"));
     };
@@ -250,6 +240,7 @@ pub(super) fn owner_history(
         ));
     }
     let mut history = Vec::with_capacity(older.len());
+    let mut unused = Vec::new();
     for entry in older {
         if !matches!(
             entry.state,
@@ -261,15 +252,22 @@ pub(super) fn owner_history(
             ));
         }
         let retained = manifest.generations.iter().any(|authority| {
-            authority.generation == entry.generation && authority.state != GenerationState::Reserved
+            authority.generation == entry.generation && authority.state == GenerationState::Served
         });
         if retained {
             history.push(entry.generation);
         } else if manifest.trim_pending != Some(entry.generation) {
-            return Err(disagrees(
-                partition,
-                format_args!("unknown generation {}", entry.generation),
-            ));
+            if entry.durable_end > 0 {
+                return Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "owner {partition} fencing inventory disagrees: unknown generation {} \
+                         holds accepted WAL data",
+                        entry.generation
+                    ),
+                ));
+            }
+            unused.push(entry.generation);
         }
     }
     for served in manifest
@@ -284,7 +282,7 @@ pub(super) fn owner_history(
             ));
         }
     }
-    Ok(history)
+    Ok((history, unused))
 }
 
 /// Test-only coordinator crash points inside the trim transaction.
@@ -330,12 +328,10 @@ pub(super) fn maintain(
         let manifest = core
             .publisher
             .request(|reply| super::write_core::publisher_actor::ControlMsg::Manifest { reply })?;
-        retained_below(&manifest, core.epoch)
+        served_below(&manifest, core.epoch)
     };
-    for (generation, aborted) in candidates {
-        // An aborted reservation holds no data (`seed_positions` proved it at
-        // this open) and has no stream to prove unused.
-        if !aborted && !coordinator_eligible(core, generation) {
+    for generation in candidates {
+        if !coordinator_eligible(core, generation) {
             continue;
         }
         if !owners_ready(core, generation)? {
