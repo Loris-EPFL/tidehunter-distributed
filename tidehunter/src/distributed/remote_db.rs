@@ -2633,17 +2633,6 @@ impl RemoteDatabase {
         self.core.submit(mutations)
     }
 
-    /// Validate the entire window before allocating any member. A window is
-    /// admitted in consecutive segments, one per run of one owner within its
-    /// share; later segments wait for their owner's credit. A capacity,
-    /// deadline or closed error in a later segment can leave earlier segments
-    /// admitted (an uncertain prefix).
-    /// `drain` remains the durable acknowledgement.
-    #[cfg(test)]
-    fn submit_many(&self, batches: &[Vec<Mutation>]) -> Result<Vec<BatchVersion>, LocalDbError> {
-        self.core.submit_many(batches)
-    }
-
     pub fn drain(&self) -> Result<(), LocalDbError> {
         self.core.drain()
     }

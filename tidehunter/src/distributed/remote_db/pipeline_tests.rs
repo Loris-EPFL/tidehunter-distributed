@@ -9,7 +9,7 @@
 //! the production leased worker, real frame I/O and CRC checks, and no kernel
 //! controller or NVMe device.
 
-use super::write_core::write::owner_pin::{on_owner, on_owners};
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::codec::BatchLimits;
 
@@ -1311,17 +1311,16 @@ fn lone_worker_append_keeps_durability_and_unknown_response_recovery_rules() {
 }
 
 #[test]
-fn submit_many_preserves_order_and_complete_recovery() {
+fn submits_preserve_order_and_complete_recovery() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     on_owner(0, || db.write_batch(vec![put(0, 7)])).unwrap();
     on_owner(2, || db.submit(vec![put(1, 8)])).unwrap();
-    let window = vec![vec![put(2, 9)], vec![put(3, 10)]];
-    let versions = on_owners(&[1, 3], || db.submit_many(&window)).unwrap();
-    assert_eq!(
-        versions.iter().map(|v| v.sequence).collect::<Vec<_>>(),
-        [2, 3]
-    );
+    let versions = [
+        on_owner(1, || db.submit(vec![put(2, 9)])).unwrap(),
+        on_owner(3, || db.submit(vec![put(3, 10)])).unwrap(),
+    ];
+    assert_eq!(versions.map(|v| v.sequence), [2, 3]);
     assert_eq!(db.stats().admitted_batches, 4);
     db.drain().unwrap();
     settle(&db);
@@ -1340,20 +1339,20 @@ fn submit_many_preserves_order_and_complete_recovery() {
 }
 
 #[test]
-fn submit_many_rejects_a_late_malformed_member_without_admitting_a_prefix() {
+fn submit_rejects_a_late_malformed_member_without_admitting_the_batch() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     on_owner(0, || db.write_batch(vec![put(0, 21)])).unwrap();
     let appends = db.pipeline_stats().append_requests;
     // A later malformed key fails before encoding/admission can allocate.
     assert!(
-        on_owners(&[1, 3], || db.submit_many(&[
-            vec![put(1, 22)],
-            vec![Mutation::Put {
+        on_owner(1, || db.submit(vec![
+            put(1, 22),
+            Mutation::Put {
                 keyspace: KeySpace(0),
                 key: Bytes::from(vec![1]),
                 value: Bytes::from(vec![2]),
-            }],
+            },
         ]))
         .is_err()
     );
@@ -1373,32 +1372,16 @@ fn submit_many_rejects_a_late_malformed_member_without_admitting_a_prefix() {
 }
 
 #[test]
-fn preparation_budget_and_lost_reply_keep_the_existing_failure_contract() {
+fn a_lost_reply_keeps_the_existing_failure_contract() {
     let fixture = Fixture::new();
-    let window = vec![vec![put(0, 41)], vec![put(1, 42)]];
-    // The core's configuration is immutable: open once with the smallest byte
-    // budget open accepts (one replay group per owner) and submit a window
-    // whose whole-window credit exceeds it, proving rejection precedes
-    // encoding and allocation.
-    let mut tight = fixture.config.clone();
-    tight.max_pending_bytes = tight.storage.group_limits.max_encoded_bytes * tight.endpoints.len();
-    let oversized: Vec<_> = (0..64u32).map(|key| vec![put(key, 41)]).collect();
-    let db = fixture.try_open_with(tight).unwrap();
-    let error = on_owner(0, || db.submit_many(&oversized)).unwrap_err();
-    assert!(
-        error.to_string().contains("admission byte budget"),
-        "{error}"
-    );
-    assert_eq!(db.pipeline_stats().prepare_calls, 0);
-    assert_eq!(db.core.next_sequence(), 0);
-    assert_eq!(db.core.retained_slots(), 0);
-    db.shutdown().unwrap();
-    drop(db);
+    let writes = [(0, 41), (1, 42)];
     let mut db = fixture.open();
     let connection = Arc::clone(&db.core.clients[0].client);
     let mut held = connection.lock();
     held.leased_test_fail_write(-libc::EIO);
-    let versions = on_owner(0, || db.submit_many(&window)).unwrap();
+    let versions = writes.map(|(key, value)| {
+        on_owner(0, || db.submit(vec![put(key, value)])).unwrap()
+    });
     drop(held);
     assert!(db.drain().is_err());
     assert!(db.core.ensure_healthy().is_err());
@@ -1409,8 +1392,10 @@ fn preparation_budget_and_lost_reply_keep_the_existing_failure_contract() {
     // A client clone keeps the live connection registry (and its lock) alive.
     drop(connection);
     let mut reopened = fixture.open();
-    // The same window is two new writes of a later epoch.
-    let repeated = on_owner(0, || reopened.submit_many(&window)).unwrap();
+    // The same writes are two new writes of a later epoch.
+    let repeated = writes.map(|(key, value)| {
+        on_owner(0, || reopened.submit(vec![put(key, value)])).unwrap()
+    });
     for (repeated, recorded) in repeated.iter().zip(&versions) {
         assert!(repeated.epoch > recorded.epoch);
     }
@@ -1436,16 +1421,16 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
     let (entered, entering) = mpsc::sync_channel(1);
     let (resume, resuming) = mpsc::sync_channel(1);
     db.core.test_hooks.lock().after_grant = Some((entered, resuming));
-    let paused = vec![vec![put(6, 6)]];
+    let paused = vec![put(6, 6)];
     // The malformed member is refused before any allocation: no member of this
-    // chunk may be admitted.
+    // batch may be admitted.
     let next = vec![
-        vec![put(7, 7)],
-        vec![Mutation::Put {
+        put(7, 7),
+        Mutation::Put {
             keyspace: KeySpace(0),
             key: Bytes::from(vec![1]),
             value: Bytes::from(vec![2]),
-        }],
+        },
     ];
     let endpoint = &fixture.config.endpoints[0];
     let mut tls = fixture.config.tls.clone();
@@ -1460,8 +1445,8 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
     .unwrap();
     let (finished, completion) = mpsc::sync_channel(1);
     let preparer = thread::spawn(move || {
-        let paused = on_owner(0, || db.submit_many(&paused));
-        let invalid = on_owners(&[1, 0], || db.submit_many(&next));
+        let paused = on_owner(0, || db.submit(paused));
+        let invalid = on_owner(1, || db.submit(next));
         assert!(finished.send((db, paused, invalid)).is_ok());
     });
     let entered_in_time = entering.recv_timeout(PROGRESS_CAP).is_ok();
@@ -1494,7 +1479,7 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
         refilled,
         "owner workers must make progress while a caller is paused"
     );
-    assert_eq!(paused.unwrap()[0].sequence, 6);
+    assert_eq!(paused.unwrap().sequence, 6);
     assert!(result.is_err());
     assert_eq!(
         db.core.next_sequence(),

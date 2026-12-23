@@ -10,13 +10,11 @@ use super::sequencer::{Resolution, SlotPublication};
 use super::stream_room::Full;
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
-use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::distributed::write_timeline::WriteBlockStage;
 use crate::lock_metrics;
 use crate::wal::position::IndexCut;
-use smallvec::SmallVec;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,19 +25,10 @@ struct Allocation {
     owner_sequence: u64,
 }
 
-/// Consecutive plans whose per-partition totals fit one fresh reference
-/// directory, with their admission bytes.
-struct Segment {
-    plans: std::ops::Range<usize>,
-    bytes: usize,
-}
-
 struct Planned<'a> {
     validated: ValidatedMutations<'a>,
     owner: usize,
     bytes: usize,
-    allocation: Option<Allocation>,
-    publication: Option<SlotPublication>,
 }
 
 impl Planned<'_> {
@@ -64,27 +53,39 @@ impl Planned<'_> {
     }
 }
 
-/// Caller ownership, not a reply channel. Drop releases only generations this
-/// invocation allocated.
+/// Caller ownership, not a reply channel. Drop releases only the generation
+/// this invocation allocated.
 pub(in crate::distributed::remote_db) struct QueuedWindow<'a> {
     core: &'a WriteCore,
-    versions: SmallVec<[BatchVersion; 1]>,
-    owned: SmallVec<[u64; 1]>,
+    owned: Option<u64>,
     /// The batch of a relocation copy, whose one caller reads the member
     /// positions from it.
     relocated: Option<Arc<CompleteBatch>>,
-    /// When the batches were queued for their owner; the caller's outcome
-    /// deadline runs from here.
+    /// When the batch was queued for its owner; the caller's outcome deadline
+    /// runs from here.
     submitted: Instant,
-    /// Whether drop must give up the caller's claim on the slots: only a caller
+    /// Whether drop must give up the caller's claim on the slot: only a caller
     /// that applies its own batch has one, until it received the outcome.
     abandon: bool,
     _credit: WriteCredit<'a>,
 }
 
+impl QueuedWindow<'_> {
+    /// The version this window allocated.
+    fn version(&self) -> Result<BatchVersion, LocalDbError> {
+        let sequence = self
+            .owned
+            .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
+        Ok(BatchVersion {
+            epoch: self.core.epoch,
+            sequence,
+        })
+    }
+}
+
 impl Drop for QueuedWindow<'_> {
     fn drop(&mut self) {
-        for &sequence in &self.owned {
+        if let Some(sequence) = self.owned {
             if self.abandon {
                 self.core
                     .publisher
@@ -151,7 +152,6 @@ impl WriteCore {
             self.ensure_writable()?;
             return Ok(BatchVersion::NONE);
         }
-        let inputs = [mutations];
         let started = statistic_clock();
         // Sampled leased put stages: the caller's admission (entry to the
         // window READY) and its wait for the owner append and publication. The
@@ -164,7 +164,7 @@ impl WriteCore {
             .filter(|counters| counters.select_write_stage());
         let admission_started = staged.map(|_| Instant::now());
         let mut queued = self.enqueue_window(
-            &inputs,
+            &mutations,
             true,
             true,
             sample,
@@ -191,10 +191,7 @@ impl WriteCore {
         if let (Some(started), Some(counters)) = (admission_started, staged) {
             counters.record_timing(LiveTimingStage::LeasedPutAdmission, elapsed(started), 1);
         }
-        let version = *queued
-            .versions
-            .first()
-            .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
+        let version = queued.version()?;
         #[cfg(test)]
         {
             let hook = self.test_hooks.lock().before_wait.take();
@@ -206,7 +203,7 @@ impl WriteCore {
         let result = self.publisher.wait_owning_caller(
             self,
             version,
-            &inputs[0],
+            &mutations,
             deadline,
             self.config.ack_spin(),
             self.publication_counters.as_deref(),
@@ -236,7 +233,7 @@ impl WriteCore {
         // Publication keeps no large caller buffer: the index and the value
         // cache keep a key or value `Bytes` of the caller only when its buffer
         // is at most 128 bytes larger (`into_owned`). Release the inputs.
-        drop(inputs);
+        drop(mutations);
         if let Some(started) = started {
             self.stats
                 .storage_wait_ns
@@ -260,9 +257,8 @@ impl WriteCore {
                 "write_drop_cells requires a DropCells member",
             ));
         }
-        let inputs = [vec![mutation]];
         let queued = self.enqueue_window(
-            &inputs,
+            &[mutation],
             true,
             false,
             None,
@@ -270,10 +266,7 @@ impl WriteCore {
             false,
             statistic_clock(),
         )?;
-        let version = *queued
-            .versions
-            .first()
-            .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
+        let version = queued.version()?;
         let deadline = queued.submitted + self.outcome_timeout;
         let _cold = ColdWaiterGuard::new(&self.publisher.shared);
         self.sequencer.wait(version, deadline)
@@ -296,7 +289,7 @@ impl WriteCore {
         block: bool,
     ) -> Result<Option<QueuedWindow<'_>>, LocalDbError> {
         match self.enqueue_window(
-            &[mutations],
+            &mutations,
             block,
             false,
             None,
@@ -316,13 +309,9 @@ impl WriteCore {
         &self,
         mut queued: QueuedWindow<'_>,
     ) -> Result<(BatchVersion, PhysicalValueAddress, Arc<CompleteBatch>), LocalDbError> {
-        let version = *queued
-            .versions
-            .first()
-            .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
         let version = self.publisher.wait_owning_caller(
             self,
-            version,
+            queued.version()?,
             // A relocated batch indexes nothing.
             &[],
             queued.submitted + self.outcome_timeout,
@@ -356,55 +345,22 @@ impl WriteCore {
             self.ensure_writable()?;
             return Ok(BatchVersion::NONE);
         }
-        let inputs = [mutations];
-        let queued = self.enqueue_window(
-            &inputs,
+        self.enqueue_window(
+            &mutations,
             false,
             false,
             None,
             WindowKind::Point,
             false,
             statistic_clock(),
-        )?;
-        queued
-            .versions
-            .first()
-            .copied()
-            .ok_or_else(|| LocalDbError::new("write allocated no version"))
-    }
-
-    /// Admits the window in input order without acknowledging durability.
-    /// Validation rejects the whole window before any allocation. The window is
-    /// admitted in consecutive segments, one per run of one owner within its
-    /// share (see `partition_segments`); later segments wait for their owner's
-    /// credit. An error in a later segment leaves the earlier segments
-    /// admitted: it carries the window's first allocated version as
-    /// `uncertain_version` (an uncertain prefix, as admission pressure did).
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn submit_many(
-        self: &Arc<Self>,
-        inputs: &[Vec<Mutation>],
-    ) -> Result<Vec<BatchVersion>, LocalDbError> {
-        self.ensure_writable()?;
-        if inputs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut queued = self.enqueue_window(
-            inputs,
-            false,
-            false,
-            None,
-            WindowKind::Point,
-            false,
-            statistic_clock(),
-        )?;
-        Ok(std::mem::take(&mut queued.versions).into_vec())
+        )?
+        .version()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn enqueue_window<'a>(
         self: &'a Arc<Self>,
-        inputs: &[Vec<Mutation>],
+        mutations: &[Mutation],
         block: bool,
         caller_applies: bool,
         sample: Option<WriteTimelineSample>,
@@ -412,22 +368,22 @@ impl WriteCore {
         sampled: bool,
         entered: Option<Instant>,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
-        let first_allocated = Cell::new(None);
+        let allocated_version = Cell::new(None);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.enqueue_window_inner(
-                inputs,
+                mutations,
                 block,
                 caller_applies,
                 sample,
                 kind,
-                &first_allocated,
+                &allocated_version,
                 sampled,
                 entered,
             )
         })) {
             Ok(result) => result,
             Err(_) => {
-                let error = match first_allocated.get() {
+                let error = match allocated_version.get() {
                     Some(version) => {
                         LocalDbError::unknown(version, "write caller panicked; recovery required")
                     }
@@ -442,28 +398,23 @@ impl WriteCore {
     #[allow(clippy::too_many_arguments)]
     fn enqueue_window_inner<'a>(
         self: &'a Arc<Self>,
-        inputs: &[Vec<Mutation>],
+        mutations: &[Mutation],
         block: bool,
         caller_applies: bool,
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
-        first_allocated: &Cell<Option<BatchVersion>>,
+        allocated_version: &Cell<Option<BatchVersion>>,
         sampled: bool,
         entered: Option<Instant>,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let drop_cells = kind == WindowKind::DropCells;
         self.ensure_writable()?;
-        if inputs.len() > self.admission.bounds().unfinished {
-            return Err(LocalDbError::new("write exceeds admission request budget"));
-        }
         // A DropCells member needs the publication barrier: only the
-        // dedicated entry point admits it, alone in its window.
-        if inputs.iter().any(|mutations| {
-            mutations
-                .iter()
-                .any(|mutation| matches!(mutation, Mutation::DropCells { .. }))
-        }) != drop_cells
-            || (drop_cells && inputs.len() != 1)
+        // dedicated entry point admits it, alone in its batch.
+        if mutations
+            .iter()
+            .any(|mutation| matches!(mutation, Mutation::DropCells { .. }))
+            != drop_cells
         {
             return Err(LocalDbError::new(
                 "DropCells must be the only member in a batch",
@@ -473,115 +424,67 @@ impl WriteCore {
             self.write_timeline
                 .event(sample, WriteTimelineStage::ValidationStart);
         }
-        let mut plans = SmallVec::<[Planned<'_>; 1]>::with_capacity(inputs.len());
-        for mutations in inputs {
-            let validated = if kind == WindowKind::Relocated {
-                CompleteBatch::validated_relocated(
-                    &self.shape,
-                    mutations,
-                    self.config.storage.batch_limits,
-                )
-            } else {
-                CompleteBatch::validated_mutations(
-                    &self.shape,
-                    mutations,
-                    self.config.storage.batch_limits,
-                )
-            }
-            .map_err(LocalDbError::component)?;
-            // Only a single write chooses by load; a window of several inputs
-            // keeps the first owner drawn for each.
-            let (first, second) = self.owner_candidates();
-            let owner = if inputs.len() == 1 {
-                self.less_loaded_owner(first, second)
-            } else {
-                first
-            };
-            let owner = self.owner_with_room(owner, kind != WindowKind::Point)?;
-            // Two complete-batch metadata vectors (slot and owner, each with
-            // the member CRCs) and the reduced keys publication derives. Values
-            // have only the caller input and one canonical encoding.
-            let credit = validated
-                .encoded_len()
-                .checked_mul(2)
-                .and_then(|n| n.checked_add(validated.routing_heap_bound()))
-                .and_then(|n| {
-                    n.checked_add(mutations.len().checked_mul(
-                        2 * (std::mem::size_of::<Mutation>()
-                            + std::mem::size_of::<crate::distributed::types::RecordDescriptor>()
-                            + std::mem::size_of::<u32>()),
-                    )?)
-                })
-                .and_then(|n| n.checked_add(2048))
-                .ok_or_else(|| LocalDbError::new("write admission byte overflow"))?;
-            plans.push(Planned {
-                validated,
-                owner,
-                bytes: credit,
-                allocation: None,
-                publication: None,
-            });
+        let validated = if kind == WindowKind::Relocated {
+            CompleteBatch::validated_relocated(
+                &self.shape,
+                mutations,
+                self.config.storage.batch_limits,
+            )
+        } else {
+            CompleteBatch::validated_mutations(
+                &self.shape,
+                mutations,
+                self.config.storage.batch_limits,
+            )
         }
+        .map_err(LocalDbError::component)?;
+        let (first, second) = self.owner_candidates();
+        let owner = self.less_loaded_owner(first, second);
+        let owner = self.owner_with_room(owner, kind != WindowKind::Point)?;
+        // Two complete-batch metadata vectors (slot and owner, each with the
+        // member CRCs) and the reduced keys publication derives. Values have
+        // only the caller input and one canonical encoding.
+        let credit = validated
+            .encoded_len()
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(validated.routing_heap_bound()))
+            .and_then(|n| {
+                n.checked_add(mutations.len().checked_mul(
+                    2 * (std::mem::size_of::<Mutation>()
+                        + std::mem::size_of::<crate::distributed::types::RecordDescriptor>()
+                        + std::mem::size_of::<u32>()),
+                )?)
+            })
+            .and_then(|n| n.checked_add(2048))
+            .ok_or_else(|| LocalDbError::new("write admission byte overflow"))?;
+        let mut plan = Planned {
+            validated,
+            owner,
+            bytes: credit,
+        };
         // One read ends the preparation and starts the admission budget.
         let prepared_at = Instant::now();
         let preparation_ns = entered.map_or(0, |entered| nanos_between(entered, prepared_at));
         {
             // Relaxed: diagnostic counters, no decision reads them.
             self.stats.authority_windows.fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .authority_batches
-                .fetch_add(inputs.len() as u64, Ordering::Relaxed);
+            self.stats.authority_batches.fetch_add(1, Ordering::Relaxed);
             self.stats
                 .routing_ns
                 .fetch_add(preparation_ns, Ordering::Relaxed);
         }
-        let segments = self.partition_segments(&plans)?;
-        let mut queued = None;
-        let mut preparation_ns = Some(preparation_ns);
-        for (index, segment) in segments.into_iter().enumerate() {
-            // A finished segment releases only its own generations; publication
-            // returns its partition charges independently of this caller.
-            drop(queued.take());
-            // Later segments wait for earlier segments' partition charges.
-            let prefix = first_allocated.get();
-            let result = self.enqueue_segment(
-                &mut plans[segment.plans],
-                segment.bytes,
-                block || index > 0,
-                sample,
-                first_allocated,
-                preparation_ns.take().unwrap_or(0),
-                drop_cells,
-                kind != WindowKind::Point,
-                caller_applies,
-                sampled,
-                if index == 0 {
-                    prepared_at
-                } else {
-                    Instant::now()
-                },
-            );
-            queued = Some(match (result, prefix) {
-                (Ok(segment), _) => segment,
-                // Earlier segments are admitted: never report a no-effect error.
-                (Err(error), Some(version)) if error.uncertain_version.is_none() => {
-                    return Err(LocalDbError::unknown(version, error));
-                }
-                (Err(error), _) => return Err(error),
-            });
-        }
-        let mut queued = queued.ok_or_else(|| LocalDbError::new("write window has no segment"))?;
-        queued.versions.reserve(plans.len());
-        for plan in &plans {
-            let allocation = plan
-                .allocation
-                .as_ref()
-                .ok_or_else(|| LocalDbError::new("write window lost its version"))?;
-            queued.versions.push(BatchVersion {
-                epoch: self.epoch,
-                sequence: allocation.sequence,
-            });
-        }
+        let queued = self.enqueue_planned(
+            &mut plan,
+            block,
+            sample,
+            allocated_version,
+            preparation_ns,
+            drop_cells,
+            kind != WindowKind::Point,
+            caller_applies,
+            sampled,
+            prepared_at,
+        )?;
         #[cfg(test)]
         self.report_progress();
         Ok(queued)
@@ -636,77 +539,14 @@ impl WriteCore {
         }
     }
 
-    /// Splits the planned window, in input order, into consecutive segments of
-    /// one owner that each fit its share, its byte share and one fresh
-    /// reference directory.
-    fn partition_segments(
-        &self,
-        plans: &[Planned<'_>],
-    ) -> Result<SmallVec<[Segment; 1]>, LocalDbError> {
-        let bounds = self.admission.bounds();
-        let max_batches = self.config.storage.max_batches_per_partition.min(1024);
-        let max_bytes = self.config.storage.max_reference_metadata_bytes;
-        let mut segments = SmallVec::<[Segment; 1]>::new();
-        // Charges of the open segment.
-        let (mut start, mut batches, mut records, mut bytes) = (0, 0usize, 0usize, 0usize);
-        for (index, plan) in plans.iter().enumerate() {
-            let charge = plan.owner_charge();
-            let fits = |batches: usize, records: usize, bytes: usize| {
-                batches <= bounds.share
-                    && bytes <= bounds.owner_bytes
-                    && ReferenceDirectory::check_fresh_total_capacity(
-                        max_batches,
-                        max_bytes,
-                        batches,
-                        records,
-                    )
-                    .is_ok()
-            };
-            if index > start
-                && (plan.owner != plans[start].owner
-                    || !fits(
-                        batches.saturating_add(charge.batches),
-                        records.saturating_add(charge.records),
-                        bytes.saturating_add(charge.bytes),
-                    ))
-            {
-                segments.push(Segment {
-                    plans: start..index,
-                    bytes,
-                });
-                (start, batches, records, bytes) = (index, 0, 0, 0);
-            }
-            batches = batches.saturating_add(charge.batches);
-            records = records.saturating_add(charge.records);
-            bytes = bytes
-                .checked_add(charge.bytes)
-                .ok_or_else(|| LocalDbError::new("write admission byte overflow"))?;
-        }
-        segments.push(Segment {
-            plans: start..plans.len(),
-            bytes,
-        });
-        let total = segments
-            .iter()
-            .try_fold(0usize, |total, segment| total.checked_add(segment.bytes));
-        // A window larger than the whole budget is refused before any
-        // segment allocates.
-        if segments.len() > 1 && total.is_none_or(|total| total > self.config.max_pending_bytes) {
-            return Err(LocalDbError::new("write exceeds admission byte budget"));
-        }
-        Ok(segments)
-    }
-
-    /// Grant, allocate, encode and mark READY one segment. Versions are
-    /// resolved by the window after its last segment.
+    /// Grant, allocate, encode and mark READY the planned batch.
     #[allow(clippy::too_many_arguments)]
-    fn enqueue_segment<'a>(
+    fn enqueue_planned<'a>(
         self: &'a Arc<Self>,
-        plans: &mut [Planned<'_>],
-        bytes: usize,
+        plan: &mut Planned<'_>,
         block: bool,
         sample: Option<WriteTimelineSample>,
-        first_allocated: &Cell<Option<BatchVersion>>,
+        allocated_version: &Cell<Option<BatchVersion>>,
         preparation_ns: u64,
         drop_cells: bool,
         cold: bool,
@@ -719,23 +559,10 @@ impl WriteCore {
         // owner parks callers here (backpressure) instead of failing their
         // outcome wait.
         let deadline = since + self.config.effective_admission_timeout();
-        let requests = plans.len();
         loop {
             self.ensure_writable()?;
-            let mut grant = WriteGrant {
-                requests,
-                bytes,
-                slots: requests,
-                ..WriteGrant::default()
-            };
-            // Each new version charges its owner until its terminal state.
-            for plan in plans.iter() {
-                if !grant.add_owner(plan.owner_charge()) {
-                    return Err(LocalDbError::new(
-                        "a write segment names two owners or overflows",
-                    ));
-                }
-            }
+            // The new version charges its owner until its terminal state.
+            let grant = plan.charge();
             if let Some(sample) = sample {
                 self.write_timeline
                     .event(sample, WriteTimelineStage::AdmissionWaitStarted);
@@ -755,25 +582,21 @@ impl WriteCore {
             let credit = self
                 .admission
                 .reserve_grant(grant, block, || self.ensure_writable())?;
-            self.write_timeline.block_finished(
-                WriteBlockStage::AdmissionCredit,
-                block_started,
-                requests,
-            );
+            self.write_timeline
+                .block_finished(WriteBlockStage::AdmissionCredit, block_started, 1);
             if let Some(sample) = sample {
                 self.write_timeline
                     .event(sample, WriteTimelineStage::AdmissionAcquired);
             }
             let mut queued = QueuedWindow {
                 core: self,
-                versions: SmallVec::with_capacity(requests),
-                owned: SmallVec::with_capacity(requests),
+                owned: None,
                 relocated: None,
                 submitted: since,
                 abandon: caller_applies,
                 _credit: credit,
             };
-            // The plans need no work here: the sparse-view budget is a standing
+            // The plan needs no work here: the sparse-view budget is a standing
             // reservation held by the publisher since open.
             #[cfg(test)]
             {
@@ -788,19 +611,13 @@ impl WriteCore {
             // The owner was chosen before the wait for this grant, and the
             // writers granted since may have filled its stream. Look again
             // before a version names it: a refused extent fails the database.
-            let owner = plans[0].owner;
-            let open = self.owner_with_room(owner, cold)?;
-            if open != owner {
+            let open = self.owner_with_room(plan.owner, cold)?;
+            if open != plan.owner {
                 drop(queued);
-                for plan in plans.iter_mut() {
-                    plan.owner = open;
-                }
+                plan.owner = open;
                 continue;
             }
-            let owners: SmallVec<[(usize, &OwnerQueue); 2]> = plans
-                .iter()
-                .map(|plan| (plan.owner, self.clients[plan.owner].queue.as_ref()))
-                .collect();
+            let owners = [(plan.owner, self.clients[plan.owner].queue.as_ref())];
             // Option D: the owner-ordering stage is the caller's own allocation
             // in the owner-order critical section.
             if let Some(sample) = sample {
@@ -817,7 +634,8 @@ impl WriteCore {
             // holding the gate, and the publication actor takes the gate alone,
             // never while it holds an index, owner or slot lock.
             let mut range_allocation = drop_cells.then(|| self.range.allocate());
-            // One owner-order section allocates every member of the segment.
+            let mut allocation = None;
+            // The owner-order section allocates the version of the batch.
             let allocated = OwnerQueue::with_owners(&owners, |owners| {
                 if let Err(error) = self.ensure_writable() {
                     return Ok(AllocationResult::Closed(error));
@@ -828,46 +646,42 @@ impl WriteCore {
                 {
                     return Ok(AllocationResult::RangeBusy);
                 }
-                for plan in plans.iter_mut() {
-                    queued._credit.hand_to_slot(&plan.charge());
-                    let (owner_sequence, sequence) = owners
-                        .reserve(plan.owner, || self.sequencer.draw())
-                        .ok_or_else(|| LocalDbError::new("allocation lost its locked owner"))?;
-                    if first_allocated.get().is_none() {
-                        first_allocated.set(Some(BatchVersion {
-                            epoch: self.epoch,
-                            sequence,
-                        }));
-                    }
-                    queued.owned.push(sequence);
-                    plan.allocation = Some(Allocation {
-                        sequence,
-                        owner_sequence,
-                    });
-                    if let Some(allocation) = range_allocation.as_mut() {
-                        // The busy check above ran under the same gate, so
-                        // this always installs. The call is unconditional:
-                        // `debug_assert!` around a side effect would skip it
-                        // entirely in a release build, leaving the range
-                        // unbarriered and letting a higher sequence publish
-                        // ahead of the drop.
-                        let scope = match plan.validated.mutations() {
-                            [
-                                Mutation::DropCells {
-                                    keyspace,
-                                    first_cell,
-                                    last_cell,
-                                },
-                            ] => Some(DropScope {
-                                keyspace: *keyspace,
-                                first: first_cell.clone(),
-                                last: last_cell.clone(),
-                            }),
-                            _ => None,
-                        };
-                        let installed = allocation.install(sequence, scope);
-                        debug_assert!(installed, "a fresh range lost the barrier it reserved");
-                    }
+                queued._credit.hand_to_slot(&plan.charge());
+                let (owner_sequence, sequence) = owners
+                    .reserve(plan.owner, || self.sequencer.draw())
+                    .ok_or_else(|| LocalDbError::new("allocation lost its locked owner"))?;
+                allocated_version.set(Some(BatchVersion {
+                    epoch: self.epoch,
+                    sequence,
+                }));
+                queued.owned = Some(sequence);
+                allocation = Some(Allocation {
+                    sequence,
+                    owner_sequence,
+                });
+                if let Some(range) = range_allocation.as_mut() {
+                    // The busy check above ran under the same gate, so this
+                    // always installs. The call is unconditional:
+                    // `debug_assert!` around a side effect would skip it
+                    // entirely in a release build, leaving the range
+                    // unbarriered and letting a higher sequence publish ahead
+                    // of the drop.
+                    let scope = match plan.validated.mutations() {
+                        [
+                            Mutation::DropCells {
+                                keyspace,
+                                first_cell,
+                                last_cell,
+                            },
+                        ] => Some(DropScope {
+                            keyspace: *keyspace,
+                            first: first_cell.clone(),
+                            last: last_cell.clone(),
+                        }),
+                        _ => None,
+                    };
+                    let installed = range.install(sequence, scope);
+                    debug_assert!(installed, "a fresh range lost the barrier it reserved");
                 }
                 Ok(AllocationResult::Allocated)
             });
@@ -883,10 +697,7 @@ impl WriteCore {
             // Outside the owner order: a drawn sequence owns its slot and its
             // queue entry. Run whatever `allocated` says, so no drawn sequence
             // stays without a slot.
-            for plan in plans.iter() {
-                let Some(allocation) = &plan.allocation else {
-                    continue;
-                };
+            if let Some(allocation) = &allocation {
                 // The ring slot returns at the prefix crossing.
                 let charge = WriteGrant {
                     slots: 0,
@@ -907,11 +718,8 @@ impl WriteCore {
                 !std::mem::take(&mut self.test_hooks.lock().panic_in_allocation),
                 "injected allocation panic"
             );
-            self.write_timeline.block_finished(
-                WriteBlockStage::Allocate,
-                block_started,
-                plans.len(),
-            );
+            self.write_timeline
+                .block_finished(WriteBlockStage::Allocate, block_started, 1);
             // One read ends the allocation and starts the encoding.
             let allocated_at = allocate_started.map(|started| {
                 let now = Instant::now();
@@ -938,22 +746,23 @@ impl WriteCore {
                 Ok(AllocationResult::Closed(error)) => return Err(error),
                 Err(error) => {
                     self.fail(copy_error(&error));
-                    return Err(match first_allocated.get() {
+                    return Err(match allocated_version.get() {
                         Some(version) => LocalDbError::unknown(version, error),
                         None => error,
                     });
                 }
             }
+            let allocation =
+                allocation.ok_or_else(|| LocalDbError::new("write window lost its version"))?;
+            let version = queued.version()?;
             {
-                self.stats
-                    .admitted_batches
-                    .fetch_add(queued.owned.len() as u64, Ordering::Relaxed);
+                self.stats.admitted_batches.fetch_add(1, Ordering::Relaxed);
                 self.stats
                     .concurrent_admitted
-                    .fetch_add(requests as u64, Ordering::Relaxed);
+                    .fetch_add(1, Ordering::Relaxed);
             }
             self.write_timeline
-                .wait_enter(WriteWait::AdmittedToAppendEnqueue, queued.owned.len());
+                .wait_enter(WriteWait::AdmittedToAppendEnqueue, 1);
             #[cfg(test)]
             self.report_progress();
             #[cfg(test)]
@@ -986,59 +795,45 @@ impl WriteCore {
                 // above. Remaining encode errors are internal contract
                 // violations on an already-validated batch and fail-stop rather
                 // than leaving an allocated hole.
-                // Encode the whole validated window before any owner READY.
-                for plan in plans.iter_mut() {
-                    let Some(allocation) = &plan.allocation else {
-                        continue;
-                    };
-                    #[cfg(test)]
-                    if self
-                        .test_hooks
-                        .lock()
-                        .fail_prepared_sequence
-                        .take_if(|sequence| *sequence == allocation.sequence)
-                        .is_some()
-                    {
-                        return Err(LocalDbError::new("injected caller encoding failure"));
-                    }
-                    let version = BatchVersion {
-                        epoch: self.epoch,
-                        sequence: allocation.sequence,
-                    };
-                    // One batch per put, shared by the slot, the owner queue
-                    // and the frame that carries it.
-                    let batch = Arc::new(
-                        plan.validated
-                            .encode(self.config.storage.database, version)
-                            .map_err(LocalDbError::component)?,
-                    );
-                    if let Some(sample) = sample {
-                        self.write_timeline
-                            .batch(sample, batch.id().operation, version);
-                    }
-                    self.write_timeline.batch_event(
-                        version,
-                        WriteTimelineStage::Prepared,
-                        None,
-                        None,
-                    );
-                    let last_mutation = batch
-                        .mutation_version(batch.mutations().len() - 1)
-                        .ok_or_else(|| LocalDbError::new("empty admitted batch"))?;
-                    plan.publication = Some(SlotPublication {
-                        batch,
-                        last_mutation,
-                    });
+                #[cfg(test)]
+                if self
+                    .test_hooks
+                    .lock()
+                    .fail_prepared_sequence
+                    .take_if(|sequence| *sequence == allocation.sequence)
+                    .is_some()
+                {
+                    return Err(LocalDbError::new("injected caller encoding failure"));
                 }
-                Ok::<(), LocalDbError>(())
+                // One batch per put, shared by the slot, the owner queue and
+                // the frame that carries it.
+                let batch = Arc::new(
+                    plan.validated
+                        .encode(self.config.storage.database, version)
+                        .map_err(LocalDbError::component)?,
+                );
+                if let Some(sample) = sample {
+                    self.write_timeline
+                        .batch(sample, batch.id().operation, version);
+                }
+                self.write_timeline.batch_event(
+                    version,
+                    WriteTimelineStage::Prepared,
+                    None,
+                    None,
+                );
+                let last_mutation = batch
+                    .mutation_version(batch.mutations().len() - 1)
+                    .ok_or_else(|| LocalDbError::new("empty admitted batch"))?;
+                Ok::<_, LocalDbError>(SlotPublication {
+                    batch,
+                    last_mutation,
+                })
             })();
-            self.write_timeline.block_finished(
-                WriteBlockStage::Encode,
-                block_started,
-                queued.owned.len(),
-            );
+            self.write_timeline
+                .block_finished(WriteBlockStage::Encode, block_started, 1);
             {
-                // The encoded batches are queued for their owner from here.
+                // The encoded batch is queued for its owner from here.
                 queued.submitted = Instant::now();
                 let encoded_ns = allocated_at.map_or(0, |at| nanos_between(at, queued.submitted));
                 // Relaxed: diagnostic counters, no decision reads them.
@@ -1050,91 +845,77 @@ impl WriteCore {
                     .prepare_ns
                     .fetch_add(encoded_ns, Ordering::Relaxed);
             }
-            if let Err(error) = encoding {
-                self.write_timeline
-                    .wait_leave(WriteWait::AdmittedToAppendEnqueue, queued.owned.len());
-                self.fail(copy_error(&error));
-                return Err(match first_allocated.get() {
-                    Some(version) => LocalDbError::unknown(version, error),
-                    None => error,
-                });
-            }
+            let publication = match encoding {
+                Ok(publication) => publication,
+                Err(error) => {
+                    self.write_timeline
+                        .wait_leave(WriteWait::AdmittedToAppendEnqueue, 1);
+                    self.fail(copy_error(&error));
+                    return Err(LocalDbError::unknown(version, error));
+                }
+            };
             let block_started = self.write_timeline.block_started();
             let enqueue = (|| {
-                for plan in plans.iter_mut() {
-                    let Some(allocation) = &plan.allocation else {
-                        continue;
-                    };
-                    self.ensure_healthy()?;
-                    let publication = plan.publication.take().ok_or_else(|| {
-                        LocalDbError::new("encoded allocation lost its publication payload")
-                    })?;
-                    let batch = Arc::clone(&publication.batch);
-                    if batch.is_relocated() {
-                        queued.relocated = Some(Arc::clone(&batch));
-                    }
-                    let slot = self.sequencer.slot(allocation.sequence);
-                    {
-                        let mut data = slot.data.lock();
-                        data.last_mutation = Some(publication.last_mutation);
-                        data.publication = Some(publication);
-                        data.caller_applies = caller_applies;
-                        data.waiting = caller_applies;
-                        // Slot READY and its publication payload precede owner READY.
-                        // CAS cannot overwrite a concurrent fail-stop UNKNOWN state.
-                        self.sequencer.transition(
-                            allocation.sequence,
-                            Resolution::Allocated,
-                            Resolution::Ready,
-                        )?;
-                        slot.done.notify_all();
-                    }
-                    self.write_timeline.batch_event(
-                        batch.version(),
-                        WriteTimelineStage::Admitted,
-                        None,
-                        None,
-                    );
-                    // The owner-queue READY handoff replaces the authority's append enqueue.
-                    self.write_timeline.batch_event(
-                        batch.version(),
-                        WriteTimelineStage::AppendEnqueueStarted,
-                        Some(self.config.endpoints[plan.owner].partition),
-                        None,
-                    );
-                    // Enter before READY: the worker's dequeue leave cannot precede it.
-                    self.write_timeline
-                        .wait_enter(WriteWait::OwnerEnqueueToDequeue, 1);
-                    // One wake per READY handoff to a parked worker. A worker that
-                    // was not parked rechecks its queue before it parks.
-                    let woke = self.clients[plan.owner].queue.ready(
-                        allocation.owner_sequence,
-                        allocation.sequence,
-                        batch,
-                        sampled,
-                    );
-                    if let Some(at) = woke {
-                        self.wake_owner(plan.owner, at)?;
-                    }
-                    self.write_timeline
-                        .wait_wake(WriteWait::OwnerEnqueueToDequeue, woke.is_none());
+                self.ensure_healthy()?;
+                let batch = Arc::clone(&publication.batch);
+                if batch.is_relocated() {
+                    queued.relocated = Some(Arc::clone(&batch));
                 }
+                let slot = self.sequencer.slot(allocation.sequence);
+                {
+                    let mut data = slot.data.lock();
+                    data.last_mutation = Some(publication.last_mutation);
+                    data.publication = Some(publication);
+                    data.caller_applies = caller_applies;
+                    data.waiting = caller_applies;
+                    // Slot READY and its publication payload precede owner READY.
+                    // CAS cannot overwrite a concurrent fail-stop UNKNOWN state.
+                    self.sequencer.transition(
+                        allocation.sequence,
+                        Resolution::Allocated,
+                        Resolution::Ready,
+                    )?;
+                    slot.done.notify_all();
+                }
+                self.write_timeline.batch_event(
+                    batch.version(),
+                    WriteTimelineStage::Admitted,
+                    None,
+                    None,
+                );
+                // The owner-queue READY handoff replaces the authority's append enqueue.
+                self.write_timeline.batch_event(
+                    batch.version(),
+                    WriteTimelineStage::AppendEnqueueStarted,
+                    Some(self.config.endpoints[plan.owner].partition),
+                    None,
+                );
+                // Enter before READY: the worker's dequeue leave cannot precede it.
+                self.write_timeline
+                    .wait_enter(WriteWait::OwnerEnqueueToDequeue, 1);
+                // One wake per READY handoff to a parked worker. A worker that
+                // was not parked rechecks its queue before it parks.
+                let woke = self.clients[plan.owner].queue.ready(
+                    allocation.owner_sequence,
+                    allocation.sequence,
+                    batch,
+                    sampled,
+                );
+                if let Some(at) = woke {
+                    self.wake_owner(plan.owner, at)?;
+                }
+                self.write_timeline
+                    .wait_wake(WriteWait::OwnerEnqueueToDequeue, woke.is_none());
                 Ok::<(), LocalDbError>(())
             })();
             self.write_timeline
-                .wait_leave(WriteWait::AdmittedToAppendEnqueue, queued.owned.len());
+                .wait_leave(WriteWait::AdmittedToAppendEnqueue, 1);
             if let Err(error) = enqueue {
                 self.fail(copy_error(&error));
-                return Err(match first_allocated.get() {
-                    Some(version) => LocalDbError::unknown(version, error),
-                    None => error,
-                });
+                return Err(LocalDbError::unknown(version, error));
             }
-            self.write_timeline.block_finished(
-                WriteBlockStage::OwnerQueue,
-                block_started,
-                queued.owned.len(),
-            );
+            self.write_timeline
+                .block_finished(WriteBlockStage::OwnerQueue, block_started, 1);
             return Ok(queued);
         }
     }
