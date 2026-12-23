@@ -216,10 +216,7 @@ fn wal_replay_reopen_fails_when_owner_log_ends_below_the_stored_front() {
     // covers.
     mirror(older.path(), &root);
     fixture.restart_owners().unwrap();
-    let error = fixture
-        .try_open_with(fixture.config.clone())
-        .err()
-        .unwrap();
+    let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
     assert!(
         error
             .to_string()
