@@ -60,7 +60,7 @@ impl NodeInventory {
             let target = live_target(inventory, slot)?;
             if let Some(target) = target {
                 if let Err(error) = Self::revoke_live_files(inventory, target, epoch, &files) {
-                    inventory.healthy = false;
+                    inventory.set_healthy(false);
                     return Err(error);
                 }
                 Some(target)
@@ -101,7 +101,7 @@ impl NodeInventory {
         let (outcome, done, tombstones, cleared) = match result {
             Ok(result) => result,
             Err(error) => {
-                inventory.healthy = false;
+                inventory.set_healthy(false);
                 return Err(error);
             }
         };
@@ -228,7 +228,7 @@ impl NodeInventory {
                     match Self::revoke_live_files(&mut guard, target, authority_epoch, &files) {
                         Ok(revoked) => revoked,
                         Err(error) => {
-                            guard.healthy = false;
+                            guard.set_healthy(false);
                             return Err(error);
                         }
                     };
