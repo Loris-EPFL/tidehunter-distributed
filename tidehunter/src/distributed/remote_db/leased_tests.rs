@@ -1544,7 +1544,9 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
 fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
-    client.leased_test_set_window(4);
+    // Room for the four frames and the held page write, which counts against
+    // the window.
+    client.leased_test_no_window(8);
     client.leased_test_single_batch_groups();
     let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     let (worker, failure) = worker(&fixture, client);

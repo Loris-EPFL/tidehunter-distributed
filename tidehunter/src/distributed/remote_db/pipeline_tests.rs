@@ -1782,11 +1782,12 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
 /// flight; groups beyond it stay staged in the owner queue.
 #[test]
 fn tail_flush_respects_bounded_leased_frame_window() {
+    /// Frames behind the held page write, which counts against the window too.
     const WINDOW: usize = 4;
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let mut fixture = Fixture::new_with_config(128, shape, 1, frame_room);
-    fixture.config.owner_append_occupancy = WINDOW;
-    fixture.config.live_nvme.leased_write_window = Some(WINDOW);
+    fixture.config.owner_append_occupancy = WINDOW + 1;
+    fixture.config.live_nvme.leased_write_window = Some(WINDOW + 1);
     let db = fixture.open();
     let (_hold, reaped) = hold_first_frame(&db, 0);
     let count = WINDOW + 4;
