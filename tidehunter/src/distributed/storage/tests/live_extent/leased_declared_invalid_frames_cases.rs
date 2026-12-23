@@ -315,24 +315,6 @@ fn leased_self_adoption_stops_at_torn_frame_and_flush_discovers_complete_frames(
 }
 
 #[test]
-fn leased_mode_excludes_rpc_append() {
-    let (_temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (group, _) = encoded(&config, vec![batch(&config, 0)], 0);
-    assert!(matches!(
-        log.append_group(authority(&config), &group),
-        Err(StorageError::Invalid(_))
-    ));
-    skip(&extent, 0);
-    log.adopt_live_extent(authority(&config), extent.token, 0, true)
-        .unwrap();
-    assert!(matches!(
-        log.append_group(authority(&config), &group),
-        Err(StorageError::Invalid(_))
-    ));
-}
-
-#[test]
 fn leased_sealed_recovery_accepts_gap_free_frames_and_stops_at_first_torn_frame() {
     for torn in [None, Some(0u64), Some(1), Some(2)] {
         let (temp, config, log) = fixture();

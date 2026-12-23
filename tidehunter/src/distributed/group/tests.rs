@@ -396,37 +396,33 @@ fn immutable_members_are_revalidated_against_storage_schema_and_limits() {
         GroupError::Batch(CodecError::TooLarge)
     );
 
-    let group = CompleteGroup::new(&shape(), vec![batch(3, 1), batch(4, 2)], bl, gl).unwrap();
-    group.validate_for(&shape(), bl, gl).unwrap();
-    assert!(matches!(
-        group.validate_for(&wrong_shape, bl, gl),
-        Err(GroupError::Batch(CodecError::InvalidKeyLength { .. }))
-    ));
+    let two = || vec![batch(3, 1), batch(4, 2)];
+    let body = CompleteGroup::new(&shape(), two(), bl, gl).unwrap().len() - FRAME_HEADER_LEN;
     assert_eq!(
-        group.validate_for(
+        CompleteGroup::new(
             &shape(),
+            two(),
             bl,
             GroupLimits {
                 max_batches: 1,
                 ..gl
             }
-        ),
-        Err(GroupError::InvalidBatchCount)
+        )
+        .unwrap_err(),
+        GroupError::InvalidBatchCount
     );
     assert_eq!(
-        group.validate_for(
+        CompleteGroup::new(
             &shape(),
+            two(),
             bl,
             GroupLimits {
-                max_encoded_bytes: group.len() - FRAME_HEADER_LEN - 1,
+                max_encoded_bytes: body - 1,
                 ..gl
             }
-        ),
-        Err(GroupError::TooLarge)
-    );
-    assert_eq!(
-        group.validate_for(&shape(), fewer, gl),
-        Err(GroupError::Batch(CodecError::InvalidOperationCount))
+        )
+        .unwrap_err(),
+        GroupError::TooLarge
     );
 }
 

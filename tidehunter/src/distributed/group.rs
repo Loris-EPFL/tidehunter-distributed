@@ -257,17 +257,6 @@ fn check_batches<B: Borrow<CompleteBatch>>(
 }
 
 impl CompleteGroup {
-    /// Recheck the storage schema/limits for an immutable validated group.
-    /// External bytes must pass `decode` before reaching this private fast path.
-    pub(crate) fn validate_for(
-        &self,
-        shape: &KeyShape,
-        batch_limits: BatchLimits,
-        limits: GroupLimits,
-    ) -> Result<(), GroupError> {
-        check_batches(shape, &self.batches, batch_limits, limits).map(drop)
-    }
-
     /// Validates every batch against the storage schema before producing an
     /// emit-ready group. A batch constructed against another schema is rejected.
     pub fn new(

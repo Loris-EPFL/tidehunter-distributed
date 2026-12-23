@@ -165,26 +165,12 @@ impl StorageWriteProfile {
         );
         self.persistence_capture = None;
     }
-
-    /// One version lookup of an append: one read of the replay window.
-    pub(super) fn count_lookup(&mut self) {
-        self.append_conflict_lookups = self.append_conflict_lookups.saturating_add(1);
-        self.append_conflict_history_lookups =
-            self.append_conflict_history_lookups.saturating_add(1);
-    }
 }
 
 /// A stage selector avoids borrowing individual profile fields across storage
 /// operations. Drop closes the last stage on every return and during unwinding.
 #[derive(Clone, Copy)]
 pub(super) enum WriteStage {
-    AppendLock,
-    AppendBasicValidation,
-    AppendConflictLookup,
-    AppendGeometryCapacity,
-    AppendDescriptorPreparation,
-    AppendWal,
-    AppendPublication,
     PersistSerializationLock,
     PersistStateLock,
     PersistValidation,
@@ -196,13 +182,6 @@ pub(super) enum WriteStage {
 impl WriteStage {
     fn elapsed(self, profile: &mut StorageWriteProfile) -> &mut u64 {
         match self {
-            Self::AppendLock => &mut profile.append_state_lock_wait_ns,
-            Self::AppendBasicValidation => &mut profile.append_basic_validation_ns,
-            Self::AppendConflictLookup => &mut profile.append_conflict_lookup_ns,
-            Self::AppendGeometryCapacity => &mut profile.append_geometry_capacity_ns,
-            Self::AppendDescriptorPreparation => &mut profile.append_descriptor_preparation_ns,
-            Self::AppendWal => &mut profile.append_wal_ns,
-            Self::AppendPublication => &mut profile.append_publication_ns,
             Self::PersistSerializationLock => &mut profile.persist_serialization_lock_wait_ns,
             Self::PersistStateLock => &mut profile.persist_state_lock_wait_ns,
             Self::PersistValidation => &mut profile.persist_validation_ns,
@@ -218,28 +197,22 @@ pub(super) struct WriteTiming<'a> {
     pub(super) started: Option<Instant>,
     pub(super) stage_started: Option<Instant>,
     stage: Option<WriteStage>,
-    append: bool,
     success: bool,
 }
 
 impl<'a> WriteTiming<'a> {
-    pub(super) fn new(profile: Option<&'a mut StorageWriteProfile>, append: bool) -> Self {
+    /// Times one persist invocation.
+    pub(super) fn new(profile: Option<&'a mut StorageWriteProfile>) -> Self {
         let started = profile.as_ref().map(|_| Instant::now());
         let mut timing = Self {
             profile,
             started,
             stage_started: started,
             stage: None,
-            append,
             success: false,
         };
         timing.record(|profile| {
-            let calls = if append {
-                &mut profile.append_calls
-            } else {
-                &mut profile.persist_calls
-            };
-            *calls = calls.saturating_add(1);
+            profile.persist_calls = profile.persist_calls.saturating_add(1);
         });
         timing
     }
@@ -257,15 +230,6 @@ impl<'a> WriteTiming<'a> {
                 let ns = duration_ns(now.duration_since(started));
                 let elapsed = stage.elapsed(profile);
                 *elapsed = elapsed.saturating_add(ns);
-                if matches!(
-                    stage,
-                    WriteStage::AppendBasicValidation
-                        | WriteStage::AppendConflictLookup
-                        | WriteStage::AppendGeometryCapacity
-                        | WriteStage::AppendDescriptorPreparation
-                ) {
-                    profile.append_validation_ns = profile.append_validation_ns.saturating_add(ns);
-                }
             }
             self.stage_started = Some(now);
             self.stage = next;
@@ -274,14 +238,8 @@ impl<'a> WriteTiming<'a> {
 
     pub(super) fn success(&mut self, receipts: usize) {
         self.success = true;
-        let append = self.append;
         self.record(|profile| {
-            let count = if append {
-                &mut profile.appended_receipts
-            } else {
-                &mut profile.persisted_receipts
-            };
-            *count = count.saturating_add(receipts as u64);
+            profile.persisted_receipts = profile.persisted_receipts.saturating_add(receipts as u64);
         });
     }
 }
@@ -290,13 +248,12 @@ impl Drop for WriteTiming<'_> {
     fn drop(&mut self) {
         self.stage(None);
         if let (Some(profile), Some(started)) = (self.profile.as_deref_mut(), self.started) {
-            let (total, errors) = if self.append {
-                (&mut profile.append_total_ns, &mut profile.append_errors)
-            } else {
-                (&mut profile.persist_total_ns, &mut profile.persist_errors)
-            };
-            *total = total.saturating_add(duration_ns(started.elapsed()));
-            *errors = errors.saturating_add(u64::from(!self.success));
+            profile.persist_total_ns = profile
+                .persist_total_ns
+                .saturating_add(duration_ns(started.elapsed()));
+            profile.persist_errors = profile
+                .persist_errors
+                .saturating_add(u64::from(!self.success));
         }
     }
 }

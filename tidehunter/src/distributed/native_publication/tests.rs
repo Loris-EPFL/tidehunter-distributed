@@ -1,6 +1,7 @@
 use super::*;
 use crate::distributed::codec::BatchLimits;
-use crate::distributed::group::{CompleteGroup, GroupLimits};
+use crate::distributed::group::GroupLimits;
+use crate::distributed::storage::live_append::append_frame;
 use crate::distributed::storage::{PartitionConfig, PartitionLog, StaticInventory};
 use crate::distributed::types::RequestAuthority;
 use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
@@ -83,7 +84,7 @@ fn batch(sequence: u64) -> CompleteBatch {
 }
 
 fn open(path: &std::path::Path) -> PartitionLog {
-    PartitionLog::create(
+    PartitionLog::create_live(
         path,
         config(),
         &shape(),
@@ -93,14 +94,7 @@ fn open(path: &std::path::Path) -> PartitionLog {
 }
 
 fn durable(log: &PartitionLog, batches: &[CompleteBatch]) -> Vec<DurableBatch> {
-    let group = CompleteGroup::new(
-        &shape(),
-        batches.to_vec(),
-        config().batch_limits,
-        config().group_limits,
-    )
-    .unwrap();
-    log.append_group(RequestAuthority { epoch: EPOCH }, &group)
+    append_frame(log, RequestAuthority { epoch: EPOCH }, batches.to_vec())
         .unwrap()
         .into_iter()
         .map(|receipt| log.persist_through(receipt).unwrap())
@@ -184,22 +178,14 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
     )
     .unwrap();
     let temp = tempdir::TempDir::new("native-publish-multicell").unwrap();
-    let log = PartitionLog::create(
+    let log = PartitionLog::create_live(
         &temp.path().join("log"),
         config(),
         &plain,
         Metrics::new_in_enabled(&prometheus::Registry::new(), false),
     )
     .unwrap();
-    let group = CompleteGroup::new(
-        &plain,
-        vec![batch.clone()],
-        config().batch_limits,
-        config().group_limits,
-    )
-    .unwrap();
-    let receipt = log
-        .append_group(RequestAuthority { epoch: EPOCH }, &group)
+    let receipt = append_frame(&log, RequestAuthority { epoch: EPOCH }, vec![batch.clone()])
         .unwrap()
         .into_iter()
         .map(|receipt| log.persist_through(receipt).unwrap())

@@ -365,8 +365,6 @@ counter_fields!(
     /// attempts that rewrote at least one frame, the frames they rewrote, and
     /// the attempts a decision check refused.
     resume_attempts,
-    resume_rewrites,
-    resume_frames,
     resume_refused,
     /// Refused or failed resume attempts by the step that observed the cause:
     /// session rebuild, extent probe, data rewrite, declaration, queue reopen,
@@ -768,14 +766,6 @@ impl LiveNvmeCounters {
     pub(crate) fn record_resume_attempt(&self) {
         // Relaxed: evidence only, not a stream ordering barrier.
         self.resume_attempts.fetch_add(1, Ordering::Relaxed);
-    }
-    /// One resume that rewrote `frames` retained frames. Exported for the
-    /// harnesses that read the counters; no writer rewrites a frame now.
-    #[cfg(test)]
-    pub(crate) fn record_resume_rewrite(&self, frames: u64) {
-        // Relaxed: evidence only; the CQEs establish completion.
-        self.resume_rewrites.fetch_add(1, Ordering::Relaxed);
-        self.resume_frames.fetch_add(frames, Ordering::Relaxed);
     }
     /// One resume refused by a decision check or by its budget.
     pub(crate) fn record_resume_refused(&self) {

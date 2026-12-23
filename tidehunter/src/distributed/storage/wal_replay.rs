@@ -348,7 +348,7 @@ impl PartitionLog {
             through,
             0,
         );
-        let mut timing = WriteTiming::new(profile, false);
+        let mut timing = WriteTiming::new(profile);
         timing.stage(Some(WriteStage::PersistValidation));
         let (snapshot, lifecycle) = {
             let state = self.state.lock();

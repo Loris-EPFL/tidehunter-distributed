@@ -2,17 +2,11 @@ use super::*;
 
 /// Four adopted groups of three batches each.
 fn grouped_log(path: &Path, config: &PartitionConfig) -> (PartitionLog, Vec<AppendedBatch>) {
-    let log = PartitionLog::create(path, config.clone(), &shape(), metrics()).unwrap();
+    let log = PartitionLog::create_live(path, config.clone(), &shape(), metrics()).unwrap();
     let mut receipts = Vec::new();
     for n in (0..12).step_by(3) {
-        let group = CompleteGroup::new(
-            &shape(),
-            vec![batch(config, n), batch(config, n + 1), batch(config, n + 2)],
-            config.batch_limits,
-            config.group_limits,
-        )
-        .unwrap();
-        receipts.extend(log.append_group(authority(config), &group).unwrap());
+        let group = vec![batch(config, n), batch(config, n + 1), batch(config, n + 2)];
+        receipts.extend(append_frame(&log, authority(config), group).unwrap());
     }
     (log, receipts)
 }
@@ -27,7 +21,7 @@ fn end_of(receipt: &AppendedBatch) -> u64 {
 #[test]
 fn relocation_page_reads_whole_groups_and_names_batches_below_the_end() {
     let temp = tempdir::TempDir::new("relocation-page-groups").unwrap();
-    let config = config(vec![3], 3);
+    let config = live_config();
     let (log, receipts) = grouped_log(&temp.path().join("stream"), &config);
     // Inside the second group (after its middle batch), and at the last batch
     // of the first group, whose frame ends after that batch.
@@ -92,7 +86,7 @@ fn relocation_page_reads_whole_groups_and_names_batches_below_the_end() {
 #[test]
 fn relocation_page_with_a_cut_names_only_the_first_batch_at_it() {
     let temp = tempdir::TempDir::new("relocation-page-cut").unwrap();
-    let config = config(vec![3], 3);
+    let config = live_config();
     let (log, receipts) = grouped_log(&temp.path().join("stream"), &config);
     let end = end_of(&receipts[11]);
     let epoch = config.inventory.epoch;
