@@ -128,7 +128,7 @@ impl IndexPosition for V4Position {
     type Cut = BatchVersion;
     type Tagged = TaggedV4Position;
     type Rows<V: Send> = tidehunter::test_utils::ShardedMutex<V>;
-    type Extra = tidehunter::test_utils::CadenceEntryExtra;
+    type Extra = tidehunter::test_utils::CadenceEntryExtra<BatchVersion>;
     type RequestCut = BatchVersion;
     const SEPARATE_CADENCE: bool = true;
     const REQUEST_CUT: bool = true;
