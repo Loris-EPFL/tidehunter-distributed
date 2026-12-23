@@ -12,6 +12,7 @@ use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
 use super::sequencer::{Resolution, Sequencer};
 use crate::distributed::hybrid::table::HybridTable;
+use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use crate::key_shape::KeyShape;
 use crate::lock_metrics::ShardedCounter;
 use parking_lot::Mutex;
@@ -174,7 +175,7 @@ pub(in crate::distributed::remote_db) struct OpenState {
     /// The native index stack (LargeTable + IndexFlusher + index WAL) and its
     /// loader. Publication inserts version-carrying positions here.
     pub table: Arc<HybridTable>,
-    pub partition_indexes: HashMap<u32, usize>,
+    pub partition_indexes: HashMap<u32, usize, PositionHashBuilder>,
     pub reads: Arc<ReadService>,
     pub read_cache: Arc<ReadCache>,
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
@@ -306,7 +307,7 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// Native index stack; publication inserts into it and the loader reads its
     /// frontiers. No Exact index writer exists any more.
     pub table: Arc<HybridTable>,
-    pub partition_indexes: HashMap<u32, usize>,
+    pub partition_indexes: HashMap<u32, usize, PositionHashBuilder>,
     pub reads: Arc<ReadService>,
     pub read_cache: Arc<ReadCache>,
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
@@ -395,10 +396,9 @@ impl WriteCore {
         open: OpenState,
     ) -> Result<Arc<Self>, LocalDbError> {
         let admission = concurrent::Admission::for_open(&open);
-        // Admitted batches and the granted extents, with their padding. The
-        // owner is chosen before the admission wait, so writers blocked there
-        // add to it too: the reserve of four budgets covers about three
-        // budgets of such writers on one owner.
+        // Admitted batches and the granted extents, with their padding. What
+        // is admitted is one budget, or one write larger than it, which fits a
+        // fragment; writers look for room again after their grant.
         let room = super::stream_room::StreamRoom::new(
             open.clients.len(),
             open.config.storage.wal_file_bytes,

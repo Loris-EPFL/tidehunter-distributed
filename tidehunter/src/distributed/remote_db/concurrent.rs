@@ -494,8 +494,12 @@ impl Admission {
         block: bool,
         healthy: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<WriteCredit, LocalDbError> {
-        if grant.bytes > self.limits.bytes {
-            return Err(LocalDbError::new("write exceeds admission byte budget"));
+        // A grant above the byte budget runs alone; this bound only keeps the
+        // ledger's packed word far from overflow.
+        if grant.bytes >= u32::MAX as usize {
+            return Err(LocalDbError::new(
+                "write exceeds the largest admission charge",
+            ));
         }
         if grant.requests == 0
             || grant.requests > self.bounds.unfinished

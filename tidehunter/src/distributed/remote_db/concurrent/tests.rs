@@ -1276,6 +1276,28 @@ fn state(waiting: &WaitingReservation<'_>) -> u8 {
 }
 
 #[test]
+fn a_grant_above_the_byte_budget_runs_alone() {
+    let admission = fifo_admission(4, 4096);
+    let small = reserve_now(&admission, one_request(1)).unwrap();
+    let queued = queue(&admission, one_request(3 * 4096));
+    assert_eq!(state(&queued), WAITER_QUEUED, "bytes are held");
+    // Writers that would fit do not pass the queued one, so they cannot keep
+    // the budget from emptying.
+    assert!(reserve_now(&admission, one_request(1)).is_none());
+    drop(small);
+    assert_eq!(state(&queued), WAITER_GRANTED);
+    drop(queued);
+    let oversized = reserve_now(&admission, one_request(3 * 4096)).expect("no byte is held");
+    assert!(
+        reserve_now(&admission, one_request(1)).is_none(),
+        "nothing joins it"
+    );
+    let waiting = queue(&admission, one_request(1));
+    drop(oversized);
+    assert_eq!(state(&waiting), WAITER_GRANTED);
+}
+
+#[test]
 fn a_full_owner_share_does_not_stop_the_other_owners() {
     let admission = owner_admission(2, 8);
     let held = reserve_now(&admission, owner_grant(0, 2)).unwrap();

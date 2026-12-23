@@ -880,6 +880,81 @@ def pin_irdma_irqs(device, cpus, *, sysfs=Path('/sys'), proc=Path('/proc')):
     return mapping
 
 
+NVME_MULTIPATH = Path('/sys/module/nvme_core/parameters/multipath')
+NVME_CONTROLLERS = Path('/sys/class/nvme')
+ENGINE_NQN_PREFIX = 'nqn.2026-01.local.tidehunter:'
+# What would connect a WAL subsystem beside the engine. A second controller of one
+# subsystem can replay writes without an error under native multipath.
+AUTOCONNECT_UNITS = ('nvmf-autoconnect.service', 'nvmefc-boot-connections.service',
+                     'stafd.service', 'stacd.service')
+AUTOCONNECT_RULE = '70-nvmf-autoconnect.rules'
+# In udev's order of precedence.
+UDEV_RULE_DIRS = (Path('/etc/udev/rules.d'), Path('/run/udev/rules.d'),
+                  Path('/usr/lib/udev/rules.d'), Path('/lib/udev/rules.d'))
+
+
+def nvme_multipath():
+    """'Y' or 'N', or None on a kernel without native NVMe multipath."""
+    try:
+        return NVME_MULTIPATH.read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def block_autoconnect():
+    """Mask the automatic NVMe-oF connectors and prove it; what each one was."""
+    import subprocess
+
+    def state(unit):
+        shown = subprocess.run(['systemctl', 'show', unit, '--property=LoadState,ActiveState'],
+                               capture_output=True, text=True, timeout=10, check=True)
+        return dict(line.split('=', 1) for line in shown.stdout.splitlines() if '=' in line)
+
+    def rule():
+        return next((path for path in (root / AUTOCONNECT_RULE for root in UDEV_RULE_DIRS)
+                     if path.is_symlink() or path.exists()), None)
+
+    def rule_runs():
+        path = rule()
+        return path is not None and os.path.realpath(path) != os.devnull
+
+    found = {}
+    for unit in AUTOCONNECT_UNITS:
+        if state(unit).get('LoadState') == 'not-found':
+            found[unit] = 'absent'
+            continue
+        subprocess.run(['systemctl', 'mask', '--now', unit], check=True, timeout=60)
+        after = state(unit)
+        if after.get('LoadState') != 'masked' or after.get('ActiveState') == 'active':
+            raise RuntimeSafetyError(f'automatic NVMe-oF connector {unit} still runs: {after}')
+        found[unit] = 'masked'
+    found[AUTOCONNECT_RULE] = 'absent' if rule() is None else 'masked'
+    if rule_runs():
+        override = UDEV_RULE_DIRS[0] / AUTOCONNECT_RULE
+        override.parent.mkdir(parents=True, exist_ok=True)
+        override.unlink(missing_ok=True)
+        override.symlink_to(os.devnull)
+        subprocess.run(['udevadm', 'control', '--reload'], check=True, timeout=30)
+        if rule_runs():
+            raise RuntimeSafetyError('udev rule ' + str(rule()) + ' still connects controllers')
+    return found
+
+
+def require_no_engine_controller():
+    """Refuse a controller of an engine subsystem before any engine runs here."""
+    found = []
+    for controller in sorted(NVME_CONTROLLERS.glob('nvme*')):
+        try:
+            nqn = (controller / 'subsysnqn').read_text().strip()
+        except FileNotFoundError:
+            continue
+        if nqn.startswith(ENGINE_NQN_PREFIX):
+            found.append(controller.name + ' ' + nqn)
+    if found:
+        raise RuntimeSafetyError('controllers of engine subsystems exist before the run: '
+                                 + ', '.join(found))
+
+
 def pin_admitted_irqs(links, interface):
     """Pin the admitted RDMA device of `interface`; return the evidence record."""
     pattern = re.compile(r'\blink\s+([^/\s]+)/\d+\s+state\s+ACTIVE\b[^\n]*\bnetdev\s+'
@@ -908,6 +983,7 @@ def admit_fabrics(config, index, clients, root):
         raise RuntimeSafetyError('irq_affinity must be a boolean')
     evidence = {'provider': 'gcp', 'nvme_rdma_requested': nvme_requested,
                 'nvme_tcp_requested': nvme_tcp_requested,
+                'nvme_core_multipath': nvme_multipath(),
                 'valkey_rdma_requested': valkey_requested, 'rdma_requested': requested}
     if nvme_requested or nvme_tcp_requested:
         if not shutil.which('nvme'):
@@ -929,6 +1005,10 @@ def admit_fabrics(config, index, clients, root):
             raise RuntimeSafetyError('NVMe target requires configfs at /sys/kernel/config')
         if not Path('/sys/kernel/config/nvmet').is_dir() or not Path('/dev/nvme-fabrics').is_char_device():
             raise RuntimeSafetyError('NVMe-oF target configfs or initiator device is unavailable')
+        if index == -1:
+            # The coordinator, before any engine runs on it.
+            evidence['autoconnect'] = block_autoconnect()
+            require_no_engine_controller()
     if requested:
         if valkey_requested or nvme_requested:
             subprocess.run(['modprobe', 'rdma_cm'], check=True, timeout=30)
