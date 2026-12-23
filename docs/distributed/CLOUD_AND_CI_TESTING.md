@@ -317,8 +317,8 @@ manifests or lockfiles merely to make a checkout layout fit.
 
 Save and republish the environment, then start a new task. Existing tasks retain
 their old environment. The copied install script requires validation in that
-Cloud environment: local shell-syntax checks and earlier component results below
-are not proof that this complete Cloud installation has succeeded.
+Cloud environment: local shell-syntax checks are not proof that this complete
+Cloud installation has succeeded.
 
 ## GitHub Actions
 

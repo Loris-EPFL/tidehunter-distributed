@@ -54,7 +54,7 @@ coordinator. The goal is the single-node contract.
 | Flush makes every earlier write durable | Same | |
 | What a crash can lose | **Weaker**: as single-node, recovery stops at the first missing write and drops returned writes after it; but the gap is wider: an earlier write can still be in flight to another owner, so even a coordinator crash alone can lose a returned write. A returned flush protects everything before it | Writes reach several owners over the network |
 | An error from a write | **Weaker**: a timed-out write can still be applied | The write runs on other machines |
-| Largest value and batch | Same with the Sui deployment's limits: up to 128 MiB, everything single-node takes with its default fragment. Raised limits reach just under 1 GiB. **Weaker** beyond that | One batch is one frame in one owner WAL; single-node bounds a batch by one WAL fragment (`frag_size`) |
+| Largest value and batch | Same with the Sui deployment's limits, which take up to 128 MiB, as single-node with its default fragment; one difference: a batch holds at most 999,999 writes, not 1,000,000. Raised limits reach just under 1 GiB. **Weaker** beyond that | One batch is one frame in one owner WAL; single-node bounds a batch by one WAL fragment (`frag_size`) |
 | Availability | **Weaker**: a failed owner stops the database until reopen; owners hold no copies | More machines, no replication |
 | One writer at a time | Same, by a lease instead of a file lock | |
 | Loss of power on the coordinator host | **Stronger**: returned writes stay in the owners' page caches, subject to the crash row above | The data is on other machines |
