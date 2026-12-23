@@ -939,14 +939,12 @@ impl NodeInventory {
             .retained_archive_segments(epoch, target.as_deref())?
             .len() as u64;
         let current_controllers = self.current_controller_count(epoch)?;
-        let old_attached_controllers = self.old_attached_controller_count(epoch);
         Ok(crate::distributed::tcp::live_wire::FencePrepareReport {
             archive_owner_files,
             current_controllers,
             current_write_geometry: self.write_geometry,
             max_mr: self.archive_budget.max_mr,
             max_qp: self.archive_budget.max_qp,
-            old_attached_controllers,
         })
     }
     /// Current-generation controller/shard count at the write geometry. A
@@ -963,17 +961,6 @@ impl NodeInventory {
             .div_ceil(super::super::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
             .max(1);
         u32::try_from(shards).map_err(|_| TcpError::new("current controller count exceeds u32"))
-    }
-    /// Residual old attached controllers: distinct old-incarnation subsystem
-    /// NQNs still present in the live bindings.
-    pub(super) fn old_attached_controller_count(&self, epoch: u64) -> u32 {
-        let mut nqns = std::collections::BTreeSet::new();
-        for ((binding_epoch, _), (_, binding, _)) in &self.live_bindings {
-            if *binding_epoch < epoch {
-                nqns.insert(binding.nqn.as_str());
-            }
-        }
-        u32::try_from(nqns.len()).unwrap_or(u32::MAX)
     }
     /// Fence an exclusively owned inventory. A live inventory needs its target
     /// registry: use `fence` with the lifecycle gate instead.

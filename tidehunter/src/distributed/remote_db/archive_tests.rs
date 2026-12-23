@@ -206,7 +206,7 @@ fn controller_count_stays_flat_as_generations_grow() {
 }
 
 #[test]
-fn zombie_write_to_an_archived_file_fails() {
+fn archived_files_are_marked_sealed_and_readable() {
     let fixture = fixture();
     let db = fixture.open();
     write_generation(&db, 1);
@@ -228,17 +228,18 @@ fn zombie_write_to_an_archived_file_fails() {
     assert!(!writable, "the archived binding must be read-only");
     assert!(binding.readonly, "the archived binding must be read-only");
     let configfs = fixture.temp.path().join("node-0.configfs");
-    let write_protect = configfs
+    let namespace = configfs
         .join("subsystems")
         .join(&binding.nqn)
         .join("namespaces")
-        .join(binding.nsid.to_string())
-        .join("write_protect");
-    assert_eq!(
-        std::fs::read_to_string(&write_protect).unwrap().trim(),
-        "1",
-        "the archived namespace must stay write-protected"
-    );
+        .join(binding.nsid.to_string());
+    let file_path = std::fs::read_to_string(namespace.join("device_path")).unwrap();
+    let marked = fixture.nodes[0].with_live_target(|target| {
+        target
+            .sealed_file(std::path::Path::new(file_path.trim()))
+            .unwrap()
+    });
+    assert!(marked.is_some(), "the archived file has no sealed marker");
     let archive_nqn = archive_shard_nqn(
         fixture.config.storage.database,
         fixture.config.endpoints[0].partition,
@@ -397,7 +398,6 @@ fn expected_controller_nqns_excludes_old_epoch_current_and_archive() {
         current_write_geometry: None,
         max_mr: 0,
         max_qp: 0,
-        old_attached_controllers: 0,
     };
     let epoch = 4;
     let old_current = wal_export_name(FILES_PER_SUBSYSTEM, database, 0, epoch - 1, 0).nqn;

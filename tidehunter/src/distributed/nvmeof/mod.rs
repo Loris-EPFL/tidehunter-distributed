@@ -113,7 +113,6 @@ pub struct LiveTargetStats {
     pub fixture_only: bool,
     pub namespaces_exposed: u64,
     pub disable_drain_successes: u64,
-    pub readonly_commission_successes: u64,
     pub errors: u64,
     pub owned_namespace_count: u64,
     pub fence_count: u64,

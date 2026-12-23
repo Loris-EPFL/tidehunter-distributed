@@ -173,20 +173,20 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
     controller
         .disconnect(Instant::now() + Duration::from_secs(20))
         .expect("disconnect the remote controller");
-    // A read-only open also requires the host and the identify data to report
-    // the namespace write-protected.
+    // A shared descriptor checks nothing about writability, so the write below
+    // shows what the target enforces.
     let (mut controller, namespace) = connections
         .connect(
             &target,
             &config.host_nqn,
             rand::random::<[u8; 16]>(),
-            LiveNamespaceAccess::ReadOnly,
+            LiveNamespaceAccess::ReadShared,
             ControllerAdoption::Fresh {
                 owner_incarnation: None,
             },
             Instant::now() + Duration::from_secs(20),
         )
-        .expect("connect read-only after the drain");
+        .expect("connect after the drain");
     let drained_path = namespace.namespace_path.clone();
     drop(namespace);
     assert!(
@@ -393,6 +393,37 @@ fn many_namespace_fixture(
         connections: Some(connections),
         controller: Some(controller),
     }
+}
+
+/// The archive open cuts old subsystems off by removing their port links and
+/// tears them down later: the kernel must delete an attached controller when
+/// the link goes.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "needs root and nvmet-tcp"]
+fn removing_the_port_link_deletes_an_attached_controller() {
+    let mut fixture = many_namespace_fixture("unpublish", [15; 16], 1, 42, 43);
+    let nqn = fixture.target.nqn.clone();
+    fixture
+        .manager
+        .as_mut()
+        .expect("target manager")
+        .unpublish_subsystems(std::slice::from_ref(&nqn))
+        .expect("remove the port links");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fixture
+        .controller()
+        .namespace_count_for_test()
+        .is_ok_and(|count| count != 0)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the controller outlived its port link"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fixture.controller = None;
+    fixture.finish().expect("shut the target down");
 }
 
 /// Prints what each per-namespace target operation costs on this kernel, for

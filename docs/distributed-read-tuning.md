@@ -62,15 +62,47 @@ reads for that long, but not the other owners' own rings.
 
 A controller with `q` I/O queues, `p` poll queues and queue size `s` costs
 `q + p + 1` QPs and `(q + p + 1) x s` MRs. The open charges, for each owner,
-its current controllers plus one spare, one archive controller per 1,024
-archived files and the old controllers still attached; and one reconnect
-controller (`tcp/live_archive.rs`, `nvmeof/target_accounting.rs`). The irdma
+its current controllers plus one spare and one archive controller per 1,024
+archived files; and one reconnect controller (`tcp/live_archive.rs`,
+`nvmeof/target_accounting.rs`). The controllers of the previous open are
+deleted before the plan. The irdma
 limit used is 16,383 MRs and 2,044 QPs. When the plan does not fit, the open
 lowers the archive I/O queues and logs `live archive budget gate reduced
 io_queues from <a> to <b>`; if one queue does not fit, the open fails.
 
-Today, over RDMA a writer keeps one controller per 1,024 WAL files it writes
-until the next open. Past the MR/QP budget the connect at a file switch fails,
-and the database fails. TCP has no such budget.
+### Writes per open under an RDMA budget
 
-> Open: PR #623 (pending) refuses such a write with `StorageFull` instead.
+The writer keeps a controller for every subsystem (1,024 WAL files) it writes
+until the next open. The open shares the controllers left after its own needs
+equally among the owners, and an owner's stream ends where its share does. A
+write that no owner has room for is refused before it gets a version; the
+database stays open and readable. The error is `StorageFull`:
+
+    every owner WAL stream is at the RDMA controller limit of this device; a
+    reopen starts new streams, larger wal_file_bytes or fewer owners per device
+    raise the limit
+
+On irdma (16383 MR, 2043 QP), no archive and the default 4 queues of 128
+(640 MR per controller), each owner can write this much per open:
+
+| `wal_file_bytes` | 1 owner | 5 owners | 10 owners |
+| --- | --- | --- | --- |
+| 256 MiB | 4 TiB (file limit) | 1 TiB | 512 GiB |
+| 1 GiB | 16 TiB (file limit) | 4 TiB | 2 TiB |
+| 10 GiB | no limit below 32 TiB | no limit below 32 TiB | 20 TiB |
+
+An owner also holds at most 16,384 unretired WAL files. With one owner that
+limit comes before the controller limit; relocation frees files, and the error
+is then `every owner WAL stream is full; relocation frees files, a reopen starts
+new streams`.
+
+The refusal starts one write reserve, `4 x (max_pending_bytes +
+fragment_bytes)`, before these sizes. Archived data takes controllers from the
+same budget, so the limit falls as the archive grows. To raise it, use a larger
+`wal_file_bytes` or fewer owners per RDMA device. TCP has no such limit.
+
+A reopen starts new streams, but the archive must still fit: each owner needs
+one archive controller per 1,024 archived files, and an open whose archive does
+not fit even with one queue each is refused with `live controller resource bound
+exhausted`. With 10 owners and the setup above, 11 archive controllers fit in
+all, so relocate or add RDMA devices before the archive grows past that.

@@ -42,6 +42,8 @@ mod storage_node;
 #[path = "control_tests.rs"]
 mod tests;
 
+/// Namespaces the deferred teardown removes per hold of the lifecycle gate.
+const ARCHIVE_TEARDOWN_STEP: usize = 64;
 const MAX_COMMANDS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 256 * 1024 * 1024;
 // See `Shared::flush` for the capacity bound.
@@ -1963,15 +1965,24 @@ impl ControlContext {
         let worker_pending = pending.clone();
         match thread::Builder::new()
             .name("archive-revoker".into())
+            // The gates are released after each step, so a grant or a
+            // publication of the new epoch waits for one step at most.
             .spawn(move || {
-                let mut lifecycle = lifecycle.lock();
-                let mut inventory = inventory.lock();
-                let Some(target) = lifecycle.as_mut() else {
-                    return Ok(());
-                };
-                match inventory.released(|| target.revoke_archive_subsystems(&worker_pending)) {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err((worker_pending, TcpError::component(error))),
+                loop {
+                    let mut lifecycle = lifecycle.lock();
+                    let mut inventory = inventory.lock();
+                    let Some(target) = lifecycle.as_mut() else {
+                        return Ok(());
+                    };
+                    let step = inventory
+                        .released(|| target.teardown_step(&worker_pending, ARCHIVE_TEARDOWN_STEP));
+                    match step {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(error) => return Err((worker_pending, TcpError::component(error))),
+                    }
+                    drop(inventory);
+                    parking_lot::MutexGuard::unlock_fair(lifecycle);
                 }
             }) {
             Ok(handle) => self.archive_revoker.lock().push(handle),
@@ -2093,7 +2104,7 @@ impl ControlContext {
             let Some(target) = lifecycle.as_mut() else {
                 return Ok(());
             };
-            if let Err(error) = inventory.released(|| target.revoke_archive_subsystems(&failed)) {
+            if let Err(error) = inventory.released(|| target.revoke_subsystems(&failed)) {
                 self.failed_archive_revoke.lock().extend(failed);
                 return Err(TcpError::component(error));
             }
