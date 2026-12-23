@@ -1590,9 +1590,8 @@ _STORAGE_WRITE_PROFILE_FIELDS = frozenset("""
     persist_serialization_lock_wait_ns persist_state_lock_wait_ns persist_validation_ns
     persist_wal_file_ns persist_namespace_ns persist_inventory_file_ns persist_inventory_namespace_ns
     inventory_file_persist_calls inventory_file_persist_successes inventory_namespace_persist_calls
-    inventory_namespace_persist_successes live_frontier_file_ns live_frontier_namespace_ns
-    live_frontier_file_calls live_frontier_file_successes live_frontier_namespace_calls
-    live_frontier_namespace_successes persist_publication_ns file_persist_calls file_persist_successes
+    inventory_namespace_persist_successes persist_publication_ns file_persist_calls
+    file_persist_successes
     namespace_persist_calls namespace_persist_successes durable_publications
 """.split())
 

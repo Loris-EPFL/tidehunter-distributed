@@ -95,7 +95,7 @@ use super::codec::CompleteBatch;
 #[cfg(test)]
 use super::codec::Mutation;
 use super::storage::StorageError;
-use super::storage::{DurableBatch, PartitionConfig, PartitionStats};
+use super::storage::{DurableBatch, PartitionConfig, PartitionStats, ScanStart};
 use super::types::{BatchId, BatchVersion, PayloadDigest, PhysicalValueAddress, RequestAuthority};
 use crate::key_shape::KeyShape;
 use crate::metrics::Metrics;
@@ -183,7 +183,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// read-only commissioning counter from the live target statistics (payloads
 /// change in place). An owner no longer write-protects its archive exports,
 /// which an older coordinator refuses.
-const PROTOCOL: u32 = 49;
+/// 50 adds to Fence the scan start of each retained generation and removes the
+/// live-frontier counters of the statistics replies (payloads change in place).
+const PROTOCOL: u32 = 50;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -893,8 +895,12 @@ enum Request {
         protocol: u32,
         database: Option<[u8; 16]>,
     },
-    /// Tag 2.
-    Fence { epoch: u64 },
+    /// Tag 2. `starts` says, per generation, where the scan of an unsealed
+    /// stream may start and what it must reach.
+    Fence {
+        epoch: u64,
+        starts: Vec<(u64, ScanStart)>,
+    },
     /// Tag 3.
     Seal { epoch: u64 },
     /// Tag 4.
@@ -1273,8 +1279,6 @@ enum Response {
         barriers: u64,
         namespace_syncs: u64,
         inventory_witnesses: u64,
-        live_frontier_file_syncs: u64,
-        live_frontier_namespace_syncs: u64,
         records: usize,
         metadata: usize,
     },
@@ -2654,8 +2658,12 @@ impl Client {
             response => self.wrong_variant("SessionProbe", &response, "Status(Database)"),
         }
     }
-    pub fn fence_to(&mut self, epoch: u64) -> Result<NodeStatus, TcpError> {
-        match self.request(Request::Fence { epoch })? {
+    pub fn fence_to(
+        &mut self,
+        epoch: u64,
+        starts: Vec<(u64, ScanStart)>,
+    ) -> Result<NodeStatus, TcpError> {
+        match self.request(Request::Fence { epoch, starts })? {
             Response::Status(StatusReply::Database(status))
                 if status.active_epoch == Some(epoch) =>
             {

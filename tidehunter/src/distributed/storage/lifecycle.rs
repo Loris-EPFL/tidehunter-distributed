@@ -38,7 +38,7 @@ impl State {
 }
 
 impl PartitionLog {
-    /// Stop the syncer, drain it, and catch up the deferred live root.
+    /// Stop the syncer and drain it.
     ///
     /// The retirement owns every frame its final drain adopts. Mark the log
     /// before the frontier stops: `Syncer::shutdown` drains with one last
@@ -53,11 +53,9 @@ impl PartitionLog {
                 state.lifecycle = Lifecycle::RetiringSyncer;
             }
         }
-        let drained = syncer.shutdown().map_err(|error| {
+        let result = syncer.shutdown().map_err(|error| {
             StorageError::Unknown(WalError::Io(std::io::Error::other(error.to_string())))
         });
-        // A fence and a retirement also catch up a deferred live root.
-        let result = drained.and_then(|()| self.persist_live_root());
         {
             let mut state = self.state.lock();
             if state.lifecycle == Lifecycle::RetiringSyncer {

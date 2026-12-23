@@ -43,7 +43,8 @@ and each relocation copy (`remote_db/write_core/control.rs`
 `await_store_durable`). A wait that ends first (timeout or cancel) stores
 nothing; the previous region stays and the next check retries. A relocation
 store waits for every version allocated when it runs. The store also lowers
-each replay start to the owner's synced end (`hybrid/snapshot.rs`).
+each replay start to the owner's synced end and records that end
+(`hybrid/snapshot.rs`).
 
 ## Durable prefix recovery
 
@@ -72,15 +73,14 @@ never applied later (`remote_db/durable_cut.rs`, `hybrid/replay.rs`).
 
 An owner keeps the whole, checked frames from its replay start up to the first
 missing or invalid one. A frame in the owner WAL is recovered even if its writer
-got an error, if nothing before it is missing. Below the persisted root a defect
-fails the open (`storage/wal_replay.rs`). Before a recovered frame above the
-root is used, recovery writes it back and syncs the file, so a page the kernel
-marked clean after a failed writeback cannot be trusted by mistake
-(`storage/wal_replay/recovered_suffix.rs`).
+got an error, if nothing before it is missing. A defect below the required end,
+the largest of the root's synced end, the replay start and the region's synced
+end, fails the open: synced data is lost (`storage/wal_replay.rs`). Recovery
+syncs the files it keeps before it seals the stream, as native's next region
+store syncs its value WAL.
 
 A directory with a `commit-<partition>.log` ledger is refused at open.
 
-> Open: owner frontier file and recovery start (PR 2).
 > Open: log frame format, part 2.
 
 ## Failures

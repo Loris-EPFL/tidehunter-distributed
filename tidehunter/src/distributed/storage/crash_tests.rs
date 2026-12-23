@@ -125,11 +125,14 @@ fn complete_next_fragment_survives_lost_skip_marker() {
         )
         .mutations()
     );
+    let end = recovered.appended_frontier();
     drop(recovered);
-    // A second recovery agrees with the sealed result rather than depending on
-    // a transient in-memory record list from the first pass.
+    // The reopen loads the sealed result without reading the stream.
     let again = PartitionLog::recover_sealed(&path, &config, metrics()).unwrap();
-    assert_eq!(again.receipt_page(0, 256).unwrap(), receipts);
+    assert_eq!(again.appended_frontier(), end);
+    for receipt in receipts {
+        assert_eq!(again.read_batch(receipt).unwrap().id(), receipt.id());
+    }
 }
 
 #[test]

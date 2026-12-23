@@ -53,7 +53,8 @@ use super::loader::{
 use super::location::LocationTable;
 use super::position::VersionPosition;
 use super::region::{
-    HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront, max_region_cells,
+    HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront,
+    max_region_cells,
 };
 use super::snapshot::{self, StoredSnapshot};
 use crate::background_health::{BackgroundHealth, BackgroundThread};
@@ -287,7 +288,33 @@ pub(crate) struct TableInner {
 }
 
 impl HybridTable {
-    /// Opens the index stack for a database whose owner streams are `partitions`.
+    /// [`Self::open_with_region`] over the control region stored in `dir`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_partitions(
+        dir: &Path,
+        shape: Arc<KeyShape>,
+        config: &HybridIndexConfig,
+        cuts: CutSources,
+        metrics: Arc<Metrics>,
+        partitions: &[u32],
+        retained_streams: &[(u32, u64)],
+    ) -> Result<Self, LocalDbError> {
+        let region = HybridRegionStore::read(&dir.join(CONTROL_REGION_FILE))?;
+        Self::open_with_region(
+            dir,
+            shape,
+            config,
+            cuts,
+            metrics,
+            partitions,
+            retained_streams,
+            region,
+        )
+    }
+
+    /// Opens the index stack for a database whose owner streams are
+    /// `partitions`, over the control region the caller read from `dir`.
     ///
     /// Order matters: the index WAL is mapped before the control region is
     /// trusted (the region names blobs by index-WAL position), the cells are
@@ -303,7 +330,7 @@ impl HybridTable {
     // The open parameters are independent configuration and recovery bindings;
     // bundling them into a one-use struct would not make the call clearer.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_with_partitions(
+    pub(crate) fn open_with_region(
         dir: &Path,
         shape: Arc<KeyShape>,
         config: &HybridIndexConfig,
@@ -311,6 +338,7 @@ impl HybridTable {
         metrics: Arc<Metrics>,
         partitions: &[u32],
         retained_streams: &[(u32, u64)],
+        region: Option<HybridControlRegion>,
     ) -> Result<Self, LocalDbError> {
         config.validate()?;
         for ks in shape.iter_ks() {
@@ -336,7 +364,7 @@ impl HybridTable {
         .map_err(|error| LocalDbError::new(format!("open index WAL: {error}")))?;
         let region_load_started = std::time::Instant::now();
         let (mut region_store, region) =
-            HybridRegionStore::open(dir.join(CONTROL_REGION_FILE), &shape)?;
+            HybridRegionStore::loaded(dir.join(CONTROL_REGION_FILE), &shape, region);
         if let Some(region) = &region {
             region.validate_bounds(MAX_REGION_STREAMS, max_region_cells(&shape))?;
         }

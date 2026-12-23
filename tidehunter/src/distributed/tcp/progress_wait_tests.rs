@@ -59,7 +59,15 @@ fn receive(
 /// failed (and therefore published and woke) every parked poll.
 fn fence(node: &StorageNode, epoch: u64) {
     let (completed, completions) = mpsc::sync_channel(4);
-    submit(node, u64::MAX - 1, Request::Fence { epoch }, &completed);
+    submit(
+        node,
+        u64::MAX - 1,
+        Request::Fence {
+            epoch,
+            starts: Vec::new(),
+        },
+        &completed,
+    );
     assert!(matches!(
         receive(&completions, u64::MAX - 1),
         Ok(Response::Status(_))
