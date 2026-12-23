@@ -157,7 +157,7 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
         streams.push(owned);
     }
     // One thread per owner: the files of two owners are independent.
-    let mut owners = sessions.get_each(|node| !streams[node].is_empty())?;
+    let (mut owners, unreachable) = sessions.get_each(|node| !streams[node].is_empty());
     let kept = super::endpoint_map(&mut owners, |_, (node, client)| {
         let node = *node;
         let partition = core.config.endpoints[node].partition;
@@ -180,6 +180,8 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
         }
         Ok(left)
     })?;
+    // Reported only now: one unreachable owner does not stop the others.
+    unreachable?;
     left += kept.iter().sum::<u64>();
     // Relaxed: a count under the retirement lock.
     core.retirement_left.store(left, Ordering::Relaxed);
