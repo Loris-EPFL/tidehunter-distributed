@@ -1263,7 +1263,7 @@ fn owner_grant(owner: usize, batches: usize) -> WriteGrant {
     }
 }
 
-fn reserve_now(admission: &Arc<Admission>, grant: WriteGrant) -> Option<WriteCredit> {
+fn reserve_now(admission: &Arc<Admission>, grant: WriteGrant) -> Option<WriteCredit<'_>> {
     admission.reserve_grant(grant, false, || Ok(())).ok()
 }
 

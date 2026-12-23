@@ -21,7 +21,7 @@ use crate::context::DbOpKind;
 use crate::db::{Db as NativeDb, DbError};
 use crate::key_shape::{KeyShape, KeySpace};
 use crate::lock_metrics::{self, LockClass, ShardedCounter};
-use crate::metrics::{MetricHistogram, MetricIntCounter, Metrics, TimerExt};
+use crate::metrics::{MetricHistogram, MetricIntCounter, Metrics};
 use crate::minibytes::Bytes;
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -556,7 +556,8 @@ pub struct Db {
     write_gate_wait: Stage,
     durable_native: AtomicBool,
     native_write_profile: NativeWriteProfile,
-    operations: AtomicU64,
+    /// Remote commits; every writer adds, so it is split per thread.
+    operations: ShardedCounter,
     /// Read by the Sui metrics sampler. Every read adds to both, so each is
     /// split per thread: readers share no counter line.
     pub read_calls: ShardedCounter,
@@ -648,12 +649,12 @@ impl EngineOpMetrics {
         self.exists[ks.as_usize()].mcs_timer_ref()
     }
 
-    fn write_batch_timer(&self) -> impl Drop {
-        self.write_batch.clone().mcs_timer()
+    fn write_batch_timer(&self) -> impl Drop + '_ {
+        self.write_batch.mcs_timer_ref()
     }
 
-    fn write_batch_times_timer(&self) -> impl Drop {
-        self.write_batch_times.clone().mcs_timer()
+    fn write_batch_times_timer(&self) -> impl Drop + '_ {
+        self.write_batch_times.mcs_timer_ref()
     }
 
     /// One `get` observation per key, as native's per-key `Db::get` loop does.
@@ -987,7 +988,7 @@ impl Db {
             write_gate_wait: Stage::default(),
             durable_native: AtomicBool::new(false),
             native_write_profile: NativeWriteProfile::default(),
-            operations: AtomicU64::new(0),
+            operations: ShardedCounter::new(),
             read_calls: ShardedCounter::new(),
             read_keys: ShardedCounter::new(),
             scan_records: Arc::new(AtomicU64::new(0)),

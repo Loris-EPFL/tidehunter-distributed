@@ -75,7 +75,7 @@ struct QueuedWindow<'a> {
     /// When the batches were queued for their owner; the caller's outcome
     /// deadline runs from here.
     submitted: Instant,
-    _credit: WriteCredit,
+    _credit: WriteCredit<'a>,
 }
 
 impl Drop for QueuedWindow<'_> {
