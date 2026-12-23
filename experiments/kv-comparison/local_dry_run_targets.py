@@ -725,7 +725,7 @@ def _kernel_live_prepare_input(guest, control_endpoint, transport, addr, service
     prep = {"guest_root": str(guest), "addresses": [control_endpoint],
         "transport": {"kind": "tcp"},
         "owner_wal_geometry": "research",
-        "max_batches_per_partition": 16384, "max_admitted_batches": 16384,
+        "max_batches_per_partition": 16384,
         "coordinator_cache_bytes": 4 * 1024**2,
         "owner_wal_member_read": "async", "polling": "adaptive",
         # One host slot: drop -> reprovision must reuse it.

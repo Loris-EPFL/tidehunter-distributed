@@ -295,8 +295,6 @@ pub struct RemoteDatabaseConfig {
     /// behind a slow owner (backpressure) instead of failing their outcome wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_timeout: Option<Duration>,
-    /// Resident suffix identities and ordering slots, not a lifetime write limit.
-    pub max_admitted_batches: usize,
     /// Unfinished batches and writes waiting for an outcome. Every owner keeps
     /// at least one write window, so with many owners the total can be above
     /// it; with few owners they split it.
@@ -908,8 +906,6 @@ impl RemoteDatabaseConfig {
                 .endpoints
                 .iter()
                 .any(|e| e.address.is_empty() || e.server_name.is_empty())
-            || self.max_admitted_batches == 0
-            || self.max_admitted_batches > 1_000_000
             || self.max_pending_batches == 0
             || self.max_pending_batches > 4096
             || self.max_pending_bytes == 0
@@ -2630,7 +2626,8 @@ impl RemoteDatabase {
     }
 
     /// Enqueue without acknowledging durability. Capacity rejection has no effect.
-    pub fn submit(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
+    #[cfg(test)]
+    fn submit(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
         self.core.submit(mutations)
     }
 
@@ -2640,10 +2637,8 @@ impl RemoteDatabase {
     /// deadline or closed error in a later segment can leave earlier segments
     /// admitted (an uncertain prefix).
     /// `drain` remains the durable acknowledgement.
-    pub fn submit_many(
-        &self,
-        batches: &[Vec<Mutation>],
-    ) -> Result<Vec<BatchVersion>, LocalDbError> {
+    #[cfg(test)]
+    fn submit_many(&self, batches: &[Vec<Mutation>]) -> Result<Vec<BatchVersion>, LocalDbError> {
         self.core.submit_many(batches)
     }
 

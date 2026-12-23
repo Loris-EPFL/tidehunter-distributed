@@ -1184,7 +1184,6 @@ fn overhead_case(
         |config| {
             config.max_pending_batches = 128;
             config.max_pending_bytes = 64 * MIB;
-            config.max_admitted_batches = calls + 8192;
             config.owner_append_occupancy = 8;
             config.read_cache_bytes = 0;
             config.storage.batch_limits.max_operations = 32;

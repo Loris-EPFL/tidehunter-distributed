@@ -849,7 +849,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 config.storage.fragment_bytes = 16384;
                 config.storage.wal_file_bytes = 32768;
                 config.storage.max_reference_metadata_bytes = 64 * 1024 * 1024;
-                config.max_admitted_batches = 16;
                 config.max_pending_batches = 16;
                 config.max_pending_bytes = 4 * 1024 * 1024;
                 config.owner_append_occupancy = 1;
@@ -1014,7 +1013,6 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
             config.storage.fragment_bytes = 16384;
             config.storage.wal_file_bytes = 32768;
             config.storage.max_reference_metadata_bytes = 64 * 1024 * 1024;
-            config.max_admitted_batches = 16;
             config.max_pending_batches = 16;
             config.max_pending_bytes = 4 * 1024 * 1024;
             config.owner_append_occupancy = 1;

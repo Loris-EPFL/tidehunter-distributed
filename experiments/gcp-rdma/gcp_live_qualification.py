@@ -37,7 +37,7 @@ def _label(transport, target, tier):
 def _owner_receipt(receipt, launch, tier):
     try:
         cloud_campaign.validate_owner_receipt(receipt, launch)
-        if (set(receipt['durability']) != {'max_unsynced_age_ms', 'max_pending_completions'}
+        if (set(receipt['durability']) != {'max_pending_completions'}
                 or type(receipt['pid']) is not int or receipt['pid'] <= 0
                 or type(receipt['started_unix_ns']) is not int or receipt['started_unix_ns'] <= 0):
             raise ValueError('owner tier or process identity mismatch')
@@ -746,7 +746,7 @@ def _run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, 
     if not own_is_owner:
         preparation = {'guest_root': str(root), 'addresses': [owner_control + ':9400'], 'transport': {'kind': 'tcp'},
             'owner_wal_geometry': 'research',
-            'max_batches_per_partition': 16384, 'max_admitted_batches': 16384,
+            'max_batches_per_partition': 16384,
             'coordinator_cache_bytes': 4 * 1024**2,
             'owner_wal_member_read': 'async', 'polling': 'adaptive',
             'live_nvmeof': {'transport': transport, 'addresses': [owner_fabric], 'service': 4420, 'port_id': 1000,
@@ -757,6 +757,7 @@ def _run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, 
                                owner_read_memory_allowance_bytes=512 * 1024**2)
             preparation['history_persistence'] = 'wal_replay'
             preparation['max_index_bytes'] = 128 * 1024**2  # required by Exact-era archive binaries
+            preparation['max_admitted_batches'] = 16384
             preparation['live_nvmeof'].update(write_mode='leased', export_mode='per_owner',
                                               commissioning_service=4421, commissioning_port_id=1001)
         input_path = root / 'prepare.json'
@@ -862,7 +863,7 @@ def _run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, 
     if (target or {}).get('spdk') != expected_spdk:
         raise ValueError('owner live target implementation differs from qualification selection')
     if (not isinstance(launch.get('durability'), dict)
-            or set(launch['durability']) != {'max_unsynced_age_ms', 'max_pending_completions'}
+            or set(launch['durability']) != {'max_pending_completions'}
             or not isinstance(launch.get('launch_nonce'), str) or not launch['launch_nonce']):
         raise ValueError('owner launch durability or nonce mismatch')
     for name, encoded in capsule['tls'].items():

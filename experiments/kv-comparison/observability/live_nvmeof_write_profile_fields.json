@@ -39,8 +39,6 @@
     "lease_publish_ns",
     "lease_reserve_ns",
     "leased_bytes",
-    "leased_copy_inline",
-    "leased_copy_lane_jobs",
     "leased_eventfd_unavailable",
     "leased_failed_writes",
     "leased_frames",

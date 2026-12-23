@@ -1,4 +1,3 @@
-use super::leased_lanes::LeasedLanes;
 use super::leased_tests::Fixture;
 use super::{HeldWrite, LeasedSubmit, PackedPages, PackedPendingWrite};
 use crate::crc::CrcFrame;
@@ -273,7 +272,6 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
 /// completions and page geometry instead of waiting for the device.
 struct ScriptedPages {
     pages: PackedPages,
-    lanes: LeasedLanes,
     shape: crate::key_shape::KeyShape,
     stream: crate::distributed::frame::Stream,
     fixture: Fixture,
@@ -288,7 +286,6 @@ impl ScriptedPages {
         pages.reset([1; 16], 0);
         Self {
             pages,
-            lanes: LeasedLanes::default(),
             shape,
             stream: log_stream(&fixture.config.partition),
             fixture,
@@ -310,9 +307,8 @@ impl ScriptedPages {
     fn push(&mut self, sequence: u64) -> (u64, u64) {
         let frame = self.frame(sequence);
         let start = self.appended;
-        let mut assembly = self.lanes.dispatch(&frame);
         self.pages
-            .append(start, &frame, &mut self.lanes, &mut assembly, &self.stream)
+            .append(start, &frame, &self.stream)
             .expect("append");
         self.appended += frame.len() as u64;
         (start, self.appended)
@@ -336,9 +332,8 @@ impl ScriptedPages {
         )
         .expect("exact frame");
         let start = self.appended;
-        let mut assembly = self.lanes.dispatch(&frame);
         self.pages
-            .append(start, &frame, &mut self.lanes, &mut assembly, &self.stream)
+            .append(start, &frame, &self.stream)
             .expect("append");
         self.appended += frame.len() as u64;
         (start, self.appended)

@@ -229,7 +229,7 @@ def validate_owner_receipt(receipt, launch):
     if (set(receipt) not in allowed
             or not owner_host and receipt.get("history_persistence", "on_disk") != launch.get("history_persistence", "on_disk")
             or not isinstance(durability, dict)
-            or set(durability) != {"max_unsynced_age_ms", "max_pending_completions"}
+            or set(durability) != {"max_pending_completions"}
             or isinstance(launched, dict) and launched and durability != launched
             or type(receipt["partition"]) is not int or receipt["partition"] != partition
             or ("host" not in launch

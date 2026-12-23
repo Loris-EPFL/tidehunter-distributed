@@ -114,12 +114,12 @@ pub(super) struct Admission {
 }
 /// What a caller still holds of its grant: the parts not yet handed to a slot.
 /// Each version's part returns at its terminal state.
-pub(in crate::distributed::remote_db) struct WriteCredit {
-    admission: Arc<Admission>,
+pub(in crate::distributed::remote_db) struct WriteCredit<'a> {
+    admission: &'a Admission,
     charge: WriteGrant,
 }
 
-impl WriteCredit {
+impl WriteCredit<'_> {
     /// Moves one version's part to its slot. Called under the allocation
     /// locks before its sequence is taken: a panic after that keeps the
     /// charge rather than returning a slot of an unknown version.
@@ -128,7 +128,7 @@ impl WriteCredit {
     }
 }
 
-impl Drop for WriteCredit {
+impl Drop for WriteCredit<'_> {
     #[expect(
         clippy::expect_used,
         reason = "a credit that holds more than the ledger is a programmer error, not backpressure"
@@ -481,19 +481,19 @@ impl Admission {
 
     #[cfg(test)]
     pub(in crate::distributed::remote_db) fn reserve(
-        self: &Arc<Self>,
+        &self,
         bytes: usize,
         healthy: impl Fn() -> Result<(), LocalDbError>,
-    ) -> Result<WriteCredit, LocalDbError> {
+    ) -> Result<WriteCredit<'_>, LocalDbError> {
         self.reserve_grant(one_request(bytes), true, healthy)
     }
 
     pub(in crate::distributed::remote_db) fn reserve_grant(
-        self: &Arc<Self>,
+        &self,
         grant: WriteGrant,
         block: bool,
         healthy: impl Fn() -> Result<(), LocalDbError>,
-    ) -> Result<WriteCredit, LocalDbError> {
+    ) -> Result<WriteCredit<'_>, LocalDbError> {
         // A grant above the byte budget runs alone; this bound only keeps the
         // ledger's packed word far from overflow.
         if grant.bytes >= u32::MAX as usize {
@@ -525,13 +525,13 @@ impl Admission {
             .map_err(LocalDbError::component)?;
         }
         healthy()?;
-        let credit = |admission: &Arc<Self>| WriteCredit {
-            admission: admission.clone(),
+        let credit = || WriteCredit {
+            admission: self,
             charge: grant,
         };
         // Nobody waits: take without the mutex.
         if self.ledger.open() && self.take(&grant) {
-            return Ok(credit(self));
+            return Ok(credit());
         }
         let deadline = Instant::now() + self.timeout;
         let mut queues = self.queue.lock();
@@ -558,7 +558,7 @@ impl Admission {
             drop(queues);
             wake_granted(granted);
             return if taken {
-                Ok(credit(self))
+                Ok(credit())
             } else {
                 Err(LocalDbError::new(
                     "TCP authority admission capacity reached",
@@ -579,7 +579,7 @@ impl Admission {
                     }
                     queues.live_waiters -= 1;
                     waiting.claimed = true;
-                    return Ok(credit(self));
+                    return Ok(credit());
                 }
                 WAITER_CLOSED => return Err(self.closed_error()),
                 _ => {

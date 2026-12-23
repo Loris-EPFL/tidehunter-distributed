@@ -10,6 +10,7 @@ use super::tests::{fail_stop_without_checkpoint, recovery_metrics, reopen_result
 use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::cell::CellId;
+use crate::db::DbError;
 use crate::distributed::sui::Db;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeyType};
@@ -195,6 +196,28 @@ fn invalid_drop_requests_fail_before_any_slot() {
         error
             .to_string()
             .contains("DropCells must be the only member in a batch")
+    );
+}
+
+/// A drop the engine fails keeps the engine's typed error, which names an
+/// uncertain version.
+#[test]
+fn a_failed_drop_keeps_the_typed_remote_error() {
+    let fixture = Fixture::new_with_shape(128, uniform_shape());
+    let db = open(&fixture);
+    let ks = db.ks("root");
+    let (from, to) = integer_bounds(&db, ks, 0, 15);
+    db.remote_for_test()
+        .core_for_test()
+        .begin_failure(&LocalDbError::new("injected publication failure"));
+    let DbError::Io(error) = db.drop_cells_in_range(ks, &from, &to).unwrap_err() else {
+        panic!("a remote failure is an I/O error");
+    };
+    assert!(
+        error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<LocalDbError>()),
+        "the error keeps its cause: {error:?}"
     );
 }
 
