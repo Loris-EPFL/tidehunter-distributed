@@ -44,41 +44,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// When the syncer runs without a waiter.
-///
-/// Native Tidehunter syncs a WAL map (fragment) when it is finalized and has no other
-/// trigger (paper §3.1). The default policy is the same: the syncer runs when the appended
-/// frontier crosses a fragment boundary. This is a sync trigger, not a lag bound: a stalled
-/// or slow fsync cannot be interrupted, and writes accumulate meanwhile without backpressure.
-/// Waiters (explicit flush, checkpoint capture) and a queued nudge barrier demand
-/// ([`Frontier::request_barrier_sync`]) always trigger an immediate sync in addition.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SyncPolicy {
-    /// Size of the owner WAL fragment. Crossing a multiple of it triggers a sync.
-    /// Must be at least 1. Read it from the owner storage configuration.
-    pub fragment_bytes: u64,
-    /// Opt-in extra trigger, stronger than native, not a hard bound: also start a sync once
-    /// the oldest unsynced appended byte is this old (milliseconds). `None` (the default) matches native Tidehunter.
-    pub max_unsynced_age_ms: Option<u64>,
-}
-
-impl SyncPolicy {
-    /// The native cadence for an owner WAL with fragments of `fragment_bytes`.
-    #[must_use]
-    pub const fn native(fragment_bytes: u64) -> Self {
-        Self {
-            fragment_bytes,
-            max_unsynced_age_ms: None,
-        }
-    }
-
-    #[must_use]
-    pub fn max_unsynced_age(self) -> Option<Duration> {
-        self.max_unsynced_age_ms.map(Duration::from_millis)
-    }
-}
-
 /// Construction parameters of one [`Frontier`].
+///
+/// Without a waiter the syncer runs as native Tidehunter: when the appended frontier
+/// crosses a fragment boundary, a finalized WAL map (paper §3.1). This is a sync trigger,
+/// not a lag bound: a stalled or slow fsync cannot be interrupted, and writes accumulate
+/// meanwhile without backpressure. Waiters (explicit flush, checkpoint capture) and a
+/// queued nudge barrier demand ([`Frontier::request_barrier_sync`]) always trigger an
+/// immediate sync in addition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrontierConfig {
     /// First position of the tracked WAL range: the recovered durable end of the owner WAL.
@@ -86,7 +59,9 @@ pub struct FrontierConfig {
     pub start: u64,
     /// Capacity of the out-of-order completion buffer. Must be at least 1.
     pub max_pending: usize,
-    pub policy: SyncPolicy,
+    /// Size of the owner WAL fragment. Crossing a multiple of it triggers a sync.
+    /// Must be at least 1. Read it from the owner storage configuration.
+    pub fragment_bytes: u64,
 }
 
 impl FrontierConfig {
@@ -98,7 +73,7 @@ impl FrontierConfig {
         Self {
             start,
             max_pending: Self::DEFAULT_MAX_PENDING,
-            policy: SyncPolicy::native(fragment_bytes),
+            fragment_bytes,
         }
     }
 }
@@ -251,7 +226,7 @@ pub(super) struct Capture {
 /// See the module documentation.
 pub struct Frontier {
     max_pending: usize,
-    policy: SyncPolicy,
+    fragment_bytes: u64,
     /// Mirror of `State::appended_end`; `Release` store under the lock, `Acquire` load.
     appended: AtomicU64,
     /// Mirror of `State::synced_end`; same ordering.
@@ -276,12 +251,12 @@ impl Frontier {
     }
 
     pub fn with_config(config: FrontierConfig) -> Result<Arc<Self>, FrontierError> {
-        if config.max_pending == 0 || config.policy.fragment_bytes == 0 {
+        if config.max_pending == 0 || config.fragment_bytes == 0 {
             return Err(FrontierError::InvalidConfig);
         }
         Ok(Arc::new(Self {
             max_pending: config.max_pending,
-            policy: config.policy,
+            fragment_bytes: config.fragment_bytes,
             appended: AtomicU64::new(config.start),
             synced: AtomicU64::new(config.start),
             state: Mutex::new(State {
@@ -805,22 +780,17 @@ impl Frontier {
                 return None;
             }
             if st.appended_end > st.synced_end || st.barrier_demand {
-                let now = Instant::now();
-                let since = st.unsynced_since.unwrap_or(now);
-                let age = now.saturating_duration_since(since);
                 let lag_bytes = st.appended_end - st.synced_end;
                 // A fragment finalized since the last sync: the appended frontier is past
                 // a fragment boundary that lies above the synced frontier.
-                let finalized = st.appended_end - st.appended_end % self.policy.fragment_bytes;
+                let finalized = st.appended_end - st.appended_end % self.fragment_bytes;
                 let due = st.stopping
                     || st.barrier_demand
                     || st.demand_end > st.synced_end
-                    || finalized > st.synced_end
-                    || self
-                        .policy
-                        .max_unsynced_age()
-                        .is_some_and(|bound| age >= bound);
+                    || finalized > st.synced_end;
                 if due {
+                    let now = Instant::now();
+                    let age = now.saturating_duration_since(st.unsynced_since.unwrap_or(now));
                     let lag_batches = st.appended_batches - st.synced_batches;
                     let c = &mut st.counters;
                     c.peak_lag_bytes = c.peak_lag_bytes.max(lag_bytes);
@@ -837,18 +807,8 @@ impl Frontier {
                     st.undue_rounds += 1;
                     self.parked_cv.notify_all();
                 }
-                // Fragment, demand, stop and failure changes notify the syncer; only the
-                // opt-in age bound needs a timed wait.
-                match self
-                    .policy
-                    .max_unsynced_age()
-                    .and_then(|bound| since.checked_add(bound))
-                {
-                    Some(wake) => {
-                        self.syncer_cv.wait_until(&mut st, wake);
-                    }
-                    None => self.syncer_cv.wait(&mut st),
-                }
+                // Fragment, demand, stop and failure changes notify the syncer.
+                self.syncer_cv.wait(&mut st);
             } else if st.stopping {
                 return None;
             } else {

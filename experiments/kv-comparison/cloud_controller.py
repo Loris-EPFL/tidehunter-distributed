@@ -1489,7 +1489,7 @@ def confirm_owner_durability(proof, index, nonce):
     receipt = proof.get("durability_receipt")
     durability = receipt.get("durability") if isinstance(receipt, dict) else None
     if (not isinstance(durability, dict)
-            or set(durability) != {"max_unsynced_age_ms", "max_pending_completions"}
+            or set(durability) != {"max_pending_completions"}
             or receipt.get("partition") != index or receipt.get("launch_nonce") != nonce):
         raise SafetyError(f"owner {index} did not confirm its durability receipt for launch")
     return receipt
@@ -5963,7 +5963,7 @@ class Controller:
             receipt = row.get("durability_receipt")
             if (not cloud_campaign.owner_receipt_is_fresh(previous, receipt)
                     or not isinstance(receipt.get("durability"), dict)
-                    or set(receipt["durability"]) != {"max_unsynced_age_ms", "max_pending_completions"}
+                    or set(receipt["durability"]) != {"max_pending_completions"}
                     or receipt["partition"] != index):
                 raise SafetyError(f"owner {index} did not publish a fresh receipt after restart")
             fresh.append((path, receipt))

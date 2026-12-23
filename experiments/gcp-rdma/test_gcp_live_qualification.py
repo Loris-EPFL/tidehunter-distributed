@@ -12,7 +12,7 @@ import gcp_live_qualification as live
 
 def owner_evidence(tier='native'):
     launch = {'listen': '10.0.0.2:9400', 'launch_nonce': 'fresh-nonce',
-              'durability': {'max_unsynced_age_ms': None, 'max_pending_completions': 8},
+              'durability': {'max_pending_completions': 8},
               'node': {'partition': {'partition': 0, 'inventory': {'database': [1] * 16}}}}
     receipt = {'partition': 0, 'database': [1] * 16, 'address': launch['listen'],
                'launch_nonce': launch['launch_nonce'], 'pid': 42, 'boot_id': 'boot',

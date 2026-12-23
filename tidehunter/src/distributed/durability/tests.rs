@@ -4,9 +4,7 @@
 //! test-only barrier of the frontier) up to `PROGRESS_CAP`; no check relies on a sleep.
 
 use super::DurabilityConfig;
-use super::frontier::{
-    FlushTarget, Frontier, FrontierConfig, FrontierError, SyncPolicy, Syncer, flush_all,
-};
+use super::frontier::{FlushTarget, Frontier, FrontierConfig, FrontierError, Syncer, flush_all};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,10 +36,7 @@ fn lazy(start: u64, max_pending: usize) -> FrontierConfig {
     FrontierConfig {
         start,
         max_pending,
-        policy: SyncPolicy {
-            fragment_bytes: u64::MAX,
-            max_unsynced_age_ms: None,
-        },
+        fragment_bytes: u64::MAX,
     }
 }
 
@@ -151,7 +146,7 @@ fn invalid_frontier_config_is_rejected() {
         Some(FrontierError::InvalidConfig)
     );
     let mut config = lazy(0, 1);
-    config.policy.fragment_bytes = 0;
+    config.fragment_bytes = 0;
     assert_eq!(
         Frontier::with_config(config).err(),
         Some(FrontierError::InvalidConfig)
@@ -287,13 +282,11 @@ fn lag_counters_report_unsynced_bytes_batches_and_age() {
 }
 
 #[test]
-fn native_cadence_syncs_when_a_fragment_is_finalized_and_has_no_age_bound() {
-    let policy = SyncPolicy::native(100);
-    assert_eq!(policy.max_unsynced_age(), None);
+fn native_cadence_syncs_when_a_fragment_is_finalized() {
     let f = Frontier::with_config(FrontierConfig {
         start: 0,
         max_pending: 8,
-        policy,
+        fragment_bytes: 100,
     })
     .unwrap();
     let (syncer, calls) = recording(&f);
@@ -319,27 +312,6 @@ fn native_cadence_syncs_when_a_fragment_is_finalized_and_has_no_age_bound() {
     f.complete(130, 190, 1).unwrap();
     f.wait_undue_rounds_above(baseline, soon_instant());
     assert_eq!(f.synced(), 130, "the open fragment stays unsynced");
-    syncer.shutdown().unwrap();
-}
-
-#[test]
-fn opt_in_age_bound_syncs_an_open_fragment() {
-    let f = Frontier::with_config(FrontierConfig {
-        start: 0,
-        max_pending: 8,
-        policy: SyncPolicy {
-            fragment_bytes: u64::MAX,
-            max_unsynced_age_ms: Some(20),
-        },
-    })
-    .unwrap();
-    let (syncer, calls) = recording(&f);
-    f.complete(0, 10, 1).unwrap();
-    // A positive "eventually": the 20 ms age bound makes the syncer run on its own, and
-    // the wait ends when it does. `LIMIT` is a hang guard far above that bound, so
-    // only a dead syncer reaches it, and the test never passes because time passed.
-    f.wait_synced_passive(10, soon_instant()).unwrap();
-    assert_eq!(*calls.lock().unwrap(), vec![10]);
     syncer.shutdown().unwrap();
 }
 
@@ -569,24 +541,15 @@ fn flush_all_reports_each_owner_and_waits_for_the_healthy_ones() {
 fn config_defaults_to_native_and_parses_from_yaml() {
     let empty: DurabilityConfig = serde_yaml::from_str("{}").unwrap();
     assert_eq!(empty, DurabilityConfig::default());
-    let parsed: DurabilityConfig =
-        serde_yaml::from_str("max_unsynced_age_ms: 5\nmax_pending_completions: 16\n").unwrap();
+    let parsed: DurabilityConfig = serde_yaml::from_str("max_pending_completions: 16\n").unwrap();
     let frontier = parsed.frontier_config(77, 4096);
     assert_eq!(
-        (frontier.start, frontier.max_pending, frontier.policy),
         (
-            77,
-            16,
-            SyncPolicy {
-                fragment_bytes: 4096,
-                max_unsynced_age_ms: Some(5)
-            }
-        )
-    );
-    // The default is native: fragment trigger only, no age bound.
-    assert_eq!(
-        DurabilityConfig::default().frontier_config(0, 4096).policy,
-        SyncPolicy::native(4096)
+            frontier.start,
+            frontier.max_pending,
+            frontier.fragment_bytes
+        ),
+        (77, 16, 4096)
     );
     let removed = serde_yaml::from_str::<DurabilityConfig>("tier: native").unwrap_err();
     assert!(
@@ -607,10 +570,7 @@ fn concurrent_writers_keep_acknowledgements_and_checkpoints_behind_the_device() 
     let f = Frontier::with_config(FrontierConfig {
         start: 0,
         max_pending: 16,
-        policy: SyncPolicy {
-            fragment_bytes: 512,
-            max_unsynced_age_ms: Some(1),
-        },
+        fragment_bytes: 512,
     })
     .unwrap();
     let device = Arc::new(AtomicU64::new(0));
