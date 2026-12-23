@@ -131,12 +131,11 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     // A failure below leaves the count non-zero, so it is retried.
     core.retirement_left.store(1, Ordering::Relaxed);
     let mut left = 0u64;
-    for node in 0..core.config.endpoints.len() {
-        let endpoint = &core.config.endpoints[node];
-        let Some(generations) = snapshot.retained.get(node) else {
-            continue;
-        };
-        for &generation in generations {
+    // The streams of each owner that can lose files.
+    let mut streams = Vec::with_capacity(core.config.endpoints.len());
+    for (node, endpoint) in core.config.endpoints.iter().enumerate() {
+        let mut owned = Vec::new();
+        for &generation in snapshot.retained.get(node).into_iter().flatten() {
             let key = (endpoint.partition, generation);
             let (Some(&watermark), Some(&stream_end)) =
                 (snapshot.watermark.get(&key), snapshot.durable_end.get(&key))
@@ -153,29 +152,37 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
             if watermark.callback_from == 0 {
                 continue;
             }
-            let client = sessions.get(node)?;
-            if generation == core.epoch {
-                left += retire_serving_stream(
+            owned.push((generation, watermark, stream_end));
+        }
+        streams.push(owned);
+    }
+    // One thread per owner: the files of two owners are independent.
+    let (mut owners, unreachable) = sessions.get_each(|node| !streams[node].is_empty());
+    let kept = super::endpoint_map(&mut owners, |_, (node, client)| {
+        let node = *node;
+        let partition = core.config.endpoints[node].partition;
+        let mut left = 0u64;
+        for &(generation, watermark, stream_end) in &streams[node] {
+            left += if generation == core.epoch {
+                retire_serving_stream(
                     core,
                     client,
                     node,
-                    endpoint.partition,
+                    partition,
                     watermark,
                     snapshot.persisted_cut_next,
-                )?;
+                )?
             } else {
-                left += retire_sealed_stream(
-                    core,
-                    client,
-                    node,
-                    endpoint.partition,
-                    generation,
-                    watermark,
-                    stream_end,
-                )?;
-            }
+                retire_sealed_stream(
+                    core, client, node, partition, generation, watermark, stream_end,
+                )?
+            };
         }
-    }
+        Ok(left)
+    })?;
+    // Reported only now: one unreachable owner does not stop the others.
+    unreachable?;
+    left += kept.iter().sum::<u64>();
     // Relaxed: a count under the retirement lock.
     core.retirement_left.store(left, Ordering::Relaxed);
     Ok(left)

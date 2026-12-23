@@ -24,6 +24,30 @@ impl<'a> OwnerSessions<'a> {
         }
     }
 
+    /// The sessions of the owners `wanted` names, in endpoint order, opened one
+    /// by one as needed: one borrow per owner, so that each runs on its own
+    /// thread. An owner that cannot be reached is left out, and the first such
+    /// error is returned beside the rest.
+    pub(super) fn get_each(
+        &mut self,
+        wanted: impl Fn(usize) -> bool,
+    ) -> (Vec<(usize, &mut Client)>, Result<(), LocalDbError>) {
+        let mut opened = Ok(());
+        for node in 0..self.sessions.len() {
+            if wanted(node) {
+                opened = opened.and(self.get(node).map(drop));
+            }
+        }
+        let sessions = self
+            .sessions
+            .iter_mut()
+            .enumerate()
+            .filter(|(node, _)| wanted(*node))
+            .filter_map(|(node, slot)| slot.as_mut().map(|client| (node, client)))
+            .collect();
+        (sessions, opened)
+    }
+
     /// The session of the owner at endpoint index `node`.
     pub(super) fn get(&mut self, node: usize) -> Result<&mut Client, LocalDbError> {
         let (Some(slot), Some(endpoint)) = (
