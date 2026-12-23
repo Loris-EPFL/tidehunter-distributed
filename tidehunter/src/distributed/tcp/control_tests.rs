@@ -3160,7 +3160,10 @@ pub(super) mod live_fencing {
             for file in 0..=POSITION_FILE {
                 let path = epoch_dir.join(format!("wal_{file:016x}"));
                 let marked = node.with_live_target(|target| target.sealed_file(&path).unwrap());
-                assert!(marked.is_some(), "lapsed={lapsed}: file {file} has no marker");
+                assert!(
+                    marked.is_some(),
+                    "lapsed={lapsed}: file {file} has no marker"
+                );
             }
             shutdown(&node, 2);
         }

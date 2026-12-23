@@ -1466,9 +1466,10 @@ impl NodeInventory {
         }
         let log = inventory.logs.get(&epoch).cloned();
         let result = inventory.released(|| {
-            let (passed, in_use): (Vec<_>, Vec<_>) = keys.into_iter().partition(|((_, file), _)| {
-                log.as_ref().is_some_and(|log| log.live_file_passed(*file))
-            });
+            let (passed, in_use): (Vec<_>, Vec<_>) =
+                keys.into_iter().partition(|((_, file), _)| {
+                    log.as_ref().is_some_and(|log| log.live_file_passed(*file))
+                });
             let passed: Vec<_> = passed.into_iter().map(|(_, binding)| binding).collect();
             let (keys, bindings): (Vec<_>, Vec<_>) = in_use.into_iter().unzip();
             target.write_protect(&bindings)?;
