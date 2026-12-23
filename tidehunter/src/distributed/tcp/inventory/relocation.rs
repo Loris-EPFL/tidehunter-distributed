@@ -1,6 +1,7 @@
 //! Stream lookup for the R1 relocation scan (CAPACITY-R0-R1.md §5).
 use super::*;
 use crate::distributed::storage::RelocationPage;
+use crate::distributed::types::BatchVersion;
 
 /// Batches per relocation page; one page per owner is the coordinator's
 /// whole k-way merge state.
@@ -9,12 +10,17 @@ pub(in crate::distributed::tcp) const MAX_RELOCATION_PAGE: u16 = 256;
 impl NodeInventory {
     /// Maintenance-lane handler: the inventory mutex only copies the stream
     /// handle; the scan reads and decodes with no owner lock held.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the fields of one wire request; one call site"
+    )]
     pub(in crate::distributed::tcp) fn relocation_page(
         inventory: &Mutex<NodeInventory>,
         authority_generation: u64,
         source_generation: u64,
         from: u64,
         end: u64,
+        cut: Option<BatchVersion>,
         limit: u16,
         limits: TcpLimits,
     ) -> Result<RelocationPage, TcpError> {
@@ -32,6 +38,7 @@ impl NodeInventory {
                 .relocation_page(
                     from,
                     end,
+                    cut,
                     usize::from(limit),
                     limits.max_frame_bytes.saturating_sub(4096),
                 )

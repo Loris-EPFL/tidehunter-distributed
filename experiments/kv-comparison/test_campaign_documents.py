@@ -87,7 +87,6 @@ def _sample_remote(profile, owners=1):
         "tls": {"transport": {"kind": "tcp"}, "ca": "", "cert": "",
                 "key": "", "server_name": "authority"},
         "timeout": {"secs": 30, "nanos": 0},
-        "max_admitted_batches": 16384,
         "max_pending_batches": 128,
         "max_pending_bytes": 256 * 1024 ** 2,
         "read_cache_bytes": 0,

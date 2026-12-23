@@ -646,7 +646,6 @@ impl HybridIterSource {
             ));
         }
         let cut = self.cut;
-        let latched = cut.is_some();
         let mut re_resolved = false;
         let resolve = || -> Result<Option<ResolvedValue>, LocalDbError> {
             re_resolved = true;
@@ -678,10 +677,10 @@ impl HybridIterSource {
                 }
             }
         } else {
-            reader.read_entry_with_resolve(step.ks, key, position, resolve, latched)
+            reader.read_entry_with_resolve(step.ks, key, position, resolve)
         };
         #[cfg(not(test))]
-        let row = reader.read_entry_with_resolve(step.ks, key, position, resolve, latched);
+        let row = reader.read_entry_with_resolve(step.ks, key, position, resolve);
         timing.fetch_ns = timing.fetch_ns.saturating_add(nanos_since(started));
         let row = row?;
         if row.is_none()

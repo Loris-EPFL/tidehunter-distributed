@@ -131,9 +131,9 @@ fn engine_op_key(index: u32) -> Vec<u8> {
     key
 }
 
-/// The calls the counts compare: one batch of puts, one `get`, one `exists`,
-/// and one `multi_get` of every written key. Native `multi_get` runs one
-/// `Db::get` per key.
+/// The calls the counts compare: one batch of puts, one of a delete, one
+/// `insert`, one `remove`, one `get`, one `exists`, and one `multi_get` of
+/// every written key. Native `multi_get` runs one `Db::get` per key.
 fn exercise_engine_ops(db: &Arc<Db>, keys: &[Vec<u8>]) {
     let ks = db.ks("root");
     let mut batch = db.write_batch();
@@ -141,6 +141,12 @@ fn exercise_engine_ops(db: &Arc<Db>, keys: &[Vec<u8>]) {
         batch.write(ks, key.clone(), vec![index as u8; 32]);
     }
     batch.commit().expect("commit the fixture batch");
+    let mut deletes = db.write_batch();
+    deletes.delete(ks, engine_op_key(100));
+    deletes.commit().expect("commit the fixture delete batch");
+    db.insert(ks, engine_op_key(101), vec![1; 48])
+        .expect("insert one key");
+    db.remove(ks, engine_op_key(101)).expect("remove one key");
     let first = db.get(ks, &keys[0]).expect("get the first fixture key");
     assert!(
         first.is_some(),
@@ -190,15 +196,34 @@ fn exercise_engine_ops(db: &Arc<Db>, keys: &[Vec<u8>]) {
     }
 }
 
-/// Observations per `(op, keyspace)` of the three ops the remote adapter
-/// records. `write_batch` keeps native's untagged `ks=""`.
+/// Observations per `(op, keyspace)` of the ops the remote adapter records,
+/// and its WAL byte and batch operation counters. `write_batch` keeps
+/// native's untagged `ks=""`.
 fn engine_op_counts(metrics: &Metrics, ks: &str) -> BTreeMap<(&'static str, String), u64> {
     let mut counts = BTreeMap::new();
-    for (op, ks_label) in [("get", ks), ("exists", ks), ("write_batch", "")] {
+    for (op, ks_label) in [
+        ("get", ks),
+        ("exists", ks),
+        ("insert", ks),
+        ("remove", ks),
+        ("write_batch", ""),
+    ] {
         let histogram = metrics.db_op_mcs.with_label_values(&[op, ks_label]);
         let (_, count) = get_histogram_sum_count(&histogram)
             .unwrap_or_else(|| panic!("db_op {op} for ks {ks_label:?} must be enabled"));
         counts.insert((op, ks_label.to_string()), count);
+    }
+    for kind in ["record", "tombstone"] {
+        let bytes = metrics
+            .wal_written_bytes_type
+            .with_label_values(&[kind, ks]);
+        counts.insert((kind, ks.to_string()), bytes.get());
+    }
+    for operation in ["put", "delete"] {
+        let operations = metrics
+            .write_batch_operations
+            .with_label_values(&["", operation]);
+        counts.insert((operation, String::new()), operations.get());
     }
     counts
 }
@@ -248,8 +273,8 @@ fn remote_engine_op_counts_match_native_db() {
     );
     assert_eq!(
         remote_counts[&("write_batch", String::new())],
-        1,
-        "the one committed batch records write_batch once: {remote_counts:?}"
+        2,
+        "each committed batch records write_batch once: {remote_counts:?}"
     );
     // `write_batch_times` gets its increment from the same remote timer pair,
     // so it has no count to compare; its value is wall time and is not

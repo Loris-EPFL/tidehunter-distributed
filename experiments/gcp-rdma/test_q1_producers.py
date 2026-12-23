@@ -115,7 +115,7 @@ class GoldenProducer(unittest.TestCase):
 
 class OwnerHostProducer(unittest.TestCase):
     def setUp(self):
-        self.durability = {'tier': 'native', 'max_unsynced_age_ms': None, 'max_pending_completions': 1024}
+        self.durability = {'tier': 'native', 'max_pending_completions': 1024}
         self.prepared = {'host': {'max_epochs': 4, 'wal_prewrite': False}, 'limits': {},
                          'tls': {'transport': {'kind': 'tcp'}, 'ca': '/tls/ca', 'cert': '/tls/cert', 'key': '/tls/key'},
                          'durability': self.durability, 'history_persistence': 'wal_replay'}

@@ -48,12 +48,12 @@ fn an_incomplete_receipt_is_never_read_as_the_native_default() {
     let cases = [
         serde_json::json!({}),
         {
-            let mut missing_age = value.clone();
-            missing_age["durability"]
+            let mut missing_bound = value.clone();
+            missing_bound["durability"]
                 .as_object_mut()
                 .unwrap()
-                .remove("max_unsynced_age_ms");
-            missing_age
+                .remove("max_pending_completions");
+            missing_bound
         },
         {
             let mut missing_identity = value.clone();

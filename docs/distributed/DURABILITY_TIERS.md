@@ -27,8 +27,7 @@ Each owner WAL has one frontier and one syncer thread (`value-wal-syncer`,
 - **Synced frontier:** everything below it is durable. Only the syncer moves it,
   after its sync returned.
 - The syncer syncs when a WAL fragment is finished, as single-node (paper
-  §3.1), when a sync is requested, and on stop. `max_unsynced_age_ms`
-  (default unset) adds an age trigger; it does not bound the loss.
+  §3.1), when a sync is requested, and on stop. There is no age or byte bound.
 - A sync error is sticky: the frontier fails, waiters get an error and the
   owner must reopen.
 - A new WAL file is preallocated without a sync: its data and name become
@@ -84,8 +83,8 @@ syncs the files it keeps before it seals the stream, as native's next region
 store syncs its value WAL.
 
 Recovery also refuses a missing file between two present ones. This relies on
-the filesystem persisting directory entries in order, as ext4 and XFS do; POSIX
-does not promise it.
+the filesystem persisting directory entries in order, as ext4 and XFS are
+expected to (no test cuts power); POSIX does not promise it.
 
 A directory with a `commit-<partition>.log` ledger is refused at open.
 
