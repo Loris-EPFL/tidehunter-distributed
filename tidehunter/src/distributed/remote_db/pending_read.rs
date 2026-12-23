@@ -4,22 +4,21 @@
 //! resolves the members of one call through the per-owner grant snapshots and
 //! waits once for its own completion. Boundary work (opening grants, pinning
 //! archive files, retirement and lost-controller recovery) is serialized by one
-//! control actor per owner. Admission keeps one packed global request/byte
-//! budget; a caller parked on admission or on the ring pool holds neither a
-//! ring nor a file-slot reference.
+//! control actor per owner. A call with many block bytes takes them from the
+//! byte gate before it claims a ring; a caller parked on the gate or on the
+//! ring pool holds neither a ring nor a file-slot reference.
 use super::*;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::tcp::live_read::{OWNER_PIN_CAPACITY, OwnerPins};
 use crate::distributed::types::PhysicalValueAddress;
 use crate::lock_metrics::ShardedCounter;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use tidehunter_sync_core::read::RingPool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tidehunter_sync_core::admission::{ByteGate, RingPools};
 
 mod admission;
 mod diagnostics;
 mod direct;
 mod read_trace;
-use self::admission::Admission;
 use self::diagnostics::ReadDiagnostics;
 pub(crate) use self::diagnostics::deadline_error;
 pub use diagnostics::ReadProfileMonitor;
@@ -28,8 +27,8 @@ pub use read_trace::ReadTraceSnapshot;
 pub(crate) use read_trace::{ReadTraceCallGuard, ReadTraceChild};
 
 /// Builder of the deterministic position hash used by the direct grant
-/// snapshots and page deduplication. The keys are engine positions, never
-/// caller text.
+/// snapshots, page deduplication and the read rings' maps. The keys are engine
+/// positions and numbers this process assigns, never caller text.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PositionHashBuilder;
 
@@ -87,28 +86,46 @@ impl std::hash::BuildHasher for PositionHashBuilder {
     }
 }
 
+/// Descriptors needed per owner beyond one for each attached WAL file: new
+/// files, sessions and rings.
+const FD_HEADROOM_PER_OWNER: u64 = 256;
+
+/// The warning for a soft open-file limit (from `/proc/self/limits`) below what
+/// attaching `files` WAL files needs. Reads attach one descriptor per file and
+/// fail once the limit is reached.
+fn fd_limit_warning(limits: &str, files: u64, owners: usize) -> Option<String> {
+    let soft: u64 = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let need = files + owners as u64 * FD_HEADROOM_PER_OWNER;
+    (soft < need).then(|| {
+        format!(
+            "open file limit {soft} is below the {need} that reads of {files} WAL files on {owners} owners need; raise LimitNOFILE"
+        )
+    })
+}
+
 const MAX_REQUEST_MEMBERS: usize = 256;
-const BYTE_BUDGET: &str = "request exceeds pending read byte budget";
-const MIN_MEMBER_BYTES: usize = 3 * 256
-    + 3 * std::mem::size_of::<PhysicalValueAddress>()
-    + 64
-    + 3 * (std::mem::size_of::<(PhysicalValueAddress, usize)>() + 1);
+/// A call that must be split: it has too many block bytes for the gate, or no
+/// shared ring is free for a page of several owners.
+const SPLIT: &str = "read request must split";
 
-/// Lower bound of the pending-read byte budget accepted at open: one small
-/// member that crosses a block boundary must fit, with the call's fixed
-/// metadata, its payload (up to 256 bytes) and two 4 KiB blocks plus the
-/// 4095-byte plan slack.
-pub(crate) const MIN_FLIGHT_BYTES: usize = 512 + MIN_MEMBER_BYTES + 3 * 256 + 12_287;
+/// Lower bound of the pending-read byte budget accepted at open: two 4 KiB
+/// blocks and the 4095-byte slack of a small member that crosses a block
+/// boundary. A larger value is still read: it takes the whole gate alone.
+pub(crate) const MIN_FLIGHT_BYTES: usize = 12_287;
 
-fn member_charge(position: &PhysicalValueAddress) -> Result<usize, LocalDbError> {
-    let wire = (position.len as usize)
+/// Reject a member beyond the frame bound before any device I/O.
+fn check_frame_bound(position: &PhysicalValueAddress) -> Result<(), LocalDbError> {
+    (position.len as usize)
         .checked_add(256)
         .filter(|n| *n <= super::super::tcp::HARD_FRAME_LIMIT - 32)
-        .ok_or_else(|| LocalDbError::new("member exceeds read frame bound"))?;
-    Ok(wire * 3
-        + 3 * std::mem::size_of::<PhysicalValueAddress>()
-        + 64
-        + 3 * (std::mem::size_of::<(PhysicalValueAddress, usize)>() + 1))
+        .map(|_| ())
+        .ok_or_else(|| LocalDbError::new("member exceeds read frame bound"))
 }
 
 /// True when a member read failed because the owner no longer names its address.
@@ -140,9 +157,7 @@ impl ReadBatch {
         deadline: Instant,
     ) -> Result<Self, LocalDbError> {
         for (_, _, position) in &wanted {
-            if member_charge(position)? > service.max_bytes().saturating_sub(512) {
-                return Err(LocalDbError::new(BYTE_BUDGET));
-            }
+            check_frame_bound(position)?;
         }
         if !wanted.is_empty() {
             service
@@ -168,68 +183,26 @@ impl ReadBatch {
     }
 
     /// Read the whole page on the calling thread's private ring. A wave above
-    /// 256 members or the pending byte budget splits at member boundaries under
-    /// the same absolute deadline.
+    /// 256 members splits; so does one that the read path asks to split, at
+    /// member boundaries under the same absolute deadline.
     pub(crate) fn read_direct(&mut self, service: &ReadService) -> Result<(), LocalDbError> {
         let waves = self.members.chunks(MAX_REQUEST_MEMBERS);
         for (members, slots) in waves.zip(self.slots.chunks(MAX_REQUEST_MEMBERS)) {
-            read_direct_wave(service, members, slots, self.deadline, &mut self.values)?;
-        }
-        Ok(())
-    }
-}
-
-fn read_direct_wave(
-    service: &ReadService,
-    members: &[(usize, PhysicalValueAddress)],
-    slots: &[usize],
-    deadline: Instant,
-    values: &mut [Option<Bytes>],
-) -> Result<(), LocalDbError> {
-    match service.read_members_before(members, deadline, None) {
-        Ok(frames) => {
+            let frames = service.read_members_before(members, self.deadline, None)?;
             if frames.len() != slots.len() {
                 return Err(LocalDbError::new("remote read count mismatch"));
             }
             for (slot, frame) in slots.iter().zip(frames) {
-                let cell = values
+                let cell = self
+                    .values
                     .get_mut(*slot)
                     .ok_or_else(|| LocalDbError::new("remote read result slot out of range"))?;
                 *cell = Some(frame);
             }
-            Ok(())
         }
-        Err(error) if error.message() == BYTE_BUDGET && members.len() > 1 => {
-            // Split at the first owner boundary so one owner's batch stays one
-            // submission; only a single-owner wave splits by position.
-            let split = members
-                .iter()
-                .position(|(node, _)| *node != members[0].0)
-                .filter(|split| *split > 0 && *split < members.len())
-                .unwrap_or(members.len() / 2);
-            read_direct_wave(
-                service,
-                &members[..split],
-                &slots[..split],
-                deadline,
-                values,
-            )?;
-            read_direct_wave(
-                service,
-                &members[split..],
-                &slots[split..],
-                deadline,
-                values,
-            )
-        }
-        Err(error) => Err(error),
+        Ok(())
     }
 }
-
-/// Test pause at the admission wait: reports the observed credit count and
-/// generation, then waits for the resume signal.
-#[cfg(test)]
-type AdmissionWaitPause = (mpsc::SyncSender<(usize, u64)>, mpsc::Receiver<()>);
 
 struct State {
     failed: AtomicBool,
@@ -240,13 +213,11 @@ struct State {
     /// stop.
     live_pool: Mutex<Option<Arc<LiveControllerPool>>>,
     stopped: AtomicBool,
-    admission: Admission,
-    admission_paused: AtomicBool,
-    /// Ring pool of the direct read path, closed when the authority poisons or
-    /// stops so every parked ring checkout wakes.
-    direct_pool: Mutex<Option<Arc<RingPool>>>,
-    #[cfg(test)]
-    admission_wait_pause: Mutex<Option<AdmissionWaitPause>>,
+    /// Block bytes of the reads above what their ring holds.
+    gate: ByteGate,
+    /// Ring pools of the direct read path, closed when the authority poisons
+    /// or stops so every parked ring checkout wakes.
+    direct_pool: Mutex<Option<Arc<RingPools>>>,
     /// Remote member requests started, one per direct read call.
     live_read_submissions: ShardedCounter,
     diagnostics: ReadDiagnostics,
@@ -257,22 +228,9 @@ struct State {
 impl State {
     fn poison(&self) {
         self.failed.store(true, Ordering::Release);
-        self.wake_all_admission_waiters();
+        self.gate.close();
         if let Some(pool) = self.direct_pool.lock().as_ref() {
             pool.close();
-        }
-    }
-}
-
-#[cfg(test)]
-pub(super) struct AdmissionPause(Arc<State>);
-#[cfg(test)]
-impl Drop for AdmissionPause {
-    fn drop(&mut self) {
-        if !self.0.failed.load(Ordering::Acquire) && !self.0.stopped.load(Ordering::Acquire) {
-            // SeqCst: the reverse of the admission handshake in `try_reserve`.
-            self.0.admission_paused.store(false, Ordering::SeqCst);
-            self.0.wake_all_admission_waiters();
         }
     }
 }
@@ -280,12 +238,11 @@ impl Drop for AdmissionPause {
 pub(crate) struct ReadService {
     state: Arc<State>,
     direct: Arc<direct::DirectReads>,
-    max_requests: usize,
     max_bytes: usize,
     timeout: Duration,
     /// Test-only override of `max_bytes`; `usize::MAX` means none.
     #[cfg(test)]
-    test_max_bytes: AtomicUsize,
+    test_max_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl ReadService {
@@ -376,11 +333,8 @@ impl ReadService {
             serving_generation: Arc::new(AtomicU64::new(epoch)),
             live_pool: Mutex::new(None),
             stopped: AtomicBool::new(false),
-            admission: Admission::new(owners),
-            admission_paused: AtomicBool::new(false),
+            gate: ByteGate::new(owners),
             direct_pool: Mutex::new(None),
-            #[cfg(test)]
-            admission_wait_pause: Mutex::new(None),
             live_read_submissions: ShardedCounter::new(),
             diagnostics: ReadDiagnostics::default(),
             owner_diagnostics: config
@@ -421,14 +375,18 @@ impl ReadService {
             config.timeout,
             startups,
         )?;
+        if let Ok(limits) = std::fs::read_to_string("/proc/self/limits")
+            && let Some(warning) = fd_limit_warning(&limits, direct.attachable_wal_files(), owners)
+        {
+            eprintln!("{warning}");
+        }
         Ok(Self {
             state,
             direct: Arc::new(direct),
-            max_requests: config.max_pending_reads,
             max_bytes: config.max_pending_read_bytes,
             timeout: config.timeout,
             #[cfg(test)]
-            test_max_bytes: AtomicUsize::new(usize::MAX),
+            test_max_bytes: std::sync::atomic::AtomicUsize::new(usize::MAX),
         })
     }
 
@@ -437,40 +395,43 @@ impl ReadService {
         &self,
         node: usize,
         position: &PhysicalValueAddress,
-        extra_bytes: usize,
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<Vec<Bytes>, LocalDbError> {
-        self.direct.read_members(
-            &[(node, *position)],
-            extra_bytes,
-            deadline,
-            trace,
-            self.max_requests,
-            self.max_bytes(),
-        )
+        self.direct
+            .read_members(&[(node, *position)], deadline, trace, self.max_bytes())
     }
 
-    /// Read several members of one page on a private ring owned by this
-    /// calling thread. Members are `(owner node, address)` in input order.
+    /// Read several members of one page on private rings owned by this calling
+    /// thread. Members are `(owner node, address)` in input order. A page that
+    /// the read path asks to split is read in parts under the same deadline.
     pub(crate) fn read_members_before(
         &self,
         members: &[(usize, PhysicalValueAddress)],
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<Vec<Bytes>, LocalDbError> {
-        self.direct.read_members(
-            members,
-            0,
-            deadline,
-            trace,
-            self.max_requests,
-            self.max_bytes(),
-        )
+        match self
+            .direct
+            .read_members(members, deadline, trace, self.max_bytes())
+        {
+            Err(error) if error.message() == SPLIT && members.len() > 1 => {
+                // Split at the first owner boundary so one owner's batch stays
+                // one submission; only a single-owner page splits by position.
+                let split = members
+                    .iter()
+                    .position(|(node, _)| *node != members[0].0)
+                    .unwrap_or(members.len() / 2);
+                let mut frames = self.read_members_before(&members[..split], deadline, trace)?;
+                frames.extend(self.read_members_before(&members[split..], deadline, trace)?);
+                Ok(frames)
+            }
+            result => result,
+        }
     }
 
     pub(super) fn ensure_idle(&self) -> Result<(), LocalDbError> {
-        if self.state.retained_requests() != 0 {
+        if !self.direct.idle() {
             return Err(LocalDbError::new(
                 "finish or drop outstanding reads before diagnostics",
             ));
@@ -518,27 +479,15 @@ impl ReadService {
         self.direct.pause_next_read_entry()
     }
 
-    /// Hold one admitted credit for an admission-wait test.
+    /// Hold every byte of the gate, so a read above its ring's share waits.
     #[cfg(test)]
-    pub(crate) fn hold_admission_for_test(
-        &self,
-        requests: usize,
-        bytes: usize,
-    ) -> Result<impl Drop, LocalDbError> {
-        self.state
-            .reserve(requests, bytes, self.max_requests, self.max_bytes())
-            .ok_or_else(|| deadline_error("test admission wait refused"))
-    }
-
-    /// Park the next admission wait before it blocks.
-    #[cfg(test)]
-    pub(super) fn pause_admission_wait(
-        &self,
-    ) -> (mpsc::Receiver<(usize, u64)>, mpsc::SyncSender<()>) {
-        let (entered, parked) = mpsc::sync_channel(1);
-        let (resume, released) = mpsc::sync_channel(1);
-        *self.state.admission_wait_pause.lock() = Some((entered, released));
-        (parked, resume)
+    pub(super) fn hold_gate_for_test(&self) -> Result<admission::GateHold, LocalDbError> {
+        let (_, limit) = admission::byte_limits(self.max_bytes(), self.direct.rings_for_test());
+        self.state.hold_bytes(
+            smallvec::smallvec![(0, usize::MAX)],
+            limit,
+            Instant::now() + self.timeout,
+        )
     }
 
     pub(super) fn profiles(
@@ -570,54 +519,12 @@ impl ReadService {
         self.state.poison();
     }
 
-    pub(crate) fn admission_generation(&self) -> u64 {
-        self.state.admission_generation()
-    }
-
     pub(in crate::distributed::remote_db) fn begin_trace(
         &self,
         caller_id: u64,
         members: usize,
     ) -> Option<ReadTraceCallGuard> {
         self.state.trace.begin(caller_id, members)
-    }
-
-    pub(crate) fn wait_admission(
-        &self,
-        observed: u64,
-        deadline: Option<Instant>,
-    ) -> Result<(), LocalDbError> {
-        self.state.wait_admission(observed, deadline)
-    }
-
-    #[cfg(test)]
-    fn pause_idle_nvmeof(&self, allow_failed: bool) -> Result<AdmissionPause, LocalDbError> {
-        if (!allow_failed && self.failed()) || self.state.stopped.load(Ordering::Acquire) {
-            return Err(LocalDbError::new("read authority is poisoned or closed"));
-        }
-        // SeqCst: the pause handshake compares these counters in a total order
-        // with `admission_paused`; the second read closes the window in which a
-        // reservation lands after the flag is set.
-        if self.state.retained_counts_seqcst() != (0, 0) {
-            return Err(LocalDbError::new(
-                "finish or drop outstanding reads before changing NVMe-oF",
-            ));
-        }
-        // SeqCst: an admission reserves with SeqCst and rechecks this flag
-        // with SeqCst, so one side of the handshake always observes the other.
-        if self.state.admission_paused.swap(true, Ordering::SeqCst) {
-            return Err(LocalDbError::new(
-                "finish or drop outstanding reads before changing NVMe-oF",
-            ));
-        }
-        if self.state.retained_counts_seqcst() != (0, 0) {
-            self.state.admission_paused.store(false, Ordering::SeqCst);
-            self.state.wake_all_admission_waiters();
-            return Err(LocalDbError::new(
-                "finish or drop outstanding reads before changing NVMe-oF",
-            ));
-        }
-        Ok(AdmissionPause(self.state.clone()))
     }
 
     /// Retire the victim file slots of one generation from every owner cache:
@@ -631,13 +538,6 @@ impl ReadService {
     ) -> bool {
         self.direct.evict_retirement_grants(node, generation, files)
     }
-
-    #[cfg(test)]
-    pub(super) fn pause_live_for_retirement(&self) -> Result<AdmissionPause, LocalDbError> {
-        let pause = self.pause_idle_nvmeof(false)?;
-        self.direct.quiesce()?;
-        Ok(pause)
-    }
 }
 
 impl Drop for ReadService {
@@ -649,6 +549,24 @@ impl Drop for ReadService {
 mod concurrent;
 
 #[cfg(test)]
-mod admission_tests;
+mod fd_limit_tests {
+    use super::fd_limit_warning;
+
+    #[test]
+    fn a_short_open_file_limit_is_reported() {
+        let limits = "Limit                     Soft Limit           Hard Limit           Units     \n\
+                      Max open files            1024                 524288               files     \n";
+        assert_eq!(fd_limit_warning(limits, 512, 2), None);
+        let warning = fd_limit_warning(limits, 513, 2).unwrap();
+        assert!(
+            warning.contains("limit 1024 is below the 1025"),
+            "{warning}"
+        );
+        assert_eq!(
+            fd_limit_warning("Max open files unlimited", 1 << 40, 1),
+            None
+        );
+    }
+}
 #[cfg(test)]
 mod direct_tests;

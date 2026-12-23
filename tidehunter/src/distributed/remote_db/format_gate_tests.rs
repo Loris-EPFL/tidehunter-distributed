@@ -6,6 +6,7 @@
 
 use super::pipeline_tests::Fixture;
 use super::tests::{checkpoint_put, reopen_result};
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use std::fs;
 use std::path::PathBuf;
@@ -142,8 +143,7 @@ fn format_5_is_per_cell_and_formats_below_5_and_above_10_stay_generic() {
 fn exact_era_manifest_with_a_committed_checkpoint_is_refused_and_format_10_reopens() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     db.shutdown().unwrap();
     drop(db);
     let root = fixture.temp.path().join("authority");

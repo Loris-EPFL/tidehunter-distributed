@@ -17,8 +17,9 @@
 
 use super::pipeline_tests::Fixture;
 use super::tests::checkpoint_put;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
-use crate::distributed::hybrid::region::MAX_REGION_STREAMS;
+use crate::distributed::hybrid::region::{MAX_REGION_STREAMS, PRODUCTION_REGION_STREAMS};
 use crate::key_shape::KeyType;
 
 const OWNERS: usize = 2;
@@ -51,8 +52,7 @@ fn read_manifest(fixture: &Fixture) -> AuthorityManifest {
 fn crafted(retained: usize) -> Fixture {
     let fixture = fixture();
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .expect("write");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).expect("write");
     db.shutdown().expect("shutdown");
     drop(db);
     let mut manifest = read_manifest(&fixture);
@@ -132,8 +132,7 @@ fn the_pressure_gauge_fires_at_75_percent_of_the_bound_and_not_below() {
     let fixture = fixture();
     let db = fixture.open();
     // The publisher's position table is filled by the first publication.
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .expect("write");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).expect("write");
     // The position table is filled by the tracker's crossings, which parallel
     // publication runs after the acknowledgement: settle so the first batch is
     // crossed before the closure below reads the table.
@@ -217,4 +216,33 @@ fn a_reservation_at_the_bound_is_refused_with_nothing_persisted_or_fenced() {
             .as_deref(),
         Some([7u8; 32].as_slice())
     );
+}
+
+/// The authority manifest of a database at the production stream bound, with
+/// one owner (the most generations) and the widest numbers, still persists and
+/// reads back.
+#[test]
+fn a_manifest_at_the_production_stream_bound_persists_and_reads_back() {
+    let fixture = crafted(1);
+    let mut manifest = read_manifest(&fixture);
+    let generations = PRODUCTION_REGION_STREAMS as u64 - 1;
+    let first = u64::MAX - generations;
+    manifest.generations = (first..u64::MAX)
+        .map(|generation| AuthorityGeneration {
+            generation,
+            state: GenerationState::Reserved,
+        })
+        .collect();
+    manifest.callback_starts = (first..u64::MAX)
+        .map(|fencing_generation| CallbackStart {
+            partition: u32::MAX,
+            fencing_generation,
+            from: u64::MAX,
+        })
+        .collect();
+    persist_manifest(&fixture.authority(), &manifest, CoordinatorIoCategory::Open)
+        .expect("persist at the bound");
+    let read = read_manifest(&fixture);
+    assert_eq!(read.generations.len(), generations as usize);
+    assert_eq!(read.callback_starts, manifest.callback_starts);
 }

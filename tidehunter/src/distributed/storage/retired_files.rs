@@ -56,6 +56,16 @@ impl RetiredFiles {
             .map(|range| range.end)
     }
 
+    /// Number of retired files of `file_bytes` bytes.
+    pub(crate) fn file_count(&self, file_bytes: u64) -> u64 {
+        let ranges: u64 = self
+            .ranges
+            .iter()
+            .map(|range| range.end - range.start)
+            .sum();
+        (self.prefix_end + ranges) / file_bytes
+    }
+
     /// Highest retired end; zero when nothing is retired.
     pub(crate) fn end(&self) -> u64 {
         self.ranges

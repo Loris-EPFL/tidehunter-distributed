@@ -672,7 +672,7 @@ impl NodeInventory {
                         });
                         if let Err(error) = result {
                             inventory.live_bindings.extend(claimed);
-                            inventory.healthy = false;
+                            inventory.set_healthy(false);
                             return Err(error);
                         }
                     }
@@ -705,7 +705,7 @@ impl NodeInventory {
                     .map_err(TcpError::component)
                 {
                     // The rename may already be durable. Never restore access.
-                    inventory.healthy = false;
+                    inventory.set_healthy(false);
                     inventory.readers.write().invalidate();
                     return Err(error);
                 }
@@ -713,7 +713,7 @@ impl NodeInventory {
         }
         #[cfg(test)]
         if inventory.take_trim_crash(OwnerTrimCrash::AfterLedger) {
-            inventory.healthy = false;
+            inventory.set_healthy(false);
             return Err(TcpError::new("injected owner crash after trim ledger"));
         }
         Ok(true)
@@ -743,12 +743,12 @@ impl NodeInventory {
         let result = delete_generation(&root, generation, file_bytes, cuts, &mut access);
         let mut guard = inventory.lock();
         if result.is_err() {
-            guard.healthy = false;
+            guard.set_healthy(false);
             return result;
         }
         #[cfg(test)]
         if guard.take_trim_crash(OwnerTrimCrash::AfterUnlink) {
-            guard.healthy = false;
+            guard.set_healthy(false);
             return Err(TcpError::new("injected owner crash after trim unlink"));
         }
         Ok(())
@@ -815,11 +815,11 @@ impl NodeInventory {
         let result = inventory
             .released(|| delete_generation(&root, generation, file_bytes, cuts, &mut access));
         if result.is_err() {
-            inventory.healthy = false;
+            inventory.set_healthy(false);
             return result;
         }
         if inventory.take_trim_crash(OwnerTrimCrash::AfterUnlink) {
-            inventory.healthy = false;
+            inventory.set_healthy(false);
             return Err(TcpError::new("injected owner crash after trim unlink"));
         }
         Self::trim_generation_finish(inventory)

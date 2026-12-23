@@ -1249,9 +1249,7 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "actor_busy_ns",
     "actor_busy_samples",
     "actor_passes",
-    // Pre-park spin hits and park fallbacks, and the inline fast path's
-    // installs.
-    "actor_spin_hits",
+    // The actor's parks and the inline fast path's installs.
     "actor_parks",
     "inline_installs",
     "leased_seal_members",
