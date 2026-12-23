@@ -210,7 +210,8 @@ pub(super) struct LiveRecoveryEntryWire {
     pub(super) members: Vec<u8>,
 }
 
-/// One `ReplayLiveWal` page.
+/// One `ReplayLiveWal` page. A batch takes less here than its frame bytes plus
+/// the 256 bytes per batch that the page's byte bound charges.
 #[derive(Serialize, Deserialize)]
 pub(super) struct LiveRecoveryWire {
     pub(super) batches: Vec<LiveRecoveryEntryWire>,
