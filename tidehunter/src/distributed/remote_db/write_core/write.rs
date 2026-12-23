@@ -735,8 +735,11 @@ impl WriteCore {
                     charge.slots = 0;
                     let (owner_sequence, sequence) = owners
                         .reserve(plan.owner, || {
-                            self.sequencer
-                                .allocate(self.config.storage.database, self.epoch)
+                            self.sequencer.allocate(
+                                self.config.storage.database,
+                                self.epoch,
+                                charge,
+                            )
                         })
                         .ok_or_else(|| LocalDbError::new("allocation lost its locked owner"))?;
                     #[cfg(test)]
@@ -751,7 +754,6 @@ impl WriteCore {
                         }));
                     }
                     queued.owned.push(sequence);
-                    self.sequencer.slot(sequence).data.lock().charge = charge;
                     plan.allocation = Some(Allocation {
                         sequence,
                         owner_sequence,

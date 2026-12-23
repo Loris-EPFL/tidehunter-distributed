@@ -168,7 +168,9 @@ impl Sequencer {
         }
     }
 
-    pub(super) fn allocate(&self, database: [u8; 16], epoch: u64) -> u64 {
+    /// Draws the next sequence and initialises its slot, with the admission
+    /// charge its terminal state returns.
+    pub(super) fn allocate(&self, database: [u8; 16], epoch: u64, charge: WriteGrant) -> u64 {
         // Capacity 2: H reserves early; G retires seq1; X reserves its returned
         // credit and allocates seq2; H then allocates seq3 and reuses seq1's slot.
         // G reset -> credit return (Release) -> X reservation (Acquire) ->
@@ -193,7 +195,7 @@ impl Sequencer {
         data.handoff = false;
         data.caller_claimed = false;
         data.terminal_done = false;
-        data.charge = WriteGrant::default();
+        data.charge = charge;
         // Release publishes the matching generation only after clearing all old
         // metadata. Admission plus AcqRel allocation orders the previous reuse.
         slot.outcome_ready.store(false, Ordering::Relaxed);

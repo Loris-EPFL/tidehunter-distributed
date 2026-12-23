@@ -88,9 +88,11 @@ fn a_floor_waiter_is_woken_by_a_failure_with_its_own_version() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    let sequence = core
-        .sequencer
-        .allocate(fixture.config.storage.database, core.epoch);
+    let sequence = core.sequencer.allocate(
+        fixture.config.storage.database,
+        core.epoch,
+        Default::default(),
+    );
     let version = BatchVersion {
         epoch: core.epoch,
         sequence,

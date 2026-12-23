@@ -749,7 +749,7 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         }
         // Fail-stop guarantees B never publishes (unknown resolution above,
         // `published_next == 1` below) and its frame is in the owner WAL. Seq 1's
-        // receipt is installed by `validate_one` before its publish fails. Seq 2's
+        // receipt is installed by `accept_receipt` before its publish fails. Seq 2's
         // is not guaranteed: burst validation is a single-writer detail and
         // parallel publication validates per slot, so the fail-stop can land
         // before seq 2 is validated; its Unknown outcome is asserted above.
