@@ -5,6 +5,7 @@ use super::super::{
 use super::core::WriteCore;
 use super::owner_queue::OwnerQueue;
 use super::publisher_actor::ColdWaiterGuard;
+use super::range::DropScope;
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
@@ -677,7 +678,8 @@ impl WriteCore {
             let block_started = self.write_timeline.block_started();
             // A fresh DropCells allocation holds the range gate outside its
             // short allocate transaction and installs the barrier before it
-            // releases, so no higher sequence can publish ahead of it. Order:
+            // releases, so no higher batch with a row in the dropped cells can
+            // publish ahead of it. Order:
             // range gate → owner order → slot; it never takes Admission while
             // holding the gate, and the publication actor takes the gate alone,
             // never while it holds an index, owner or slot lock.
@@ -733,7 +735,21 @@ impl WriteCore {
                         // entirely in a release build, leaving the range
                         // unbarriered and letting a higher sequence publish
                         // ahead of the drop.
-                        let installed = allocation.install(sequence);
+                        let scope = match plan.validated.mutations() {
+                            [
+                                Mutation::DropCells {
+                                    keyspace,
+                                    first_cell,
+                                    last_cell,
+                                },
+                            ] => Some(DropScope {
+                                keyspace: *keyspace,
+                                first: first_cell.clone(),
+                                last: last_cell.clone(),
+                            }),
+                            _ => None,
+                        };
+                        let installed = allocation.install(sequence, scope);
                         debug_assert!(installed, "a fresh range lost the barrier it reserved");
                     }
                 }

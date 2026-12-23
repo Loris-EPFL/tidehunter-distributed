@@ -61,6 +61,7 @@ use crate::cell::CellId;
 use crate::container::LargeTableContainer;
 use crate::context::KsContext;
 use crate::db::{CONTROL_REGION_FILE, DbError};
+use crate::distributed::codec::Mutation;
 use crate::distributed::hybrid::loader::KsContextVec;
 use crate::distributed::remote_db::StreamControls;
 use crate::distributed::storage::LocalDbError;
@@ -1482,6 +1483,26 @@ impl TableInner {
     /// Total of [`Self::record_older_row_without_end`].
     pub(crate) fn older_rows_without_end(&self) -> u64 {
         self.older_rows_without_end.load(Ordering::Relaxed)
+    }
+
+    /// Whether a member of `mutations` lands in a cell of `first..=last` in
+    /// `keyspace`, by the cell mapping of [`Self::insert_published`]. A range
+    /// drop removes exactly those cells.
+    pub(crate) fn touches_cells(
+        &self,
+        mutations: &[Mutation],
+        keyspace: KeySpace,
+        first: &CellId,
+        last: &CellId,
+    ) -> bool {
+        mutations.iter().any(|mutation| {
+            mutation.keyspace() == keyspace
+                && mutation.point_key().is_some_and(|key| {
+                    let config = &self.contexts.ks_context(keyspace).ks_config;
+                    let cell = config.cell_id(&config.reduced_key_bytes(key.clone()));
+                    *first <= cell && cell <= *last
+                })
+        })
     }
 
     /// Inserts one published batch's members and charges its bytes.
