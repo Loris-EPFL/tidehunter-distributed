@@ -1235,7 +1235,9 @@ impl LiveIo {
         if ranges.is_empty() || ranges.len() > self.slots * MAX_MERGE_MEMBERS {
             return Err(LiveIoError::Invalid("request exceeds member limit"));
         }
-        let mut aligned = SmallVec::<[AlignedRange; 32]>::with_capacity(ranges.len());
+        // Built in this frame: `with_capacity` returns the inline array by value.
+        let mut aligned = SmallVec::<[AlignedRange; 32]>::new();
+        aligned.reserve(ranges.len());
         for (index, &(offset, len)) in ranges.iter().enumerate() {
             let (start, size, member) = self.range(bytes, offset, len)?;
             aligned.push(AlignedRange {
@@ -1261,7 +1263,9 @@ impl LiveIo {
         if ranges.is_empty() || ranges.len() > self.slots * MAX_MERGE_MEMBERS {
             return Err(LiveIoError::Invalid("request exceeds member limit"));
         }
-        let mut aligned = SmallVec::<[AlignedRange; 32]>::with_capacity(ranges.len());
+        // Built in this frame: `with_capacity` returns the inline array by value.
+        let mut aligned = SmallVec::<[AlignedRange; 32]>::new();
+        aligned.reserve(ranges.len());
         for (index, &(fd, bytes, offset, len)) in ranges.iter().enumerate() {
             if fd < 0 {
                 return Err(LiveIoError::Invalid("invalid descriptor"));
@@ -1368,12 +1372,12 @@ impl LiveIo {
     /// the byte budget, so a block re-enters only while the budget has room;
     /// retained slices therefore cannot starve this queue. Bounded by `slots`.
     fn reclaim(&mut self) {
-        // Nothing queued: skip the channel. Relaxed: a block returned just
-        // now is taken by a later call.
-        if self.lane.queued_bytes.load(Ordering::Relaxed) == 0 {
-            return;
-        }
         for _ in 0..self.slots {
+            // Nothing queued: skip the channel. Relaxed: a block returned just
+            // now is taken by a later call.
+            if self.lane.queued_bytes.load(Ordering::Relaxed) == 0 {
+                return;
+            }
             let Ok(buffer) = self.returns.try_recv() else {
                 return;
             };
