@@ -224,7 +224,7 @@ port links before `ArchiveReady`, at which the target starts to delete their
 controllers (`nvmet_port_del_ctrls`). The unlink is not a drain: the deletion
 is asynchronous, so no write is kept off by it. That rests on the protect and
 drain of the fence and on no writer being left on the other files. A background
-thread then disables and removes the namespaces, 64 per hold of the lifecycle
+thread then disables and removes the namespaces, 16 per hold of the lifecycle
 gate. A file that is deleted or
 exported again meanwhile is revoked first (`nvmeof/live_target.rs`).
 
