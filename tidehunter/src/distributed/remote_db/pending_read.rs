@@ -121,11 +121,10 @@ pub(crate) const MIN_FLIGHT_BYTES: usize = 12_287;
 
 /// Reject a member beyond the frame bound before any device I/O.
 fn check_frame_bound(position: &PhysicalValueAddress) -> Result<(), LocalDbError> {
-    (position.len as usize)
-        .checked_add(256)
-        .filter(|n| *n <= super::super::tcp::HARD_FRAME_LIMIT - 32)
-        .map(|_| ())
-        .ok_or_else(|| LocalDbError::new("member exceeds read frame bound"))
+    if position.len as usize > crate::distributed::MAX_FRAME_BYTES {
+        return Err(LocalDbError::new("member exceeds read frame bound"));
+    }
+    Ok(())
 }
 
 /// True when a member read failed because the owner no longer names its address.

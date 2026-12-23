@@ -57,7 +57,7 @@ use tidehunter_sync_core::read::ActiveCalls;
 /// One page is at most 256 members and merges only shrink it.
 const READ_RING_ENTRIES: usize = 256;
 /// Block bytes of the largest member: its frame plus alignment padding.
-const MAX_MEMBER_BLOCK_BYTES: usize = crate::distributed::tcp::HARD_FRAME_LIMIT + 3 * 4096;
+const MAX_MEMBER_BLOCK_BYTES: usize = crate::distributed::MAX_FRAME_BYTES + 3 * 4096;
 
 /// Block bytes of one member at `offset` of its file: whole blocks around it
 /// plus the plan slack of its buffer. The ring merges touching members, so

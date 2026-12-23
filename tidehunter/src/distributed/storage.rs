@@ -143,21 +143,43 @@ impl PartitionConfig {
         self.inventory.validate()?;
         self.batch_limits.validate()?;
         self.group_limits.validate()?;
-        if !self.inventory.partitions.contains(&self.partition)
-            || self.group_limits.max_encoded_bytes
-                < GROUP_HEADER_LEN
-                    + CompleteGroup::encoded_member_len(self.batch_limits.max_encoded_bytes)?
-            || self.fragment_bytes < self.group_limits.max_encoded_bytes as u64 + 8
-            || self.fragment_bytes > u32::MAX as u64
-            || !self.fragment_bytes.is_multiple_of(8)
-            || self.wal_file_bytes == 0
-            || !self.wal_file_bytes.is_multiple_of(self.fragment_bytes)
-            || self.max_batches == 0
-            || self.max_batches > 1_000_000
+        // Each refusal names the setting to change: a too small fragment or
+        // group limit must not surface at the first large write.
+        let refuse = |reason| Err(StorageError::Invalid(reason));
+        if !self.inventory.partitions.contains(&self.partition) {
+            return refuse("invalid partition capacity or WAL layout: partition not in inventory");
+        }
+        if self.group_limits.max_encoded_bytes
+            < GROUP_HEADER_LEN
+                + CompleteGroup::encoded_member_len(self.batch_limits.max_encoded_bytes)?
         {
-            return Err(StorageError::Invalid(
-                "invalid partition capacity or WAL layout",
-            ));
+            return refuse(
+                "invalid partition capacity or WAL layout: group_limits.max_encoded_bytes cannot \
+                 hold one batch of batch_limits.max_encoded_bytes",
+            );
+        }
+        if self.fragment_bytes < self.group_limits.max_encoded_bytes as u64 + 8 {
+            return refuse(
+                "invalid partition capacity or WAL layout: fragment_bytes is below \
+                 group_limits.max_encoded_bytes plus the frame header",
+            );
+        }
+        if self.fragment_bytes > u32::MAX as u64 || !self.fragment_bytes.is_multiple_of(8) {
+            return refuse(
+                "invalid partition capacity or WAL layout: fragment_bytes must be a multiple of \
+                 8 below 4 GiB",
+            );
+        }
+        if self.wal_file_bytes == 0 || !self.wal_file_bytes.is_multiple_of(self.fragment_bytes) {
+            return refuse(
+                "invalid partition capacity or WAL layout: wal_file_bytes must be a non-zero \
+                 multiple of fragment_bytes",
+            );
+        }
+        if self.max_batches == 0 || self.max_batches > 1_000_000 {
+            return refuse(
+                "invalid partition capacity or WAL layout: max_batches outside 1..=1000000",
+            );
         }
         // Refuse a limit no frame can satisfy before filesystem effects.
         ReferenceDirectory::check_fresh_total_capacity(
