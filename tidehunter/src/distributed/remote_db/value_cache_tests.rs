@@ -848,7 +848,18 @@ fn a_filtered_keyspace_batch_stays_index_first() {
 /// of later pages fail at once, while the other owner keeps serving.
 #[test]
 fn a_dead_owner_is_waited_for_once_per_multi_get() {
-    let slot_fixture = fixture("remote-cache-dead-owner", cached_shape(0));
+    // The warmed keys must stay resident while the call fills the live owner's
+    // keys. The read cache places an entry in one of four ways of a set, so the
+    // fixture's small budget loses a warmed key to a full set in some runs.
+    let slot_fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("remote-cache-dead-owner").expect("scratch directory"),
+        2,
+        128,
+        cached_shape(0),
+        2,
+        |config| config.read_cache_bytes = 8 * 1024 * 1024,
+        |_| {},
+    );
     let ks = KeySpace(0);
     // Three pages of 256 keys over all cells, so both owners hold some.
     let keys: Vec<Vec<u8>> = (0..768u32)
