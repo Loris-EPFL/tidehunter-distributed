@@ -763,6 +763,30 @@ impl PublisherHandle {
         Ok(())
     }
 
+    /// Whether `sequence` must wait behind the unresolved range: its batch has
+    /// a row in a cell the range removes. Such a row applied early would lie in
+    /// a removed cell; every other batch publishes beside the range, as native
+    /// runs writes beside `drop_cells_in_range` (`db.rs`).
+    fn waits_for_range(&self, core: &WriteCore, sequence: u64) -> bool {
+        let Some(scope) = self.shared.range.scope() else {
+            return true;
+        };
+        // Cloned out of the slot: the cell mapping of a large batch runs under
+        // no lock. A slot with no payload has nothing left to publish.
+        let batch = core
+            .sequencer
+            .slot(sequence)
+            .data
+            .lock()
+            .publication
+            .as_ref()
+            .map(|publication| Arc::clone(&publication.batch));
+        batch.is_some_and(|batch| {
+            core.table
+                .touches_cells(batch.mutations(), scope.keyspace, &scope.first, &scope.last)
+        })
+    }
+
     /// Publishes one durable sequence: `DropCells` barrier check, fencing
     /// admission, claim, insert, release CAS, outcome install and wake. A
     /// waiting caller receives a handoff and applies it itself. `Ok(false)`
@@ -793,7 +817,7 @@ impl PublisherHandle {
         // harvester holds it back and wakes the tracker; the tracker
         // re-arms it (`at_barrier`) at the crossing.
         if let Some(range) = self.shared.range.sequence() {
-            if sequence > range {
+            if sequence > range && self.waits_for_range(core, sequence) {
                 match self.shared.range.defer(sequence) {
                     Deferred::Accepted => return Ok(false),
                     Deferred::NoBarrier => {}
@@ -1506,7 +1530,9 @@ impl PublisherActor {
             let mut stop = None;
             let mut failed = None;
             let mut capture_replies = Vec::new();
-            for message in drained {
+            // `drain` leaves the inline array where it is; iterating by value
+            // would move all of it.
+            for message in drained.drain(..) {
                 match message {
                     ControlMsg::Wake => {}
                     ControlMsg::Capture { reply } => {
@@ -2050,6 +2076,7 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
         if let Some((keyspace, _, _)) = batch.drop_cells() {
             core.read_cache.evict_dropped(keyspace, batch.version());
         } else if !batch.is_relocated() {
+            let mut fills = SmallVec::<[_; 1]>::with_capacity(batch.mutations().len());
             for (operation, mutation) in batch.mutations().iter().enumerate() {
                 let Mutation::Put {
                     keyspace, value, ..
@@ -2065,11 +2092,12 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
                     batch: batch.version(),
                     operation_index: descriptor.operation_index,
                 };
-                let prepared = core
-                    .read_cache
-                    .prepare_post_publish(identity, keyspace.0, value);
-                core.read_cache.insert_prepared(prepared);
+                fills.push(
+                    core.read_cache
+                        .prepare_post_publish(identity, keyspace.0, value),
+                );
             }
+            core.read_cache.insert_batch(fills);
         }
     }
     #[cfg(test)]
