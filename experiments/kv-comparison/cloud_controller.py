@@ -3492,6 +3492,12 @@ def local_kernel_transport(local_mode):
     return transport
 
 
+def capsule_key(config, case, index, attempt):
+    """An owner's deploy capsule; a retry uploads its own, since objects are immutable."""
+    retry = "attempt-2/" if attempt == 2 else ""
+    return f"{config['prefix']}/deploy/cells/{case}/{retry}storage-{index}.tar.gz"
+
+
 # The benchmark's own data checks. A case that trips one stops the window: the
 # engine returned wrong data and no retry or later case is meaningful.
 WRONG_DATA_MARKERS = (b"does not match expected value", b"RECOVERY CORRUPTION",
@@ -4723,8 +4729,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
         if request.get("case_binary") != binary_seal:
             raise SafetyError("owner and coordinator binary seals differ")
         expected_key = request["key"]
-        if expected_key not in (f"{config['prefix']}/deploy/cells/{case}/storage-{index}.tar.gz",
-                                f"{config['prefix']}/deploy/cells/{case}/attempt-2/storage-{index}.tar.gz"):
+        if expected_key not in (capsule_key(config, case, index, 1), capsule_key(config, case, index, 2)):
             raise SafetyError("unexpected capsule S3 path")
         archive = guarded(root / ("capsule-" + hashlib.sha256(case.encode()).hexdigest()[:16] + "-" + str(index) + ".tar.gz"), root)
         download_object(clients, config, expected_key, archive)
@@ -4915,6 +4920,9 @@ def write_block_sizes(config, directory, *, clients):
 
 
 class Controller:
+    # 2 while a failed case runs its one retry.
+    case_attempt = 1
+
     def __init__(self, config, clients, *, clock=time.monotonic, local_mode=None):
         self.local_mode = local_mode
         self.config = validate_config(config) if local_mode is None else local_mode.validate_config(config)
@@ -4974,7 +4982,6 @@ class Controller:
         self.failed_cases = []
         self.skipped_case_ids = []
         self.case_checkpoints = {}
-        self.case_attempt = 1
         self.retried_cases = []
 
     def _deadline_epoch(self, monotonic):
@@ -5719,8 +5726,7 @@ class Controller:
             with tarfile.open(archive, "w:gz") as bundle:
                 for name, source in files.items():
                     bundle.add(source, arcname=name, recursive=False)
-            attempt = "attempt-2/" if self.case_attempt == 2 else ""
-            key = f"{self.config['prefix']}/deploy/cells/{case}/{attempt}storage-{index}.tar.gz"
+            key = capsule_key(self.config, case, index, self.case_attempt)
             upload_object(self.clients, self.config, key, archive)
             # Mark before send; even an unknown response must be cleaned up.
             with self.sequence_lock:
@@ -8704,8 +8710,14 @@ class Controller:
                     outcome = self.run_case(job)
                 except BaseException as exc:
                     case_failed = True
-                    if isinstance(exc, InfrastructureError) or not continue_on_case_failure:
+                    if (isinstance(exc, (CampaignTimeLimit, CampaignStopRequested))
+                            or not continue_on_case_failure):
                         raise
+                    if isinstance(exc, InfrastructureError):
+                        # A deadline or a failed guest action of one case is retried;
+                        # a lost host or a spent budget ends every case and raises.
+                        self.guard()
+                        self.remaining()
                     failure = type(exc).__name__ + ": " + str(exc)
                 else:
                     status = outcome.get("status") if isinstance(outcome, dict) else None
@@ -8727,6 +8739,8 @@ class Controller:
                                 fatal = "check case failed: " + failure
                             elif reports_wrong_data(self.root / "cases" / job["case_id"]):
                                 fatal = "the engine returned wrong data: " + failure
+                            elif self.case_attempt == 2 and "storage provider" in failure:
+                                fatal = "an owner cannot start: " + failure
                             retry = fatal is None and self.case_attempt == 1
                         # The report row is bound before the checkpoint so the
                         # archive carries it and no later report re-reads samples.
