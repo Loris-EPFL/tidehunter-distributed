@@ -4144,10 +4144,6 @@ fn fence_on_a_non_live_owner_reports_zero_controllers() {
         "a non-live stream has no current controllers"
     );
     assert_eq!(
-        report.old_attached_controllers, 0,
-        "a non-live owner has no old attached controllers"
-    );
-    assert_eq!(
         report.archive_owner_files, 0,
         "a fresh non-live owner has no retained sealed files"
     );
@@ -4188,7 +4184,6 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
     );
     assert_eq!(report.max_mr, 16383, "recorded irdma0 MR limit");
     assert_eq!(report.max_qp, 2044, "recorded irdma0 QP limit");
-    assert_eq!(report.old_attached_controllers, 1, "one old subsystem");
     assert_eq!(
         report.current_write_geometry, None,
         "no write geometry was reported before the first archive open"
@@ -4236,11 +4231,6 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         .filter(|((binding_epoch, _), _, _)| *binding_epoch < 3)
         .map(|(_, binding, _)| binding.nqn)
         .collect();
-    assert_eq!(
-        report.old_attached_controllers,
-        u32::try_from(old_nqns.len()).unwrap(),
-        "the report counts every old-incarnation subsystem still bound"
-    );
     assert!(
         ready
             .archive_shards

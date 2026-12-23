@@ -172,15 +172,9 @@ impl NodeInventory {
             ));
         }
         // Validate the owner MR/QP inequality before any archive configfs
-        // object is created. The old attached controllers are still linked
-        // until the archive is verified and published.
+        // object is created. Subsystems of earlier generations are disabled
+        // before any new connect, so their controllers are not charged.
         let current_shards = u64::from(inventory.current_controller_count(epoch)?);
-        let old_attached = u64::from(inventory.old_attached_controller_count(epoch));
-        let old_geometry = LiveQueueGeometry {
-            io_queues: write_geometry.io_queues.max(geometry.io_queues),
-            poll_queues: write_geometry.poll_queues.max(geometry.poll_queues),
-            queue_size: write_geometry.queue_size.max(geometry.queue_size),
-        };
         inventory
             .archive_budget
             .validate_archive(
@@ -188,8 +182,6 @@ impl NodeInventory {
                 write_geometry,
                 u64::from(expected_shards),
                 geometry,
-                old_attached,
-                old_geometry,
             )
             .map_err(|error: ControllerBudgetExhausted| {
                 TcpError::with_kind(io::ErrorKind::OutOfMemory, error.to_string())

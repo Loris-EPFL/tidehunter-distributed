@@ -66,7 +66,6 @@ pub struct FencePrepareReport {
     pub current_write_geometry: Option<crate::distributed::nvmeof::LiveQueueGeometry>,
     pub max_mr: u64,
     pub max_qp: u64,
-    pub old_attached_controllers: u32,
 }
 
 /// Single owner barrier: returned only after the archive is verified and all
