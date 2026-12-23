@@ -1377,8 +1377,9 @@ impl PartitionLog {
         };
         // A sealed stream was synced whole before its SEAL, and nothing behind
         // the SEAL belongs to it: it is loaded without reading a frame.
+        // A hole is reported only by the recovery whose scan found it.
         let (end, recovery_hole) = match recorded {
-            Some(sealed) => (sealed.physical_end, sealed.recovery_hole),
+            Some(sealed) => (sealed.physical_end, false),
             None => {
                 let (end, recovery_hole) = log.scan_unsealed(&root, start, scan_end)?;
                 let expected = log.config();
@@ -1387,7 +1388,6 @@ impl PartitionLog {
                     epoch: expected.inventory.epoch,
                     generation: expected.inventory.segment_generation,
                     physical_end: end,
-                    recovery_hole,
                 };
                 install_metadata(&log.path, SEAL, &encode_metadata(&seal)?)?;
                 (end, recovery_hole)
