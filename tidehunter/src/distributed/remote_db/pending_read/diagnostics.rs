@@ -7,6 +7,8 @@ use super::*;
 pub(super) struct ReadDiagnostics {
     pub(super) limit: AtomicU64,
     pub(super) remaining: AtomicU64,
+    /// Sampled reads that returned their members.
+    pub(super) completed: AtomicU64,
     pub(super) batch_pages: AtomicU64,
     pub(super) read_timeouts: AtomicU64,
     pub(super) read_retries: AtomicU64,
@@ -28,6 +30,10 @@ impl ReadDiagnostics {
             u64::from(self.limit.load(Ordering::Relaxed) != 0),
         );
         set("read_profile_selected", self.selected_count());
+        set(
+            "read_profile_completed",
+            self.completed.load(Ordering::Relaxed),
+        );
         set(
             "read_profile_batch_pages",
             self.batch_pages.load(Ordering::Relaxed),
@@ -75,6 +81,25 @@ impl ReadDiagnostics {
     /// True while the finite sample still selects reads.
     pub(super) fn timing(&self) -> bool {
         self.remaining.load(Ordering::Relaxed) != 0
+    }
+
+    /// One read from the owners returned: it takes one sample while the
+    /// profile still selects reads. A retired member takes none: the caller
+    /// resolves it again and that read takes the sample. Past the limit this is
+    /// one relaxed load. Relaxed: statistics only.
+    pub(super) fn record_read<T>(&self, result: &Result<T, LocalDbError>) {
+        if self.timing()
+            && !matches!(result, Err(error) if member_read_is_retired(error))
+            && self
+                .remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            && result.is_ok()
+        {
+            self.completed.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
