@@ -3080,6 +3080,59 @@ pub(super) mod live_fencing {
     }
 
     #[test]
+    fn a_fence_drains_only_the_files_still_in_use() {
+        // Files the allocator passed hold no unfinished write: the drain must
+        // not grow with them, also after a lease lapse protected every file
+        // without draining one.
+        const POSITION_FILE: u64 = 40;
+        for lapsed in [false, true] {
+            let temp = tempdir::TempDir::new("live-drain-bound").unwrap();
+            let (config, node) = open_live(temp.path());
+            let Response::LiveLeased(_) =
+                extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+            else {
+                panic!("expected the first extent")
+            };
+            node.stop_file_preparers_for_test();
+            let log = node.inventory.lock().active(1).unwrap();
+            let file_bytes = config.partition.wal_file_bytes;
+            let epoch_dir = config.root.join("epoch_0000000000000001");
+            node.with_lifecycle(|inventory, slot| {
+                let target = slot.as_mut().expect("live target installed");
+                for file in 1..=POSITION_FILE {
+                    fs::write(
+                        epoch_dir.join(format!("wal_{file:016x}")),
+                        vec![0u8; file_bytes as usize],
+                    )
+                    .unwrap();
+                    NodeInventory::publish_permanent_segment(
+                        inventory,
+                        target,
+                        &log.live_segment(file).unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                }
+                if lapsed {
+                    super::super::super::inventory::lease::protect_lapsed_epoch(inventory, slot, 1)
+                        .unwrap();
+                }
+            });
+            // Files 1..POSITION_FILE are passed; file 0 holds the open extent
+            // and the allocator stands in file POSITION_FILE.
+            log.set_live_position_for_test(POSITION_FILE * file_bytes, POSITION_FILE);
+            drop(log);
+            fence(&node, 2).unwrap();
+            assert_eq!(
+                node.with_live_target(|target| target.drains),
+                2,
+                "lapsed={lapsed}"
+            );
+            shutdown(&node, 2);
+        }
+    }
+
+    #[test]
     fn leased_lost_reply_recovery_fences_an_unreported_written_prefix() {
         let temp = tempdir::TempDir::new("live-lost-lease-reply").unwrap();
         let (config, node) = open_live(temp.path());
