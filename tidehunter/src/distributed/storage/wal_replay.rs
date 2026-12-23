@@ -1402,6 +1402,8 @@ impl PartitionLog {
             #[cfg(test)]
             fail_namespace_persist: AtomicBool::new(false),
             #[cfg(test)]
+            unready_grants: AtomicBool::new(false),
+            #[cfg(test)]
             fail_live_frontier: AtomicU8::new(0),
             #[cfg(test)]
             live_pause: Mutex::new(None),

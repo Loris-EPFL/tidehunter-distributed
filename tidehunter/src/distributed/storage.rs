@@ -453,6 +453,7 @@ pub(crate) enum LivePausePoint {
     PositionRootLocked,
     PositionAfterRoot,
     LeaseWaitingForPersistence,
+    LeaseHoldingPersistence,
     LeasePreparingFile,
     PrepareBeforePublish,
     ColdReadBeforePin,
@@ -719,6 +720,9 @@ pub struct PartitionLog {
     failed_appended_persist: AtomicBool,
     #[cfg(test)]
     fail_namespace_persist: AtomicBool,
+    /// Every grant takes the persistence path, so a test can hold a lease there.
+    #[cfg(test)]
+    unready_grants: AtomicBool,
     #[cfg(test)]
     fail_live_frontier: AtomicU8,
     // Test handshake owner: the selected live operation; capacity one in each
@@ -905,6 +909,8 @@ impl PartitionLog {
             failed_appended_persist: AtomicBool::new(false),
             #[cfg(test)]
             fail_namespace_persist: AtomicBool::new(false),
+            #[cfg(test)]
+            unready_grants: AtomicBool::new(false),
             #[cfg(test)]
             fail_live_frontier: AtomicU8::new(0),
             #[cfg(test)]
@@ -1468,6 +1474,8 @@ impl PartitionLog {
         #[cfg(test)]
         let persistence_wait_ns = duration_ns(persistence_started.elapsed());
         #[cfg(test)]
+        self.pause_live_at(LivePausePoint::LeaseHoldingPersistence);
+        #[cfg(test)]
         let state_started = Instant::now();
         let mut state = self.state.lock();
         if allow_repeated
@@ -1680,6 +1688,8 @@ impl PartitionLog {
         // native fragments.
         let ready =
             state.namespace_synced_file.is_some_and(|last| last >= file) && preparer.is_ready(file);
+        #[cfg(test)]
+        let ready = ready && !self.unready_grants.load(Ordering::Relaxed);
         Ok((start..end, ready))
     }
 
@@ -4787,6 +4797,12 @@ impl PartitionLog {
     pub(crate) fn fail_next_position_persist(&self, phase: u8) {
         self.fail_wal_root.store(phase, Ordering::Release);
     }
+    #[cfg(test)]
+    pub(crate) fn set_unready_grants(&self, unready: bool) {
+        // Relaxed: a test sets it before it submits the lease commands.
+        self.unready_grants.store(unready, Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_next_namespace_persist(&self) {
         // Force the next persistence through the required namespace-sync path.

@@ -2800,7 +2800,10 @@ pub(super) mod live_fencing {
         let temp = tempdir::TempDir::new("live-lease-unlocked-inventory").unwrap();
         let (_config, node) = open_live(temp.path());
         let log = node.log_for_test(1);
-        let (entered, resume) = log.pause_next_persist();
+        // Hold the lease itself, not whichever persist of the log runs first.
+        log.set_unready_grants(true);
+        let (entered, resume) =
+            log.pause_live(crate::distributed::storage::LivePausePoint::LeaseHoldingPersistence);
         let (completed, completions) = mpsc::sync_channel(1);
         assert!(
             command(
@@ -2848,7 +2851,11 @@ pub(super) mod live_fencing {
         let temp = tempdir::TempDir::new("live-exclusive-lease").unwrap();
         let (config, node) = open_live(temp.path());
         let log = node.log_for_test(1);
-        let (entered, resume) = log.pause_next_persist();
+        // Hold the first lease before it reserves; the second lease then waits
+        // for the same persistence lock instead of answering at once.
+        log.set_unready_grants(true);
+        let (entered, resume) =
+            log.pause_live(crate::distributed::storage::LivePausePoint::LeaseHoldingPersistence);
         let (completed, completions) = mpsc::sync_channel(1);
         assert!(
             command(
@@ -2882,6 +2889,7 @@ pub(super) mod live_fencing {
         };
         let error = receive(&second_result, 102).response.err().unwrap();
         assert!(error.to_string().contains("live extent already open"));
+        log.set_unready_grants(false);
         let group = CompleteGroup::new_live(
             &append_shape(&node),
             vec![batch(&config, 1, 0)],
