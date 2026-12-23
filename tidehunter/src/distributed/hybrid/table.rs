@@ -605,9 +605,10 @@ impl HybridTable {
     /// ordinary pass is a no-op on an idle database or under a held checkpoint,
     /// forever. The forced pass re-writes the region at the stored head after
     /// force-flushing every dirty cell: native `rebuild_control_region_from`,
-    /// where the cut stays and the blob content changes. The flush clamp is
-    /// `last_processed_at_capture`; a `q` above it cannot be covered (promotion
-    /// would pass a held cut), so the caller defers.
+    /// where the cut stays and the blob content changes. It stores nothing when
+    /// its cut is below the stored cut or a re-point is in no blob. The flush
+    /// clamp is `last_processed_at_capture`; a `q` above it cannot be covered
+    /// (promotion would pass a held cut), so the caller defers.
     pub(crate) fn snapshot_for_relocation_with(
         &self,
         q: BatchVersion,
@@ -643,6 +644,42 @@ impl HybridTable {
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.snapshot_for_relocation_with(q, &[], &[], |_| Ok(true))
+    }
+}
+
+/// The byte targets of a relocation chunk as `(location ID, exclusive end)`,
+/// sorted, so each index entry is judged against its own stream by a binary
+/// search: offsets of different owner WALs have no shared order.
+pub(crate) struct RelocationTargets(Vec<(u32, u64)>);
+
+impl RelocationTargets {
+    /// Resolves `(partition, generation, exclusive byte end)` targets. A target
+    /// stream with no location row cannot hold any indexed position, so it
+    /// matches nothing and is skipped.
+    pub(crate) fn resolve(locations: &LocationTable, targets: &[(u32, u64, u64)]) -> Self {
+        Self::new(
+            targets
+                .iter()
+                .filter_map(|&(partition, generation, end)| {
+                    locations
+                        .location_id(partition, generation)
+                        .map(|id| (id, end))
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn new(mut targets: Vec<(u32, u64)>) -> Self {
+        targets.sort_unstable();
+        Self(targets)
+    }
+
+    /// Whether `position` lies below the exclusive target of its own stream.
+    pub(crate) fn below(&self, position: &VersionPosition) -> bool {
+        let entry = (position.location_id(), position.offset());
+        // The first target past the entry: of its stream, the entry is below.
+        let at = self.0.partition_point(|&target| target <= entry);
+        self.0.get(at).is_some_and(|&(id, _)| id == entry.0)
     }
 }
 
@@ -1259,42 +1296,34 @@ impl TableInner {
         self.table.next_cell(context, cell, reverse)
     }
 
-    /// The view of one cell at the relocation scan cut `q`, with the latch that
-    /// keeps it valid (A22/A23).
+    /// The view of one cell at the relocation scan cut `q` (A22/A23).
     ///
     /// **Guarantee: the view shows every entry at or above `q`, not the prefix
     /// `q`.** An earlier flush may already have promoted entries newer than `q`
-    /// into a flat or on-disk level before the latch landed (the flush frontier
-    /// can be above `q` until this pin), and a later overwrite of a key never
-    /// removes its older version while a latch is held. What the latch fixes is
-    /// the lower side: from the pin on no flush promotes past `q`, so the overlay
-    /// filter (`retain_processed(q)`) and the on-disk levels describe the same
-    /// prefix for every version below `q`. A pass therefore re-points an entry
-    /// only by a `same_physical` compare-and-set against the position it read
-    /// (`relocation_apply`), never by "version below `q`", so an entry above `q`
-    /// that the view happens to contain is re-pointed only when it is still the
-    /// physical entry the pass copied, and a newer overwrite is left alone.
+    /// into a flat or on-disk level. A latch at `q`, held for this read, keeps
+    /// the overlay filter (`retain_processed(q)`) and the on-disk levels on the
+    /// same prefix for every version below `q`.
     ///
-    /// Dropping the latch releases the clamp; a pass holds it for the cell it is
-    /// copying and no longer. `relocation_apply` needs the latch held until its
-    /// compare-and-set has run (the re-pointed entries are lifted into the
-    /// overlay below the flush frontier, the same hazard a request-time frontier
-    /// has).
+    /// Nothing is held after the read, as native holds nothing between its read
+    /// and its re-point (paper 4.4). `relocation_apply` re-points only by a
+    /// `same_physical` compare-and-set against the position read here, on the
+    /// latest version of the key, in whatever level a flush moved it to; a
+    /// newer write is left alone. A flush in between drops only superseded
+    /// versions, which the compare misses.
     pub(crate) fn relocation_view(
         &self,
         ks: KeySpace,
         cell: &CellId,
         q: BatchVersion,
-    ) -> Result<(IndexTable<VersionPosition>, CutLatch), LocalDbError> {
+    ) -> Result<IndexTable<VersionPosition>, LocalDbError> {
         self.check_background_health()?;
-        let latch = self.cuts.pin_cut(q);
+        let _latch = self.cuts.pin_cut(q);
         let context = self.contexts.ks_context(ks);
-        let view = self
+        Ok(self
             .table
             .get_index_for_cell(context, cell, self.loader.as_ref(), q)?
             .map(|view| view.into_table(context))
-            .unwrap_or_default();
-        Ok((view, latch))
+            .unwrap_or_default())
     }
 
     /// Applies one chunk of a relocation pass to a cell's in-memory index.
@@ -1344,32 +1373,18 @@ impl TableInner {
             RelocationApply::Repoint(updates) => (updates, false),
             RelocationApply::Drop => (&[][..], true),
         };
-        // Resolve each target stream to its location ID once per chunk; the
-        // per-entry comparison is then ID + offset with no table lookup.
-        // A target stream with no location row cannot hold any indexed
-        // position, so it matches nothing and is skipped.
-        let resolved_targets: Vec<(u32, u64)> = targets
-            .iter()
-            .filter_map(|&(partition, generation, end)| {
-                self.locations
-                    .location_id(partition, generation)
-                    .map(|id| (id, end))
-            })
-            .collect();
-        let below_target = |position: VersionPosition| {
-            let location_id = position.location_id();
-            let offset = position.offset();
-            resolved_targets
-                .iter()
-                .any(|&(target_id, end)| location_id == target_id && offset < end)
-        };
+        // Resolved once per chunk: the per-entry comparison needs no table
+        // lookup.
+        let resolved_targets = RelocationTargets::resolve(&self.locations, targets);
+        let below_target = |position: VersionPosition| resolved_targets.below(&position);
         let context = self.contexts.ks_context(ks);
         let loader = self.loader.as_ref();
+        // `moved` is the highest version re-pointed or dropped.
         let apply_in_index = |index: &mut IndexTable<VersionPosition>,
                               key: &[u8],
                               expected: &VersionPosition,
                               new: &VersionPosition,
-                              changed: &mut bool| {
+                              moved: &mut Option<BatchVersion>| {
             index.apply_update(key, |tagged| {
                 let (current, kind) = VersionPosition::untag(*tagged);
                 if kind != IndexEntryKind::Removed
@@ -1377,7 +1392,7 @@ impl TableInner {
                     && below_target(current)
                 {
                     *tagged = new.tag(kind);
-                    *changed = true;
+                    *moved = (*moved).max(Some(current.batch()));
                 }
             });
         };
@@ -1414,7 +1429,7 @@ impl TableInner {
                     )
                 },
                 |index, _levels, below| {
-                    let mut changed = false;
+                    let mut moved = None;
                     let rows = match below {
                         Some(BelowL0::L1(mut merged)) => {
                             // The live table is the fresher side: its L0 rows
@@ -1427,31 +1442,34 @@ impl TableInner {
                         None => Vec::new(),
                     };
                     for (key, expected, new) in updates {
-                        apply_in_index(index, key, expected, new, &mut changed);
+                        apply_in_index(index, key, expected, new, &mut moved);
                     }
                     for (at, current) in rows {
                         let (key, expected, new) = &updates[at];
                         if index.get_update_position(key).is_some() {
                             // A write during the read, or an earlier re-point
                             // of the same key, put it in the table.
-                            apply_in_index(index, key, expected, new, &mut changed);
+                            apply_in_index(index, key, expected, new, &mut moved);
                         } else if current.same_physical(expected) && below_target(current) {
                             // Shard blobs are deepest-level L1 (no tombstones):
                             // lift only the re-pointed entry so untouched shard
                             // rows stay out of live `index` and untouched shards
                             // are not rewritten on the next promote.
                             index.insert(key.clone(), *new);
-                            changed = true;
+                            moved = moved.max(Some(current.batch()));
                         }
                     }
                     let dropped = if drop_entries {
-                        drop_index_rows_and_cached_values(index, &below_target, &mut changed)
+                        drop_index_rows_and_cached_values(index, &below_target, &mut moved)
                     } else {
                         Vec::new()
                     };
-                    Ok((dropped, changed))
+                    Ok(((dropped, moved), moved.is_some()))
                 },
-                |entry, dropped| {
+                |entry, (dropped, moved)| {
+                    if let Some(version) = *moved {
+                        entry.note_repoint(version);
+                    }
                     for key in dropped {
                         entry.drop_cached_value(key);
                     }
@@ -1853,7 +1871,7 @@ fn read_below_l0(
 fn drop_index_rows_and_cached_values(
     index: &mut IndexTable<VersionPosition>,
     below_target: &impl Fn(VersionPosition) -> bool,
-    changed: &mut bool,
+    moved: &mut Option<BatchVersion>,
 ) -> Vec<Bytes> {
     let doomed: Vec<(Bytes, VersionPosition)> = index
         .iter()
@@ -1870,9 +1888,9 @@ fn drop_index_rows_and_cached_values(
     });
     let keys: Vec<Bytes> = doomed.iter().map(|(key, _)| key.clone()).collect();
     for (key, position) in doomed {
+        *moved = (*moved).max(Some(position.batch()));
         index.remove(key, position);
     }
-    *changed = true;
     keys
 }
 

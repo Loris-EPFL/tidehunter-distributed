@@ -12,6 +12,7 @@
 //! past the bound is an error, never a dropped entry.
 
 use super::StreamPosition;
+use super::pending_read::PositionHashBuilder;
 use crate::distributed::hybrid::region::MAX_REGION_STREAMS;
 use crate::distributed::storage::LocalDbError;
 use std::collections::{BTreeMap, HashMap};
@@ -178,7 +179,7 @@ pub(super) fn seed_positions(
 pub(super) fn admit_stream(
     positions: &BTreeMap<(u32, u64), StreamPosition>,
     retained_epochs: &[Vec<u64>],
-    partition_indexes: &HashMap<u32, usize>,
+    partition_indexes: &HashMap<u32, usize, PositionHashBuilder>,
     partition: u32,
     generation: u64,
 ) -> Result<(), LocalDbError> {

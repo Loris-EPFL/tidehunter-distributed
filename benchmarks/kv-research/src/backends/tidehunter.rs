@@ -259,10 +259,6 @@ struct ExternalPreparationInput {
     cpu_dma_latency: bool,
 }
 
-fn default_resident_first() -> bool {
-    true
-}
-
 /// Engine direct-read constants: one private ring per pending read, one
 /// owner-wide grant table and one owner-wide pin table.
 const LIVE_READ_GRANT_METADATA_BYTES: usize = 8192 + 256;

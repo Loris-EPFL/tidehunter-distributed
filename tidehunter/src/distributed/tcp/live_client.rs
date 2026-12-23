@@ -83,7 +83,7 @@ pub struct LiveClientConfig {
     pub connect_timeout_ms: u64,
     pub io_timeout_ms: u64,
     /// Use IOPOLL for leased writes; requires a controller poll queue.
-    /// IOPOLL rings cannot submit Fsync, so polled writes keep per-frame FUA.
+    /// No write sets FUA or DSYNC, polled or not; the owner's sync makes it durable.
     #[serde(default)]
     pub polled_writes: bool,
     #[serde(default)]
@@ -4393,8 +4393,15 @@ impl super::Client {
         // run of frames that arrived while an earlier page write was in flight
         // is therefore split at page boundaries; the next flush continues from
         // the same page, and the frame that straddles the split is completed by
-        // the later write.
-        let max_write = self.leased_write_frame_bytes()? as u64;
+        // the later write. The queue also charges a write up to a page above its
+        // length against `max_inflight_bytes`, and one write must fit it alone.
+        let queue_bytes = self
+            .live_config
+            .as_ref()
+            .map_or(usize::MAX, |config| config.max_inflight_bytes);
+        let max_write = self
+            .leased_write_frame_bytes()?
+            .min(queue_bytes.saturating_sub(4095) & !4095) as u64;
         let Some((base, write_end)) = self
             .live_leased
             .packed
@@ -4428,6 +4435,15 @@ impl super::Client {
             })?,
         )
         .map_err(|_| super::TcpError::new("packed page write length overflow"))?;
+        // Without credit beside the writes in flight the page waits: their
+        // completion brings the next flush. Alone it is submitted.
+        if self
+            .live_writer
+            .as_ref()
+            .is_some_and(|writer| writer.io.outstanding() != 0 && !writer.io.has_credit(write_len))
+        {
+            return Ok(());
+        }
         debug_assert_eq!(
             write_len as u64,
             write_end - base,

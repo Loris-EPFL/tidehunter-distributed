@@ -897,7 +897,7 @@ fn a_relocation_view_shows_a_flat_entry_above_q_and_apply_repoints_only_what_it_
         .expect("the forced pass flushes both versions");
     let ks = fixture.ks();
     let cell = fixture.table.shape().ks(ks).cell_id(&[1; 4]);
-    let (view, latch) = fixture
+    let view = fixture
         .table
         .relocation_view(ks, &cell, version(3))
         .expect("view at q = 3");
@@ -980,7 +980,6 @@ fn a_relocation_view_shows_a_flat_entry_above_q_and_apply_repoints_only_what_it_
         Some(member_offset(300)),
         "a newer overwrite is never replaced by a re-point of its predecessor"
     );
-    drop(latch);
 }
 
 // ---- real index WAL: `HybridLoader::load` / `index_reader` ----
@@ -1257,7 +1256,7 @@ fn a_reopened_cell_loads_its_flushed_entries_through_the_loader() {
     let ks = fixture.ks();
     fixture.reopen();
     let cell = fixture.table.shape().ks(ks).cell_id(&[1; 4]);
-    let (view, latch) = fixture
+    let view = fixture
         .table
         .relocation_view(ks, &cell, version(6))
         .expect("the reopened cell loads");
@@ -1273,7 +1272,6 @@ fn a_reopened_cell_loads_its_flushed_entries_through_the_loader() {
         found.contains(&(vec![2; 4], member_offset(300))),
         "key 2 is loaded: {found:?}"
     );
-    drop(latch);
 }
 
 /// D30: native's relocation cutoff (`retain_above_position`) leaves no entry

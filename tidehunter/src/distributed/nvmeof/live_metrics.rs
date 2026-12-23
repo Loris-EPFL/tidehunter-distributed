@@ -463,7 +463,7 @@ counter_fields!(
 pub struct LiveNvmeStats {
     #[serde(flatten)]
     pub counts: LiveNvmeCounts,
-    /// Always-on lock evidence of the whole process (see `lock_metrics`): the
+    /// Lock evidence of the whole process (see `lock_metrics`): the
     /// same five numbers per lock class as the publisher split, flattened so a
     /// boundary snapshot, a measurement delta and a scrape read one shape.
     #[serde(flatten)]

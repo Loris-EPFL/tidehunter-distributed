@@ -2006,27 +2006,7 @@ impl<P: IndexPosition> LargeTable<P> {
                     (loader.last_processed(), 0)
                 };
                 entry.promote_pending(loader);
-                // For clean entries, advance last_processed to the current WAL position so
-                // that replay_from in the snapshot reflects the actual WAL frontier rather
-                // than the stale position from when the entry was last written. Never
-                // lower it: the frontier is monotone, and a loader that reports a lower
-                // cut (a versioned engine inside its pinned-NONE window) must not drag
-                // a cell, and with it `replay_from`, back below what is already stored.
-                // Not while a flush is pending: its completion sets last_processed to
-                // the frontier the flush captured, below this one, and the next
-                // snapshot's replay_from would go backwards.
-                if !entry.state.is_dirty()
-                    && !entry.state.is_empty()
-                    && entry.pending_last_processed.is_none()
-                {
-                    if P::SEPARATE_CADENCE {
-                        if loader_last_processed >= entry.last_processed {
-                            entry.set_last_processed(loader_last_processed, loader_flushed_at);
-                        }
-                    } else {
-                        entry.last_processed = loader_last_processed;
-                    }
-                }
+                entry.advance_clean_frontier(loader_last_processed, loader_flushed_at);
                 // `entry.levels()` is the full on-disk level list for this
                 // cell. Today it's always len 0 or 1; persisting it verbatim
                 // means the snapshot shape will grow with no extra work once
@@ -2935,6 +2915,11 @@ impl<P: IndexPosition> LargeTable<P> {
                         (loader.last_processed(), 0)
                     };
                     entry.promote_pending(loader);
+                    // A write that reaches a cell clean since an older store would
+                    // else pull `replay_from` below the frontier for this store.
+                    if P::SEPARATE_CADENCE {
+                        entry.advance_clean_frontier(loader_last_processed, loader_flushed_at);
+                    }
                     for pos in entry.levels.iter() {
                         let file_id = layout.locate_file(pos.offset());
                         *accumulator.entry(file_id).or_insert(0) += pos.frame_len() as u64;
@@ -2950,6 +2935,20 @@ impl<P: IndexPosition> LargeTable<P> {
             }
         }
         accumulator
+    }
+
+    /// Whether any cell holds a relocation re-point or drop that no blob holds.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn has_unflushed_repoint(&self) -> bool {
+        self.table.iter().any(|ks_table| {
+            ks_table.rows.mutexes().iter().any(|mutex| {
+                mutex
+                    .lock()
+                    .entries
+                    .iter()
+                    .any(|entry| entry.extra.unflushed_repoint() != P::Cut::NONE)
+            })
+        })
     }
 
     /// Pass 2 of the two-pass snapshot flush: queue force-relocation flushes for
@@ -3370,12 +3369,44 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         }
     }
 
+    /// Advances a clean cell's frontier to `cut`, so that `replay_from` in a
+    /// snapshot reflects the WAL frontier rather than the position of its last
+    /// write. A version cut never moves back: a loader inside its pinned-NONE
+    /// window must not drag a cell below what is already stored. Not while a
+    /// flush is pending: its completion sets the frontier the flush captured,
+    /// below this one, and the next snapshot's `replay_from` would go back.
+    fn advance_clean_frontier(&mut self, cut: P::Cut, flushed_at: u64) {
+        if self.state.is_dirty() || self.state.is_empty() || self.pending_last_processed.is_some() {
+            return;
+        }
+        if !P::SEPARATE_CADENCE {
+            self.last_processed = cut;
+        } else if cut >= self.last_processed {
+            self.set_last_processed(cut, flushed_at);
+        }
+    }
+
+    /// Records that relocation re-pointed or dropped entries of this cell up to
+    /// `version`, not yet in a blob. A re-point is in no WAL, so a store that
+    /// relocation retires files on must find none; only a flush whose own cut
+    /// admits it clears it, since a flush below it keeps the entry in memory
+    /// only.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn note_repoint(&mut self, version: P::Cut) {
+        let through = self.extra.unflushed_repoint().max(version);
+        self.extra.set_unflushed_repoint(through);
+    }
+
     /// The commit half of a flush: the cell's durable frontier becomes the
     /// position type's [`IndexPosition::committed_cut`] of its current frontier
     /// and the cut the flush wrote below, and the byte cadence (`flushed_at`)
     /// takes the new flush's value.
     #[inline]
     fn commit_flushed_cut(&mut self, cut: P::Cut, flushed_at: u64) {
+        #[cfg(feature = "experimental-distributed")]
+        if self.extra.unflushed_repoint() < cut {
+            self.extra.set_unflushed_repoint(P::Cut::NONE);
+        }
         if P::SEPARATE_CADENCE {
             self.set_last_processed(P::committed_cut(self.last_processed, cut), flushed_at);
         } else {
@@ -4439,6 +4470,8 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             self.data.make_mut().rebase_on_as_of(blob, last_processed);
         }
         self.clear_after_flush(new_levels, last_processed, true);
+        #[cfg(feature = "experimental-distributed")]
+        self.clear_repoint_mark_if_clean();
         Ok(())
     }
 
@@ -4691,6 +4724,17 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 .with_label_values(&["unmerge"])
                 .inc();
         }
+        #[cfg(feature = "experimental-distributed")]
+        self.clear_repoint_mark_if_clean();
+    }
+
+    /// A completed flush that leaves the cell clean wrote all of it, also a
+    /// re-point at or above its cut: flat entries are written whatever the cut.
+    #[cfg(feature = "experimental-distributed")]
+    fn clear_repoint_mark_if_clean(&mut self) {
+        if !self.state.is_dirty() {
+            self.extra.set_unflushed_repoint(P::Cut::NONE);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -4729,6 +4773,8 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         // A cleared cell is a fresh empty one: no cadence yet, as in `new_empty`.
         self.last_processed = P::Cut::NONE;
         if P::SEPARATE_CADENCE {
+            // A range drop is a logged batch, so no re-point is left to write.
+            self.extra.set_unflushed_repoint(P::Cut::NONE);
             self.extra.set_flushed_at(0);
             self.extra.set_pending_flushed_at(None);
         }

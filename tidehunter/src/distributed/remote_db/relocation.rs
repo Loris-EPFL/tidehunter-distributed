@@ -71,9 +71,11 @@
 use super::dead_wal_files::core_retire_dead_wal_files;
 use super::file_inventory::{OwnerSpan, span_budget_end};
 use super::owner_sessions::OwnerSessions;
+use super::pending_read::PositionHashBuilder;
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::hybrid::RelocationApply;
+use crate::distributed::hybrid::RelocationTargets;
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::read::MAX_PAGE_RECORDS;
@@ -89,19 +91,28 @@ const PAGE_BATCHES: u16 = 256;
 /// Pause between polls of an owner whose adoption is behind the required end.
 const BEHIND_POLL: Duration = Duration::from_millis(2);
 
-/// Keeps the snapshot thread's byte trigger off while one relocation pass
-/// runs, as native `PeriodicSnapshotPause` (`relocation/mod.rs:78-93` and
-/// `db.rs:801-824`): the pass's own copies advance the owner tails and would
-/// otherwise store a region every `snapshot_written_bytes`. Only the timed
-/// root runs meanwhile.
+/// Held by the one relocation pass that runs. It keeps the snapshot thread's
+/// byte trigger off, as native `PeriodicSnapshotPause`
+/// (`relocation/mod.rs:78-93` and `db.rs:801-824`): the pass's own copies
+/// advance the owner tails and would otherwise store a region every
+/// `snapshot_written_bytes`. Only the timed root runs meanwhile.
+///
+/// A second pass is refused, and deferred, not fail-stop. A re-point is in no
+/// WAL, so no replay position covers it: the pass stores the re-points itself,
+/// after it applies them and before it retires a file. A second pass could
+/// retire originals that the re-points of the first still replace only in
+/// memory.
 struct RelocationRunning<'a>(&'a AtomicBool);
 
 impl<'a> RelocationRunning<'a> {
-    fn new(flag: &'a AtomicBool) -> Self {
-        // Release pairs with the snapshot thread's Acquire load; the flag
-        // only selects the cadence and orders no data.
-        flag.store(true, Ordering::Release);
-        Self(flag)
+    fn new(flag: &'a AtomicBool) -> Result<Self, LocalDbError> {
+        // AcqRel: the release pairs with the snapshot thread's Acquire load,
+        // the acquire with the Release of the previous pass.
+        if flag.swap(true, Ordering::AcqRel) {
+            let refused = LocalDbError::new("a relocation pass is already running");
+            return Err(refused.defer_relocation());
+        }
+        Ok(Self(flag))
     }
 }
 
@@ -211,7 +222,7 @@ pub(super) fn merge_callback_starts(
     adopted: &BTreeMap<(u32, u64), u64>,
     proposed: &BTreeMap<(u32, u64), u64>,
     retained_epochs: &[Vec<u64>],
-    partition_indexes: &HashMap<u32, usize>,
+    partition_indexes: &HashMap<u32, usize, PositionHashBuilder>,
     wal_file_bytes: u64,
 ) -> Result<BTreeMap<(u32, u64), u64>, LocalDbError> {
     let mut merged = adopted.clone();
@@ -289,17 +300,6 @@ pub(super) fn usable_after_snapshot(
     q: BatchVersion,
 ) -> bool {
     stored && cut >= q && (!forced || promotion_cut >= q)
-}
-
-/// Whether `position` lies below the exclusive byte target of its own stream.
-/// `targets` are `(location_id, exclusive byte end)` resolved once per chunk;
-/// offsets of different owner WALs have no shared order.
-fn below_target(position: &VersionPosition, targets: &[(u32, u64)]) -> bool {
-    let location_id = position.location_id();
-    let offset = position.offset();
-    targets
-        .iter()
-        .any(|&(target_id, end)| location_id == target_id && offset < end)
 }
 
 /// Bytes one relocation stripe covers: `stripe_bytes` rounded down to whole
@@ -385,7 +385,7 @@ impl ConcurrentRemoteDatabase {
     ) -> Result<RelocationReport, LocalDbError> {
         self.ensure_healthy()?;
         let core = self.write_core();
-        let _running = RelocationRunning::new(&core.relocation_running);
+        let _running = RelocationRunning::new(&core.relocation_running)?;
         // Relaxed: it only limits the log.
         core.retirement_warned.store(false, Ordering::Relaxed);
         let (cut, streams, any_adopted_start) = self.freeze_relocation_scan()?;
@@ -678,13 +678,10 @@ impl ConcurrentRemoteDatabase {
                 promotion_cut,
                 ..
             } = core.snapshot_table_for_relocation(q, cancel)?;
-            // A store that keeps the previous cut is bounded by its flush
-            // frontier instead: it returns `stored = true` only when
-            // `Q <= last_processed_at_capture`, so `retain_processed` kept
-            // nothing of `[Q, capture)` in the overlay. The cut must cover the
-            // scan cut (Amendment 13a); every re-pointed version is below `Q`
-            // (exclusive as-of view). The precondition is checked here instead
-            // of trusted.
+            // The store is usable only when its cut covers the scan cut
+            // (Amendment 13a) and every re-point is in a blob it names; a write
+            // of another cell during the store does not count. The
+            // precondition is checked here instead of trusted.
             let usable = usable_after_snapshot(stored, forced, cut, promotion_cut, q);
             if !usable {
                 // The copies and in-memory re-points stay, unreferenced but
@@ -852,8 +849,8 @@ impl ConcurrentRemoteDatabase {
     }
 
     /// One cell: copy its live survivors in bounded chunks and re-point each
-    /// chunk before the next. The view holds a cut latch, so promotion cannot
-    /// pass `Q` while its positions are still being copied (I6).
+    /// chunk before the next. No latch or lock is held while the copies are
+    /// read, written and made durable: each re-point compares the position.
     #[allow(
         clippy::too_many_arguments,
         reason = "one internal call site; the accumulators are the pass's own outputs"
@@ -870,18 +867,9 @@ impl ConcurrentRemoteDatabase {
         rejected: &mut u64,
         blocked: &mut BTreeSet<(u32, u64)>,
     ) -> Result<u64, LocalDbError> {
-        let (view, latch) = self.write_core().table.relocation_view(keyspace, cell, q)?;
+        let view = self.write_core().table.relocation_view(keyspace, cell, q)?;
         let locations = self.write_core().table.locations();
-        // A target stream with no location row cannot hold any indexed
-        // position, so it matches nothing and is skipped.
-        let resolved_targets: Vec<(u32, u64)> = targets
-            .iter()
-            .filter_map(|&(partition, generation, end)| {
-                locations
-                    .location_id(partition, generation)
-                    .map(|id| (id, end))
-            })
-            .collect();
+        let resolved_targets = RelocationTargets::resolve(locations, targets);
         let mut chunk: Vec<RelocatedValue> = Vec::new();
         let mut expected: Vec<(Bytes, VersionPosition)> = Vec::new();
         let mut bytes = 0usize;
@@ -890,7 +878,7 @@ impl ConcurrentRemoteDatabase {
         // never comparable.
         let mut survivors = view
             .iter()
-            .filter(|(_, position)| below_target(position, &resolved_targets));
+            .filter(|(_, position)| resolved_targets.below(position));
         let mut page: Vec<(Bytes, VersionPosition)> = Vec::new();
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -988,7 +976,6 @@ impl ConcurrentRemoteDatabase {
             rejected,
             blocked,
         )?;
-        drop(latch);
         Ok(copied)
     }
 

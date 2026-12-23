@@ -1954,7 +1954,6 @@ pub(super) mod live_fencing {
         };
         assert_eq!(page.entries.len(), 1);
         let entry = &page.entries[0];
-        assert!(entry.binding.readonly);
         assert!(entry.binding.permanent);
         let mut bytes = vec![0; entry.len as usize];
         fs::File::open(&entry.segment.path)
@@ -2098,7 +2097,7 @@ pub(super) mod live_fencing {
     }
 
     #[test]
-    fn history_pages_reuse_retained_readonly_exports() {
+    fn history_pages_reuse_retained_exports() {
         {
             let temp = tempdir::TempDir::new("retained-history-pages").unwrap();
             let (config, node) = open_live(temp.path());
@@ -3068,10 +3067,10 @@ pub(super) mod live_fencing {
     }
 
     #[test]
-    fn a_fence_drains_only_the_files_still_in_use() {
-        // Files the allocator passed hold no unfinished write: the drain must
-        // not grow with them, also after a lease lapse protected every file
-        // without draining one.
+    fn a_fence_protects_and_drains_only_the_files_still_in_use() {
+        // No writer is left on a file the allocator passed: neither the protect
+        // nor the drain may grow with such files, at a fence or at a lease
+        // lapse. Each still gets its sealed marker.
         const POSITION_FILE: u64 = 40;
         for lapsed in [false, true] {
             let temp = tempdir::TempDir::new("live-drain-bound").unwrap();
@@ -3101,14 +3100,14 @@ pub(super) mod live_fencing {
                     )
                     .unwrap();
                 }
+                // Files 1..POSITION_FILE are passed; file 0 holds the open
+                // extent and the allocator stands in file POSITION_FILE.
+                log.set_live_position_for_test(POSITION_FILE * file_bytes, POSITION_FILE);
                 if lapsed {
                     super::super::super::inventory::lease::protect_lapsed_epoch(inventory, slot, 1)
                         .unwrap();
                 }
             });
-            // Files 1..POSITION_FILE are passed; file 0 holds the open extent
-            // and the allocator stands in file POSITION_FILE.
-            log.set_live_position_for_test(POSITION_FILE * file_bytes, POSITION_FILE);
             drop(log);
             fence(&node, 2).unwrap();
             assert_eq!(
@@ -3116,6 +3115,23 @@ pub(super) mod live_fencing {
                 2,
                 "lapsed={lapsed}"
             );
+            let protected: Vec<u64> = node
+                .inventory
+                .lock()
+                .live_binding_snapshot()
+                .into_iter()
+                .filter(|((epoch, _), _, writable)| *epoch == 1 && !writable)
+                .map(|((_, file), _, _)| file)
+                .collect();
+            assert_eq!(protected, [0, POSITION_FILE], "lapsed={lapsed}");
+            for file in 0..=POSITION_FILE {
+                let path = epoch_dir.join(format!("wal_{file:016x}"));
+                let marked = node.with_live_target(|target| target.sealed_file(&path).unwrap());
+                assert!(
+                    marked.is_some(),
+                    "lapsed={lapsed}: file {file} has no marker"
+                );
+            }
             shutdown(&node, 2);
         }
     }

@@ -105,7 +105,7 @@ use write_core::worker_group::{GroupDrain, WorkerPolicy, take_ready_group};
 pub(crate) mod read_cache;
 mod transports;
 pub use pending_read::ReadProfileMonitor;
-use pending_read::ReadService;
+use pending_read::{PositionHashBuilder, ReadService};
 pub use read_cache::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
 use read_cache::{ReadCache, ReadCachePolicy};
 
@@ -824,7 +824,7 @@ impl RemoteDatabaseConfig {
             {
                 if self.storage.fragment_bytes >= 1 << 30 {
                     return Err(LocalDbError::new(
-                        "leased live extents must be smaller than 1 GiB",
+                        "storage.fragment_bytes must be below 1 GiB: leased live extents are smaller",
                     ));
                 }
                 let write_frame = self
@@ -851,17 +851,37 @@ impl RemoteDatabaseConfig {
                 // pads its last page, so its buffer can exceed the largest
                 // frame by two pages.
                 let packed_bytes = write_bytes.saturating_add(2 * 4096);
-                if live.max_inflight_bytes < write_bytes.max(recovery_bytes).max(packed_bytes)
-                    || !self.storage.fragment_bytes.is_multiple_of(4096)
+                let refuse = |reason: String| {
+                    Err(LocalDbError::new(format!(
+                        "live queue or fragment cannot admit the configured write and recovery limits: {reason}"
+                    )))
+                };
+                let needed = write_bytes.max(recovery_bytes).max(packed_bytes);
+                if live.max_inflight_bytes < needed {
+                    return refuse(format!(
+                        "live_nvme.max_inflight_bytes {} is below the {needed} bytes one write or \
+                         recovery read of the group and batch max_encoded_bytes takes",
+                        live.max_inflight_bytes
+                    ));
+                }
+                if !self.storage.fragment_bytes.is_multiple_of(4096)
                     || !self.storage.wal_file_bytes.is_multiple_of(4096)
-                    || write_frame as u64 > self.storage.fragment_bytes
                 {
-                    return Err(LocalDbError::new(
-                        "live queue or fragment cannot admit the configured write and recovery limits",
+                    return refuse(
+                        "storage.fragment_bytes and storage.wal_file_bytes must be multiples of 4096"
+                            .to_owned(),
+                    );
+                }
+                if write_frame as u64 > self.storage.fragment_bytes {
+                    return refuse(format!(
+                        "storage.fragment_bytes {} is below one frame of \
+                         storage.group_limits.max_encoded_bytes ({write_frame} bytes)",
+                        self.storage.fragment_bytes
                     ));
                 }
                 // The page writes in flight at their largest size fit the
-                // writer's page write budget.
+                // writer's page write budget. Its page flush waits for queue
+                // credit under `max_inflight_bytes`.
                 let page_writes = self.target_inflight.unwrap_or(PACKED_PAGE_INFLIGHT_DEFAULT);
                 let max_write = write_frame
                     .checked_add(2 * 4096)
@@ -2366,7 +2386,7 @@ impl RemoteDatabase {
         if matches!(interruption, Some(OpenInterruption::AfterServed)) {
             return Err(LocalDbError::new("injected interruption after served"));
         }
-        let partition_indexes: HashMap<u32, usize> = config
+        let partition_indexes: HashMap<u32, usize, PositionHashBuilder> = config
             .endpoints
             .iter()
             .enumerate()

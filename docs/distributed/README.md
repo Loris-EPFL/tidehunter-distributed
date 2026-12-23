@@ -6,8 +6,8 @@ Navigation only. Removed designs are archived at tag
 - [Current architecture](ARCHITECTURE.md) — the leased NVMe-oF design: one
   current description of roles, write, read, recovery, control, lifecycle and
   capacity.
-- [Durability tiers](DURABILITY_TIERS.md) — `native` and `synchronous`
-  acknowledgement, version B durable-prefix recovery.
+- [Write durability](DURABILITY_TIERS.md) — `native` confirmation and
+  durable-prefix recovery.
 - [Distributed read tuning](../distributed-read-tuning.md) — direct read
   rings, queue geometry, and the RDMA budget.
 - [Model](MODEL.md) — the bounded executable protocol model.
@@ -17,10 +17,8 @@ Navigation only. Removed designs are archived at tag
   rules for external KV adapters.
 - [GCP RDMA minimum access](GCP_RDMA_MINIMUM_ACCESS.md) — the least-privilege
   GCP service account for cloud qualification.
-- [Refactor findings](REFACTOR-FINDINGS.md) — concurrency findings that need
-  a main decision.
-- [Live WAL notes](../../experiments/nvmeof/LIVE_WAL.md) — leased-extent
-  commands and durability limits.
+- [Live WAL notes](../../experiments/nvmeof/LIVE_WAL.md) — target rules,
+  source map and timing counters.
 - [Sui checkpoint experiments](../../experiments/sui-checkpoint/README.md) —
   historical Sui replay campaigns and evidence rules.
 

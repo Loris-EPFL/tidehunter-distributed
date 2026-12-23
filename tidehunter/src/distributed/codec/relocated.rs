@@ -23,7 +23,6 @@ use super::{
     BatchLimits, CodecError, CompleteBatch, HEADER_LEN, Kind, MEMBER_HEADER_LEN, Mutation,
     ValidatedMutations,
 };
-use crate::crc::IntoBytesFixed;
 use crate::key_shape::KeyShape;
 
 /// A relocated batch holds `Put` members only; any other member is a forgery or
@@ -83,7 +82,7 @@ impl CompleteBatch {
         for (count, mutation) in mutations.iter().enumerate() {
             let next = size
                 .checked_add(MEMBER_HEADER_LEN)
-                .and_then(|size| size.checked_add(mutation.native_entry().len()));
+                .and_then(|size| size.checked_add(mutation.native_len()));
             match next {
                 Some(next)
                     if next <= limits.max_encoded_bytes

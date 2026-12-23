@@ -106,6 +106,28 @@ impl Mutation {
         }
     }
 
+    /// Length of [`Self::native_entry`], without cloning the key and value.
+    fn native_len(&self) -> usize {
+        match self {
+            Self::Put { key, value, .. } => WalEntry::record_len(key, value),
+            Self::Delete { key, .. } => WalEntry::remove_len(key),
+            Self::DropCells { .. } => self.native_entry().len(),
+        }
+    }
+
+    /// Writes [`Self::native_entry`], without cloning the key and value.
+    fn write_native(&self, buf: &mut BytesMut) {
+        match self {
+            Self::Put {
+                keyspace,
+                key,
+                value,
+            } => WalEntry::write_record(buf, *keyspace, key, value, false),
+            Self::Delete { keyspace, key } => WalEntry::write_remove(buf, *keyspace, key),
+            Self::DropCells { .. } => self.native_entry().write_into_bytes(buf),
+        }
+    }
+
     fn native_entry(&self) -> WalEntry {
         match self {
             Self::Put {
@@ -274,7 +296,7 @@ impl CompleteBatch {
             validate_mutation(shape, mutation)?;
             size = size
                 .checked_add(MEMBER_HEADER_LEN)
-                .and_then(|n| n.checked_add(mutation.native_entry().len()))
+                .and_then(|n| n.checked_add(mutation.native_len()))
                 .filter(|size| *size <= limits.max_encoded_bytes)
                 .ok_or(CodecError::TooLarge)?;
             let key = match mutation {
@@ -350,7 +372,11 @@ impl CompleteBatch {
             let offset = encoded.len();
             // Each entry is hashed here once. The record header, the frame CRC
             // and the index payload CRC reuse that value.
-            headers.push(frame::push_record(&mut encoded, &mutation.native_entry())?);
+            headers.push(frame::push_record_with(
+                &mut encoded,
+                mutation.native_len(),
+                |records| mutation.write_native(records),
+            )?);
             if !range {
                 descriptors.push(
                     describe_mutation(operation_index as u32, offset, mutation)

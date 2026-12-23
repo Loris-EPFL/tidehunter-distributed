@@ -8,6 +8,7 @@ use super::publisher_actor::{CaptureView, ColdWaiterGuard, ControlMsg};
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::region::OlderStream;
 use crate::distributed::types::BatchVersion;
+use crate::lock_metrics::{self, EvidenceSource};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -233,17 +234,17 @@ impl WriteCore {
     }
 
     /// Explicit durability barrier for the prefix captured at entry: every
-    /// batch below `next` is published and, on the Native tier, synced on its
-    /// owner and covered by the persisted durable cut before this returns.
+    /// batch below `next` is published, synced on its owner and covered by the
+    /// durable cut before this returns.
     ///
     /// Concurrent writers take sequences at or above `next`. A write above the
     /// target on another owner can add at most one sync of that owner (its next
     /// sync covers the newer batch); if that owner is wedged, this flush ends in
     /// the timeout below. A terminal owner failure returns
     /// [`LocalDbError::durable_cut_failed`]; a wedged owner returns a
-    /// `TimedOut` error after `config.timeout`. On the Synchronous tier (no
-    /// durable cut) each owner already synced every acknowledged batch before
-    /// its acknowledgement, so the published prefix is durable on return.
+    /// `TimedOut` error after `config.timeout`. Open attaches the durable cut
+    /// before it returns the database; without an attached cut this waits only
+    /// for publication.
     pub(in crate::distributed::remote_db) fn flush_durable(&self) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         let next = self.sequencer.next();
@@ -347,6 +348,7 @@ impl WriteCore {
             return Err(LocalDbError::new("write profile limit exceeds 65536"));
         }
         self.drain()?;
+        lock_metrics::arm(EvidenceSource::WriteProfile, limit != 0);
         *self.write_profile.lock() = WriteProfileSnapshot {
             limit_per_connection: limit,
             expected_connections: self.clients.len(),
@@ -372,6 +374,7 @@ impl WriteCore {
         if let Some(metrics) = &self.live_metrics {
             metrics.arm_write_stages(0);
         }
+        lock_metrics::arm(EvidenceSource::WriteProfile, false);
         if self.write_profile.lock().limit_per_connection == 0 {
             return Ok(());
         }

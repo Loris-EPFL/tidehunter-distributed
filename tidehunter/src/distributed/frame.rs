@@ -93,11 +93,26 @@ pub(crate) fn push_record(
     ) {
         return Err(FrameError::Malformed);
     }
+    push_record_with(records, entry.len(), |records| entry.write_into_bytes(records))
+}
+
+/// [`push_record`] for an entry of `len` bytes that `write` appends, without
+/// building a `WalEntry`. The caller writes only puts, deletes and range drops.
+pub(crate) fn push_record_with(
+    records: &mut BytesMut,
+    len: usize,
+    write: impl FnOnce(&mut BytesMut),
+) -> Result<RecordHeader, FrameError> {
     let start = records.len();
-    let len = u32::try_from(entry.len()).map_err(|_| FrameError::TooLarge)?;
+    let len = u32::try_from(len).map_err(|_| FrameError::TooLarge)?;
     records.put_u32(len);
     records.put_u32(0);
-    entry.write_into_bytes(records);
+    write(records);
+    debug_assert_eq!(
+        records.len() - start - RECORD_HEADER_LEN,
+        len as usize,
+        "an entry differs from its declared length"
+    );
     let crc = crc32fast::hash(&records[start + RECORD_HEADER_LEN..]);
     records[start + 4..start + RECORD_HEADER_LEN].copy_from_slice(&crc.to_be_bytes());
     Ok(RecordHeader { len, crc })
