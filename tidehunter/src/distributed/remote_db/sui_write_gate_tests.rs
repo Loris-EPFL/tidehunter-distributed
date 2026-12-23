@@ -22,8 +22,6 @@ fn one_owner(name: &str) -> Fixture {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            // No lag poll during a test: only a flush makes the cut advance.
-            config.durable_cut.lag_ms = 60_000;
             // One write command per frame, so a test can withhold one frame's
             // completion.
             config.frame_packing = Some(FramePacking::Off);
@@ -90,7 +88,7 @@ fn commits_go_on_while_a_flush_waits_for_the_durable_cut() {
         flush.join().expect("flush thread").expect("flush");
     });
     assert!(
-        remote.hybrid_table().cuts().durable() >= covered,
+        remote.durable_cut_stats().persisted_next >= covered.sequence,
         "the write that returned before the flush is durable after it",
     );
     db.wait_for_background_threads_to_finish()

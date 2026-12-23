@@ -120,19 +120,6 @@ fn external_document() -> serde_json::Value {
 }
 
 #[test]
-fn external_config_refuses_the_fixture_durable_cut() {
-    let mut extra = serde_json::json!({"external_remote_config": external_document()});
-    extra["durable_cut"] = serde_json::json!({"lag_ms": 1000, "lag_bytes": 67_108_864});
-    let error = validate_options(&fixture_options(extra))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("durable_cut is a local-fixture option"),
-        "an external config must own its durable cut: {error}"
-    );
-}
-
-#[test]
 fn external_config_refuses_the_fixture_local_geometry() {
     let mut extra = serde_json::json!({"external_remote_config": external_document()});
     extra["local_geometry"] =
@@ -147,19 +134,13 @@ fn external_config_refuses_the_fixture_local_geometry() {
 }
 
 #[test]
-fn local_fixture_admits_the_durable_cut_and_local_geometry() {
+fn local_fixture_admits_local_geometry() {
     let value = fixture_options(serde_json::json!({
-        "durable_cut": {"lag_ms": 1000, "lag_bytes": 67_108_864},
         "local_geometry": {"fragment_bytes": 4_194_304, "wal_file_bytes": 16_777_216}
     }));
     #[cfg(all(feature = "test-utils", target_os = "linux"))]
     {
-        let options = parse_options(&value).expect("the fixture admits both rows");
-        assert_eq!(
-            options.durable_cut.map(|cut| (cut.lag_ms, cut.lag_bytes)),
-            Some((1000, Some(67_108_864))),
-            "durable_cut must reach the fixture unchanged"
-        );
+        let options = parse_options(&value).expect("the fixture admits the geometry");
         let geometry = options.local_geometry.expect("local_geometry is parsed");
         assert_eq!(
             (geometry.fragment_bytes, geometry.wal_file_bytes),

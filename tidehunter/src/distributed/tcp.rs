@@ -328,11 +328,15 @@ pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
 /// `StorageNode::live_inline_export_stats` counts how often each one did.
 /// Other data requests do not use it.
 ///
-/// A fence also drains every namespace of the epoch it seals. A write that
-/// still waits for its data from a lost controller holds that drain until the
-/// target tears the controller down: at its keep-alive expiry, at most twice
-/// the 5 s the coordinator requests (`live_connect::keep_alive_tmo`), well
-/// below this bound.
+/// A fence also drains the namespaces still in use of the epoch it seals,
+/// which waits for the writes the target admitted. For a lost host that sends
+/// nothing, the target ends that wait at keep-alive expiry, at most twice the
+/// 5 s the coordinator requests (`live_connect::keep_alive_tmo`). No such
+/// bound holds while the host's keep-alives continue and one I/O queue stalls,
+/// while a write is blocked on the owner's disk, or for a controller whose
+/// keep-alive was raised to 60..=255 s for its delete
+/// (`delete_keep_alive_tmo`). This timeout does not stop a drain: the request
+/// fails and the owner goes on with the fence.
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_millis(34_500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -566,6 +570,7 @@ impl TcpError {
     }
     /// True when the owner refused a current-generation file at the per-owner
     /// cap. The request changed nothing.
+    #[cfg(test)]
     pub(crate) fn is_current_file_cap_exhausted(&self) -> bool {
         self.current_file_cap
     }

@@ -125,6 +125,30 @@ fn a_file_read_since_the_last_release_is_passed_over() {
 }
 
 #[test]
+fn a_reattached_file_outlives_later_files_that_were_not_read() {
+    let mut fixture = fixture();
+    let slots: Vec<_> = (0..3)
+        .map(|file| direct_file_slot(&fixture, (1, 2, 1, file)))
+        .collect();
+    let mut cache = direct_control_cache_with_grant(&mut fixture, &slots[0]);
+    cache.grants[0].scope.files_per_subsystem = 3;
+    cache.grants[0].scope.slots = vec![None; 3];
+    cache.files.insert((1, 1), Arc::clone(&slots[1]));
+    cache.files.insert((1, 2), Arc::clone(&slots[2]));
+    cache.release_one_idle_slot(None);
+
+    let again = direct_file_slot(&fixture, (1, 2, 1, 0));
+    again.try_acquire().expect("live slot");
+    again.release().expect("held reference");
+    cache.files.insert((1, 0), again);
+
+    cache.release_one_idle_slot(None);
+    cache.release_one_idle_slot(None);
+    assert!(cache.files.contains_key(&(1, 0)));
+    assert_eq!(cache.files.len(), 1);
+}
+
+#[test]
 fn resolve_direct_reopens_a_live_file_while_a_prior_slot_retires() {
     let mut fixture = fixture();
     let pool = Arc::new(
@@ -275,10 +299,37 @@ fn a_full_grant_cache_goes_over_its_capacity_rather_than_refuse() {
         .expect("a busy grant is no refusal");
     assert_eq!(cache.grants.len(), 1, "the busy grant is kept");
     slot.release().expect("reference releases");
+    // The grants an overshoot left behind, now idle.
+    for subsystem in [1, 2] {
+        let grant = Grant {
+            id: subsystem + 1,
+            scope: GrantScope {
+                generation: 1,
+                partition: 2,
+                subsystem,
+                files_per_subsystem: 1,
+                file_bytes: 8192,
+                slots: vec![None],
+                archive_slots: None,
+            },
+            authority: 1,
+            session: 1,
+            active: 0,
+            last_used: 0,
+            broken: false,
+            controller_lost: None,
+            lease: None,
+        };
+        cache.grants.push(grant);
+    }
+    cache.rebuild_grant_lookup();
     cache
         .make_grant_room(&mut fixture.client)
         .expect("eviction");
-    assert!(cache.grants.is_empty(), "the idle grant makes the room");
+    assert!(
+        cache.grants.is_empty(),
+        "every idle grant over capacity goes"
+    );
 }
 
 #[test]

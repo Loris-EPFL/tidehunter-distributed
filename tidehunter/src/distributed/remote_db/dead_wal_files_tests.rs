@@ -277,7 +277,6 @@ impl Fixture {
                 archive_queue_size: None,
                 archive_read_io_cap: None,
             },
-            durable_cut: Default::default(),
             frame_packing: Default::default(),
             index: HybridIndexConfig {
                 relocation_max_reclaim_pct: 100,
@@ -478,9 +477,20 @@ fn logical_state(db: &ConcurrentRemoteDatabase) -> BTreeMap<Vec<u8>, Vec<u8>> {
 /// One production relocation pass: copy and re-point the survivors of the
 /// oldest files, store the index, adopt the callback start, and retire every
 /// dead sealed file under the retirement gate.
+/// One relocation pass. As native, a pass reclaims only when a record lies above
+/// its scan cut `Q` (or a filter stops), so `Q` is held below one later delete
+/// of an absent key.
 fn retire(db: &ConcurrentRemoteDatabase) -> Result<(), LocalDbError> {
-    db.relocation_pass(false, &AtomicBool::new(false))
-        .map(|_| ())
+    let (_, latch) = db.hybrid_table().pin_checkpoint();
+    db.write_batch(vec![Mutation::Delete {
+        keyspace: KeySpace(0),
+        key: vec![0xff; 32].into(),
+    }])?;
+    let result = db
+        .relocation_pass(false, &AtomicBool::new(false))
+        .map(|_| ());
+    drop(latch);
+    result
 }
 
 /// No-GC control: identical writes with no relocation pass at all, so no

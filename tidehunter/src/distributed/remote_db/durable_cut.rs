@@ -20,14 +20,17 @@
 //! publication call. The actor advances the in-memory cut without rewriting
 //! the record.
 //!
+//! Owners sync at each finished WAL fragment on their own, as native. The
+//! coordinator asks them to sync only for a waiter: a control-region store,
+//! which waits for every version allocated before it, and an explicit flush.
+//! There is no age or byte bound.
+//!
 //! Threads: one poller per owner (`value-wal-durable-{partition}`) on its own
-//! plain connection, and one actor (`value-wal-durable-cut`). The actor owns the
-//! tracker and the in-memory cut. The cut advances only from owner-reported
-//! synced ends; no caller certifies a prefix. An explicit flush waits through
-//! this tracker, so it returns only after the in-memory cut covers the prefix
-//! captured at flush entry.
+//! plain connection, and one actor (`value-wal-durable-cut`). A poller parks
+//! until a waiter nudges it. The actor owns the tracker and the in-memory cut.
+//! The cut advances only from owner-reported synced ends; no caller certifies a
+//! prefix.
 
-use super::super::durability::DurableCutConfig;
 use super::super::storage::{
     LocalDbError, StorageError, encode_metadata, install_metadata, read_metadata,
 };
@@ -36,10 +39,9 @@ use super::super::tcp::{
 };
 use super::super::types::BatchVersion;
 use super::write_core::publisher_actor::{ColdWaiterGuard, PublisherShared};
-use crate::distributed::hybrid::loader::CutSources;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -54,9 +56,14 @@ pub(super) const RECORD: &str = "durable-cut.v1";
 /// 2: the old record also held a periodic live cut and owner continuity marks.
 /// 3: `format`, `database` and `truncations` only.
 const FORMAT: u32 = 3;
-/// Lag samples kept by the tracker. When full, the newest sample absorbs new
-/// floors and keeps its older time: the age can only be overestimated.
-const MAX_SAMPLES: usize = 256;
+/// Actor re-evaluation period without a report: the publisher advances the
+/// floor without a message.
+const ACTOR_TICK: Duration = Duration::from_millis(250);
+/// A waiter whose target is not covered nudges the owners again after this
+/// time: a poll that raced the first nudge may have consumed it.
+const RENUDGE: Duration = Duration::from_secs(1);
+/// Poller backoff after a failed connect or poll.
+const RETRY: Duration = Duration::from_secs(1);
 
 /// Every batch of `epoch` with a sequence below `next` is covered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -592,133 +599,40 @@ pub(super) fn truncation_count_for_test(path: &Path) -> usize {
     read_metadata::<CutRecord>(&path.join(RECORD)).map_or(0, |record| record.truncations.len())
 }
 
-#[derive(Clone, Copy, Default)]
-struct Progress {
-    synced_next: u64,
-    appended_end: u64,
-    /// When the tracker last asked this owner to sync. A nudge on a live stream
-    /// installs a strict root; while a lagging peer pins the cut, the lag triggers
-    /// stay true, so without this bound an appending owner would install one root
-    /// per poll round trip.
-    last_nudge: Option<Instant>,
-}
-
-impl Progress {
-    /// The first nudge of the epoch is immediate; later ones wait `lag` after the
-    /// previous nudge. A report does not re-arm it: the reply to a nudge advances
-    /// the report itself.
-    fn may_nudge(&self, now: Instant, lag: Duration) -> bool {
-        self.last_nudge
-            .is_none_or(|at| now.saturating_duration_since(at) >= lag)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Sample {
-    at: Instant,
-    published_next: u64,
-    appended: u64,
-}
-
-/// Pure cut and lag state of one epoch. Owned by the actor.
+/// Pure cut state of one epoch. Owned by the actor.
 pub(super) struct Tracker {
-    lag: Duration,
-    lag_bytes: u64,
-    owners: Vec<Progress>,
+    /// One above each owner's reported synced sequence.
+    synced: Vec<u64>,
     /// Highest cut known valid, computed from the published floor and owner
     /// synced reports. Never decreases.
     target: u64,
-    samples: VecDeque<Sample>,
-    /// Summed appended ends when the cut last covered the published floor.
-    covered: u64,
 }
 
 impl Tracker {
-    /// `fragment_bytes` is the owner WAL fragment size; it sets the default byte
-    /// trigger (`DurableCutConfig::lag_bytes_for`).
-    pub(super) fn new(owners: usize, config: &DurableCutConfig, fragment_bytes: u64) -> Self {
+    pub(super) fn new(owners: usize) -> Self {
         Self {
-            lag: Duration::from_millis(config.lag_ms),
-            lag_bytes: config.lag_bytes_for(owners, fragment_bytes),
-            owners: vec![Progress::default(); owners],
+            synced: vec![0; owners],
             target: 0,
-            samples: VecDeque::with_capacity(MAX_SAMPLES),
-            covered: 0,
         }
     }
 
-    pub(super) fn report(&mut self, owner: usize, synced_next: u64, appended_end: u64) {
-        if let Some(progress) = self.owners.get_mut(owner) {
-            progress.synced_next = progress.synced_next.max(synced_next);
-            progress.appended_end = progress.appended_end.max(appended_end);
+    pub(super) fn report(&mut self, owner: usize, synced_next: u64) {
+        if let Some(synced) = self.synced.get_mut(owner) {
+            *synced = (*synced).max(synced_next);
         }
     }
 
     /// Recompute the cut from the published floor and the receipted ends.
     /// `receipted[o]` is one above the highest sequence receipted by owner `o`;
     /// it must be read after `published_next` (see [`Shared::published`]).
-    /// Pushes every lagging owner to `nudge` once the cut lag reaches a bound, at
-    /// most once per `lag` per owner.
-    pub(super) fn evaluate(
-        &mut self,
-        now: Instant,
-        published_next: u64,
-        receipted: &[u64],
-        nudge: &mut Vec<usize>,
-    ) -> u64 {
-        let pinned = |progress: &Progress, receipted: u64| receipted > progress.synced_next;
-        let mut cut = published_next;
-        for (progress, &receipted) in self.owners.iter().zip(receipted) {
-            if pinned(progress, receipted) {
-                cut = cut.min(progress.synced_next);
-            }
-        }
+    pub(super) fn evaluate(&mut self, published_next: u64, receipted: &[u64]) -> u64 {
+        let cut = self
+            .synced
+            .iter()
+            .zip(receipted)
+            .filter(|&(&synced, &receipted)| receipted > synced)
+            .fold(published_next, |cut, (&synced, _)| cut.min(synced));
         self.target = self.target.max(cut);
-        let appended = self.owners.iter().fold(0u64, |sum, progress| {
-            sum.saturating_add(progress.appended_end)
-        });
-        while let Some(front) = self.samples.front().copied() {
-            if front.published_next > self.target {
-                break;
-            }
-            self.covered = front.appended;
-            self.samples.pop_front();
-        }
-        if published_next <= self.target {
-            self.covered = appended;
-        } else if self
-            .samples
-            .back()
-            .is_none_or(|back| back.published_next < published_next)
-        {
-            if self.samples.len() == MAX_SAMPLES {
-                if let Some(back) = self.samples.back_mut() {
-                    back.published_next = published_next;
-                    back.appended = appended;
-                }
-            } else {
-                self.samples.push_back(Sample {
-                    at: now,
-                    published_next,
-                    appended,
-                });
-            }
-        }
-        let age = self.samples.front().map_or(Duration::ZERO, |front| {
-            now.saturating_duration_since(front.at)
-        });
-        if age >= self.lag || appended.saturating_sub(self.covered) >= self.lag_bytes {
-            for (owner, (progress, &receipted)) in self.owners.iter_mut().zip(receipted).enumerate()
-            {
-                if pinned(progress, receipted)
-                    && progress.synced_next < published_next
-                    && progress.may_nudge(now, self.lag)
-                {
-                    progress.last_nudge = Some(now);
-                    nudge.push(owner);
-                }
-            }
-        }
         self.target
     }
 }
@@ -734,7 +648,7 @@ struct OwnerShared {
     /// Byte end of the owner's serving stream it has reported as synced.
     /// Written by the poller before `synced`.
     synced_end: AtomicU64,
-    /// Set by the actor, consumed by the poller's next poll.
+    /// Set by a waiter, consumed by the poller's next poll.
     nudge: AtomicBool,
 }
 
@@ -760,8 +674,7 @@ struct Shared {
     /// Version B's consistent prefix (exclusive): every batch of `epoch` below
     /// it is synced on its owner. Written by the actor after it read
     /// the published floor and every owner's receipted end, so it never exceeds
-    /// the floor; monotone. Read by the index loader as the durable term of its
-    /// flush frontier (plan I2). Zero means "no batch covered yet".
+    /// the floor; monotone. Zero means "no batch covered yet".
     consistent: AtomicU64,
     owners: Box<[OwnerShared]>,
     /// Control wake of each owner poller, one bounded (capacity 1) channel per
@@ -792,9 +705,6 @@ struct Shared {
     /// each nudge tick. `None` when the cut was started without a publisher
     /// (tests); the guard and wake are no-ops then.
     publisher: Option<Arc<PublisherShared>>,
-    /// Test hook: every persisted cut, sent with `try_send` (capacity 4096).
-    #[cfg(test)]
-    persisted_events: Mutex<Option<mpsc::SyncSender<u64>>>,
     /// Test hook: one count per completed owner-poller park, in endpoint order.
     #[cfg(test)]
     park_samples: Box<[AtomicU64]>,
@@ -837,8 +747,12 @@ impl Shared {
 
     /// Park until a control wake, `wait`, or a stop. True when stopping. A
     /// wake that is not a stop is a nudge: the caller re-reads its flags.
-    fn park(&self, control: &mpsc::Receiver<()>, wait: Duration) -> bool {
-        let _ = control.recv_timeout(wait);
+    fn park(&self, control: &mpsc::Receiver<()>, wait: Option<Duration>) -> bool {
+        // Err: a timeout, or every sender is gone with the `DurableCut`.
+        let _ = match wait {
+            Some(wait) => control.recv_timeout(wait).ok(),
+            None => control.recv().ok(),
+        };
         self.stopping()
     }
 }
@@ -866,11 +780,7 @@ pub struct DurableCutStats {
 }
 
 enum Message {
-    Report {
-        owner: usize,
-        synced_next: u64,
-        appended_end: u64,
-    },
+    Report { owner: usize, synced_next: u64 },
     Stop,
 }
 
@@ -904,13 +814,9 @@ pub(super) struct PollTarget {
 impl DurableCut {
     /// Start the pollers and the actor of `epoch`. The cut is in memory; open
     /// persists the truncations record only when its entries change.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
         epoch: u64,
-        config: DurableCutConfig,
-        fragment_bytes: u64,
         targets: Vec<PollTarget>,
-        cuts: CutSources,
         publisher: Option<Arc<PublisherShared>>,
     ) -> Result<Self, LocalDbError> {
         // Open every first session now, before open returns: the owner has no
@@ -949,8 +855,6 @@ impl DurableCut {
             counters: Counters::default(),
             publisher,
             #[cfg(test)]
-            persisted_events: Mutex::new(None),
-            #[cfg(test)]
             park_samples: (0..owners).map(|_| AtomicU64::new(0)).collect(),
             #[cfg(test)]
             park_entries: (0..owners).map(|_| AtomicU64::new(0)).collect(),
@@ -958,19 +862,10 @@ impl DurableCut {
             owner_nudges: (0..owners).map(|_| AtomicU64::new(0)).collect(),
         });
         let (messages, inbox) = mpsc::sync_channel(owners + 8);
-        let wait = Duration::from_millis(config.lag_ms);
         let actor_shared = shared.clone();
         let actor = thread::Builder::new()
             .name("value-wal-durable-cut".to_owned())
-            .spawn(move || {
-                run_actor(
-                    &inbox,
-                    &actor_shared,
-                    Tracker::new(owners, &config, fragment_bytes),
-                    (wait / 4).max(Duration::from_millis(1)),
-                    &cuts,
-                );
-            })
+            .spawn(move || run_actor(&inbox, &actor_shared, Tracker::new(owners)))
             .map_err(LocalDbError::component)?;
         let cut = Self {
             shared: shared.clone(),
@@ -999,7 +894,6 @@ impl DurableCut {
                         &shared,
                         &messages,
                         (&control, &poller_wake),
-                        wait,
                     );
                 })
                 .map_err(LocalDbError::component)?;
@@ -1035,54 +929,28 @@ impl DurableCut {
     }
 
     /// Active, bounded wait for the in-memory cut to cover `next`: every batch
-    /// of this epoch below it is synced on its owner. Used by
-    /// relocation before it re-points the index at a copy: an
-    /// index entry must never name a position that is not durable-proven.
+    /// of this epoch below it is synced on its owner. A control-region store and
+    /// an explicit flush use it.
     ///
-    /// The wait first raises every owner's immediate-nudge flag so each poller
-    /// asks its owner to sync now instead of waiting for the cut lag to reach
-    /// `lag_ms`/`lag_bytes`, then parks on the actor's advance notification.
-    /// While the cut has not covered `next` the flag is raised again once per
-    /// `renudge` (a failed poll re-arms itself, but a poll that raced the first
-    /// request could have consumed it before the copy was receipted).
+    /// The wait first raises every lagging owner's nudge flag, so each poller
+    /// asks its owner to sync now, then parks on the actor's advance
+    /// notification. While the cut has not covered `next` the flag is raised
+    /// again once per [`RENUDGE`] (a failed poll re-arms itself, but a poll that
+    /// raced the first request could have consumed it). Call it after `next`
+    /// is published: then the first nudge covers every batch below it.
     ///
-    /// The actor advances the table's durable cut (`CutSet::set_durable`)
-    /// before it publishes `consistent` and wakes this wait, so a caller that
-    /// observes the wait returned also observes the advanced table cut.
+    /// `stop` is read on each wake: every [`RENUDGE`] at the latest, and at once
+    /// after [`Self::wake_waiters`]. It runs under the wait lock.
     ///
     /// # Errors
     /// [`LocalDbError::durable_cut_failed`] when an owner reported a terminal
     /// persistence failure: the cut can never advance, so the caller must fail
-    /// closed. Otherwise `timeout` elapsed first and the error is retryable:
-    /// nothing is rolled back, the caller skips its re-points, and the next
-    /// pass retries.
+    /// closed. The error of `stop`. Otherwise `timeout` elapsed first and the
+    /// error is retryable: nothing is rolled back.
     pub(super) fn wait_through(
         &self,
         next: u64,
         timeout: Duration,
-        renudge: Duration,
-    ) -> Result<(), LocalDbError> {
-        self.wait(next, Some(timeout), renudge, || Ok(()))
-    }
-
-    /// [`Self::wait_through`] without a time bound: it ends when the cut covers
-    /// `next`, when an owner fails, or with the error of `stop`. `stop` is read
-    /// on each wake: every `renudge` at the latest, and at once after
-    /// [`Self::wake_waiters`]. It runs under the wait lock.
-    pub(super) fn wait_through_unless(
-        &self,
-        next: u64,
-        renudge: Duration,
-        stop: impl Fn() -> Result<(), LocalDbError>,
-    ) -> Result<(), LocalDbError> {
-        self.wait(next, None, renudge, stop)
-    }
-
-    fn wait(
-        &self,
-        next: u64,
-        timeout: Option<Duration>,
-        renudge: Duration,
         stop: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<(), LocalDbError> {
         let shared = &self.shared;
@@ -1093,7 +961,7 @@ impl DurableCut {
         // the nudge park is this waiter's slice, so a missed or coalesced-
         // away wake can never strand the wait until the timeout.
         let _cold = ColdWaiterGuard::option(shared.publisher.as_deref());
-        let deadline = timeout.map(|timeout| (Instant::now() + timeout, timeout));
+        let deadline = Instant::now() + timeout;
         let mut guard = shared.advanced.lock();
         let mut nudge_at = Instant::now();
         loop {
@@ -1110,9 +978,7 @@ impl DurableCut {
             }
             stop()?;
             let now = Instant::now();
-            if let Some((end, timeout)) = deadline
-                && now >= end
-            {
+            if now >= deadline {
                 return Err(LocalDbError::with_kind(
                     std::io::ErrorKind::TimedOut,
                     format!("durable cut did not cover sequence {next} within {timeout:?}"),
@@ -1131,12 +997,11 @@ impl DurableCut {
                     #[cfg(test)]
                     Shared::bump(&shared.owner_nudges[owner]);
                     // AcqRel pairs with the poller's swap. Counted only when the
-                    // flag was clear, as the actor counts its own nudges.
+                    // flag was clear.
                     if !state.nudge.swap(true, Ordering::AcqRel) {
                         Shared::bump(&shared.counters.nudges);
                     }
-                    // Wake an idle poller: the flag alone is only read when it
-                    // next runs, and an idle owner parks for a quarter lag.
+                    // The flag is read only after a wake.
                     shared.wake_poller(owner);
                 }
                 Shared::bump(&shared.counters.targeted_syncs);
@@ -1145,10 +1010,11 @@ impl DurableCut {
                 if let Some(publisher) = &shared.publisher {
                     publisher.wake_tracker();
                 }
-                nudge_at = now + renudge;
+                nudge_at = now + RENUDGE;
             }
-            let wake = deadline.map_or(nudge_at, |(end, _)| end.min(nudge_at));
-            let _ = shared.advanced_cv.wait_until(&mut guard, wake);
+            let _ = shared
+                .advanced_cv
+                .wait_until(&mut guard, deadline.min(nudge_at));
         }
     }
 
@@ -1156,14 +1022,6 @@ impl DurableCut {
     pub(super) fn wake_waiters(&self) {
         let _advanced = self.shared.advanced.lock();
         self.shared.advanced_cv.notify_all();
-    }
-
-    /// Test hook: receive every cut the actor persists from now on.
-    #[cfg(test)]
-    pub(super) fn persisted_events(&self) -> mpsc::Receiver<u64> {
-        let (sender, receiver) = mpsc::sync_channel(4096);
-        *self.shared.persisted_events.lock() = Some(sender);
-        receiver
     }
 
     /// Test hook: how many times the poller of `owner` completed its idle
@@ -1219,8 +1077,8 @@ impl DurableCut {
     }
 
     /// Stop and join every thread. Idempotent. The stop flag is set before the
-    /// wakes, so a poller woken by a nudge sees the stop; the stop wake ends a
-    /// parked progress wait at once, and the control wake ends an idle park.
+    /// wakes; the stop wake ends a parked progress wait at once, and the control
+    /// wake ends an idle park.
     pub(super) fn stop(&self) {
         let Some(running) = self.running.lock().take() else {
             return;
@@ -1233,13 +1091,15 @@ impl DurableCut {
             self.shared.stopping.store(true, Ordering::Release);
             self.shared.advanced_cv.notify_all();
         }
-        for owner in 0..running.pollers.len() {
-            self.shared.wake_poller(owner);
-        }
-        for (wake, poller) in running.pollers {
+        for ((wake, poller), control) in running.pollers.into_iter().zip(&self.shared.poller_wakes)
+        {
             // Cannot fail (a full eventfd counter is already readable); a lost
             // wake would only delay this stop to the owner's poll deadline.
             let _ = wake.signal();
+            // Blocking, unlike a nudge: an idle park has no timeout, so it must
+            // receive a token sent after `stopping`. A full queue drains because
+            // the poller receives or exits; Err: it already exited.
+            let _ = control.send(());
             if poller.join().is_err() {
                 Shared::bump(&self.shared.counters.poll_failures);
             }
@@ -1259,16 +1119,14 @@ impl Drop for DurableCut {
     }
 }
 
-/// Service loop: runs until stop. Each turn either parks on the control wake
-/// (idle owner, failed connection) or completes one bounded long poll. A nudge
-/// wakes the park at once through the same control wake as the stop, so an idle
-/// owner never delays a `wait_through` caller by its lag. The stop wake (second
-/// part of `stop`) ends a parked poll at once; that exit takes no failed-poll
-/// path and advances nothing. A route that cannot wait without spinning
+/// Service loop: runs until stop. Each turn parks on the control wake until a
+/// waiter nudged this owner, then completes one sync request, which the owner
+/// answers when its round ends. The stop wake (second part of `stop`) ends a
+/// parked request at once; that exit takes no failed-poll path and advances
+/// nothing. A route that cannot wait without spinning
 /// (`TcpError::is_wait_unavailable`) ends this poller: reconnecting would repeat
 /// the owner's Status without fixing the route, and the cut of this owner then
-/// stays at its last report, so a `wait_through` caller reports the missing
-/// coverage.
+/// stays at its last report, so a waiter reports the missing coverage.
 fn poll_owner(
     owner: usize,
     target: &PollTarget,
@@ -1276,13 +1134,7 @@ fn poll_owner(
     shared: &Shared,
     messages: &mpsc::SyncSender<Message>,
     (control, wake): (&mpsc::Receiver<()>, &Arc<WakeFd>),
-    wait: Duration,
 ) {
-    // A quarter of the lag bound: an owner with nothing outstanding re-checks
-    // its flags this often. A nudge wakes it at once through `control`
-    // (see [`Shared::poller_wakes`]), so the park is never a nudge latency.
-    let idle_wait = (wait / 4).max(Duration::from_millis(1));
-    let max_wait = idle_wait.min(DURABLE_PROGRESS_MAX_WAIT);
     let epoch = shared.epoch;
     let Some(state) = shared.owners.get(owner) else {
         return;
@@ -1301,22 +1153,19 @@ fn poll_owner(
         if shared.stopping() {
             return;
         }
-        // Acquire pairs with the Release stores of the owner worker, of this
-        // thread (synced) and of the actor (nudge).
-        let idle = state.receipted.load(Ordering::Acquire) <= state.synced.load(Ordering::Acquire);
-        if idle && !state.nudge.load(Ordering::Acquire) {
+        // Acquire pairs with the waiter's swap. A nudge that races this load
+        // left a wake in the control channel; the waiter's renudge is the
+        // backstop for one dropped on a full channel.
+        if !state.nudge.load(Ordering::Acquire) {
             #[cfg(test)]
             Shared::bump(&shared.park_entries[owner]);
-            let stopped = shared.park(control, idle_wait);
+            let stopped = shared.park(control, None);
             #[cfg(test)]
             Shared::bump(&shared.park_samples[owner]);
             if stopped {
                 return;
             }
             continue;
-        }
-        if shared.stopping() {
-            return;
         }
         if client.is_none() {
             match (target.connect)(wake.clone()) {
@@ -1334,7 +1183,7 @@ fn poll_owner(
                 }
                 Err(_) => {
                     Shared::bump(&shared.counters.poll_failures);
-                    if shared.park(control, wait) {
+                    if shared.park(control, Some(RETRY)) {
                         return;
                     }
                     continue;
@@ -1344,9 +1193,15 @@ fn poll_owner(
         let Some(connection) = client.as_mut() else {
             continue;
         };
-        // AcqRel: consume the actor's request exactly once.
-        let sync = state.nudge.swap(false, Ordering::AcqRel);
-        let report = match connection.durable_progress(epoch, epoch, generation, max_wait, sync) {
+        // AcqRel: consume the request exactly once.
+        state.nudge.swap(false, Ordering::AcqRel);
+        let report = match connection.durable_progress(
+            epoch,
+            epoch,
+            generation,
+            DURABLE_PROGRESS_MAX_WAIT,
+            true,
+        ) {
             Ok(report) => Some(report).filter(|report| valid_report(report, epoch)),
             // The stop wake ended the wait; not a failed poll.
             Err(_) if shared.stopping() => return,
@@ -1369,11 +1224,9 @@ fn poll_owner(
         let Some(report) = report else {
             client = None;
             generation = 0;
-            if sync {
-                state.nudge.store(true, Ordering::Release);
-            }
+            state.nudge.store(true, Ordering::Release);
             Shared::bump(&shared.counters.poll_failures);
-            if shared.park(control, wait) {
+            if shared.park(control, Some(RETRY)) {
                 return;
             }
             continue;
@@ -1387,15 +1240,11 @@ fn poll_owner(
         state
             .synced_end
             .fetch_max(report.synced_end, Ordering::Release);
-        // Release: the next idle check of this thread and the actor's reads.
+        // Release: the waiters' and the actor's reads.
         state.synced.fetch_max(synced_next, Ordering::Release);
         Shared::bump(&shared.counters.reports);
         if messages
-            .send(Message::Report {
-                owner,
-                synced_next,
-                appended_end: report.appended_end,
-            })
+            .send(Message::Report { owner, synced_next })
             .is_err()
         {
             return;
@@ -1410,20 +1259,13 @@ fn valid_report(report: &DurableProgressReport, epoch: u64) -> bool {
 }
 
 /// Service loop: runs until `Stop` or until every sender is gone.
-fn run_actor(
-    inbox: &mpsc::Receiver<Message>,
-    shared: &Shared,
-    mut tracker: Tracker,
-    tick: Duration,
-    cuts: &CutSources,
-) {
+fn run_actor(inbox: &mpsc::Receiver<Message>, shared: &Shared, mut tracker: Tracker) {
     let drain = shared.owners.len() + 8;
     let mut persisted = 0u64;
-    let mut nudge = Vec::with_capacity(shared.owners.len());
     let mut receipted = vec![0u64; shared.owners.len()];
     let mut stopping = false;
     loop {
-        let mut next = match inbox.recv_timeout(tick) {
+        let mut next = match inbox.recv_timeout(ACTOR_TICK) {
             Ok(message) => Some(message),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -1432,12 +1274,8 @@ fn run_actor(
         // fetches nothing, so no received message is ever dropped.
         for taken in 1..=drain {
             match next.take() {
-                Some(Message::Report {
-                    owner,
-                    synced_next,
-                    appended_end,
-                }) => {
-                    tracker.report(owner, synced_next, appended_end);
+                Some(Message::Report { owner, synced_next }) => {
+                    tracker.report(owner, synced_next);
                 }
                 Some(Message::Stop) => stopping = true,
                 None => {}
@@ -1455,34 +1293,13 @@ fn run_actor(
         for (slot, state) in receipted.iter_mut().zip(shared.owners.iter()) {
             *slot = state.receipted.load(Ordering::Acquire);
         }
-        nudge.clear();
-        let target = tracker.evaluate(Instant::now(), published, &receipted, &mut nudge);
-        for &owner in &nudge {
-            // Count before the flag is visible: the poller may act on it at
-            // once. Only this thread sets a cleared flag; the poller clears
-            // it, or sets it again after a failed poll (not a new nudge).
-            if let Some(state) = shared.owners.get(owner)
-                && !state.nudge.load(Ordering::Acquire)
-            {
-                Shared::bump(&shared.counters.nudges);
-                // Release pairs with the poller's swap.
-                state.nudge.store(true, Ordering::Release);
-            }
-            // Wake an idle poller at once; a full wake queue already holds one.
-            shared.wake_poller(owner);
-        }
+        let target = tracker.evaluate(published, &receipted);
         if target > persisted {
             persisted = target;
             shared
                 .counters
                 .persisted_next
                 .store(persisted, Ordering::Relaxed);
-            // The index loader's durable front (A25): every batch below it is
-            // owner-synced. Cold path, one monotone advance per cut advance.
-            cuts.set_durable(BatchVersion {
-                epoch: shared.epoch,
-                sequence: persisted,
-            });
             // Consistent prefix for `wait_through`. Every batch below it is
             // owner-synced and published; monotone, and Release pairs with the
             // Acquire load in `wait_through`.
@@ -1493,10 +1310,6 @@ fn run_actor(
             drop(shared.advanced.lock());
             shared.advanced_cv.notify_all();
             Shared::bump(&shared.counters.persists);
-            #[cfg(test)]
-            if let Some(events) = shared.persisted_events.lock().as_ref() {
-                let _ = events.try_send(persisted);
-            }
         }
         if stopping {
             return;
