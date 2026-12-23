@@ -1,12 +1,12 @@
-//! Readiness waits of the durable-progress lane on the two reactor loops: the
-//! owner session (`serve_session`) and the coordinator's dedicated progress
-//! client (`Client::exchange_correlated`). Primitives and the design reference
-//! are in `progress_wait`.
+//! Readiness waits for a reply on the two reactor loops: the owner session
+//! (`serve_session`) while its requests run on the control workers, and the
+//! client (`Client::exchange_correlated`) while its request runs on the owner.
+//! Primitives and the design reference are in `progress_wait`.
 //!
 //! Each loop keeps its single owner of transport, CQ and frame state; no thread,
 //! queue, shared CQ consumer or lock is added. A loop waits only when its sweep
-//! made no progress and no local work can need another sweep. General idle
-//! handling, data lanes and the Busy/Adaptive policies are unchanged.
+//! made no progress and no local work can need another sweep. Under
+//! `PollingPolicy::Busy` only the durable-progress long poll waits.
 use super::super::progress_wait::{CompletionNotify, CompletionWake, WaitSet, WakeFd, Woke};
 use super::*;
 
@@ -149,16 +149,27 @@ impl Session {
         set.socket(&self.sock.socket)?;
         Ok(true)
     }
+
+    /// Whether [`Self::add_transport`] can watch this transport at all: an OFI
+    /// endpoint without a completion queue wait fd cannot.
+    fn can_wait(&self) -> bool {
+        #[cfg(feature = "experimental-fabric")]
+        if let Some(endpoint) = self.sock.fabric.as_ref() {
+            return endpoint.has_wait_fd();
+        }
+        true
+    }
 }
 
-/// Owner-session state of the durable-progress lane.
+/// Owner-session waits for the replies of its control workers.
 pub(super) struct OwnerProgress<'a> {
     /// The listener's level-triggered shutdown wake. Never drained here.
     shutdown: &'a WakeFd,
     close: &'a WakeFd,
     completion: CompletionWake,
-    /// The outstanding durable-progress request of this session.
-    request: Option<u64>,
+    /// The outstanding durable-progress poll of this session. It waits under
+    /// either polling policy, and the test instrumentation follows it.
+    long_poll: Option<u64>,
 }
 
 impl<'a> OwnerProgress<'a> {
@@ -173,7 +184,7 @@ impl<'a> OwnerProgress<'a> {
             shutdown: shutdown.wake(),
             close: &node.close_wake,
             completion,
-            request: None,
+            long_poll: None,
         }
     }
 
@@ -183,16 +194,9 @@ impl<'a> OwnerProgress<'a> {
         self.completion.consume()
     }
 
-    /// The completion wake for `request` if it is a durable-progress poll.
-    pub(super) fn notify(
-        &mut self,
-        request: &Request,
-    ) -> Result<Option<CompletionNotify>, TcpError> {
-        if matches!(request, Request::DurableProgress { .. }) {
-            self.completion.notify().map(Some)
-        } else {
-            Ok(None)
-        }
+    /// The wake one request signals after it published its reply.
+    pub(super) fn notify(&mut self) -> Result<CompletionNotify, TcpError> {
+        self.completion.notify()
     }
 
     /// A durable-progress poll this session cannot park without spinning: its
@@ -221,13 +225,13 @@ impl<'a> OwnerProgress<'a> {
 
     /// The control owner admitted durable-progress request `id`.
     pub(super) fn submitted(&mut self, id: u64) {
-        self.request = Some(id);
+        self.long_poll = Some(id);
     }
 
     /// The session harvested the completion of request `id`.
     pub(super) fn completed(&mut self, id: u64) {
-        if self.request == Some(id) {
-            self.request = None;
+        if self.long_poll == Some(id) {
+            self.long_poll = None;
             #[cfg(test)]
             if let Some(hook) = &self.completion.hook {
                 hook.completed(id);
@@ -237,46 +241,58 @@ impl<'a> OwnerProgress<'a> {
 
     /// End of a sweep. Returns `true` when the sweep ended in a readiness wait;
     /// `false` keeps the session's ordinary idle or active path (including an
-    /// OFI CQ that could not be armed now). `quiet`: no held, deferred, planned
-    /// or queued work and exactly one worker in flight.
+    /// OFI CQ that could not be armed now). `quiet`: no held, deferred or
+    /// queued request. `workers`: requests on the control workers. Each of them
+    /// signals the completion eventfd after it published its reply, so when
+    /// every pending request is on a worker, only such a reply, the peer, a
+    /// stop or the earliest request deadline can give this session work.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sweep's own locals, read once each"
+    )]
     pub(super) fn park(
         &mut self,
         stream: &mut Session,
         progressed: bool,
         quiet: bool,
+        workers: usize,
+        polling: PollingPolicy,
         pending: &HashMap<u64, ServerPending>,
         profile: Option<&mut ConnectionProfile>,
     ) -> Result<bool, TcpError> {
-        let Some(id) = self.request else {
+        if polling == PollingPolicy::Busy && self.long_poll.is_none() {
             return Ok(false);
-        };
+        }
         #[cfg(test)]
-        if let Some(hook) = &self.completion.hook {
+        if self.long_poll.is_some()
+            && let Some(hook) = &self.completion.hook
+        {
             hook.sweep(progressed);
             if !hook.readiness_enabled() {
                 return Ok(false);
             }
         }
-        let Some(request) = pending.get(&id) else {
-            return Ok(false);
-        };
         if progressed
             || !quiet
-            || pending.len() != 1
-            || request.response_queued
-            || request.ready_response.is_some()
+            || workers == 0
+            // A reply that is queued or waits for output credit has no worker.
+            || pending.len() != workers
             || !stream.wait_quiet()
             // A partial request frame keeps its own I/O deadline on the active
-            // path; the lane's client sends nothing while its poll is parked.
+            // path; our clients send nothing while they wait for a reply.
             || stream.input_started.is_some()
+            || !stream.can_wait()
         {
             return Ok(false);
         }
-        let Some(completion) = self.completion.fd() else {
+        let (Some(completion), Some(deadline)) = (
+            self.completion.fd(),
+            pending.values().map(|request| request.deadline).min(),
+        ) else {
             return Ok(false);
         };
-        // The owner deadline backs up the hub's own reply at the poll deadline.
-        let mut set = WaitSet::new(request.deadline);
+        // The owner deadline backs up a long poll's own reply at its deadline.
+        let mut set = WaitSet::new(deadline);
         if !stream.add_transport(&mut set)? {
             return Ok(false);
         }
@@ -284,7 +300,9 @@ impl<'a> OwnerProgress<'a> {
         set.stop(self.shutdown)?;
         set.stop(self.close)?;
         #[cfg(test)]
-        set.instrument(self.completion.hook.as_ref(), id);
+        if let Some(id) = self.long_poll {
+            set.instrument(self.completion.hook.as_ref(), id);
+        }
         let began = profile.as_ref().map(|_| Instant::now());
         // Every outcome sweeps again: shutdown is the loop condition, a
         // completion is harvested, transport readiness is read, and an expired
@@ -303,13 +321,14 @@ impl<'a> OwnerProgress<'a> {
 }
 
 impl Client {
-    /// Coordinator progress lane: use readiness instead of the active pause
-    /// while control request `id` awaits its reply. Returns `true` when this
-    /// sweep ended in a wait, `false` when the lane is not
-    /// opted in or local work remains. A stop wake ends the exchange with an
-    /// error; it never certifies or skips anything.
-    pub(super) fn park_progress(&mut self, id: u64) -> Result<bool, TcpError> {
-        match self.wait_progress(id) {
+    /// Wait for readiness instead of the active pause while control request
+    /// `id` awaits its reply, at most until the exchange deadline. Returns
+    /// `true` when this sweep ended in a wait, `false` when local work
+    /// remains, the policy is Busy or the transport cannot be watched. The stop
+    /// wake of a progress client ends the exchange with an error; it never
+    /// certifies or skips anything.
+    pub(super) fn park_reply(&mut self, id: u64) -> Result<bool, TcpError> {
+        match self.wait_reply(id) {
             Ok(Some(Woke::Stop)) => {
                 self.fail_connection();
                 Err(TcpError::new(
@@ -324,16 +343,24 @@ impl Client {
         }
     }
 
-    fn wait_progress(&mut self, id: u64) -> Result<Option<Woke>, TcpError> {
-        let Some(wait) = self.progress_wait.as_ref() else {
-            return Ok(None);
-        };
+    fn wait_reply(&mut self, id: u64) -> Result<Option<Woke>, TcpError> {
         #[cfg(test)]
-        if let Some(hook) = &wait.hook {
+        if let Some(hook) = self
+            .progress_wait
+            .as_ref()
+            .and_then(|wait| wait.hook.as_ref())
+        {
             hook.sweep(self.reactor.progressed);
             if !hook.readiness_enabled() {
                 return Ok(None);
             }
+        }
+        // A progress client's exchange exists to wait, under either policy. Its
+        // owner refuses the poll when the transport cannot be watched.
+        if self.progress_wait.is_none()
+            && (self.polling == PollingPolicy::Busy || !self.stream.can_wait())
+        {
+            return Ok(None);
         }
         let Some((control, deadline)) = self.reactor.control else {
             return Ok(None);
@@ -349,9 +376,11 @@ impl Client {
         if !self.stream.add_transport(&mut set)? {
             return Ok(None);
         }
-        set.stop(&wait.stop)?;
-        #[cfg(test)]
-        set.instrument(wait.hook.as_ref(), id);
+        if let Some(wait) = &self.progress_wait {
+            set.stop(&wait.stop)?;
+            #[cfg(test)]
+            set.instrument(wait.hook.as_ref(), id);
+        }
         let woke = set.wait().map_err(TcpError::wait_unavailable)?;
         if woke == Woke::Transport {
             self.stream.check_control_peer(true)?;

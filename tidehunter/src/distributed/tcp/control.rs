@@ -210,9 +210,9 @@ pub(super) struct ControlWork {
     pub(super) submitted: Option<Instant>,
     pub(super) charge: usize,
     pub(super) completed: mpsc::SyncSender<reactor::WorkCompletion>,
-    /// Durable-progress requests only: wakes the session once the reply is
-    /// published. Drops after `complete`/`deliver` on every path of `run`, or
-    /// moves into the parked hub waiter.
+    /// Wakes the session once the reply is published. Drops after
+    /// `complete`/`deliver` on every path of `run`, or moves into the parked
+    /// hub waiter. `None` for a submission that has no session.
     pub(super) progress: Option<super::progress_wait::CompletionNotify>,
 }
 
