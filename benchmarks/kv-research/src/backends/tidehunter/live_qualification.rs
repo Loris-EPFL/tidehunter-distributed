@@ -1503,40 +1503,73 @@ fn resumed_read_route(
         .ok_or_else(|| "the read path appended no read route after the loss".into())
 }
 
+/// The keys the read-loss phase reads, written by the database before the one
+/// that runs the phase.
+///
+/// Reads and writes of one owner share a controller, so deleting the read
+/// controller under an open write queue stops the database like any write
+/// controller loss. A reopened database opens no write queue before its first
+/// write.
+struct ReadLossSet {
+    keys: Vec<Bytes>,
+    values: Vec<Bytes>,
+    /// Its read creates the read route the supervisor deletes.
+    sentinel: Bytes,
+    sentinel_value: Bytes,
+}
+
+impl ReadLossSet {
+    fn write(
+        namespace: &[u8; 16],
+        db: &std::sync::Arc<sui::Db>,
+        ks: tidehunter::key_shape::KeySpace,
+    ) -> BackendResult<Self> {
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for id in 0..READ_LOSS_KEYS {
+            let key = key_bytes(namespace, 47, id);
+            let value = value_bytes(namespace, 53, id, 1024, 1.0);
+            db.insert(ks, key.clone(), value.clone())
+                .map_err(native_error)?;
+            keys.push(key);
+            values.push(value);
+        }
+        let sentinel = key_bytes(namespace, 59, 1);
+        let sentinel_value = value_bytes(namespace, 61, 1, 1024, 1.0);
+        db.insert(ks, sentinel.clone(), sentinel_value.clone())
+            .map_err(native_error)?;
+        Ok(Self {
+            keys,
+            values,
+            sentinel,
+            sentinel_value,
+        })
+    }
+}
+
 /// Delete the controller that serves the read route and require the read path
 /// to resume on a new one.
 ///
-/// The warm set is written before the loss and its values are known, so the
-/// post-loss reads are the first reads of those keys. Every value must match,
-/// the engine must count a read controller resume, no data-plane error may
-/// appear, the read route must come back on the same NQN with a different
-/// sysfs inode in a route appended after the loss, and a following put and get
-/// must still work.
+/// `db` has written nothing since its open, and the post-loss reads are its
+/// first reads of the set. Every value must match, the engine must count a read
+/// controller resume, no data-plane error may appear, the read route must come
+/// back on the same NQN with a different sysfs inode in a route appended after
+/// the loss, and the first put and get must then work.
 fn qualify_read_controller_loss(
     input: &Input,
     db: &std::sync::Arc<sui::Db>,
     ks: tidehunter::key_shape::KeySpace,
+    set: &ReadLossSet,
     output: &Path,
     progress: &mut QualificationProgress,
 ) -> BackendResult<serde_json::Value> {
-    let mut keys = Vec::with_capacity(usize::try_from(READ_LOSS_KEYS).unwrap_or(0));
-    let mut values = Vec::with_capacity(keys.capacity());
-    let mut digests = Vec::with_capacity(keys.capacity());
-    for id in 0..READ_LOSS_KEYS {
-        let key = key_bytes(&input.namespace, 47, id);
-        let value = value_bytes(&input.namespace, 53, id, 1024, 1.0);
-        db.insert(ks, key.clone(), value.clone())
-            .map_err(native_error)?;
-        digests.push(read_digest(&value));
-        keys.push(key);
-        values.push(value);
-    }
-    // One read of a sentinel creates the read route the supervisor deletes.
-    let sentinel = key_bytes(&input.namespace, 59, 1);
-    let sentinel_value = value_bytes(&input.namespace, 61, 1, 1024, 1.0);
-    db.insert(ks, sentinel.clone(), sentinel_value.clone())
-        .map_err(native_error)?;
-    read_expected(db, ks, &sentinel, Some(&sentinel_value))?;
+    let ReadLossSet {
+        keys,
+        values,
+        sentinel,
+        sentinel_value,
+    } = set;
+    read_expected(db, ks, sentinel, Some(sentinel_value))?;
     let before = stats(db)?;
     let prior_routes = before["routes"].as_array().map_or(0, Vec::len);
     let route = current_read_route(&before)?;
@@ -1580,7 +1613,7 @@ fn qualify_read_controller_loss(
     }
     progress.mark("read_controller_loss_observed", Some(db));
     // The warm set, read for the first time inside one local deadline.
-    for (key, value) in keys.iter().zip(&values) {
+    for (key, value) in keys.iter().zip(values) {
         read_expected(db, ks, key, Some(value))?;
     }
     let mut pages = 0u64;
@@ -1630,6 +1663,7 @@ fn qualify_read_controller_loss(
     )?;
     verify_routes(&after, &input.expected_route)?;
     // The authority must still acknowledge a write after the healed read.
+    // This write opens the database's first write queue.
     let after_key = key_bytes(&input.namespace, 67, 1);
     let after_value = value_bytes(&input.namespace, 71, 1, 4096, 1.0);
     db.insert(ks, after_key.clone(), after_value.clone())
@@ -1648,7 +1682,14 @@ fn qualify_read_controller_loss(
         },
         "reads": keys.len(),
         "pages": pages,
-        "digest": read_digest(digests.join("\n").as_bytes()),
+        "digest": read_digest(
+            values
+                .iter()
+                .map(|value| read_digest(value))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .as_bytes(),
+        ),
         "after": after,
     }))
 }
@@ -1743,7 +1784,8 @@ impl LossWriter {
 }
 
 /// Delete the active write controller while writes are in flight and require
-/// the fail-stop of a data break.
+/// the fail-stop of a data break, then prove the read controller loss on the
+/// reopened database.
 ///
 /// The request file names the controller, its sysfs inode, its namespace and
 /// this process, so an external supervisor deletes exactly the controller that
@@ -1763,9 +1805,7 @@ fn qualify_controller_loss(
     progress: &mut QualificationProgress,
 ) -> BackendResult<(std::sync::Arc<sui::Db>, serde_json::Value)> {
     let ks = db.ks("root");
-    // The read path has its own controller loss, which resumes. It runs first:
-    // the write loss stops the database.
-    let read = qualify_read_controller_loss(input, &db, ks, output, progress)?;
+    let read_set = ReadLossSet::write(&input.namespace, &db, ks)?;
     let mut writers = (0..LOSS_WRITERS)
         .map(|writer| LossWriter::prepare(&input.namespace, writer, &db, ks))
         .collect::<BackendResult<Vec<_>>>()?;
@@ -1903,12 +1943,8 @@ fn qualify_controller_loss(
         }
     }
     read_expected(&db, ks, &rejected_key, None)?;
-    // A live write installs the writer route of the reopened database.
-    let after_key = key_bytes(&input.namespace, 67, 3);
-    let after_value = value_bytes(&input.namespace, 71, 3, LOSS_VALUE_BYTES, 1.0);
-    db.insert(ks, after_key.clone(), after_value.clone())
-        .map_err(native_error)?;
-    read_expected(&db, ks, &after_key, Some(&after_value))?;
+    // Its write installs the writer route of the reopened database.
+    let read = qualify_read_controller_loss(input, &db, ks, &read_set, output, progress)?;
     let after = stats(&db)?;
     check(
         count(&after, "errors")? == 0,

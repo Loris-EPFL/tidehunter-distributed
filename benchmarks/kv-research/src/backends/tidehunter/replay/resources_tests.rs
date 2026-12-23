@@ -2,15 +2,15 @@ use super::*;
 
 /// Hand-computed example of the per-table formula: 8,000 keys of 32 B in 4
 /// cells, 10,000 puts.
-///   row = 32 + 28 + 1 = 61; live = 8,000 * 61 + 4 * 1,024 = 492,096;
-///   average blob = ceil(492,096 / 4) = 123,024;
-///   flushes = ceil(10,000 / 1,024) + 4 = 14; superseded = 14 * 123,024 =
-///   1,722,336; shards per cell = 2 * ceil(123,024 / 65,536) = 4;
+///   row = 32 + 24 + 1 = 57; live = 8,000 * 57 + 4 * 1,024 = 460,096;
+///   average blob = ceil(460,096 / 4) = 115,024;
+///   flushes = ceil(10,000 / 1,024) + 4 = 14; superseded = 14 * 115,024 =
+///   1,610,336; shards per cell = 2 * ceil(115,024 / 65,536) = 4;
 ///   shard entry = 32 + 32 = 64; region entry = 256 + 4 * 64 = 512;
 ///   control region = 4 * 512 * 3 = 6,144.
 #[test]
 fn table_bound_matches_the_hand_computed_formula() {
-    assert_eq!(HYBRID_POSITION_ENCODED_LEN, 28);
+    assert_eq!(HYBRID_POSITION_ENCODED_LEN, 24);
     let bound = table_bound(&TableLoad {
         puts: 10_000,
         keys: 8_000,
@@ -18,10 +18,10 @@ fn table_bound_matches_the_hand_computed_formula() {
         reduced_key_bytes: 32,
     })
     .unwrap();
-    assert_eq!(bound.live, 492_096);
-    assert_eq!(bound.superseded, 1_722_336);
+    assert_eq!(bound.live, 460_096);
+    assert_eq!(bound.superseded, 1_610_336);
     assert_eq!(bound.region, 6_144);
-    assert_eq!(bound.total().unwrap(), 2_220_576);
+    assert_eq!(bound.total().unwrap(), 2_076_576);
     let empty = table_bound(&TableLoad {
         puts: 0,
         keys: 0,
