@@ -141,14 +141,15 @@ pub(crate) struct PublishedMutation<'a> {
     pub(crate) value: Option<&'a Bytes>,
 }
 
-/// The `Bytes` the index keeps for `member`: the writer's own key when its
-/// mutation is at hand, as native keeps its caller's, and otherwise a copy, so
-/// that the index does not hold the batch encoding.
+/// The `Bytes` the index and the value cache keep for `member`: the writer's own
+/// key when its mutation is at hand, as native keeps its caller's, and otherwise
+/// a copy, so that neither holds the batch encoding. The writer's key is copied
+/// too when its buffer is much larger (`Bytes::into_owned`, as the index does).
 fn index_key(member: &PublishedMutation<'_>, source: Option<&Mutation>) -> Bytes {
     match source.and_then(Mutation::point_key) {
         Some(key) => {
             debug_assert_eq!(key.as_ref(), member.key, "source out of member order");
-            key.clone()
+            key.clone().into_owned()
         }
         None => Bytes::copy_from_slice(member.key),
     }
@@ -1951,25 +1952,21 @@ fn drop_index_rows_and_cached_values(
 }
 
 /// The `Bytes` a value cache keeps for a published put whose batch holds
-/// `value`: the writer's own when its mutation is at hand, as native's LRU
-/// keeps its caller's, and otherwise [`cached_value`] of the batch's slice.
+/// `value`. The batch's value is a slice of its encoding, so caching it would
+/// keep the whole batch resident while the cache charges the value alone; the
+/// writer's own, when its mutation is at hand, usually owns just the value.
+/// `Bytes::into_owned` copies only when the buffer is more than 128 bytes larger
+/// than the value, so the cache retains at most its charge plus 128 bytes.
+/// Callers copy before they take a row lock.
 fn resident_value(value: &Bytes, source: Option<&Mutation>) -> Bytes {
-    match source {
+    let held = match source {
         Some(Mutation::Put { value: own, .. }) => {
             debug_assert_eq!(own, value, "source out of member order");
-            own.clone()
+            own
         }
-        _ => cached_value(value),
-    }
-}
-
-/// The copy of `value` a value cache keeps. A published value is a slice of its
-/// encoded batch, so caching the slice would keep the whole batch resident while
-/// the cache charges the value alone. `Bytes::into_owned` copies when the slice
-/// owns more than 128 bytes beyond the value, so an entry retains at most its
-/// charge plus 128 bytes. Callers copy before they take a row lock.
-fn cached_value(value: &Bytes) -> Bytes {
-    value.clone().into_owned()
+        _ => value,
+    };
+    held.clone().into_owned()
 }
 
 /// An all-empty snapshot container for a directory without a control region.

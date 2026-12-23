@@ -225,9 +225,9 @@ impl WriteCore {
         if let (Some(started), Some(counters)) = (ack_started, staged) {
             counters.record_timing(LiveTimingStage::LeasedPutAck, elapsed(started), 1);
         }
-        // Of the caller's buffers only the index keeps any: a key or cached
-        // value `Bytes` it was given, with that `Bytes`' whole backing buffer,
-        // as native's index does. Release the rest before returning.
+        // Publication keeps no large caller buffer: the index and the value
+        // cache keep a key or value `Bytes` of the caller only when its buffer
+        // is at most 128 bytes larger (`into_owned`). Release the inputs.
         drop(inputs);
         self.stats
             .storage_wait_ns

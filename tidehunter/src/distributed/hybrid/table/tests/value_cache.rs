@@ -13,7 +13,7 @@
 //! real value path and a checkpoint exist.
 
 use super::{position, version};
-use crate::distributed::codec::RecordKind;
+use crate::distributed::codec::{Mutation, RecordKind};
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::snapshot::rebuild_control_region;
@@ -502,6 +502,60 @@ fn a_cached_member_does_not_keep_its_batch_buffer() {
     drop((value, buffer));
     assert_eq!(Arc::strong_count(&held), 1, "the batch buffer is freed");
     assert_eq!(fixture.value_now(3).as_deref(), Some(&[9u8; 3][..]));
+}
+
+/// Nor does the writer's own mutation: a key or value sliced from a large
+/// caller buffer is copied.
+#[test]
+fn a_cached_member_does_not_keep_its_caller_buffer() {
+    let fixture = Cached::new("hybrid-cache-caller-retention", 16, 1);
+    let ks = fixture.ks();
+    // A batch of one inserts without a pending entry.
+    for (sequence, keys) in [(2u64, &[1u8][..]), (3, &[2, 3])] {
+        let held = Arc::new(());
+        let mut bytes = vec![0; 64 * 1024];
+        for (slot, key) in keys.iter().enumerate() {
+            bytes[slot * 4..][..4].fill(*key);
+        }
+        let buffer = Bytes::from_owner(BatchBuffer {
+            bytes,
+            _held: held.clone(),
+        });
+        let source: Vec<Mutation> = (0..keys.len())
+            .map(|slot| Mutation::Put {
+                keyspace: ks,
+                key: buffer.slice(slot * 4..slot * 4 + 4),
+                value: buffer.slice(16..19),
+            })
+            .collect();
+        let encoded_keys: Vec<[u8; 4]> = keys.iter().map(|key| [*key; 4]).collect();
+        let encoded_value = Bytes::from_static(&[0; 3]);
+        let members: Vec<PublishedMutation<'_>> = encoded_keys
+            .iter()
+            .map(|key| PublishedMutation {
+                keyspace: ks,
+                key,
+                kind: RecordKind::Put,
+                position: position(sequence, u64::from(key[0]) * 1_000),
+                value: Some(&encoded_value),
+            })
+            .collect();
+        fixture
+            .table
+            .insert_published_from(&members, &source, 64)
+            .expect("publish");
+        fixture.table.advance_applied(version(sequence + 1));
+        drop((source, buffer));
+        assert_eq!(
+            Arc::strong_count(&held),
+            1,
+            "the caller buffer of {} members is freed",
+            keys.len()
+        );
+        for key in keys {
+            assert_eq!(fixture.value_now(*key).as_deref(), Some(&[0u8; 3][..]));
+        }
+    }
 }
 
 /// A live hit answers from the value cache without reading the index; a cut
