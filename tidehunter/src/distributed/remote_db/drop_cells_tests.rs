@@ -551,6 +551,105 @@ fn reopen_recovers_drops_in_every_checkpoint_ordering() {
     }
 }
 
+/// While a drop waits for a lower write, a higher batch with a row in the
+/// dropped cells waits whole (also its rows outside them), and every other
+/// write publishes. The lower row in the dropped cells does not come back,
+/// live or after replay. Plain and hashed keys, in tree cells.
+#[test]
+fn a_pending_drop_holds_only_batches_touching_its_cells() {
+    drop_holds_only_its_cells(KeyShape::new_single(8, 2, KeyType::prefix_uniform(2, 3)));
+    let mut hashed = KeyShapeBuilder::new();
+    hashed.add_key_space_config_indexing(
+        "root",
+        KeyIndexing::hash(),
+        2,
+        KeyType::prefix_uniform(1, 2),
+        Default::default(),
+    );
+    drop_holds_only_its_cells(hashed.build());
+}
+
+fn drop_holds_only_its_cells(shape: KeyShape) {
+    let fixture = Fixture::new_with_shape(128, shape);
+    let db = open(&fixture);
+    let ks = db.ks("root");
+    let remote = db.remote_for_test();
+    let config = db.shape().ks(KeySpace(0)).clone();
+    let cell_of = |key: &[u8]| config.cell_id(&config.reduced_key_bytes(key.to_vec().into()));
+    let candidates =
+        (0..=255u8).flat_map(|first| (0..8).map(move |n| vec![first, first, 0, 0, 0, 0, 0, n]));
+    let old = vec![0u8; 8];
+    let cell = cell_of(&old);
+    let mut same = candidates
+        .clone()
+        .filter(|key| *key != old && cell_of(key) == cell);
+    let mut other = candidates.filter(|key| cell_of(key) != cell);
+    let (lower, inside) = (same.next().unwrap(), same.next().unwrap());
+    let (outside, beside) = (other.next().unwrap(), other.next().unwrap());
+    let put = |key: &[u8], value: u8| Mutation::Put {
+        keyspace: KeySpace(0),
+        key: key.to_vec().into(),
+        value: vec![value; 8].into(),
+    };
+    let probe = remote.write_batch(vec![put(&old, 1)]).unwrap().sequence;
+    let core = Arc::clone(remote.write_core());
+    core.test_hooks.lock().hold_publication = Some(probe + 1);
+    let settled = |sequence: u64| {
+        let deadline = Instant::now() + PROGRESS_CAP;
+        while !core.publication_settled(sequence) {
+            assert!(Instant::now() < deadline, "sequence {sequence} stalled");
+            thread::yield_now();
+        }
+    };
+    thread::scope(|scope| {
+        let held = scope.spawn(|| remote.write_batch(vec![put(&lower, 2)]).unwrap());
+        settled(probe + 1);
+        let drop = scope.spawn(|| {
+            remote
+                .drop_cells(KeySpace(0), cell.clone(), cell.clone())
+                .unwrap()
+        });
+        settled(probe + 2);
+        let mixed = scope.spawn(|| {
+            remote
+                .write_batch(vec![put(&inside, 4), put(&outside, 4)])
+                .unwrap()
+        });
+        settled(probe + 3);
+        // Confirmed and visible while the drop still waits.
+        remote.write_batch(vec![put(&beside, 5)]).unwrap();
+        assert!(db.get(ks, &beside).unwrap().is_some());
+        assert!(db.get(ks, &outside).unwrap().is_none(), "half a batch");
+        assert!(db.get(ks, &inside).unwrap().is_none());
+        assert!(db.get(ks, &old).unwrap().is_some(), "the drop waits");
+        // A region stored now stops below the drop, so recovery replays it.
+        core.snapshot_table().unwrap();
+        core.test_hooks.lock().hold_publication = None;
+        core.publisher.redispatch(&core, probe + 1).unwrap();
+        held.join().unwrap();
+        assert!(drop.join().unwrap() < mixed.join().unwrap());
+    });
+    let check = |db: &Arc<Db>| {
+        let ks = db.ks("root");
+        for (key, expected) in [
+            (&old, None),
+            (&lower, None),
+            (&inside, Some(4)),
+            (&outside, Some(4)),
+            (&beside, Some(5)),
+        ] {
+            let value = db.get(ks, key).unwrap().map(|value| value.to_vec());
+            assert_eq!(value, expected.map(|byte| vec![byte; 8]), "key {key:?}");
+        }
+    };
+    check(&db);
+    // Fail-stop without a checkpoint, so the reopen replays the drop.
+    core.begin_failure(&LocalDbError::new("injected fail-stop before reopen"));
+    drop(core);
+    drop(db);
+    check(&open(&fixture));
+}
+
 #[test]
 fn concurrent_point_writers_order_around_the_range_barrier() {
     let fixture = Fixture::new_with_shape(128, uniform_shape());

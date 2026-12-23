@@ -33,7 +33,7 @@ use super::tcp::{
     Client, DEFAULT_ARCHIVE_QUEUE_SIZE, MAX_ARCHIVE_QUEUE_SIZE, NodeStatus, OwnerGenerationState,
     Receipts, TlsFiles,
 };
-use super::types::{BatchId, BatchVersion, MutationVersion};
+use super::types::{BatchVersion, MutationVersion};
 use super::write_timeline::{WriteTimeline, WriteTimelineSample, WriteTimelineStage, WriteWait};
 use crate::key_shape::{KeyShape, KeySpace};
 use crate::lock::DbLock;
