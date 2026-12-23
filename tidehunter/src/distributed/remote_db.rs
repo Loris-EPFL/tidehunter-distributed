@@ -12,7 +12,6 @@
 //! native-routed index references and bounded in-flight complete batches.
 
 use super::codec::{CompleteBatch, Mutation};
-use super::durability::DurableCutConfig;
 use super::group::FrameBatches;
 pub use super::hybrid::HybridIndexConfig;
 use super::hybrid::StoredSnapshot;
@@ -491,9 +490,6 @@ pub struct RemoteDatabaseConfig {
     /// The leased live owner-WAL NVMe-oF route; required. Remote databases have
     /// no other data path.
     pub live_nvme: super::tcp::LiveClientConfig,
-    /// The durable cut of Native-tier recovery. Absent means the default lags.
-    #[serde(default, skip_serializing_if = "DurableCutConfig::is_default")]
-    pub durable_cut: DurableCutConfig,
     /// Physical frame layout of the leased owner-WAL stream. An explicit value
     /// wins. An absent key resolves to `pack`, whose exact-length frames match
     /// the single-host WAL append.
@@ -514,9 +510,9 @@ enum RemovedConfigKey {
     Named(&'static str),
 }
 
-/// The named removal of the serial publication mode and its two companion
-/// settings. A present key fails at parse, before the unknown-field pass can
-/// turn it into a generic error; a new document never writes any of them.
+/// The named removals of configuration keys. A present key fails at parse,
+/// before the unknown-field pass can turn it into a generic error; a new
+/// document never writes any of them.
 fn removed_config_key(key: &str) -> Option<RemovedConfigKey> {
     match key {
         "parallel_publication" => Some(RemovedConfigKey::ParallelPublication),
@@ -531,6 +527,9 @@ fn removed_config_key(key: &str) -> Option<RemovedConfigKey> {
         )),
         "recovery" => Some(RemovedConfigKey::Named(
             "remote_db.recovery was removed from the main line; the only recovery contract is native. Remove the key. The stronger contract is on feat/nvmeof-extras.",
+        )),
+        "durable_cut" => Some(RemovedConfigKey::Named(
+            "remote_db.durable_cut was removed: owners sync per finished fragment, before each control-region store and on flush, as single-node; remove the key",
         )),
         "read_lanes" => Some(RemovedConfigKey::Named(
             "remote_db.read_lanes was removed: every calling thread reads directly on its own ring; remove the key",
@@ -609,8 +608,6 @@ struct RemoteDatabaseConfigDef {
     #[serde(default = "default_resume_transient_writes")]
     resume_transient_writes: bool,
     live_nvme: super::tcp::LiveClientConfig,
-    #[serde(default)]
-    durable_cut: DurableCutConfig,
     #[serde(default)]
     frame_packing: Option<FramePacking>,
     #[serde(default)]
@@ -1012,7 +1009,6 @@ impl RemoteDatabaseConfig {
     /// inventories.
     pub fn validate(&self) -> Result<(), LocalDbError> {
         self.index.validate()?;
-        self.durable_cut.validate().map_err(LocalDbError::new)?;
         if !(1_000..=30_000).contains(&self.coordinator_lease_ms) {
             return Err(LocalDbError::new(format!(
                 "coordinator_lease_ms {} outside 1000..=30000",
@@ -2656,8 +2652,6 @@ impl RemoteDatabase {
         ));
         // The durable-cut actor starts only after offline trim maintenance below:
         // trim may rewrite the open-time record, which the actor then owns.
-        let durable_cut_config = config.durable_cut;
-        let fragment_bytes = config.storage.fragment_bytes;
         let durable_cut_targets: Vec<durable_cut::PollTarget> = config
             .endpoints
             .iter()
@@ -2822,10 +2816,7 @@ impl RemoteDatabase {
         )?;
         let cut = durable_cut::DurableCut::start(
             epoch,
-            durable_cut_config,
-            fragment_bytes,
             durable_cut_targets,
-            database.core.table.cuts().clone(),
             Some(Arc::clone(&database.core.publisher.shared)),
         )?;
         database
