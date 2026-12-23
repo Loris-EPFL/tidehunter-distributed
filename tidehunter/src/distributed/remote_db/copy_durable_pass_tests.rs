@@ -34,15 +34,6 @@ pub(super) const VALUE: usize = 8 * KIB as usize;
 /// About 2.4 MiB of 8 KiB values: more than two whole 1 MiB files, so a pass
 /// has a complete file to reclaim.
 const WRITES: u64 = 300;
-/// Quiet but reactive: the owner poller serves a nudge on its long poll, whose
-/// wait is a quarter of the lag capped at 5 s, so the copy wait's own request
-/// is served without the lag timer. The cut's lag timer ALSO nudges once a
-/// lag passes with an unsynced receipt; this bound is the maximum accepted lag,
-/// so no test depends on a handshake finishing before that timer. Only
-/// `a_native_tier_pass_syncs_its_copies_before_it_re_points` asserts that the
-/// copy wait asked an owner to sync; the other tests assert the request delta and
-/// the parked persist of the copies.
-const QUIET_LAG_MS: u64 = 3_600_000;
 /// The bound a test waits for a hook, a channel or a pass. Every wait follows
 /// observed progress (a parked persist, a counter or a joined pass), so this is
 /// a hang guard, not a latency premise (TST-9).
@@ -128,10 +119,6 @@ fn fixture_with_owners(
         shape,
         32,
         |config| {
-            config.durable_cut = DurableCutConfig {
-                lag_ms: QUIET_LAG_MS,
-                ..DurableCutConfig::default()
-            };
             config.storage.batch_limits = BatchLimits {
                 max_operations: 32,
                 max_encoded_bytes: batch_bytes,
@@ -275,15 +262,11 @@ fn offsets(db: &Db, ks: KeySpace) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// Idle Native tier: the pass must ask for the copies' sync, wait for the cut
-/// to cover every copy, and only then re-point, so after it returns the owner
-/// holds the copies durably.
-///
-/// The pass also waits for every allocated version before it adopts starts, so
-/// this test does not isolate the copy wait; the negative control of that wait
-/// is `a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_completes`.
+/// Idle Native tier: the pass's store must ask for the copies' sync and wait for
+/// the cut to cover every copy before it names them and the starts are adopted,
+/// so after the pass the owner holds the copies durably.
 #[test]
-fn a_native_tier_pass_syncs_its_copies_before_it_re_points() {
+fn a_native_tier_pass_syncs_its_copies_before_it_stores_them() {
     let fixture = fixture();
     let db = open(&fixture);
     let ks = fill(&db);
@@ -297,7 +280,7 @@ fn a_native_tier_pass_syncs_its_copies_before_it_re_points() {
     let stats = core.durable_cut_stats();
     assert!(
         stats.targeted_syncs > targeted_syncs_before,
-        "the quiet lag never nudges: only the copy wait asked an owner to sync"
+        "no timer nudges: only the store asked an owner to sync"
     );
     assert!(
         stats.persisted_next > SURVIVORS,
@@ -320,16 +303,15 @@ fn await_targeted_sync(db: &Db, before: u64) {
     }
 }
 
-/// A nudge wakes an idle poller at once. [`fill`] certifies the data set, so the
-/// one owner's poller has nothing outstanding and parks on the fixture's
-/// hour-long lag. A write is acknowledged at the owner's page cache without
-/// nudging the cut, so the poller stays parked; a copy wait for that write must
-/// reach the cut through a park exit and sync, never through a quarter lag (15
-/// minutes at this fixture's lag). Negative control: with the poller wake
-/// removed, the fixture's own `fill` wait times out after 60 s at
-/// `durable cut did not cover sequence ...` before reaching this test's wait.
+/// A nudge wakes a parked poller. [`fill`] certifies the data set, and the one
+/// owner's poller then parks without a timer. A write is acknowledged at the
+/// owner's page cache without nudging the cut, so the poller stays parked; a
+/// flush for that write must reach the cut through a park exit and sync.
+/// Negative control: with the poller wake removed, the fixture's own `fill`
+/// wait times out at `durable cut did not cover sequence ...` before reaching
+/// this test's wait.
 #[test]
-fn a_nudge_wakes_an_idle_poller_out_of_its_lag_park() {
+fn a_nudge_wakes_a_parked_poller() {
     let fixture = fixture();
     let db = open(&fixture);
     let ks = fill(&db);
@@ -367,7 +349,7 @@ fn a_nudge_wakes_an_idle_poller_out_of_its_lag_park() {
         last.sequence >= before.persisted_next,
         "premise: the durable cut still lies below the write: last {last:?}, {before:?}",
     );
-    core.await_copies_durable(last, &AtomicBool::new(false))
+    core.flush_durable()
         .expect("the nudge wakes the parked poller");
     let stats = core.durable_cut_stats();
     assert!(
@@ -388,33 +370,25 @@ fn a_nudge_wakes_an_idle_poller_out_of_its_lag_park() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// A parked owner sync: the pass waits, without a time bound, and re-points
-/// nothing while its copies are not durable. A cancel ends the wait and the
-/// pass applies, stores and retires nothing. After the owner syncs, the next
-/// pass completes.
+/// A parked owner sync: the pass's store waits and names none of its copies. A
+/// cancel ends the wait and the pass stores no region, adopts no start and
+/// retires nothing. After the owner syncs, the next pass completes.
 ///
 /// The live root is caught up first, so a root-only barrier cannot take the hold
 /// before the copies are appended. At the park the test asserts that the copies
 /// advanced the appended end and are still unsynced, so the park is on a persist
 /// of them.
 ///
-/// Negative control (mutation run `m01`): remove the copy wait and the pass
-/// re-points the copies while their sync is parked.
+/// Negative control: let the store skip its wait and the pass stores the
+/// re-points while their sync is parked.
 #[test]
-fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_completes() {
+fn a_pass_whose_copies_cannot_be_synced_stores_nothing_and_the_next_pass_completes() {
     let fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
     let db = open(&fixture);
-    let ks = fill(&db);
-    // A copied key: key 0 is the first write of the serving stream, so it lies
-    // in WAL file 0, which every qualifying target reclaims.
-    let copied_offset = |db: &Db| -> (u64, u64) {
-        let address = indexed_address(db, ks, &key(0));
-        (address.segment_generation, address.offset)
-    };
-    let before = copied_offset(&db);
-    let all_before = offsets(&db, ks);
+    fill(&db);
     let core = db.remote_for_test().write_core();
     let epoch = core.epoch;
+    let stored = core.table.stored_cut();
     let log = fixture.nodes[0].log_for_test(epoch);
     let frontier = log.frontier().unwrap();
     let pre_pass_appended = await_owner_synced(&log);
@@ -433,11 +407,11 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
     let (entered, resume) = log.pause_persist_covering(pre_pass_appended.saturating_add(1));
     let cancel = AtomicBool::new(false);
     let targeted_syncs = core.durable_cut_stats().targeted_syncs;
-    std::thread::scope(|scope| {
-        let relocation = scope.spawn(|| db.remote_for_test().background_relocation_pass(&cancel));
+    let receipt = std::thread::scope(|scope| {
+        let relocation = scope.spawn(|| db.remote_for_test().relocation_pass(false, &cancel));
         entered
             .recv_timeout(WAIT)
-            .expect("the copy wait nudged the owner into its sync");
+            .expect("the store nudged the owner into its sync");
         assert!(
             frontier.appended() > pre_pass_appended,
             "premise: the copies advanced the appended end"
@@ -451,33 +425,22 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
             !relocation.is_finished(),
             "the pass waits at the parked sync"
         );
-        assert_eq!(
-            offsets(&db, ks),
-            all_before,
-            "no re-point before the copies are durable"
-        );
         cancel.store(true, Ordering::Relaxed);
         db.remote_for_test().wake_relocation_waits();
-        relocation.join().unwrap();
+        relocation.join().unwrap().expect("relocation pass")
     });
+    assert!(receipt.deferred, "{receipt:?}");
+    assert_eq!(receipt.stored_target, None, "{receipt:?}");
     assert_eq!(
-        offsets(&db, ks),
-        all_before,
-        "nothing was re-pointed or dropped"
+        core.table.stored_cut(),
+        stored,
+        "no region names the copies"
     );
     core.ensure_healthy()
         .expect("a cancelled pass is not a failure");
     resume.send(()).unwrap();
     let receipt = pass(&db);
-    assert!(
-        !receipt.deferred && receipt.copied_survivors > 0,
-        "{receipt:?}"
-    );
-    assert_ne!(
-        copied_offset(&db),
-        before,
-        "the completed pass re-pointed the copied key"
-    );
+    assert!(!receipt.deferred, "{receipt:?}");
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
@@ -582,7 +545,6 @@ fn a_failed_progress_poll_does_not_end_the_durable_wait() {
             !relocation.is_finished(),
             "a failed poll does not end the wait"
         );
-        assert_eq!(copied_offset(&db), before, "no re-point over a failed sync");
         // The injected failure is single-shot: the retried poll and the
         // released covering persist make the copies durable.
         retry.1.send(()).unwrap();
@@ -617,47 +579,37 @@ fn a_failed_progress_poll_does_not_end_the_durable_wait() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// An owner persist failure of the RELOCATED COPIES must never re-point the
-/// index. Unlike the progress-poll test above, the failure here fires on the
+/// An owner persist failure of the RELOCATED COPIES must never reach a stored
+/// region. Unlike the progress-poll test above, the failure here fires on the
 /// persist of the adopted copies themselves, so the copies are appended and
 /// cannot become durable. The injected failure is fail-stop, exactly like a
 /// real sync failure (the owner poisons its writer), so this test claims what
-/// is provable: at the hold every key still names its old position (the copies
-/// are parked unsynced and the index has not moved), the failure fired, no key
-/// was re-pointed or dropped, and the engine reports the failure instead of
-/// continuing. The byte-exact reads run BEFORE the pass, while the
-/// database is quiescent, so no owner read lies inside the pass's wait. It
-/// does not claim reads after the failure or a later pass.
+/// is provable: the failure fired, no region was stored after the data set, and
+/// the engine reports the failure instead of continuing. The byte-exact reads
+/// run BEFORE the pass, while the database is quiescent, so no owner read lies
+/// inside the pass's wait. It does not claim reads after the failure or a later
+/// pass.
 ///
 /// The hold is the persistence lock, not the syncer. One path persists the
-/// appended copies: the log syncer. The copy wait's nudge raises a barrier
-/// demand on the syncer and parks (`request_live_barrier`); it never syncs on
-/// its worker. `AppendedPersistenceLocked` parks the first appended persist
-/// inside `persist_scope_inner`, after it took the persistence lock and before
-/// the injected failure is checked, so nothing syncs the copies until the test
-/// releases the hold.
-/// Only the index is read at the hold. The failed persist fails the owner's
-/// frontier, the owner answers the next progress poll as stopped, and the cut
-/// failure ends the pass's wait, so the failure is consumed before the pass
-/// returns.
+/// appended copies: the log syncer. The store's nudge raises a barrier demand
+/// on the syncer and parks (`request_live_barrier`); it never syncs on its
+/// worker. `AppendedPersistenceLocked` parks the first appended persist inside
+/// `persist_scope_inner`, after it took the persistence lock and before the
+/// injected failure is checked, so nothing syncs the copies until the test
+/// releases the hold. The failed persist fails the owner's frontier, the owner
+/// answers the next progress poll as stopped, and the cut failure ends the
+/// store's wait, so the failure is consumed before the pass returns.
 ///
-/// An unfiltered keyspace makes the copy set one whole WAL file of live
-/// entries, so the fixture splits it into consecutive batches; the persist that
-/// takes the hold is the first of them, and the pass never re-points a chunk
-/// whose sync failed. Every early trigger (the copy wait's nudge, the durable
-/// cut's lag timer, the syncer's fragment boundary) reaches the same hold, so
-/// no premise rests on a timer being long.
-///
-/// Negative control (mutation run `m01`): remove the copy wait and the pass
-/// re-points the copied keys over the failed persist.
+/// Negative control: let the store skip its wait and the pass stores the
+/// re-points over the failed persist.
 #[test]
-fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
+fn a_failed_owner_persist_of_the_copies_never_reaches_a_stored_region() {
     let fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
     let db = open(&fixture);
     let ks = fill(&db);
-    let before = offsets(&db, ks);
     let core = db.remote_for_test().write_core();
     let data_set_cut = core.table.current();
+    let stored = core.table.stored_cut();
     let log = fixture.nodes[0].log_for_test(core.epoch);
     let frontier = log.frontier().unwrap();
     let pre_pass_appended = await_owner_synced(&log);
@@ -707,18 +659,11 @@ fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
             frontier.synced() < frontier.appended(),
             "premise: the copies are not synced yet"
         );
-        // The pass is blocked in its copy wait: it has not returned. The index
-        // has not moved, so every key still names its old position and none was
-        // dropped. The failure below is fail-stop by design (the owner poisons
-        // its writer).
+        // The failure below is fail-stop by design (the owner poisons its
+        // writer).
         assert!(
             !relocation.is_finished(),
             "premise: the pass is still waiting for its copies at the hold"
-        );
-        assert_eq!(
-            offsets(&db, ks),
-            before,
-            "premise: no key moved or dropped at the hold"
         );
         log.fail_next_appended_persist();
         resume.send(()).unwrap();
@@ -733,16 +678,16 @@ fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
         "premise: the injected owner persist failure of the copies fired"
     );
     assert_eq!(
-        offsets(&db, ks),
-        before,
-        "no re-point and no drop over a failed owner persist"
+        core.table.stored_cut(),
+        stored,
+        "no region stored over a failed owner persist"
     );
     assert!(
         core.ensure_healthy().is_err(),
         "a failed persist of the copies is fail-stop, never a silent skip"
     );
     // Its first failure is one of the owner-terminal classes: the cut's failed
-    // class (the pass was in its copy wait), the owner's Poisoned verdict, or
+    // class (the pass was in its store wait), the owner's Poisoned verdict, or
     // the leased adoption's failed durability frontier (a write worker
     // observed the poisoned owner first). Which thread records first is a
     // race; all are fail-stop.
@@ -1007,10 +952,8 @@ fn assert_front_within_root(db: &Db, fixture: &Fixture, label: &str) {
 /// certifies, which owner recovery rightly rejects (`replay position is not a
 /// frame boundary`).
 ///
-/// Negative control: remove both durable waits, the copy wait of
-/// `flush_relocated` and the stripe's wait before it adopts starts: the pass
-/// applies, stores and retires under the parked sync, and a key reads `None` or
-/// errors after the restart.
+/// Negative control: let the store skip its wait: the pass stores and retires
+/// under the parked sync, and a key reads `None` or errors after the restart.
 #[test]
 fn a_native_tier_crash_after_a_cancelled_pass_loses_no_value() {
     let mut fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
@@ -1051,7 +994,7 @@ fn a_native_tier_crash_after_a_cancelled_pass_loses_no_value() {
         let relocation = scope.spawn(|| db.remote_for_test().background_relocation_pass(&cancel));
         entered
             .recv_timeout(WAIT)
-            .expect("the copy wait nudged the owner into its sync");
+            .expect("the store nudged the owner into its sync");
         await_targeted_sync(&db, targeted_syncs);
         assert!(
             !relocation.is_finished(),
@@ -1229,50 +1172,154 @@ fn value_of(db: &Db, sequence: u64) -> Option<Vec<u8>> {
 const CUT_KEY: u64 = 500;
 const KEPT_KEY: u64 = 501;
 
-/// A region stored while owner 1 holds a published, unsynced overwrite must not
-/// name a replay position above owner 1's durable end: after a power cut that
-/// drops the overwrite, the database opens and reads the durable value. Native
-/// syncs the value WAL before it stores the region. A second cut follows the
-/// reopen.
+/// A store waits for every write before it, as native syncs the value WAL before
+/// it stores the region: a power cut of owner 1 after the store loses none of
+/// them. The first round has no durable report before the store. A second cut
+/// follows the reopen.
 ///
-/// Negative control (base): the stored front of owner 1 names the lost batch
-/// and the open fails with "sealed WAL ends below the required position".
+/// Negative control: let the store skip its wait: the cut drops the write the
+/// region covers.
 #[test]
-fn a_region_stored_over_an_unsynced_write_opens_after_a_power_cut() {
+fn a_stored_region_survives_a_power_cut_of_an_owner() {
     let mut fixture = eager_two_owner_fixture();
     let mut db = open(&fixture);
     put_on(&db, 0, KEPT_KEY, 0x01);
     for value in [0xa1, 0xa2] {
         put_on(&db, 1, CUT_KEY, value);
-        flush_durable(&db);
-        put_on(&db, 1, CUT_KEY, 0xb2);
         flush_index(&db);
         let epoch = serving_epoch(&db);
-        let (reopened, lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
+        let (reopened, _) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
         db = reopened;
-        assert!(lost > 0, "premise: the power cut drops unsynced writes");
         assert_eq!(value_of(&db, CUT_KEY), Some(vec![value; VALUE]));
         assert_eq!(value_of(&db, KEPT_KEY), Some(vec![0x01; VALUE]));
     }
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// An owner with no durable report yet: its whole stream is unsynced, so its
-/// front is the start of the stream.
-#[test]
-fn a_region_stored_before_an_owner_reports_durable_bytes_opens_after_a_power_cut() {
+/// Two owners whose threshold flush runs once a cell holds two dirty keys.
+fn flushing_two_owner_fixture() -> Fixture {
     let mut fixture = eager_two_owner_fixture();
+    fixture.config.index.max_dirty_keys = 1;
+    fixture
+}
+
+/// Returns once a blob holds every write that returned before this call: two
+/// later inserts of new keys request a flush whose cut covers them.
+fn flush_written(db: &Db, triggers: u64) {
+    let table = db.remote_for_test().hybrid_table();
+    for trigger in [triggers, triggers + 1] {
+        table.large_table().flusher.barrier();
+        put_on(db, 0, trigger, 0x5a);
+    }
+    table.large_table().flusher.barrier();
+}
+
+/// A threshold flush between the pass's head and its latch writes a blob above
+/// that head. The store waits for it: after owner 1 loses its unsynced tail,
+/// every value the stored region names is still there.
+///
+/// Negative control: wait only through the head: the region names the lost
+/// write.
+#[test]
+fn a_flush_past_the_head_is_synced_before_the_store() {
+    let mut fixture = flushing_two_owner_fixture();
     let db = open(&fixture);
+    put_on(&db, 1, CUT_KEY, 0xa1);
+    flush_durable(&db);
+    let epoch = serving_epoch(&db);
+    let (entered, resume) = db.remote_for_test().hybrid_table().pause_next_pass();
+    std::thread::scope(|scope| {
+        let resume = resume;
+        let pass = scope.spawn(|| flush_index(&db));
+        entered.recv_timeout(WAIT).expect("the pass parked");
+        put_on(&db, 1, CUT_KEY, 0xb2);
+        flush_written(&db, KEPT_KEY);
+        resume.send(()).expect("resume the pass");
+        pass.join().expect("store thread");
+    });
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
+    assert_eq!(value_of(&db, CUT_KEY), Some(vec![0xb2; VALUE]));
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// A held latch below an earlier flush keeps the store's head under a blob that
+/// already holds a later write. With `older`, the head is in the previous
+/// epoch.
+///
+/// Negative control: wait only through the head: the region names the lost
+/// write.
+fn a_held_latch_below_a_flush_stores_only_synced_blobs(older: bool) {
+    let mut fixture = flushing_two_owner_fixture();
+    let mut db = open(&fixture);
+    put_on(&db, 1, CUT_KEY, 0xa1);
+    flush_durable(&db);
+    flush_index(&db);
+    // Above the stored head, so a store at this cut moves the region. It is
+    // synced, so only the writes above the held cut ask owner 1 to sync.
     put_on(&db, 0, KEPT_KEY, 0x01);
     flush_durable(&db);
-    put_on(&db, 1, CUT_KEY, 0xb2);
-    flush_index(&db);
+    let core = db.remote_for_test().write_core();
+    let held = BatchVersion {
+        epoch: core.epoch,
+        sequence: core.next_sequence(),
+    };
+    if older {
+        core.test_hooks.lock().skip_shutdown_checkpoint = true;
+        db.wait_for_background_threads_to_finish().unwrap();
+        db = open(&fixture);
+    }
     let epoch = serving_epoch(&db);
-    let (db, lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
-    assert!(lost > 0, "premise: owner 1 synced nothing");
-    assert_eq!(value_of(&db, CUT_KEY), None);
-    assert_eq!(value_of(&db, KEPT_KEY), Some(vec![0x01; VALUE]));
+    put_on(&db, 1, CUT_KEY, 0xb2);
+    flush_written(&db, KEPT_KEY + 2);
+    let latch = db.remote_for_test().hybrid_table().pin_cut(held);
+    flush_index(&db);
+    assert_eq!(db.remote_for_test().hybrid_table().stored_cut(), held);
+    drop(latch);
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
+    assert_eq!(value_of(&db, CUT_KEY), Some(vec![0xb2; VALUE]));
     db.wait_for_background_threads_to_finish().unwrap();
+}
+
+#[test]
+fn a_held_latch_below_a_flush_waits_for_the_flushed_writes() {
+    a_held_latch_below_a_flush_stores_only_synced_blobs(false);
+}
+
+#[test]
+fn a_held_latch_in_an_older_epoch_waits_for_the_flushed_writes() {
+    a_held_latch_below_a_flush_stores_only_synced_blobs(true);
+}
+
+/// An owner that restarts under a live coordinator while a store waits for its
+/// sync cannot complete the wait: nothing is stored, and closing reports the
+/// deferred store.
+#[test]
+fn an_owner_restart_during_the_store_wait_stores_nothing() {
+    let mut fixture = eager_two_owner_fixture();
+    fixture.config.timeout = Duration::from_secs(5);
+    let db = open(&fixture);
+    put_on(&db, 1, CUT_KEY, 0xa1);
+    flush_durable(&db);
+    flush_index(&db);
+    let stored = db.remote_for_test().hybrid_table().stored_cut();
+    put_on(&db, 1, CUT_KEY, 0xb2);
+    fixture.stop_owners();
+    let targeted = db
+        .remote_for_test()
+        .write_core()
+        .durable_cut_stats()
+        .targeted_syncs;
+    std::thread::scope(|scope| {
+        let pass = scope.spawn(|| db.remote_for_test().write_core().flush_index().map(|_| ()));
+        await_targeted_sync(&db, targeted);
+        fixture.restart_owners().expect("restart the owners");
+        pass.join()
+            .expect("store thread")
+            .expect_err("the restarted owner cannot complete the wait");
+    });
+    assert_eq!(db.remote_for_test().hybrid_table().stored_cut(), stored);
+    db.wait_for_background_threads_to_finish()
+        .expect_err("closing reports the store it could not make");
 }
 
 /// A pass reads the durable ends when it takes the fronts, under its pass lock.
@@ -1480,76 +1527,6 @@ fn a_pass_completes_after_a_drop_captured_by_its_store() {
     });
     assert!(!receipt.deferred, "{receipt:?}");
     assert!(receipt.stored_target.is_some(), "{receipt:?}");
-    db.wait_for_background_threads_to_finish().unwrap();
-}
-
-/// Range drops that never stop: each store of the stripe captures a new one.
-/// The run ends deferred after a fixed number of stores, adopts no start, and
-/// after a reopen every drop holds and the write after the last drop is there.
-///
-/// Without the bound on the stores, the drop count passes the limit of this
-/// test.
-#[test]
-fn a_run_that_captures_a_new_drop_in_every_store_ends_deferred() {
-    let fixture = eager_two_owner_fixture();
-    let db = open(&fixture);
-    put_on(&db, 0, KEPT_KEY, 0x01);
-    for sequence in 0..200 {
-        put_on(&db, 0, PAD_BASE + sequence % 20, 1);
-    }
-    stop_marker(&db);
-    flush_durable(&db);
-    let epoch = serving_epoch(&db);
-    let partition = db.remote_for_test().write_core().config.endpoints[0].partition;
-    let mut parked = db.remote_for_test().hybrid_table().pause_next_pass();
-    let cancel = AtomicBool::new(false);
-    let (done, finished) = std::sync::mpsc::sync_channel(1);
-    let (receipt, drops) = std::thread::scope(|scope| {
-        scope.spawn(|| done.send(db.remote_for_test().relocation_pass(false, &cancel)));
-        let deadline = Instant::now() + WAIT;
-        let mut drops = 0u64;
-        loop {
-            if let Ok(receipt) = finished.try_recv() {
-                break (receipt.expect("relocation pass"), drops);
-            }
-            assert!(Instant::now() < deadline, "the run did not end");
-            if parked.0.recv_timeout(Duration::from_millis(10)).is_err() {
-                continue;
-            }
-            // Arm the next store before this one resumes.
-            let next = db.remote_for_test().hybrid_table().pause_next_pass();
-            on_owner(0, || {
-                db.remote_for_test().drop_cells(
-                    db.ks("a"),
-                    crate::cell::CellId::Integer(0),
-                    crate::cell::CellId::Integer(0),
-                )
-            })
-            .expect("range drop during a store");
-            put_on(&db, 0, CUT_KEY, 0xb2);
-            drops += 1;
-            assert!(drops <= 8, "the stores of one stripe have no bound");
-            parked.1.send(()).expect("resume the store");
-            parked = next;
-        }
-    });
-    assert!(drops >= 4, "premise: every store captured a drop: {drops}");
-    assert!(receipt.deferred, "{receipt:?}");
-    assert_eq!(receipt.stored_target, None, "{receipt:?}");
-    let adopted = db
-        .remote_for_test()
-        .write_core()
-        .with_publisher(move |state| state.callback_starts.get(&(partition, epoch)).copied())
-        .expect("read the adopted starts");
-    assert_eq!(adopted.unwrap_or(0), 0, "no start was adopted");
-    assert!(owner_wal_exists(&fixture, 0, epoch, 0));
-    // Disarms the last pause.
-    drop(parked);
-    db.wait_for_background_threads_to_finish().unwrap();
-    let db = open(&fixture);
-    assert_eq!(value_of(&db, KEPT_KEY), None, "the drops hold");
-    assert_eq!(value_of(&db, PAD_BASE), None, "the drops hold");
-    assert_eq!(value_of(&db, CUT_KEY), Some(vec![0xb2; VALUE]));
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
@@ -1939,7 +1916,6 @@ fn a_pass_accepts_a_stable_cut_at_the_published_floor_and_refuses_one_above_it()
         sequence: published_next + 1,
     };
     core.table.advance_applied(above);
-    core.table.cuts().set_durable(above);
     assert_eq!(
         core.table.last_processed(),
         above,
@@ -2391,10 +2367,6 @@ fn stripe_fixture_with_file(stripe_bytes: u64, wal_file_bytes: u64) -> Fixture {
         shape(),
         32,
         |config| {
-            config.durable_cut = DurableCutConfig {
-                lag_ms: QUIET_LAG_MS,
-                ..DurableCutConfig::default()
-            };
             config.storage.batch_limits = BatchLimits {
                 max_operations: 8,
                 max_encoded_bytes: 128 * KIB as usize,

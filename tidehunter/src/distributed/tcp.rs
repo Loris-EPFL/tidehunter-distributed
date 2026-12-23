@@ -572,6 +572,7 @@ impl TcpError {
     }
     /// True when the owner refused a current-generation file at the per-owner
     /// cap. The request changed nothing.
+    #[cfg(test)]
     pub(crate) fn is_current_file_cap_exhausted(&self) -> bool {
         self.current_file_cap
     }
