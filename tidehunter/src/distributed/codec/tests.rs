@@ -113,7 +113,7 @@ fn with_valid_digest(mut bytes: Vec<u8>) -> Bytes {
 }
 
 #[test]
-fn canonical_ownership_drops_oversized_input_owners_without_changing_records() {
+fn construction_and_decode_drop_oversized_input_owners_without_changing_records() {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -149,14 +149,12 @@ fn canonical_ownership_drops_oversized_input_owners_without_changing_records() {
         key: owner.slice(0..4),
     });
     drop(owner);
-    let original = batch(input);
-    let encoded = original.encoded().clone();
-    let digest = original.digest();
-    assert!(!dropped.load(Ordering::SeqCst));
-    let canonical = original.into_canonical_owned();
-    assert!(dropped.load(Ordering::SeqCst));
-    assert_eq!(canonical.encoded(), &encoded);
-    assert_eq!(canonical.digest(), digest);
+    let canonical = batch(input);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "construction keeps no caller buffer"
+    );
+    let encoded = canonical.encoded().clone();
     assert_eq!(canonical.mutations.capacity(), canonical.mutations.len());
     let BatchDescriptors::Points(descriptors) = &canonical.descriptors else {
         panic!("point batch has point descriptors");
@@ -176,13 +174,12 @@ fn canonical_ownership_drops_oversized_input_owners_without_changing_records() {
         dropped: dropped.clone(),
     });
     let decoded = CompleteBatch::decode(&shape(), input, limits()).unwrap();
-    let decoded = decoded.into_canonical_owned();
-    assert!(dropped.load(Ordering::SeqCst));
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "decode keeps no input buffer"
+    );
     assert_eq!(decoded.encoded(), canonical.encoded());
     assert_eq!(decoded.mutations(), canonical.mutations());
-    // Reusing an already canonical batch doesn't duplicate its payload.
-    let pointer = decoded.encoded().as_ptr();
-    assert_eq!(decoded.into_canonical_owned().encoded().as_ptr(), pointer);
 }
 
 #[test]

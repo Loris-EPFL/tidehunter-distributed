@@ -18,6 +18,7 @@ use super::operation_hash::OperationState;
 use super::shard_count;
 use crate::distributed::types::BatchVersion;
 use parking_lot::{Mutex, MutexGuard};
+use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 #[cfg(test)]
@@ -41,7 +42,8 @@ pub(super) struct InFlight {
 
 /// Every shard of one submit window, locked in ascending index order.
 pub(super) struct LockedInFlight<'a> {
-    shards: Vec<(usize, MutexGuard<'a, Entries>)>,
+    /// Inline for the one-operation window of a put.
+    shards: SmallVec<[(usize, MutexGuard<'a, Entries>); 1]>,
     hash: &'a OperationState,
     mask: usize,
 }
@@ -87,7 +89,7 @@ impl InFlight {
         apply: impl FnOnce(&mut LockedInFlight<'_>) -> T,
     ) -> T {
         let mask = self.shards.len() - 1;
-        let mut indices: Vec<_> = operations
+        let mut indices: SmallVec<[usize; 1]> = operations
             .iter()
             .map(|operation| self.hash.hash_one(operation) as usize & mask)
             .collect();

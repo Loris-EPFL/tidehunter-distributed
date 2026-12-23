@@ -68,11 +68,11 @@ fn a_stream_without_a_position_gets_no_watermark() {
 // watermark.end` -> `>=`; B20 `last >= next` -> `last > next`; B21 `watermark_end
 // >= stream_end` -> `>` and `start < watermark_end` -> `<=`.
 
-use super::super::file_inventory::TargetAccess;
+use super::super::file_inventory::{FileUseState, TargetAccess};
 use crate::distributed::storage::FileSeal;
 
-/// A used, unsealed file at the start of the stream so the span budget has a
-/// lower bound, then one durably sealed file right after it.
+/// A used, unsealed file at the start of the stream, then one durably sealed
+/// file right after it.
 fn rows_with_one_sealed_file(
     size: u64,
     last_batch_sequence: Option<u64>,
@@ -108,22 +108,20 @@ fn rows_with_one_sealed_file(
     ]
 }
 
-/// The proofs `victims` yields for `rows`: watermark end `end`, the persisted
-/// cut `persisted_cut_next`, and a processed end far above every file so the
-/// span budget (100 % in this fixture) never binds.
+/// The proofs `victims` yields for `rows`: watermark end `end` and the
+/// persisted cut `persisted_cut_next`.
 fn victims_for(
     db: &super::super::RemoteDatabase,
     rows: &[WalFileObservation],
     end: u64,
     persisted_cut_next: Option<u64>,
 ) -> Vec<u64> {
-    let size = db.core.config.storage.wal_file_bytes;
     let watermark = StreamWatermark {
         end,
         replay_from: end,
         callback_from: end,
     };
-    victims(&db.core, rows, watermark, 16 * size, persisted_cut_next)
+    victims(&db.core, rows, watermark, persisted_cut_next)
         .expect("victims")
         .into_iter()
         .map(|proof| proof.file_start)

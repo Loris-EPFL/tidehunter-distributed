@@ -295,8 +295,6 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// held resolution times that caller out on an observed event instead of
     /// after a real delay.
     pub expire_next_write_deadline: bool,
-    /// Replaces the configuration-derived bound of `await_copies_durable`.
-    pub copy_durable_timeout: Option<std::time::Duration>,
     /// Sends the keyspace and first reduced key, then parks before re-point.
     pub relocation_copy_pause: Option<RelocationCopyPause>,
     /// Parks the shutdown snapshot: sends on the first, waits on the second.
@@ -365,10 +363,14 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub(crate) r1_events: super::super::r1_events::R1EventSlot,
     pub stats: CoreCounters,
     pub read_resolve_ns: AtomicU64,
-    /// Relocation passes that applied nothing because the durable cut did not
-    /// cover their copies in time. Diagnostic only (a persistent value means an
-    /// owner cannot sync): relaxed, nothing is ordered against it.
-    pub(crate) copy_deferrals: AtomicU64,
+    /// Files below an adopted start that the last retirement left; while it is
+    /// not zero, the snapshot cadence, close and open retire again. Starts at
+    /// one: an earlier run may have left files. Relaxed: a count, the
+    /// `retirement` lock orders the retirements.
+    pub(crate) retirement_left: AtomicU64,
+    /// A failed retry of left files was logged since the last relocation run
+    /// started.
+    pub(crate) retirement_warned: AtomicBool,
     /// True while a relocation pass runs. The snapshot cadence thread reads it
     /// to turn off the byte trigger (native `Db::relocation_running`): the
     /// pass's own copies advance the owner tails. The flag only selects the
@@ -478,7 +480,8 @@ impl WriteCore {
             stats: CoreCounters::new(open.recovery),
             admission,
             read_resolve_ns: AtomicU64::new(0),
-            copy_deferrals: AtomicU64::new(0),
+            retirement_left: AtomicU64::new(1),
+            retirement_warned: AtomicBool::new(false),
             relocation_running: AtomicBool::new(false),
             retirement_missing_rows: AtomicU64::new(0),
             retirement_busy_replies: AtomicU64::new(0),
@@ -557,10 +560,12 @@ impl WriteCore {
         }
     }
 
-    /// Returns whether the QueueReady hint was coalesced: `true` when the
-    /// bounded command channel was full (the worker already has pending
-    /// commands and rechecks its queue), `false` when a hint was sent.
-    pub(super) fn wake_owner(&self, owner: usize) -> Result<bool, LocalDbError> {
+    /// Wakes the owner's worker for a READY queue entry, without a channel
+    /// message or a lock: the entry is the message, published with `SeqCst`
+    /// before `OwnerQueue::ready` reads the parked flag. The wake is an unpark
+    /// for the channel wait and an eventfd write for the I/O waits; both keep a
+    /// wake that arrives before the wait.
+    pub(super) fn wake_owner(&self, owner: usize) -> Result<(), LocalDbError> {
         let handle = &self
             .owner_controls
             .get(owner)
@@ -569,16 +574,10 @@ impl WriteCore {
         let sender = handle
             .sender
             .upgrade()
+            .filter(|sender| !sender.stopped())
             .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?;
-        let coalesced = match sender.try_send(super::super::Command::QueueReady) {
-            Ok(()) => false,
-            Err(std::sync::mpsc::TrySendError::Full(_)) => true,
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                return Err(LocalDbError::new("TCP worker stopped"));
-            }
-        };
-        handle.wake_worker()?;
-        Ok(coalesced)
+        sender.unpark_worker();
+        handle.wake_worker()
     }
 
     /// The published receipt of `operation`, when it is still in the retry

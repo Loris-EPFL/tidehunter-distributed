@@ -34,3 +34,4 @@ pub mod pending;
 pub mod range_flag;
 pub mod read;
 pub mod slots;
+pub mod wake;

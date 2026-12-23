@@ -44,6 +44,7 @@ use super::super::{
     AuthorityManifest, CompleteBatch, DurableBatch, LocalDbError, Mutation, MutationVersion,
     RemoteDatabaseConfig, StreamPosition, WriteTimelineStage,
 };
+use super::completion::Harvested;
 use super::core::{PendingExtent, PublisherState, WriteCore};
 use super::floor::PublishedFloor;
 use super::range::{Deferred, RangeGate, overflow_error};
@@ -119,7 +120,7 @@ pub(in crate::distributed::remote_db) struct HarvestContext {
     /// The owner that harvested the frame.
     pub owner: u32,
     /// The frame's receipts, `(sequence, receipt)`, in allocation order.
-    pub receipts: Vec<(u64, DurableBatch)>,
+    pub receipts: Harvested,
 }
 
 /// What [`PublisherHandle::publish_one`] did with one frame. The caller's
@@ -1111,6 +1112,8 @@ impl PublisherHandle {
         let head_published =
             || core.sequencer.resolution(self.shared.floor.value()) == Some(Resolution::Published);
         let cold_waiter = || self.shared.cold_waiters.load(Ordering::Acquire) > 0;
+        // The second wake reads `park_state` before the head: seeing the park
+        // (SeqCst) makes the floor read after it the one the tracker parked on.
         if !suppress_wakes
             // Relaxed: the backlog only picks when to wake; a stale `crossed`
             // wakes early, a newer one means the tracker is already passing.
@@ -1490,7 +1493,7 @@ impl Drop for PublisherHandle {
 }
 
 struct Published {
-    batch: CompleteBatch,
+    batch: Arc<CompleteBatch>,
     address: PhysicalValueAddress,
 }
 
@@ -2113,7 +2116,7 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
 
 impl WriteCore {
     /// Publishes one harvested frame on the calling owner worker.
-    pub(super) fn on_durable(&self, owner: u32, receipts: Vec<(u64, DurableBatch)>) -> Offered {
+    pub(super) fn on_durable(&self, owner: u32, receipts: Harvested) -> Offered {
         #[cfg(test)]
         {
             // One-shot pause on the worker before the hand-off: a dropped

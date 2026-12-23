@@ -1075,17 +1075,19 @@ impl WriteCore {
                         sequence: allocation.sequence,
                     };
                     self.write_timeline.batch(plan.operation, version);
-                    let batch = plan
-                        .validated
-                        .encode(
-                            BatchId {
-                                database: self.config.storage.database,
-                                operation: plan.operation,
-                            },
-                            version,
-                        )
-                        .map_err(LocalDbError::component)?
-                        .into_canonical_owned();
+                    // One batch per put, shared by the slot, the owner queue
+                    // and the frame that carries it.
+                    let batch = Arc::new(
+                        plan.validated
+                            .encode(
+                                BatchId {
+                                    database: self.config.storage.database,
+                                    operation: plan.operation,
+                                },
+                                version,
+                            )
+                            .map_err(LocalDbError::component)?,
+                    );
                     self.write_timeline.batch_event(
                         version,
                         WriteTimelineStage::Prepared,
@@ -1144,7 +1146,7 @@ impl WriteCore {
                     let publication = plan.publication.take().ok_or_else(|| {
                         LocalDbError::new("encoded allocation lost its publication payload")
                     })?;
-                    let batch = publication.batch.clone();
+                    let batch = Arc::clone(&publication.batch);
                     let slot = self.sequencer.slot(allocation.sequence);
                     {
                         let mut data = slot.data.lock();
@@ -1180,21 +1182,19 @@ impl WriteCore {
                     // Enter before READY: the worker's dequeue leave cannot precede it.
                     self.write_timeline
                         .wait_enter(WriteWait::OwnerEnqueueToDequeue, 1);
-                    // One W1 wake attempt per READY handoff. It is coalesced when no
-                    // new hint was sent: the worker was not parked (it rechecks the
-                    // queue before parking) or its bounded hint channel was full.
-                    let coalesced = if self.clients[plan.owner].queue.ready(
+                    // One wake per READY handoff to a parked worker. A worker that
+                    // was not parked rechecks its queue before it parks.
+                    let woke = self.clients[plan.owner].queue.ready(
                         allocation.owner_sequence,
                         allocation.sequence,
                         batch,
                         sampled,
-                    ) {
-                        self.wake_owner(plan.owner)?
-                    } else {
-                        true
-                    };
+                    );
+                    if woke {
+                        self.wake_owner(plan.owner)?;
+                    }
                     self.write_timeline
-                        .wait_wake(WriteWait::OwnerEnqueueToDequeue, coalesced);
+                        .wait_wake(WriteWait::OwnerEnqueueToDequeue, !woke);
                 }
                 Ok::<(), LocalDbError>(())
             })();

@@ -165,10 +165,7 @@ fn preflight_routing_binds_exact_receipt_and_refuses_a_substitute_before_touchin
     use crate::distributed::hybrid::table::HybridTable;
     let temp = tempdir::TempDir::new("native-routing-reuse").unwrap();
     let log = open(&temp.path().join("log"));
-    let batches = [
-        batch(0).into_canonical_owned(),
-        batch(1).into_canonical_owned(),
-    ];
+    let batches = [batch(0), batch(1)];
     let receipts = durable(&log, &batches);
     let routing = NativePublicationRouting::prepare(&shape(), &batches[0]).unwrap();
     assert_eq!(routing.key_count(), 6);
@@ -243,8 +240,7 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
         ],
         config().batch_limits,
     )
-    .unwrap()
-    .into_canonical_owned();
+    .unwrap();
     let temp = tempdir::TempDir::new("native-publish-multicell").unwrap();
     let log = PartitionLog::create(
         &temp.path().join("log"),
@@ -353,8 +349,7 @@ fn hash_routing_reserves_derived_key_owners_for_short_inputs() {
                 sequence: 0,
             },
         )
-        .unwrap()
-        .into_canonical_owned();
+        .unwrap();
     let routing = NativePublicationRouting::prepare(&shape, &batch).unwrap();
     // Hashing creates a separate Vec and minibytes Arc owner per operation;
     // unlike fixed/reduced keys, none aliases the canonical batch backing.

@@ -331,6 +331,9 @@ struct RingSlot {
     recorded: LiveIoStats,
 }
 
+#[cfg(test)]
+type RingHook = Box<dyn FnOnce(&mut LiveIo) + Send>;
+
 struct RingSlab {
     slots: Box<[CacheLine<Mutex<RingSlot>>]>,
     /// One metrics producer per slot, registered with its first ring, so that
@@ -350,6 +353,9 @@ struct RingSlab {
     next_enter: AtomicI32,
     #[cfg(test)]
     next_eio_exhausted: AtomicBool,
+    /// Runs on the ring of the next read before it submits.
+    #[cfg(test)]
+    next_ring: Mutex<Option<RingHook>>,
     #[cfg(test)]
     next_resolve_cold: AtomicBool,
     /// One-shot pause of a read after its submission.
@@ -393,6 +399,8 @@ impl RingSlab {
             next_eio_exhausted: AtomicBool::new(false),
             #[cfg(test)]
             submitted_pause: Mutex::new(None),
+            #[cfg(test)]
+            next_ring: Mutex::new(None),
             #[cfg(test)]
             next_resolve_cold: AtomicBool::new(false),
         }
@@ -495,6 +503,8 @@ struct ReaperShared {
     slab: Arc<RingSlab>,
     state: Arc<State>,
     owners: Arc<Box<[OwnerControl]>>,
+    #[cfg(test)]
+    held: AtomicBool,
 }
 
 impl ReaperShared {
@@ -683,7 +693,24 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
         release
     }
 
-    /// Move the ring, file-slot references and admission reservation to the
+    /// End a call whose enter failed. With nothing in flight the ring is
+    /// dropped here; otherwise the reaper takes it, submits what is still
+    /// queued and waits for the completions. The failure belongs to this read.
+    fn fail_after_enter(mut self, error: &io::Error) -> LocalDbError {
+        self.direct
+            .state
+            .note_read_error(self.files.first().map_or(0, |(_, node)| *node));
+        let kind = error.kind();
+        let message = format!("live read ring enter: {error}");
+        if self.ring_mut().abandon_unsubmitted() {
+            let _ = self.finish();
+        } else {
+            self.quarantine();
+        }
+        LocalDbError::with_kind(kind, message)
+    }
+
+    /// Move the ring, file-slot references and gate bytes to the
     /// reaper. The terminal CQE releases them later.
     fn quarantine(&mut self) {
         let Some(ring) = self.ring.take() else {
@@ -917,6 +944,8 @@ impl DirectReads {
             slab: Arc::clone(&slab),
             state: Arc::clone(&state),
             owners: Arc::clone(&owners),
+            #[cfg(test)]
+            held: AtomicBool::new(false),
         });
         let reaper_for_thread = Arc::clone(&reaper);
         let reaper_thread = thread::Builder::new()
@@ -1216,10 +1245,17 @@ impl DirectReads {
     }
 
     /// The owners of the reads still in flight on `ring`.
-    fn late_owners(ring: &LiveIo, files: &[(&Arc<FileSlot>, usize)]) -> SmallVec<[usize; 2]> {
+    fn late_owners(
+        &self,
+        ring: &LiveIo,
+        files: &[(&Arc<FileSlot>, usize)],
+        until: Instant,
+    ) -> SmallVec<[usize; 2]> {
         ring.pending_fds()
-            .filter_map(|fd| files.iter().find(|(slot, _)| slot.fd() == fd))
-            .map(|(_, node)| *node)
+            .filter_map(|(fd, sent)| {
+                let (_, node) = files.iter().find(|(slot, _)| slot.fd() == fd)?;
+                had_time(sent, until, self.owner_bound(*node)).then_some(*node)
+            })
             .collect()
     }
 
@@ -1431,6 +1467,10 @@ impl DirectReads {
                 call.ring_mut().override_enter_result(errno);
             }
             #[cfg(test)]
+            if let Some(hook) = self.slab.next_ring.lock().take() {
+                hook(call.ring_mut());
+            }
+            #[cfg(test)]
             if self.slab.next_eio_exhausted.swap(false, Ordering::SeqCst) {
                 call.ring_mut().override_read_eio_exhausted(REQUEST_ID);
             }
@@ -1486,7 +1526,6 @@ impl DirectReads {
             {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
-            let submitted = Instant::now();
             match call
                 .ring_mut()
                 .submit_planned_direct(REQUEST_ID, plan, io_deadline, trace)
@@ -1556,17 +1595,29 @@ impl DirectReads {
                             break;
                         }
                     }
-                    self.state.note_read_timeout(node);
-                    let mut late = Self::late_owners(call.ring(), &distinct);
-                    late.retain(|node| had_time(submitted, io_deadline, self.owner_bound(*node)));
-                    if call.ring().outstanding() > 0 {
-                        call.quarantine();
-                    } else {
-                        let _ = call.finish();
+                    // A failed enter is this ring's failure, not a late owner.
+                    if let Some(error) = call.ring().submit_failure() {
+                        return Err(call.fail_after_enter(&error));
                     }
+                    // Entries the kernel never took asked nothing of an owner.
+                    // With none in flight the ring drops here: no blame, and
+                    // the reaper has nothing to wait for.
+                    if call.ring_mut().abandon_unsubmitted() {
+                        self.state.note_read_error(node);
+                        let _ = call.finish();
+                        return Err(deadline_error("remote read I/O deadline expired"));
+                    }
+                    self.state.note_read_timeout(node);
+                    let late = self.late_owners(call.ring(), &distinct, io_deadline);
+                    call.quarantine();
                     return Err(
                         deadline_error("remote read I/O deadline expired").with_late_owners(late)
                     );
+                }
+                // `progress` flushes queued entries and keeps a failure of
+                // that enter on the ring.
+                if let Some(error) = call.ring().submit_failure() {
+                    return Err(call.fail_after_enter(&error));
                 }
                 let pending = call.ring().outstanding();
                 if pending == 0 {
@@ -1615,6 +1666,9 @@ impl DirectReads {
                 }
                 let waited = call.ring_mut().submit_and_wait_reads(pending, remaining);
                 if let Err(other) = waited {
+                    if let Some(error) = call.ring().submit_failure() {
+                        return Err(call.fail_after_enter(&error));
+                    }
                     let outstanding = call.ring().outstanding();
                     let local = self.ring_error(&other, node);
                     if outstanding > 0 {
@@ -1638,6 +1692,9 @@ impl DirectReads {
                 }
             }
             if let Some(error) = progress_error {
+                if let Some(failure) = call.ring().submit_failure() {
+                    return Err(call.fail_after_enter(&failure));
+                }
                 let outstanding = call.ring().outstanding();
                 let local = self.ring_error(&error, resolved.first().map_or(0, |(_, node)| *node));
                 if outstanding > 0 {
@@ -1804,6 +1861,19 @@ impl DirectReads {
     #[cfg(test)]
     pub(super) fn control_session_broken_for_test(&self, node: usize) -> bool {
         self.clients[node].lock().session_broken_for_test()
+    }
+
+    /// Run `hook` on the ring of the next read before it submits.
+    #[cfg(test)]
+    pub(super) fn arm_next_ring_for_test(&self, hook: impl FnOnce(&mut LiveIo) + Send + 'static) {
+        *self.slab.next_ring.lock() = Some(Box::new(hook));
+    }
+
+    /// Keep the reaper from progressing the rings it holds while `held`.
+    #[cfg(test)]
+    pub(super) fn hold_reaper_for_test(&self, held: bool) {
+        self.reaper.held.store(held, Ordering::SeqCst);
+        let _ = crate::distributed::sys::signal_eventfd(self.reaper.wake.as_raw_fd());
     }
 
     #[cfg(test)]
@@ -2427,6 +2497,14 @@ fn run_reaper(shared: &ReaperShared) {
         }
         if jobs.is_empty() && shared.stop.load(Ordering::SeqCst) {
             break;
+        }
+        #[cfg(test)]
+        if !jobs.is_empty()
+            && shared.held.load(Ordering::SeqCst)
+            && !shared.stop.load(Ordering::SeqCst)
+        {
+            thread::sleep(Duration::from_millis(1));
+            continue;
         }
         if jobs.is_empty() {
             let mut pollfd = libc::pollfd {

@@ -584,9 +584,8 @@ fn an_unstable_serving_page_defers_no_pass_without_a_serving_start() {
         first_file.exists(),
         "premise: generation {first} holds {first_file:?}"
     );
-    // The first pass must not report the serving stream, which has no adopted
-    // start, as incomplete; the second pass must still copy and not stop at
-    // its retirement check.
+    // No pass may count a left file for the serving stream, which has no
+    // adopted start.
     for number in 1..=2 {
         let receipt = pass(&db);
         assert_eq!(
@@ -595,6 +594,7 @@ fn an_unstable_serving_page_defers_no_pass_without_a_serving_start() {
             "pass {number}: {receipt:?}"
         );
         assert!(!receipt.deferred, "pass {number}: {receipt:?}");
+        assert_eq!(receipt.files_left, 0, "pass {number}: {receipt:?}");
     }
     assert!(
         !first_file.exists(),

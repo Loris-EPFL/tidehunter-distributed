@@ -1,4 +1,6 @@
 use super::*;
+use crate::distributed::reference_directory::RegisteredBatch;
+use crate::distributed::storage::history::History;
 
 fn append(log: &PartitionLog, config: &PartitionConfig, n: u64) -> AppendedBatch {
     log.append_complete_batch(authority(config), &batch(config, n))
@@ -58,6 +60,47 @@ fn wal_replay_window_evicts_oldest_and_keeps_recent_retries() {
     ));
     assert_eq!(log.receipt_page(1, 1).unwrap()[0].id(), id_for(&config, 1));
     no_history(&path);
+}
+
+/// A late retry leaves two batches under one id: evicting the older one keeps
+/// the newer findable.
+#[test]
+fn wal_replay_window_eviction_keeps_the_newer_batch_of_a_repeated_id() {
+    let config = window_config();
+    let version = |sequence| BatchVersion {
+        epoch: config.inventory.epoch,
+        sequence,
+    };
+    let entry = |id: u64, sequence: u64| {
+        let address = PhysicalValueAddress {
+            partition: config.partition,
+            segment_generation: 1,
+            offset: sequence,
+            len: 1,
+        };
+        [Arc::new(RegisteredBatch::new(
+            id_for(&config, id),
+            version(sequence),
+            PayloadDigest([0; 32]),
+            address,
+            Box::default(),
+            sequence + 1,
+        ))]
+    };
+    let mut history = History::new();
+    // Id 0 at versions 0 and 1, then enough others to evict version 0 only.
+    history.append(&entry(0, 0), 1).unwrap();
+    history.append(&entry(0, 1), 1).unwrap();
+    for n in 2..=WAL_REPLAY_WINDOW_BATCHES as u64 {
+        history.append(&entry(n, n), 1).unwrap();
+    }
+    let reader = history.reader();
+    assert!(reader.lookup_version(version(0)).unwrap().is_none());
+    let found = reader.lookup(id_for(&config, 0)).unwrap();
+    assert_eq!(
+        found.map(|record| record.receipt().version()),
+        Some(version(1))
+    );
 }
 
 #[test]
