@@ -570,6 +570,38 @@ fn trim_discards_valid_frame_after_bad_checksum_in_same_fragment() {
     trim_live_gap(false);
 }
 
+/// An unsealed stream is not loaded after a restart, but the previous process
+/// may have left its pages dirty: the status still sizes the next fence.
+#[test]
+fn a_restarted_owner_reports_the_bytes_of_its_unrecovered_stream() {
+    let temporary = tempdir::TempDir::new("owner-restart-unsynced").unwrap();
+    let (config, configfs) = trim_live_fixture(temporary.path());
+    let open = || {
+        StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs.clone()).unwrap()
+    };
+    let node = open();
+    node.with_lifecycle(|inventory, slot| {
+        NodeInventory::fence(inventory, slot, 1, &[], false, |_| Ok(()))
+    })
+    .unwrap();
+    let log = node.inventory.lock().logs.get(&1).unwrap().clone();
+    let extent = log
+        .lease_live_extent(RequestAuthority { epoch: 1 })
+        .unwrap()
+        .0;
+    drop(log);
+    drop(node);
+    let node = open();
+    assert!(!node.inventory.lock().logs.contains_key(&1));
+    let status = node.inventory.lock().status().unwrap();
+    assert!(
+        status.unsynced_wal_bytes >= extent.end,
+        "{} < {}",
+        status.unsynced_wal_bytes,
+        extent.end
+    );
+}
+
 #[test]
 fn trim_blocks_missing_seal_with_wal_files() {
     let temporary = tempdir::TempDir::new("owner-trim-missing-seal").unwrap();

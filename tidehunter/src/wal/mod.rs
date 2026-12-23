@@ -56,6 +56,13 @@ pub struct WalWriter {
     pub(crate) fp: WalFailPoints,
 }
 
+// The first file `persist_registered_files_from` synced on this thread, so a
+// test can check the floor its caller passed.
+#[cfg(all(test, feature = "experimental-distributed"))]
+thread_local! {
+    pub(crate) static FIRST_SYNCED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 pub struct Wal {
     files: Arc<ArcSwap<WalFiles>>,
     /// `WalFiles::deletions` of `files`, held here so a reader loads it
@@ -1320,6 +1327,10 @@ impl Wal {
         let files = self.files.load_full();
         let mut synced = 0;
         for file in files.files.range(self.layout.locate_file(offset)..) {
+            #[cfg(test)]
+            if synced == 0 {
+                FIRST_SYNCED.set(Some(file.0.0));
+            }
             file.1.sync_all()?;
             synced += 1;
         }

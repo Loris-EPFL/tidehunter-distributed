@@ -321,6 +321,10 @@ pub struct NodeInventory {
     incarnation: [u8; 16],
     /// Ledger revision of this incarnation, raised per `persist_manifest`; pages freeze at one.
     revision: u64,
+    /// The unsynced-bytes bound of the active stream that open left for the
+    /// next fence to scan; 0 without one. Fixed until that fence, as no target
+    /// is writable after a restart.
+    unrecovered_unsynced_bytes: u64,
     #[cfg(test)]
     pub(super) shape_adopt_fail_after: usize,
     #[cfg(test)]
@@ -666,6 +670,7 @@ impl NodeInventory {
             }
         }
         let mut logs = BTreeMap::new();
+        let mut unrecovered_unsynced_bytes = 0;
         for epoch in &mut manifest.epochs {
             match epoch.state {
                 EpochState::Preparing => epoch.state = EpochState::Abandoned,
@@ -691,6 +696,11 @@ impl NodeInventory {
                     // start its coordinator names. Until then it has no log and
                     // every request for it fails.
                     if active && !path.join(SEAL).try_exists().map_err(TcpError::component)? {
+                        unrecovered_unsynced_bytes = PartitionLog::stored_unsynced_bytes_bound(
+                            &path,
+                            &partition_at(&config.partition, epoch.epoch),
+                        )
+                        .map_err(TcpError::component)?;
                         continue;
                     }
                     let log = recover_epoch(
@@ -771,6 +781,7 @@ impl NodeInventory {
             shape_adopt_fail_after: 0,
             #[cfg(test)]
             shape_adopt_install_fail: false,
+            unrecovered_unsynced_bytes,
             #[cfg(test)]
             trim_crash: None,
             #[cfg(test)]
@@ -872,8 +883,14 @@ impl NodeInventory {
             .epochs
             .last()
             .filter(|entry| entry.state == EpochState::Active)
-            .and_then(|entry| self.logs.get(&entry.epoch))
-            .map_or(0, |log| log.unsynced_bytes_bound());
+            .map_or(0, |entry| {
+                // Without a log, open left the stream for the next fence.
+                self.logs
+                    .get(&entry.epoch)
+                    .map_or(self.unrecovered_unsynced_bytes, |log| {
+                        log.unsynced_bytes_bound()
+                    })
+            });
         Ok(NodeStatus {
             unsynced_wal_bytes,
             partition: self.config.partition.clone(),
