@@ -74,7 +74,7 @@
 
 use super::dead_wal_files::core_retire_dead_wal_files;
 use super::file_inventory::{OwnerSpan, span_budget_end};
-use super::owner_sessions::OwnerSessions;
+use super::owner_sessions::{OwnerSessions, owner_error};
 use super::pending_read::{PositionHashBuilder, member_read_is_retired};
 use super::*;
 use crate::cell::CellId;
@@ -360,13 +360,15 @@ impl ConcurrentRemoteDatabase {
         }
     }
 
-    /// One production pass. Native panics its relocator on a pass error and
-    /// its background health then fails every later operation; the leased
-    /// pass fail-stops the authority the same way. A shutdown cancellation is
-    /// not a failure.
+    /// One production pass, and the one verdict on its failure. A failure that
+    /// a later pass can heal is marked where it arose (an owner exchange, a
+    /// copy write, a wait for an owner): the pass is deferred, counted and
+    /// logged. Every other failure, and any failure that stopped the write
+    /// core, fail-stops the database, as native's relocator panics on a pass
+    /// error. A shutdown cancellation is not a failure.
     pub(crate) fn background_relocation_pass(&self, cancel: &AtomicBool) {
         if let Err(error) = self.relocation_pass(false, cancel) {
-            if error.defers_relocation() {
+            if error.defers_relocation() && self.ensure_healthy().is_ok() {
                 self.value_reader().note_relocation_deferral();
                 eprintln!("relocation pass deferred: {error}");
                 return;
@@ -1026,8 +1028,11 @@ impl ConcurrentRemoteDatabase {
             damaged[0] ^= 0xFF;
             *value = damaged.into();
         }
-        let (members, copied_through) =
-            self.write_relocated_batch(keyspace, cell, chunk.as_slice())?;
+        // A failed write leaves its copies unreferenced, and a write core that
+        // cannot continue has stopped itself: the pass can be retried.
+        let (members, copied_through) = self
+            .write_relocated_batch(keyspace, cell, chunk.as_slice())
+            .map_err(LocalDbError::defer_relocation)?;
         let locations = self.write_core().table.locations();
         // The copy is only in the owner's page cache, and a re-point is only in
         // memory: any store that captures the re-point waits for the copies
@@ -1225,10 +1230,11 @@ impl ConcurrentRemoteDatabase {
                     PAGE_BATCHES,
                 )
                 .map_err(|error| {
-                    LocalDbError::new(format!(
-                        "relocation page of partition {} generation {} failed: {error}",
+                    let what = format!(
+                        "relocation page of partition {} generation {}",
                         cursor.scan.partition, cursor.scan.generation
-                    ))
+                    );
+                    owner_error(what, Some(client), &error)
                 })?;
             cursor.start.get_or_insert(page.start);
             if page.available_end < cursor.scan.required_end {

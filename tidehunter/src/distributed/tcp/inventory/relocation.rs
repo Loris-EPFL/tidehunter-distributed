@@ -36,7 +36,18 @@ impl NodeInventory {
         match log {
             Some(log) => log
                 .relocation_page(from, end, cut, usize::from(limit), limits.max_frame_bytes)
-                .map_err(TcpError::component),
+                .map_err(|error| match error {
+                    // The stream's own bytes are wrong: the coordinator stops,
+                    // as for corrupt data of its own.
+                    StorageError::Invalid(_)
+                    | StorageError::Codec(_)
+                    | StorageError::Group(_)
+                    | StorageError::WrongDatabase
+                    | StorageError::Fenced => {
+                        TcpError::with_kind(io::ErrorKind::InvalidData, error.to_string())
+                    }
+                    error => TcpError::component(error),
+                }),
             // An abandoned generation adopted no batch.
             None if end == 0 => Ok(RelocationPage::default()),
             None => Err(TcpError::new(

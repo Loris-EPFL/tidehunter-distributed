@@ -165,6 +165,8 @@ fn connect_session(
         test_replies: std::collections::VecDeque::new(),
         #[cfg(test)]
         test_requests: Vec::new(),
+        #[cfg(test)]
+        fault: None,
         live_pool: None,
         live_writer: None,
         live_writer_closing: false,

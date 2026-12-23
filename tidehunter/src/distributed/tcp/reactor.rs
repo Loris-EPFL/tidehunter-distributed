@@ -1048,6 +1048,15 @@ impl Client {
         mut profile: Option<&mut TcpReadProfile>,
     ) -> Result<Response, TcpError> {
         self.ensure_connection()?;
+        #[cfg(test)]
+        if let Some(fault) = self.fault.clone()
+            && fault.exchange == request_kind_name(request)
+        {
+            if fault.breaks {
+                self.fail_connection();
+            }
+            return Err(fault.fire());
+        }
         if self.reactor.control.is_some() {
             return Err(TcpError::new("control exchange already active"));
         }

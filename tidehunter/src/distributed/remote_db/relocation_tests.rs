@@ -298,6 +298,58 @@ impl Fixture {
     }
 }
 
+/// Forwards each connection to `owner`; while `refuse` is set, a new one is
+/// closed at once, as by a network that drops it.
+fn probe_proxy(owner: std::net::SocketAddr, refuse: Arc<AtomicBool>) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { break };
+            if refuse.load(Ordering::SeqCst) {
+                continue;
+            }
+            let server = std::net::TcpStream::connect(owner).unwrap();
+            let pairs = [
+                (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                (server, client),
+            ];
+            for (mut from, mut to) in pairs {
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    address
+}
+
+/// One new owner connection that fails during a relocation pass must only
+/// defer the pass: every open session, so writes and reads, is unaffected.
+#[test]
+fn final_read_probe_a_dropped_maintenance_connection_defers_the_pass() {
+    let policy = Policy::new();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let fixture = Fixture::with(1, shape(&policy, &["a"]), TcpLimits::default(), |config| {
+        let owner = config.endpoints[0].address.parse().unwrap();
+        config.endpoints[0].address = probe_proxy(owner, Arc::clone(&refuse)).to_string();
+    });
+    let db = fixture.open();
+    let a = db.ks("a");
+    for sequence in 0..8 {
+        write(&db, sequence, &[a]);
+    }
+    db.flush().unwrap();
+    let remote = db.remote_for_test();
+    refuse.store(true, Ordering::SeqCst);
+    remote.background_relocation_pass(&AtomicBool::new(false));
+    refuse.store(false, Ordering::SeqCst);
+    remote
+        .ensure_healthy()
+        .unwrap_or_else(|error| panic!("the database stopped: {error}"));
+}
+
 /// Commit one batch whose member `m` is `key(sequence, m)` in `keyspaces[m]`.
 fn write(db: &Arc<Db>, sequence: u64, keyspaces: &[KeySpace]) {
     let mut batch = db.write_batch();

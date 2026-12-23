@@ -5,8 +5,29 @@
 
 use super::write_core::core::WriteCore;
 use crate::distributed::storage::LocalDbError;
-use crate::distributed::tcp::{Client, ClientTlsConfig};
+use crate::distributed::tcp::{Client, ClientTlsConfig, STALE_AUTHORITY, TcpError};
 use std::ops::Deref;
+use std::{fmt, io};
+
+/// The verdict on a failed exchange with an owner during maintenance, by the
+/// class of the failure. A later pass can heal a lost connection, a deadline or
+/// a refusal, so the failure defers the relocation pass. Only what no retry
+/// heals stops the database: a fenced epoch, and an owner that answers that its
+/// data is corrupt (a broken session carries no answer of the owner).
+pub(super) fn owner_error(
+    what: impl fmt::Display,
+    session: Option<&Client>,
+    error: &TcpError,
+) -> LocalDbError {
+    let failed = LocalDbError::with_kind(error.kind(), format!("{what} failed: {error}"));
+    let corrupt = error.kind() == io::ErrorKind::InvalidData
+        && session.is_some_and(|session| !session.is_broken());
+    if corrupt || error.to_string() == STALE_AUTHORITY {
+        failed
+    } else {
+        failed.defer_relocation()
+    }
+}
 
 pub(super) struct OwnerSessions<C> {
     core: C,
@@ -89,8 +110,15 @@ impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
         ) else {
             return Err(LocalDbError::new("unknown maintenance owner"));
         };
+        #[cfg(test)]
+        let fault = self.core.test_hooks.lock().owner_fault.clone();
         if let Some(client) = slot.take().filter(|client| !client.is_broken()) {
-            return Ok(slot.insert(client));
+            let client = slot.insert(client);
+            #[cfg(test)]
+            {
+                client.fault = fault;
+            }
+            return Ok(client);
         }
         let config = &self.core.config;
         let tls_config = match &self.connections.tls {
@@ -102,12 +130,22 @@ impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
                     config
                         .tls
                         .client_config_with_identity()
-                        .map_err(LocalDbError::component)?,
+                        .map_err(|error| LocalDbError::component(error).defer_relocation())?,
                 )
                 .clone(),
         };
         let mut tls = config.tls.clone();
         tls.server_name = endpoint.server_name.clone();
+        let failed = |error| {
+            let what = format!("maintenance session to partition {}", endpoint.partition);
+            owner_error(what, None, &error)
+        };
+        #[cfg(test)]
+        if let Some(fault) = self.core.test_hooks.lock().owner_fault.clone()
+            && fault.exchange == "connect"
+        {
+            return Err(failed(fault.fire()));
+        }
         let mut client = Client::connect_shared(
             &endpoint.address,
             &tls,
@@ -116,18 +154,17 @@ impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
             config.partition_config(1, endpoint.partition),
             &self.core.shape,
         )
-        .map_err(|error| {
-            LocalDbError::new(format!(
-                "maintenance session to partition {} failed: {error}",
-                endpoint.partition
-            ))
-        })?;
+        .map_err(failed)?;
         // A retirement request first disconnects the coordinator's own idle
         // read controllers of the victim files (`evict_retirement_files`). A
         // session without the pool skips that step and the owner then finds
         // the lanes' cached connection pins on the victims.
         if let Some(pool) = &self.core.live_pool {
             client.set_live_pool(pool.clone());
+        }
+        #[cfg(test)]
+        {
+            client.fault = fault;
         }
         Ok(slot.insert(client))
     }

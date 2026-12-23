@@ -16,10 +16,11 @@ use crate::distributed::group::GroupLimits;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
 use crate::distributed::sui::Db;
+use crate::distributed::tcp::{OwnerFault, STALE_AUTHORITY};
 use crate::distributed::types::PhysicalValueAddress;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::wal::position::IndexCut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // This module carries its own copy of the fixture surface `test_support`
 // offers: that module is compiled only with `feature = "test_methods"`, and
@@ -289,6 +290,110 @@ fn a_native_tier_pass_syncs_its_copies_before_it_stores_them() {
         "the cut covers the copies the index now names: {stats:?}"
     );
     db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// Fails `exchange` of every maintenance session with `kind`, as a lost
+/// connection (`breaks`) or as the owner's answer.
+fn inject(
+    db: &Db,
+    exchange: &'static str,
+    kind: std::io::ErrorKind,
+    breaks: bool,
+    message: &'static str,
+) -> Arc<OwnerFault> {
+    let fault = Arc::new(OwnerFault {
+        exchange,
+        kind,
+        message,
+        breaks,
+        fired: AtomicU64::new(0),
+    });
+    let core = db.remote_for_test().write_core();
+    core.test_hooks.lock().owner_fault = Some(Arc::clone(&fault));
+    fault
+}
+
+/// Runs one background pass under the fault and requires that it only defers:
+/// the database serves, and the next pass, without the fault, completes.
+fn defers_and_recovers(db: &Db, fault: &OwnerFault) -> RelocationReport {
+    let remote = db.remote_for_test();
+    #[cfg(feature = "test_methods")]
+    let deferrals = || {
+        remote
+            .value_reader()
+            .service_for_test()
+            .relocation_deferrals_for_test()
+    };
+    #[cfg(feature = "test_methods")]
+    let before = deferrals();
+    remote.background_relocation_pass(&AtomicBool::new(false));
+    let exchange = fault.exchange;
+    assert!(
+        fault.fired.load(Ordering::Relaxed) > 0,
+        "premise: the pass reaches {exchange}"
+    );
+    remote
+        .ensure_healthy()
+        .unwrap_or_else(|error| panic!("{exchange}: the database stopped: {error}"));
+    #[cfg(feature = "test_methods")]
+    assert_eq!(deferrals(), before + 1, "{exchange}: the deferral counts");
+    remote.write_core().test_hooks.lock().owner_fault = None;
+    let next = pass(db);
+    assert!(!next.deferred, "{exchange}: {next:?}");
+    next
+}
+
+/// Every exchange of a pass with an owner can fail: a failure that a later
+/// pass can heal defers the pass, and the next pass finishes the work.
+#[test]
+fn an_owner_failure_at_any_exchange_defers_the_pass() {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionRefused, Other, TimedOut, WouldBlock};
+    for (exchange, kind, breaks) in [
+        ("connect", ConnectionRefused, true),
+        ("relocation_page", BrokenPipe, true),
+        ("relocation_page", WouldBlock, false),
+        ("copy", TimedOut, false),
+        ("file_inventory_page", TimedOut, true),
+        ("retire_wal_files", TimedOut, true),
+        ("retire_wal_files", Other, false),
+    ] {
+        let fixture = fixture();
+        let db = open(&fixture);
+        fill(&db);
+        let generation = db.remote_for_test().write_core().epoch;
+        defers_and_recovers(&db, &inject(&db, exchange, kind, breaks, "injected"));
+        assert!(
+            !owner_wal_exists(&fixture, 0, generation, 0),
+            "{exchange}: the next pass reclaims file 0"
+        );
+        db.wait_for_background_threads_to_finish().unwrap();
+    }
+    // The list of a sealed stream's files.
+    let (fixture, db, generation, final_file) = reopened_sealed_fixture();
+    defers_and_recovers(
+        &db,
+        &inject(&db, "retirement_files", BrokenPipe, true, "injected"),
+    );
+    assert!(!owner_wal_exists(&fixture, 0, generation, final_file));
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// What no retry heals stops the database: an owner that answers that its data
+/// is corrupt, or that our epoch is fenced.
+#[test]
+fn a_corrupt_or_fenced_owner_answer_stops_the_database() {
+    use std::io::ErrorKind::{InvalidData, Other};
+    for (kind, message) in [(InvalidData, "injected"), (Other, STALE_AUTHORITY)] {
+        let fixture = fixture();
+        let db = open(&fixture);
+        fill(&db);
+        inject(&db, "relocation_page", kind, false, message);
+        let remote = db.remote_for_test();
+        remote.background_relocation_pass(&AtomicBool::new(false));
+        remote
+            .ensure_healthy()
+            .expect_err("the database stops on this answer");
+    }
 }
 
 /// Waits until a durable wait asked an owner to sync: from then on the pass is

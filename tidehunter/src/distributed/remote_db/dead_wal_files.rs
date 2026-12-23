@@ -38,7 +38,7 @@
 //! check (also on an idle database), its start at open, and close.
 
 use super::file_inventory::{FileInventoryReply, MAX_FILE_INVENTORY_PAGE, WalFileObservation};
-use super::owner_sessions::OwnerSessions;
+use super::owner_sessions::{OwnerSessions, owner_error};
 use super::write_core::core::WriteCore;
 use super::{Client, LocalDbError};
 use crate::distributed::storage::{RetireProof, RetirementWitness, WalInode};
@@ -399,9 +399,8 @@ fn retire_proofs(
     let outcome = client
         .retire_sealed_files(core.epoch, proofs.to_vec(), witness)
         .map_err(|error| {
-            LocalDbError::new(format!(
-                "retirement request to partition {partition} failed: {error}"
-            ))
+            let what = format!("retirement request to partition {partition}");
+            owner_error(what, Some(client), &error)
         })?;
     if let Some((attempt, after)) = claim {
         core.r1_events
@@ -431,9 +430,9 @@ fn retire_sealed_stream(
         let files = client
             .retirement_files(core.epoch, generation, after, MAX_FILES_PER_PAGE)
             .map_err(|error| {
-                LocalDbError::new(format!(
-                    "retirement list of partition {partition} generation {generation} failed: {error}"
-                ))
+                let what =
+                    format!("retirement list of partition {partition} generation {generation}");
+                owner_error(what, Some(client), &error)
             })?;
         if files.is_empty() {
             return Ok(u64::try_from(left).unwrap_or(u64::MAX));
@@ -493,9 +492,9 @@ fn retire_dead(
     let outcome = client
         .retire_files_if_idle(core.epoch, generation, files.to_vec())
         .map_err(|error| {
-            LocalDbError::new(format!(
-                "sealed retirement of partition {partition} generation {generation} failed: {error}"
-            ))
+            let what =
+                format!("sealed retirement of partition {partition} generation {generation}");
+            owner_error(what, Some(client), &error)
         })?;
     if outcome == RetirementResult::Busy {
         core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
@@ -532,9 +531,7 @@ fn page_serving_stream(
     for _ in 0..MAX_PAGES_PER_STREAM {
         let mut reply = client
             .file_inventory_page(authority, authority, after, MAX_FILE_INVENTORY_PAGE)
-            .map_err(|error| {
-                LocalDbError::new(format!("retirement inventory page failed: {error}"))
-            })?;
+            .map_err(|error| owner_error("retirement inventory page", Some(client), &error))?;
         if let Some(first) = &header
             && (first.owner_incarnation != reply.owner_incarnation
                 || first.owner_root_generation != reply.owner_root_generation)

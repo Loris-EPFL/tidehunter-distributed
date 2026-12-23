@@ -1122,6 +1122,12 @@ impl ConcurrentRemoteDatabase {
         cell: &crate::cell::CellId,
         copies: &[(Bytes, Bytes, BatchVersion)],
     ) -> Result<(Vec<RelocatedMember>, BatchVersion), LocalDbError> {
+        #[cfg(test)]
+        if let Some(fault) = self.write_core().test_hooks.lock().owner_fault.clone()
+            && fault.exchange == "copy"
+        {
+            return Err(LocalDbError::component(fault.fire()));
+        }
         let limits = self.config.storage.batch_limits;
         let mutations: Vec<Mutation> = copies
             .iter()

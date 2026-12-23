@@ -1122,6 +1122,10 @@ impl Request {
             Self::RetirementFiles { .. }
             | Self::Status { .. }
             | Self::Seal { .. }
+            // A retirement that outlives this budget on a slow disk needs no
+            // larger one: the owner closes the session but finishes what it
+            // started, the pass that asked is only deferred, and a retry finds
+            // the files gone.
             | Self::RetireWalFiles { .. }
             // A directory scan with `lstat` per file, like retirement pages.
             | Self::FileInventoryPage { .. }
@@ -1994,6 +1998,28 @@ struct ServerTlsConfig {
     verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
 }
 
+/// Test-only: fails one kind of exchange of the maintenance sessions.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct OwnerFault {
+    /// A request kind name, `connect` or `copy`.
+    pub(crate) exchange: &'static str,
+    pub(crate) kind: io::ErrorKind,
+    pub(crate) message: &'static str,
+    /// The transport fails and the session breaks; else the owner answers.
+    pub(crate) breaks: bool,
+    pub(crate) fired: AtomicU64,
+}
+
+#[cfg(test)]
+impl OwnerFault {
+    pub(crate) fn fire(&self) -> TcpError {
+        // Relaxed: the test reads it after the pass returned.
+        self.fired.fetch_add(1, Ordering::Relaxed);
+        TcpError::with_kind(self.kind, self.message)
+    }
+}
+
 /// Persistent multiplexed connection with explicit TLS or trusted-TCP mode.
 /// Synchronous control APIs drive the same correlated protocol as the read owner.
 /// Lost replies do not imply rejected writes; failed connections are not retried in place.
@@ -2036,6 +2062,9 @@ pub struct Client {
     /// Test-only requests answered by `test_replies`, in order.
     #[cfg(test)]
     test_requests: Vec<Request>,
+    /// Test-only: the exchange of this session that fails.
+    #[cfg(test)]
+    pub(crate) fault: Option<Arc<OwnerFault>>,
     /// Counts the control sessions of this client. A replaced session starts a
     /// new value, so a live read grant opened under the old session is never
     /// reused: the owner released that session's pins when it closed.

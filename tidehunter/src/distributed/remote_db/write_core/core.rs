@@ -294,6 +294,9 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub relocation_stripe_interruption: bool,
     /// Makes retirement treat every serving-stream inventory page as unstable.
     pub retirement_unstable_inventory: bool,
+    /// Fails one kind of exchange of the maintenance sessions, or a relocation
+    /// copy write.
+    pub owner_fault: Option<Arc<crate::distributed::tcp::OwnerFault>>,
 }
 
 /// Lock order for the final engine: fresh-range gate → owner order, then slot
