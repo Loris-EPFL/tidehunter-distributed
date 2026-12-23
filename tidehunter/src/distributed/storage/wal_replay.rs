@@ -1588,12 +1588,12 @@ impl PartitionLog {
                     tail_seen = true;
                 }
             }
+            // Only the version names a batch; a late retry repeats an
+            // operation id under a new one.
             let duplicate = decoded.group.batches().iter().try_fold(
                 false,
                 |found, batch| -> Result<bool, StorageError> {
-                    Ok(found
-                        || log.references.lookup_id(batch.id())?.is_some()
-                        || log.references.lookup_version(batch.version())?.is_some())
+                    Ok(found || log.references.lookup_version(batch.version())?.is_some())
                 },
             )?;
             if duplicate {
@@ -1601,9 +1601,7 @@ impl PartitionLog {
                     gap = true;
                     break;
                 }
-                return Err(StorageError::Invalid(
-                    "duplicate identity or version in replay suffix",
-                ));
+                return Err(StorageError::Invalid("duplicate version in replay suffix"));
             }
             if let Some(batch) = decoded.group.batches().last() {
                 last_tail = Some(LiveFrontierTail {

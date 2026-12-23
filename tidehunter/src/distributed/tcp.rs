@@ -64,7 +64,7 @@ pub(crate) use live_client::{CompletionHold, HeldWrite};
 pub use live_client::{
     DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity, MAX_ARCHIVE_QUEUE_SIZE,
 };
-pub(crate) use live_client::{LeasedMembers, LeasedSubmit, LiveGroupBudget};
+pub(crate) use live_client::{LeasedMembers, LeasedSubmit, LiveGroupBudget, Receipts};
 pub(crate) use reactor::HostClient;
 pub(crate) mod live_archive;
 mod live_control;
@@ -176,7 +176,10 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// database and epoch. An older owner would refuse such a batch at adoption
 /// and drop it and every later frame at its restart, so the pair must not
 /// connect.
-const PROTOCOL: u32 = 46;
+/// 47 makes the live adoption proof a running CRC-32 (`u32`, was a 32 byte
+/// BLAKE2b digest) over each batch's version, address and member-frame CRC
+/// (payload change in place).
+const PROTOCOL: u32 = 47;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;

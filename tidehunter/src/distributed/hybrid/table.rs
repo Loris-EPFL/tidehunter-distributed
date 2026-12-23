@@ -793,12 +793,21 @@ impl TableInner {
     ) -> Result<Option<ResolvedValue>, LocalDbError> {
         let context = self.contexts.ks_context(ks);
         let reduced = context.ks_config.reduce_key(key);
-        match self.table.get_checkpoint_cached(
-            context,
-            reduced.as_ref(),
-            cut,
-            self.loader.as_ref(),
-        )? {
+        // A live read takes native's order: the value cache first, then the
+        // index. Every applied entry is below `LIVE_CUT`, so the cut-checked
+        // lookup would name the same value and only probe the index first.
+        let found = if cut == LIVE_CUT {
+            self.table
+                .get(context, reduced.as_ref(), self.loader.as_ref())?
+        } else {
+            self.table.get_checkpoint_cached(
+                context,
+                reduced.as_ref(),
+                cut,
+                self.loader.as_ref(),
+            )?
+        };
+        match found {
             GetResult::WalPosition(position) => Ok(position
                 .is_valid()
                 .then_some(ResolvedValue::Position(position))),
@@ -1106,19 +1115,16 @@ impl TableInner {
     /// when the key's as-of position is also its latest. `value_cache_size = 0`
     /// allocates no LRU, so a position is always returned.
     ///
-    /// A read never resolves like native `Db::get`, which consults the LRU
-    /// before the cell's index state: that path also serves a value whose batch
-    /// sparse publication installed above the published prefix, and so could
-    /// answer later than a key the caller already saw. Every read therefore goes
-    /// through the cut-checked lookup, at the watermark a live read samples.
-    ///
-    /// A live read in `native` visibility (the cut [`Self::live_cut`] returns)
-    /// resolves through the cell's pending table: a committed batch becomes
-    /// visible at one `Transaction::commit`, so the read sees the batch whole
-    /// or not at all, as native `Transaction::commit` makes it. A cut-read (a
-    /// held checkpoint, a snapshot walk, a relocation view) also promotes
-    /// committed pending entries and filters by its cut; the published floor
-    /// advances only after the insert.
+    /// A live read (the cut [`Self::live_cut`] returns) is native
+    /// `LargeTable::get`: it applies committed pending entries, then answers
+    /// from the LRU before it reads the index. The LRU holds only the value of
+    /// a key's newest applied write: publication skips a stale insert, a
+    /// remove, a relocation-filter drop and a range drop evict, and a refill
+    /// installs only the latest position. A committed batch becomes visible at
+    /// one `Transaction::commit`, so the read sees the batch whole or not at
+    /// all. A cut read (a held checkpoint, a snapshot walk, a relocation view)
+    /// also applies committed pending entries, filters by its cut and serves
+    /// the LRU only when the key is unchanged below it.
     pub(crate) fn get_value(
         &self,
         ks: KeySpace,
@@ -1246,14 +1252,12 @@ impl TableInner {
     /// overlay below the flush frontier, the same hazard a request-time frontier
     /// has), so the durable-copy wait of `flush_relocated` also runs under it.
     ///
-    /// **Bound on the latch hold.** That wait (`WriteCore::await_copies_durable`)
-    /// is at most `8 * durable_cut.lag_ms + config.timeout`, capped at 120 s
-    /// (`COPY_DURABLE_LAG_MULTIPLE`, `COPY_DURABLE_WAIT_CAP`), per chunk; on
-    /// expiry the pass ends with the typed `copies_not_durable` deferral and the
-    /// latch drops with it. While it is held `last_processed` cannot pass `q`,
-    /// so no snapshot store moves the stored cut beyond `q`: a stalled owner
-    /// delays index promotion and the retirement witness that follows the
-    /// stored cut by at most that bound per chunk.
+    /// **The latch hold.** That wait (`WriteCore::await_copies_durable`) has no
+    /// time bound, as native's value WAL sync: it ends when the owners made the
+    /// copies durable, when one fails, or at shutdown. While the latch is held
+    /// `last_processed` cannot pass `q`, so no snapshot store moves the stored
+    /// cut beyond `q`: a slow owner delays index promotion and the retirement
+    /// witness that follows the stored cut.
     pub(crate) fn relocation_view(
         &self,
         ks: KeySpace,
@@ -1544,7 +1548,7 @@ impl TableInner {
                         .ks_config
                         .value_cache_size()
                         .is_some()
-                        .then(|| (key, value.clone())),
+                        .then(|| (key, cached_value(value))),
                 },
                 (RecordKind::Put, None) => {
                     return Err(LocalDbError::new("published put carries no resident value"));
@@ -1671,14 +1675,20 @@ impl TableInner {
         let key = Bytes::copy_from_slice(mutation.key);
         let reduced = context.ks_config.reduced_key_bytes(key.clone());
         match (mutation.kind, mutation.value) {
-            (RecordKind::Put, Some(value)) => self.table.insert(
-                context,
-                reduced,
-                key,
-                mutation.position,
-                value,
-                self.loader.as_ref(),
-            ),
+            (RecordKind::Put, Some(value)) => {
+                let cached = context
+                    .ks_config
+                    .value_cache_size()
+                    .map(|_| cached_value(value));
+                self.table.insert(
+                    context,
+                    reduced,
+                    key,
+                    mutation.position,
+                    cached.as_ref().unwrap_or(value),
+                    self.loader.as_ref(),
+                )
+            }
             (RecordKind::Put, None) => {
                 Err(LocalDbError::new("published put carries no resident value"))
             }
@@ -1797,6 +1807,15 @@ fn drop_index_rows_and_cached_values(
     keys
 }
 
+/// The copy of `value` a value cache keeps. A published value is a slice of its
+/// encoded batch, so caching the slice would keep the whole batch resident while
+/// the cache charges the value alone. `Bytes::into_owned` copies when the slice
+/// owns more than 128 bytes beyond the value, so an entry retains at most its
+/// charge plus 128 bytes. Callers copy before they take a row lock.
+fn cached_value(value: &Bytes) -> Bytes {
+    value.clone().into_owned()
+}
+
 /// An all-empty snapshot container for a directory without a control region.
 fn empty_snapshot(shape: &KeyShape) -> LargeTableContainer<SnapshotEntryData<BatchVersion>> {
     LargeTableContainer {
@@ -1850,10 +1869,6 @@ impl Loader for TableInner {
 
     fn index_scan_reader(&self, position: WalPosition) -> Result<WalRandomRead, LocalDbError> {
         self.loader.index_scan_reader(position)
-    }
-
-    fn validate_index_reader(&self, reader: &WalRandomRead) -> Result<(), LocalDbError> {
-        self.loader.validate_index_reader(reader)
     }
 
     fn flush_supported(&self) -> bool {

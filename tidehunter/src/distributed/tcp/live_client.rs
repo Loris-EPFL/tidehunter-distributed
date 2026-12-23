@@ -498,7 +498,7 @@ impl Drop for LiveWriteQueue {
 struct LeasedPrefix {
     end: u64,
     count: u64,
-    digest: [u8; 32],
+    digest: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -540,11 +540,16 @@ enum PendingTarget {
 ///
 /// It rides the frame's [`Slot`] from seal to release, so the worker keeps no
 /// parallel submission-order deque of its own.
-pub(crate) type LeasedMembers = Vec<(
-    crate::distributed::codec::BatchVersion,
-    usize,
-    crate::distributed::remote_db::write_core::completion::GroupCompletion,
-)>;
+pub(crate) type LeasedMembers = SmallVec<
+    [(
+        crate::distributed::codec::BatchVersion,
+        usize,
+        crate::distributed::remote_db::write_core::completion::GroupCompletion,
+    ); 1],
+>;
+
+/// One frame's receipts, inline for a lone put.
+pub(crate) type Receipts = SmallVec<[super::DurableBatch; 1]>;
 
 /// One reserved frame, from seal until its receipts are released.
 ///
@@ -557,7 +562,7 @@ struct Slot {
     start: u64,
     end: u64,
     prefix: LeasedPrefix,
-    receipts: Vec<super::DurableBatch>,
+    receipts: Receipts,
     members: LeasedMembers,
     deadline: Instant,
     submitted_at: Instant,
@@ -798,7 +803,7 @@ impl Extent {
 
 pub(crate) enum LeasedSubmit {
     Submitted(u64),
-    Deferred(Vec<super::CompleteBatch>),
+    Deferred(crate::distributed::group::FrameBatches),
 }
 
 /// One write of one encoded frame: the identity its CQE returns, where it lands,
@@ -968,7 +973,11 @@ struct PackedPages {
     token: [u8; 16],
     /// Page-aligned absolute start of `buffer`.
     start: u64,
+    /// `buffer[..filled]` holds the page bytes. The rest is initialized memory
+    /// of earlier frames, kept so that an append writes it once, and is never
+    /// read.
     buffer: Vec<u8>,
+    filled: usize,
     /// When writes are resumed, the frames that reach into `buffer` and are not
     /// yet adopted, in order.
     frames: VecDeque<(u64, Arc<crate::distributed::group::LiveFrame>)>,
@@ -993,7 +1002,7 @@ impl PackedPages {
     fn reset(&mut self, token: [u8; 16], start: u64) {
         self.token = token;
         self.start = start;
-        self.buffer.clear();
+        self.filled = 0;
         self.frames.clear();
         self.appended_end = start;
         self.written_end = start;
@@ -1046,7 +1055,7 @@ impl PackedPages {
         lanes: &mut leased_lanes::LeasedLanes,
         assembly: &mut leased_lanes::FrameAssembly,
     ) -> Result<(), super::TcpError> {
-        if self.buffer.is_empty() {
+        if self.filled == 0 {
             if !cursor.is_multiple_of(crate::distributed::group::packed::PACKED_PAGE_BYTES) {
                 return Err(super::TcpError::new(
                     "packed page buffer starts off a page boundary",
@@ -1059,14 +1068,17 @@ impl PackedPages {
                 "packed append moved the write frontier",
             ));
         }
-        let at = self.buffer.len();
+        let at = self.filled;
         let end = at
             .checked_add(frame.len())
             .ok_or_else(|| super::TcpError::new("packed page buffer overflow"))?;
+        // Zeroes only the growth past the high-water mark: the seal writes
+        // every byte of the frame, padding included.
         if self.buffer.len() < end {
             self.buffer.resize(end, 0);
         }
         lanes.seal(frame, assembly, &mut self.buffer[at..end])?;
+        self.filled = end;
         self.appended_end = cursor
             .checked_add(frame.len() as u64)
             .ok_or_else(|| super::TcpError::new("packed frame end overflow"))?;
@@ -1246,8 +1258,9 @@ impl PackedPages {
         let keep_from = crate::distributed::group::packed::page_floor(frontier);
         if keep_from > self.start {
             let drop = usize::try_from(keep_from - self.start).unwrap_or(usize::MAX);
-            let drop = drop.min(self.buffer.len());
-            self.buffer.drain(..drop);
+            let drop = drop.min(self.filled);
+            self.buffer.copy_within(drop..self.filled, 0);
+            self.filled -= drop;
             self.start = keep_from;
             self.drop_frames(keep_from);
         }
@@ -1287,7 +1300,7 @@ impl PackedPages {
     /// them. Bytes past the appended end are not buffered.
     fn buffered(&self, base: u64, len: usize) -> Option<&[u8]> {
         let local = usize::try_from(base.checked_sub(self.start)?).ok()?;
-        let tail = self.buffer.get(local..)?;
+        let tail = self.buffer[..self.filled].get(local..)?;
         Some(&tail[..len.min(tail.len())])
     }
 }
@@ -1772,7 +1785,7 @@ impl super::Client {
     /// An error retains the queue so its buffers and namespace remain owned.
     pub(crate) fn drain_live_writer(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         if !self.live_write_failed {
@@ -1829,7 +1842,7 @@ impl super::Client {
     #[cfg(test)]
     pub(crate) fn close_live_writer(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let deadline = Instant::now() + self.timeout;
@@ -1840,7 +1853,7 @@ impl super::Client {
     /// queue rebind during the close.
     pub(crate) fn close_live_writer_until(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
         deadline: Instant,
     ) -> Result<(), super::TcpError> {
@@ -1939,17 +1952,17 @@ impl LeasedWriter {
             acknowledged: LeasedPrefix {
                 end: start,
                 count: 0,
-                digest: [0; 32],
+                digest: 0,
             },
             reserved: LeasedPrefix {
                 end: start,
                 count: 0,
-                digest: [0; 32],
+                digest: 0,
             },
             adopted: LeasedPrefix {
                 end: start,
                 count: 0,
-                digest: [0; 32],
+                digest: 0,
             },
             closed_at_owner: false,
             declared_through: start,
@@ -2725,7 +2738,7 @@ impl super::Client {
 
     pub(crate) fn wait_leased_control(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let result = self.leased_step(BreakKind::Session, "wait_control", |client| {
@@ -2741,7 +2754,7 @@ impl super::Client {
 
     pub(crate) fn settle_leased_extent(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let started = Instant::now();
@@ -2770,7 +2783,7 @@ impl super::Client {
 
     pub(crate) fn close_leased_extent(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         self.close_leased_extent_inner(released, timeline, false)
@@ -2781,7 +2794,7 @@ impl super::Client {
     /// stall can be attributed to adoption instead of to its own work.
     pub(crate) fn close_leased_extent_for_control(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         self.close_leased_extent_inner(released, timeline, true)
@@ -2789,7 +2802,7 @@ impl super::Client {
 
     fn close_leased_extent_inner(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
         control_wait: bool,
     ) -> Result<(), super::TcpError> {
@@ -3183,7 +3196,7 @@ impl super::Client {
     pub(crate) fn submit_and_drain_leased_group(
         &mut self,
         epoch: u64,
-        batches: Vec<super::CompleteBatch>,
+        batches: impl crate::distributed::group::IntoFrameBatches,
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
     ) -> Result<Vec<super::DurableBatch>, super::TcpError> {
@@ -3197,7 +3210,7 @@ impl super::Client {
         if released.len() != 1 || released[0].0 != id {
             return Err(super::TcpError::new("test group release differs"));
         }
-        Ok(released.remove(0).1)
+        Ok(released.remove(0).1.into_vec())
     }
 
     pub(crate) fn set_worker_wake(&mut self, fd: std::os::fd::RawFd) {
@@ -3758,21 +3771,17 @@ impl super::Client {
     pub(crate) fn attach_leased_members(
         &mut self,
         id: u64,
-        members: LeasedMembers,
-    ) -> Result<(), (LeasedMembers, super::TcpError)> {
+        members: &mut LeasedMembers,
+    ) -> Result<(), super::TcpError> {
         let Some(slot) = self.live_leased.slots.iter_mut().find(|slot| slot.id == id) else {
-            return Err((
-                members,
-                super::TcpError::new("submitted frame has no leased slot"),
-            ));
+            return Err(super::TcpError::new("submitted frame has no leased slot"));
         };
         if slot.frame_len == 0 || !slot.members.is_empty() {
-            return Err((
-                members,
-                super::TcpError::new("leased slot cannot take caller groups"),
+            return Err(super::TcpError::new(
+                "leased slot cannot take caller groups",
             ));
         }
-        slot.members = members;
+        slot.members = std::mem::take(members);
         Ok(())
     }
 
@@ -3788,8 +3797,9 @@ impl super::Client {
 
     /// The caller groups of the frames released since the last call, in the
     /// same order as the receipts that release walk returned.
-    pub(crate) fn take_released_members(&mut self) -> Vec<(u64, LeasedMembers)> {
-        std::mem::take(&mut self.live_leased.released_members)
+    /// Draining keeps the buffer's capacity for the next release walk.
+    pub(crate) fn drain_released_members(&mut self) -> std::vec::Drain<'_, (u64, LeasedMembers)> {
+        self.live_leased.released_members.drain(..)
     }
 
     /// Every caller group this writer still owes an answer for: released but
@@ -3810,7 +3820,7 @@ impl super::Client {
 
     pub(crate) fn progress_leased_flights(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let result = self.progress_leased_flights_inner(released, timeline);
@@ -3825,7 +3835,7 @@ impl super::Client {
     /// poisons the writer for a break the resume healed.
     fn progress_leased_flights_inner(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let mut resumes = 0u32;
@@ -3853,7 +3863,7 @@ impl super::Client {
 
     fn progress_leased_flights_once(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         use crate::distributed::nvmeof::live_io::LiveIoResult;
@@ -4334,7 +4344,7 @@ impl super::Client {
 
     pub(crate) fn drain_leased_flights(
         &mut self,
-        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let result = (|| {
@@ -4632,8 +4642,8 @@ impl super::Client {
             start: cursor,
             end: cursor,
             prefix,
-            receipts: Vec::new(),
-            members: Vec::new(),
+            receipts: Receipts::new(),
+            members: LeasedMembers::new(),
             deadline,
             submitted_at,
             completed: false,
@@ -4858,12 +4868,13 @@ impl super::Client {
     pub(crate) fn submit_leased_group(
         &mut self,
         epoch: u64,
-        batches: Vec<super::CompleteBatch>,
+        batches: impl crate::distributed::group::IntoFrameBatches,
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
         queue_empty: bool,
         sampled: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
+        let batches = batches.into_frame_batches();
         let result =
             self.submit_leased_group_inner(epoch, batches, timeline, owner, queue_empty, sampled);
         if result.is_err() {
@@ -4875,13 +4886,13 @@ impl super::Client {
     fn submit_leased_group_inner(
         &mut self,
         epoch: u64,
-        batches: Vec<super::CompleteBatch>,
+        batches: crate::distributed::group::FrameBatches,
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
         queue_empty: bool,
         sampled: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
-        use crate::distributed::group::LiveFrame;
+        use crate::distributed::group::{LiveFrame, member_block_crc};
         use crate::distributed::nvmeof::live_storage::extend_live_receipt_digest;
         use crate::distributed::write_timeline::WriteTimelineStage as Stage;
         self.ensure_leased_healthy()?;
@@ -5184,7 +5195,7 @@ impl super::Client {
         let position = crate::WalPosition::new(cursor, frame_len as u32);
         let mut prefix = current.reserved;
         prefix.end = end;
-        let mut receipts = Vec::with_capacity(group.batches().len());
+        let mut receipts = Receipts::with_capacity(group.batches().len());
         let receipt_config = self
             .live_leased
             .receipt_config
@@ -5208,12 +5219,16 @@ impl super::Client {
                 .count
                 .checked_add(1)
                 .ok_or_else(|| super::TcpError::new("leased receipt count overflow"))?;
-            prefix.digest = extend_live_receipt_digest(prefix.digest, appended);
+            prefix.digest = extend_live_receipt_digest(
+                prefix.digest,
+                appended,
+                member_block_crc(batch.encoded(), batch.encoded_crc()),
+            );
             receipts.push(receipt);
         }
         #[cfg(test)]
         if std::mem::take(&mut self.live_leased.corrupt_next_digest) {
-            prefix.digest[0] ^= 1;
+            prefix.digest ^= 1;
         }
         if self.frame_packing.is_pack() {
             // Bind the queue before the prefix or this frame's slot exists. A

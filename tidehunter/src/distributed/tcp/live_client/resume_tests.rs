@@ -140,7 +140,7 @@ fn counters(fixture: &Fixture) -> crate::distributed::nvmeof::live_metrics::Live
 /// its batch by version: the sequences are `0..released.len()`, each once.
 fn assert_released_read_back(
     fixture: &Fixture,
-    released: &[(u64, Vec<crate::distributed::tcp::DurableBatch>)],
+    released: &[(u64, crate::distributed::tcp::Receipts)],
 ) {
     let mut receipts: Vec<_> = released.iter().map(|(_, receipts)| receipts[0]).collect();
     receipts.sort_unstable_by_key(|receipt| receipt.appended().version().sequence);
@@ -2123,7 +2123,7 @@ fn current_snapshot(client: &Client) -> ExtentSnapshot {
 fn rollover_with_current_frames(
     fixture: &Fixture,
     client: &mut Client,
-    released: &mut Vec<(u64, Vec<crate::distributed::tcp::DurableBatch>)>,
+    released: &mut Vec<(u64, crate::distributed::tcp::Receipts)>,
     extra: u64,
 ) -> (ExtentSnapshot, ExtentSnapshot) {
     // Four 4 KiB frames fill one 16 KiB extent, so eight fill the first 32 KiB

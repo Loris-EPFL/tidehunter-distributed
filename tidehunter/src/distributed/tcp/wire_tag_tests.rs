@@ -1,6 +1,6 @@
 //! Frozen owner-protocol wire tags. Bincode encodes an enum variant as its
 //! declaration index, so the ordered variant list below *is* the tag table of
-//! protocol 46. Changing it requires a protocol bump.
+//! protocol 47. Changing it requires a protocol bump.
 
 use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, TcpError, WireError, wire_codec};
 use bincode::Options;
@@ -54,7 +54,7 @@ fn variants<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
 
 #[test]
 fn protocol_44_request_tags_are_frozen() {
-    assert_eq!(PROTOCOL, 46);
+    assert_eq!(PROTOCOL, 47);
     assert_eq!(
         variants::<Request>(),
         [
@@ -369,6 +369,40 @@ fn current_file_cap_error_class_round_trips_distinct_from_budget() {
         !budget.is_current_file_cap_exhausted(),
         "code 9 is never confused with the current-file cap"
     );
+}
+
+/// The adoption proof's bytes: fixed little-endian fields, the chain in four.
+#[test]
+fn live_adopted_bytes_are_frozen() {
+    let reply = Response::LiveAdopted(super::LiveAdopted {
+        adoption: crate::distributed::nvmeof::live_storage::LiveAdoption {
+            token: [7; 16],
+            adopted_end: 0x0102,
+            receipt_count: 3,
+            receipt_digest: 0x0405_0607,
+            closed: true,
+        },
+        next: None,
+        profile: super::AdoptProfile {
+            frames: 8,
+            adopt_ns: 9,
+            close_scan_ns: 10,
+            close_scan_bytes: 11,
+        },
+    });
+    let bytes = wire_codec(HARD_FRAME_LIMIT)
+        .serialize(&reply)
+        .expect("encode adoption reply");
+    let mut golden = vec![18, 0, 0, 0];
+    golden.extend_from_slice(&[7; 16]);
+    golden.extend_from_slice(&[2, 1, 0, 0, 0, 0, 0, 0]);
+    golden.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0]);
+    golden.extend_from_slice(&[7, 6, 5, 4]);
+    golden.extend_from_slice(&[1, 0]);
+    for field in [8u64, 9, 10, 11] {
+        golden.extend_from_slice(&field.to_le_bytes());
+    }
+    assert_eq!(bytes, golden);
 }
 
 /// The probe is an additive tag: decode it back and keep its fields, so an old

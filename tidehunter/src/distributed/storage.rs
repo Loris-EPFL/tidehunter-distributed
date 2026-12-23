@@ -1755,7 +1755,7 @@ impl PartitionLog {
                 token: extent.token,
                 adopted_end: start,
                 receipt_count: 0,
-                receipt_digest: [0; 32],
+                receipt_digest: 0,
                 closed: false,
             },
             extent: extent.clone(),
@@ -2555,14 +2555,9 @@ impl PartitionLog {
     ) -> Result<LiveFrameStep, StorageError> {
         let ValidatedLiveFrame { group, crc } = validated;
         for batch in group.batches() {
-            if !matches!(
-                self.references.lookup_conflict(
-                    batch.id(),
-                    batch.version(),
-                    &mut LookupWork::default(),
-                )?,
-                ConflictLookup::Free
-            ) {
+            // A version names one batch. An operation id can return with a new
+            // version: a retry after the coordinator forgot the first one.
+            if self.references.lookup_version(batch.version())?.is_some() {
                 return Err(StorageError::IncompleteLiveFrame);
             }
         }
@@ -2883,7 +2878,8 @@ impl PartitionLog {
                 batch,
                 member_position(position, *offset, batch),
             );
-            receipt_digest = extend_live_receipt_digest(receipt_digest, receipt);
+            receipt_digest =
+                extend_live_receipt_digest(receipt_digest, receipt, group.batch_crc(*offset));
             receipt_count += 1;
             let descriptors: Box<[_]> = batch.record_descriptors().into();
             let batch_credit = credit.take_batch(descriptors.len())?;

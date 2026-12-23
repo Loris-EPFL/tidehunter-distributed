@@ -8,7 +8,6 @@ use super::owner_queue::OwnerQueue;
 use super::publisher_actor::ColdWaiterGuard;
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::codec::ValidatedMutations;
-use crate::distributed::native_publication::UnboundNativePublicationRouting;
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::RecentReceipt;
@@ -41,7 +40,6 @@ struct Segment {
 struct Planned<'a> {
     operation: [u8; 16],
     validated: ValidatedMutations<'a>,
-    routing: Option<UnboundNativePublicationRouting<'a>>,
     owner: usize,
     bytes: usize,
     /// Inputs of the window this plan answers: itself and its duplicates.
@@ -507,16 +505,13 @@ impl WriteCore {
             } else {
                 owner
             };
-            let routing = UnboundNativePublicationRouting::prepare(&self.shape, &validated)
-                .map_err(LocalDbError::component)?;
             // Two complete-batch metadata vectors (slot and owner, each with
-            // the member CRCs) and one routing vector. Values have only the
-            // caller input and one canonical encoding.
+            // the member CRCs) and the reduced keys publication derives. Values
+            // have only the caller input and one canonical encoding.
             let credit = validated
                 .encoded_len()
                 .checked_mul(2)
                 .and_then(|n| n.checked_add(validated.routing_heap_bound()))
-                .and_then(|n| n.checked_add(routing.owned_bytes(&self.shape)?))
                 .and_then(|n| {
                     n.checked_add(mutations.len().checked_mul(
                         2 * (std::mem::size_of::<Mutation>()
@@ -534,7 +529,6 @@ impl WriteCore {
             plans.push(Planned {
                 operation: *operation,
                 validated,
-                routing: Some(routing),
                 owner,
                 bytes: credit,
                 inputs: 1,
@@ -1049,11 +1043,10 @@ impl WriteCore {
                 // Every caller-caused encoding rejection (operation count,
                 // encoded size, unknown or destroyed keyspace, key length,
                 // routing shape, DropCells singleton) was checked by
-                // `validated_mutations`/`validated_relocated` and
-                // `routing.prepare` before allocation above. Remaining
-                // encode/bind errors are internal contract violations on an
-                // already-validated batch and fail-stop rather than leaving an
-                // allocated hole.
+                // `validated_mutations`/`validated_relocated` before allocation
+                // above. Remaining encode errors are internal contract
+                // violations on an already-validated batch and fail-stop rather
+                // than leaving an allocated hole.
                 // Encode the whole validated window before any owner READY.
                 for plan in plans.iter_mut() {
                     let Some(allocation) = &plan.allocation else {
@@ -1075,35 +1068,30 @@ impl WriteCore {
                         sequence: allocation.sequence,
                     };
                     self.write_timeline.batch(plan.operation, version);
-                    let batch = plan
-                        .validated
-                        .encode(
-                            BatchId {
-                                database: self.config.storage.database,
-                                operation: plan.operation,
-                            },
-                            version,
-                        )
-                        .map_err(LocalDbError::component)?
-                        .into_canonical_owned();
+                    // One batch per put, shared by the slot, the owner queue
+                    // and the frame that carries it.
+                    let batch = Arc::new(
+                        plan.validated
+                            .encode(
+                                BatchId {
+                                    database: self.config.storage.database,
+                                    operation: plan.operation,
+                                },
+                                version,
+                            )
+                            .map_err(LocalDbError::component)?,
+                    );
                     self.write_timeline.batch_event(
                         version,
                         WriteTimelineStage::Prepared,
                         None,
                         None,
                     );
-                    let routing = plan
-                        .routing
-                        .take()
-                        .ok_or_else(|| LocalDbError::new("allocation lost its routing token"))?
-                        .bind(&batch)
-                        .map_err(LocalDbError::component)?;
                     let last_mutation = batch
                         .mutation_version(batch.mutations().len() - 1)
                         .ok_or_else(|| LocalDbError::new("empty admitted batch"))?;
                     plan.publication = Some(SlotPublication {
                         batch,
-                        routing,
                         last_mutation,
                     });
                 }
@@ -1144,7 +1132,7 @@ impl WriteCore {
                     let publication = plan.publication.take().ok_or_else(|| {
                         LocalDbError::new("encoded allocation lost its publication payload")
                     })?;
-                    let batch = publication.batch.clone();
+                    let batch = Arc::clone(&publication.batch);
                     let slot = self.sequencer.slot(allocation.sequence);
                     {
                         let mut data = slot.data.lock();
@@ -1180,21 +1168,19 @@ impl WriteCore {
                     // Enter before READY: the worker's dequeue leave cannot precede it.
                     self.write_timeline
                         .wait_enter(WriteWait::OwnerEnqueueToDequeue, 1);
-                    // One W1 wake attempt per READY handoff. It is coalesced when no
-                    // new hint was sent: the worker was not parked (it rechecks the
-                    // queue before parking) or its bounded hint channel was full.
-                    let coalesced = if self.clients[plan.owner].queue.ready(
+                    // One wake per READY handoff to a parked worker. A worker that
+                    // was not parked rechecks its queue before it parks.
+                    let woke = self.clients[plan.owner].queue.ready(
                         allocation.owner_sequence,
                         allocation.sequence,
                         batch,
                         sampled,
-                    ) {
-                        self.wake_owner(plan.owner)?
-                    } else {
-                        true
-                    };
+                    );
+                    if woke {
+                        self.wake_owner(plan.owner)?;
+                    }
                     self.write_timeline
-                        .wait_wake(WriteWait::OwnerEnqueueToDequeue, coalesced);
+                        .wait_wake(WriteWait::OwnerEnqueueToDequeue, !woke);
                 }
                 Ok::<(), LocalDbError>(())
             })();

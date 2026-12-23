@@ -7,7 +7,7 @@ fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = extent.start;
     let mut high_water = 0;
-    let mut digest = [0; 32];
+    let mut digest = 0;
     let mut receipts = Vec::new();
     for (sequence, size) in [5000, 64, 14000, 64, 5000].into_iter().enumerate() {
         let (group, frame) = encoded(&config, vec![sized_batch(&config, sequence as u64, size)]);
@@ -15,7 +15,7 @@ fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
         write(&extent, end, &frame);
         end += frame.len() as u64;
         high_water = high_water.max(frame.len());
-        digest = extend_live_receipt_digest(digest, receipt);
+        digest = chain(digest, &group, &[receipt]);
         receipts.push(receipt);
         let adopted = log
             .adopt_live_extent(authority(&config), extent.token, end, false)
@@ -635,12 +635,15 @@ fn leased_round_validation_publishes_only_the_prefix_before_corruption() {
             let mut end = 0;
             let mut corrupt_start = 0;
             let mut prefix = Vec::new();
+            let mut digest = 0;
             // Frame 7 fails after seven valid frames of the same round.
             for sequence in 0..12 {
                 let (group, mut frame) =
                     encoded(&config, vec![sized_batch(&config, sequence, 64 * 1024)]);
                 if sequence < 7 {
-                    prefix.extend(expected(&config, &group, end, frame.len()));
+                    let receipts = expected(&config, &group, end, frame.len());
+                    digest = chain(digest, &group, &receipts);
+                    prefix.extend(receipts);
                 }
                 if sequence == 7 {
                     corrupt_start = end;
@@ -691,10 +694,6 @@ fn leased_round_validation_publishes_only_the_prefix_before_corruption() {
                 corrupt_start
             );
             assert_eq!(log.receipt_page(0, 16).unwrap(), prefix);
-            let digest = prefix
-                .iter()
-                .copied()
-                .fold([0; 32], extend_live_receipt_digest);
             assert_eq!(
                 log.state
                     .lock()

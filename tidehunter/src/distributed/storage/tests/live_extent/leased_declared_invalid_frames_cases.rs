@@ -3,19 +3,18 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 
 #[test]
 fn leased_declared_invalid_frames_poison_only_the_unvalidated_suffix() {
-    for defect in ["middle", "crc", "epoch", "database", "identity", "version"] {
+    for defect in ["middle", "crc", "epoch", "database", "version"] {
         let (_temp, config, log) = fixture();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
         write(&extent, 0, &frame);
         let mut item = batch(&config, 1);
-        if ["epoch", "database", "identity", "version"].contains(&defect) {
+        if ["epoch", "database", "version"].contains(&defect) {
             let mut id = item.id();
             let mut version = item.version();
             match defect {
                 "epoch" => version.epoch += 1,
                 "database" => id.database = [99; 16],
-                "identity" => id = batch(&config, 0).id(),
                 "version" => version = batch(&config, 0).version(),
                 _ => unreachable!(),
             }
@@ -713,17 +712,18 @@ fn leased_crash_after_reference_publication_recovers_the_same_complete_prefix() 
 #[test]
 fn leased_concurrent_reader_and_control_match_independent_canonical_receipt_digest() {
     use bincode::Options;
-    use blake2::{Blake2b, Digest, digest::consts::U32};
     for _ in 0..8 {
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
         log.attach_frontier(&DurabilityConfig::default()).unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let mut receipts = Vec::new();
+        let mut crcs = Vec::new();
         let mut reference = None;
         for n in 0..3 {
             let (group, frame) = encoded(&config, vec![batch(&config, n)]);
             write(&extent, n * 4096, &frame);
+            crcs.push(crc32fast::hash(group.batches()[0].encoded()));
             let receipt = expected(&config, &group, n * 4096, frame.len())[0];
             reference = Some(
                 group.batches()[0]
@@ -732,19 +732,17 @@ fn leased_concurrent_reader_and_control_match_independent_canonical_receipt_dige
             );
             receipts.push(receipt);
         }
-        let mut independent = [0; 32];
-        for receipt in &receipts {
-            // Independent serializer, not the production digest field arithmetic.
+        let mut independent = 0;
+        for (receipt, crc) in receipts.iter().zip(crcs) {
+            // Independent serializer, not the production field arithmetic.
             let encoding = bincode::DefaultOptions::new()
                 .with_fixint_encoding()
                 .with_little_endian()
-                .serialize(receipt)
+                .serialize(&(receipt.version(), receipt.address(), crc))
                 .unwrap();
-            let mut hash = Blake2b::<U32>::new();
-            hash.update(b"tidehunter-live-extent-receipt-v1");
-            hash.update(independent);
-            hash.update(encoding);
-            independent = hash.finalize().into();
+            let mut hash = crc32fast::Hasher::new_with_initial(independent);
+            hash.update(&encoding);
+            independent = hash.finalize();
         }
         let barrier = std::sync::Barrier::new(3);
         std::thread::scope(|scope| {

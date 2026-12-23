@@ -13,229 +13,66 @@
 //! failure after durable authority requires recovery, even when the index
 //! transaction drops every staged entry; it cannot abort that durable batch.
 
-use super::codec::{CodecError, CompleteBatch, Mutation, ValidatedMutations};
+use super::codec::{CodecError, CompleteBatch, Mutation};
 use super::hybrid::location::LocationTable;
 use super::hybrid::position::VersionPosition;
 use super::hybrid::table::{HybridTable, PublishedMutation};
-use super::storage::{AppendedBatch, DurableBatch, LocalDbError};
-use super::types::{BatchId, BatchVersion, PayloadDigest, PhysicalValueAddress, RecordDescriptor};
-use crate::cell::CellId;
-use crate::key_shape::{KeyIndexing, KeyShape, KeySpace};
-use minibytes::Bytes;
+use super::storage::{DurableBatch, LocalDbError};
+use super::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
 use smallvec::SmallVec;
 use std::convert::Infallible;
 use std::fmt;
 
-/// Version-free routing for an immutable validated input. Borrowing the exact
-/// mutation slice prevents caller changes between preflight and encoding.
-pub(crate) struct UnboundNativePublicationRouting<'a> {
-    shape: &'a KeyShape,
-    mutations: &'a [Mutation],
-    routes: Vec<MemberRoute>,
-    drop_cells: bool,
-}
-
-/// One point member's routing: its keyspace, its native reduced key, and the
-/// CRC-32 of its entry payload computed once at encode time (never while the
-/// publication actor inserts it).
-struct MemberRoute {
-    keyspace: KeySpace,
-    reduced_key: Bytes,
-    payload_crc: u32,
-}
-
-impl<'a> UnboundNativePublicationRouting<'a> {
-    pub(crate) fn prepare(
-        shape: &'a KeyShape,
-        validated: &ValidatedMutations<'a>,
-    ) -> Result<Self, NativePublicationError> {
-        Self::from_mutations(shape, validated.mutations())
+/// Publish one complete batch into the coordinator's native index: insert
+/// every member at its version-carrying position, or apply a `DropCells`
+/// range at this version. One call per batch, so no reader observes a
+/// partially inserted batch. The per-member payload CRCs were computed at
+/// encode time, so this path does no O(value) work under the lock.
+///
+/// The batch is one this process validated and encoded; untrusted bytes must
+/// pass `CompleteBatch::decode` first.
+pub(crate) fn publish(
+    batch: &CompleteBatch,
+    durable: DurableBatch,
+    table: &HybridTable,
+) -> Result<(), NativePublicationError<LocalDbError>> {
+    let receipt = durable.appended();
+    // The receipt must name this batch and this version: anything else is a
+    // substitution.
+    let version = batch.version();
+    if receipt.id() != batch.id()
+        || receipt.version() != version
+        || receipt.digest() != batch.digest()
+    {
+        return Err(NativePublicationError::ReceiptMismatch);
     }
-
-    fn from_mutations(
-        shape: &'a KeyShape,
-        mutations: &'a [Mutation],
-    ) -> Result<Self, NativePublicationError> {
-        // A DropCells singleton has no point member; codec validation already
-        // rejected it in a mixed batch.
-        if matches!(mutations, [Mutation::DropCells { .. }]) {
-            return Ok(Self {
-                shape,
-                mutations,
-                routes: Vec::new(),
-                drop_cells: true,
-            });
-        }
-        let mut routes = Vec::with_capacity(mutations.len());
-        for mutation in mutations {
-            routes.push(route_mutation(shape, mutation)?);
-        }
-        Ok(Self {
-            shape,
-            mutations,
-            routes,
-            drop_cells: false,
-        })
+    // Every flush and promotion cut is at most the applied prefix, so a
+    // version at or above it is above everything its cells have flushed or
+    // promoted. The prefix cannot pass this version before this publication
+    // returns. Recovery replays in version order and does not come here.
+    debug_assert!(
+        version >= table.cuts().applied(),
+        "published version {version:?} is below the applied prefix {:?}",
+        table.cuts().applied(),
+    );
+    if let Some((keyspace, first, last)) = batch.drop_cells() {
+        return table
+            .drop_cells(keyspace, first.clone(), last.clone(), version)
+            .map_err(NativePublicationError::Install);
     }
-
-    pub(crate) fn owned_bytes(&self, shape: &KeyShape) -> Option<usize> {
-        routing_owned_bytes(&self.routes, self.routes.capacity(), shape)
+    if batch.is_relocated() {
+        // A copy is never indexed at its own version: that would override a
+        // later write of the key with the stale value (native replay skips
+        // relocated records the same way). Its bytes still count toward the
+        // snapshot cadence, as native counts them in its WAL position.
+        return table
+            .insert_published(&[], u64::from(receipt.address().len))
+            .map_err(NativePublicationError::Install);
     }
-
-    pub(crate) fn bind(
-        mut self,
-        batch: &CompleteBatch,
-    ) -> Result<NativePublicationRouting, NativePublicationError> {
-        // Count and ordered mutation equality bind the preallocation token to
-        // the actual canonical batch. A reordered, substituted or truncated
-        // batch can never reuse trusted routing merely because its size fits.
-        if !std::ptr::eq(self.mutations, batch.mutations()) && self.mutations != batch.mutations() {
-            return Err(NativePublicationError::ReceiptMismatch);
-        }
-        if !std::ptr::eq(self.mutations, batch.mutations()) {
-            // Caller slices may be tiny views of arbitrarily large allocations.
-            // Rebase only borrowed reduced keys onto the encoded batch and
-            // retain already computed hashes. No values are copied, and neither
-            // routing hashes nor canonical checksums are recomputed.
-            for (route, mutation) in self.routes.iter_mut().zip(batch.mutations()) {
-                let shape = self.shape.ks(route.keyspace);
-                if !matches!(shape.key_indexing(), KeyIndexing::Hash)
-                    && let Some(key) = mutation.point_key()
-                {
-                    route.reduced_key = shape.reduced_key_bytes(key.clone());
-                }
-            }
-        }
-        // One CRC pass per member runs here, in the caller's encode phase, so
-        // `publish` does no O(value bytes) work while the publication actor
-        // runs it.
-        for (index, route) in self.routes.iter_mut().enumerate() {
-            let reference = batch
-                .record_reference(batch_address_of(batch), index)
-                .map_err(NativePublicationError::Codec)?;
-            route.payload_crc = member_payload_crc(batch, &reference.descriptor)?;
-        }
-        Ok(NativePublicationRouting {
-            id: batch.id(),
-            version: batch.version(),
-            digest: batch.digest(),
-            routes: self.routes,
-            drop_cells: self.drop_cells,
-        })
-    }
-}
-
-fn routing_owned_bytes(routes: &[MemberRoute], capacity: usize, shape: &KeyShape) -> Option<usize> {
-    routes.iter().try_fold(
-        capacity.checked_mul(std::mem::size_of::<MemberRoute>())?,
-        |bytes, route| {
-            // Only a hash-indexed keyspace owns a newly allocated reduced key;
-            // a fixed/reduced key is a zero-copy slice of the batch's key.
-            if matches!(shape.ks(route.keyspace).key_indexing(), KeyIndexing::Hash) {
-                bytes
-                    .checked_add(route.reduced_key.len())?
-                    .checked_add(super::codec::ROUTING_HASH_OWNER_BYTES)
-            } else {
-                Some(bytes)
-            }
-        },
-    )
-}
-
-/// Routing retained from local preflight through durable publication. Values
-/// still belong to the canonical batch; this token never establishes durability.
-pub(crate) struct NativePublicationRouting {
-    id: BatchId,
-    version: BatchVersion,
-    digest: PayloadDigest,
-    routes: Vec<MemberRoute>,
-    drop_cells: bool,
-}
-
-impl NativePublicationRouting {
-    /// Only authority-local batches already constructed/decoded with this shape.
-    /// Untrusted bytes must pass CompleteBatch::decode before reaching here.
-    #[cfg(test)]
-    pub(crate) fn prepare(
-        shape: &KeyShape,
-        batch: &CompleteBatch,
-    ) -> Result<Self, NativePublicationError> {
-        UnboundNativePublicationRouting::from_mutations(shape, batch.mutations())?.bind(batch)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn owned_bytes(&self, shape: &KeyShape) -> Option<usize> {
-        routing_owned_bytes(&self.routes, self.routes.capacity(), shape)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn key_count(&self) -> usize {
-        self.routes.len()
-    }
-
-    /// Publish one complete batch into the coordinator's native index: insert
-    /// every member at its version-carrying position, or apply a `DropCells`
-    /// range at this version. One call per batch, so no reader observes a
-    /// partially inserted batch. The per-member payload CRCs were computed at
-    /// encode time, so this path does no O(value) work under the lock.
-    pub(crate) fn publish(
-        self,
-        batch: &CompleteBatch,
-        durable: DurableBatch,
-        table: &HybridTable,
-    ) -> Result<(), NativePublicationError<LocalDbError>> {
-        let receipt = durable.appended();
-        if !self.matches(batch, receipt) {
-            return Err(NativePublicationError::ReceiptMismatch);
-        }
-        // Every flush and promotion cut is at most the applied prefix, so a
-        // version at or above it is above everything its cells have flushed or
-        // promoted. The prefix cannot pass this version before this publication
-        // returns. Recovery replays in version order and does not come here.
-        debug_assert!(
-            self.version >= table.cuts().applied(),
-            "published version {:?} is below the applied prefix {:?}",
-            self.version,
-            table.cuts().applied(),
-        );
-        if let Some((keyspace, first, last)) = batch.drop_cells() {
-            return table
-                .drop_cells(keyspace, first.clone(), last.clone(), self.version)
-                .map_err(NativePublicationError::Install);
-        }
-        if batch.is_relocated() {
-            // A copy is never indexed at its own version: that would override a
-            // later write of the key with the stale value (native replay skips
-            // relocated records the same way). Its bytes still count toward the
-            // snapshot cadence, as native counts them in its WAL position.
-            return table
-                .insert_published(&[], u64::from(receipt.address().len))
-                .map_err(NativePublicationError::Install);
-        }
-        let members = published_members(
-            &self.routes,
-            batch,
-            self.version,
-            receipt.address(),
-            table.locations(),
-        )?;
-        table
-            .insert_published(&members, u64::from(receipt.address().len))
-            .map_err(NativePublicationError::Install)
-    }
-
-    /// The durable receipt, the canonical batch and this routing must name one
-    /// batch, one version and one member set. Anything else is a substitution.
-    fn matches(&self, batch: &CompleteBatch, receipt: AppendedBatch) -> bool {
-        receipt.id() == self.id
-            && receipt.version() == self.version
-            && receipt.digest() == self.digest
-            && batch.id() == self.id
-            && batch.version() == self.version
-            && batch.digest() == self.digest
-            && self.drop_cells == batch.drop_cells().is_some()
-            && (self.drop_cells || self.routes.len() == batch.mutations().len())
-    }
+    let members = published_members(batch, version, receipt.address(), table.locations())?;
+    table
+        .insert_published(&members, u64::from(receipt.address().len))
+        .map_err(NativePublicationError::Install)
 }
 
 /// The index rows one complete batch inserts, in batch order. Every position
@@ -244,7 +81,6 @@ impl NativePublicationRouting {
 /// CRC-32 of its payload computed at encode time, which a reader verifies
 /// without the `BatchId` that the member's identity checksum needs.
 fn published_members<'a, E>(
-    routes: &[MemberRoute],
     batch: &'a CompleteBatch,
     version: BatchVersion,
     address: PhysicalValueAddress,
@@ -260,13 +96,11 @@ fn published_members<'a, E>(
         })?;
     let mut members = SmallVec::with_capacity(batch.mutations().len());
     for (index, mutation) in batch.mutations().iter().enumerate() {
-        let route = routes
-            .get(index)
-            .ok_or(NativePublicationError::ReceiptMismatch)?;
         let reference = batch
             .record_reference(address, index)
             .map_err(NativePublicationError::Codec)?;
         let descriptor = reference.descriptor;
+        let payload_crc = member_payload_crc(batch, &descriptor)?;
         let key = mutation
             .point_key()
             .ok_or(NativePublicationError::InvalidRouting)?;
@@ -280,7 +114,7 @@ fn published_members<'a, E>(
                 address,
                 descriptor.operation_index,
                 descriptor,
-                route.payload_crc,
+                payload_crc,
             )
             .map_err(NativePublicationError::Position)?,
             value: match mutation {
@@ -317,27 +151,11 @@ pub(crate) fn member_positions(
     Ok(positions)
 }
 
-/// A synthetic address that only satisfies `record_reference`'s length check.
-/// Member offsets are batch-relative, so a member's payload CRC does not depend
-/// on where the frame lives in its owner's WAL.
-fn batch_address_of(batch: &CompleteBatch) -> PhysicalValueAddress {
-    let len = batch
-        .encoded()
-        .len()
-        .saturating_add(crate::crc::CrcFrame::CRC_HEADER_LENGTH);
-    PhysicalValueAddress {
-        partition: 0,
-        segment_generation: 0,
-        offset: 0,
-        len: u32::try_from(len).unwrap_or(u32::MAX),
-    }
-}
-
 /// CRC-32 over one member's native entry bytes, after its member header.
-fn member_payload_crc(
+fn member_payload_crc<E>(
     batch: &CompleteBatch,
     descriptor: &RecordDescriptor,
-) -> Result<u32, NativePublicationError> {
+) -> Result<u32, NativePublicationError<E>> {
     // A batch built in this process already hashed the entry.
     if let Some(crc) = batch.member_crc(descriptor.operation_index) {
         return Ok(crc);
@@ -353,34 +171,6 @@ fn member_payload_crc(
     let mut crc = crc32fast::Hasher::new();
     crc.update(payload);
     Ok(crc.finalize())
-}
-
-fn route_mutation(
-    shape: &KeyShape,
-    mutation: &Mutation,
-) -> Result<MemberRoute, NativePublicationError> {
-    let keyspace = mutation.keyspace();
-    let descriptor = shape.ks(keyspace);
-    let Some(key) = mutation.point_key() else {
-        return Err(NativePublicationError::InvalidRouting);
-    };
-    if let KeyIndexing::Reduction(_, range) = descriptor.key_indexing()
-        && (range.start > range.end || range.end > key.len())
-    {
-        return Err(NativePublicationError::InvalidRouting);
-    }
-    let reduced_key = descriptor.reduced_key_bytes(key.clone());
-    if let CellId::Bytes(prefix) = descriptor.first_cell()
-        && reduced_key.len() < prefix.len()
-    {
-        return Err(NativePublicationError::InvalidRouting);
-    }
-    Ok(MemberRoute {
-        keyspace,
-        reduced_key,
-        // Filled by `bind` from the encoded batch, where no lock is held.
-        payload_crc: 0,
-    })
 }
 
 #[derive(Debug)]
