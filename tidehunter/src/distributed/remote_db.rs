@@ -1911,20 +1911,20 @@ impl RemoteDatabase {
         // the device limits, TCP has no MR/QP limit.
         let mut archive_budget = None;
         if let Some(pool) = live_pool.as_ref() {
-            // Ask every owner at once. The first transport in endpoint order
+            // Ask every owner at once. The first fabric in endpoint order
             // sizes the archive budget.
-            let transports = endpoint_map(&mut clients, |_, client| {
+            let fabrics = endpoint_map(&mut clients, |_, client| {
                 if !client.live_nvme_configured() {
                     return Ok(None);
                 }
                 client
                     .open_live_exports(epoch)
                     .map_err(pending_read::transport_error)?;
-                Ok(client.live_transport())
+                Ok(client.live_fabric())
             })?;
-            if let Some(transport) = transports.into_iter().flatten().next() {
+            if let Some((transport, address, service)) = fabrics.into_iter().flatten().next() {
                 archive_budget = pool
-                    .resource_budget(transport)
+                    .resource_budget(transport, (&address, service))
                     .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
             }
             // The owner removes previous-epoch archive subsystems and the

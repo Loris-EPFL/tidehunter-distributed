@@ -1661,9 +1661,8 @@ impl StorageNode {
         }
         inventory.live_target_configured = true;
         inventory.set_archive_budget(
-            super::nvmeof::target_accounting::ArchiveBudget::for_transport(Some(
-                target.transport(),
-            )),
+            super::nvmeof::target_accounting::ArchiveBudget::of_export(Some(target.export()))
+                .map_err(TcpError::component)?,
         );
         *slot = Some(target);
         Ok(())

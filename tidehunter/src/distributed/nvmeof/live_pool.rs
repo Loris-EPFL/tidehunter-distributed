@@ -16,7 +16,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 mod rdma;
-pub(crate) use rdma::{ControllerResourceBudget, controller_resources, probe_rdma_budget};
+pub(crate) use rdma::{
+    ControllerResourceBudget, controller_resources, local_address_to, probe_rdma_budget,
+};
 
 #[cfg(test)]
 mod tests;
@@ -1093,18 +1095,21 @@ impl LiveControllerPool {
 
     /// The initiator device budget for `transport`, or `None` when the
     /// transport has no MR/QP limit (TCP). The archive open uses the same
-    /// budget and accounting as the live controller pool.
+    /// budget and accounting as the live controller pool. The device is the
+    /// one that serves the route to the first target asked about, `peer`.
     pub(crate) fn resource_budget(
         &self,
         transport: NvmeofTransport,
+        peer: (&str, u16),
     ) -> io::Result<Option<ControllerResourceBudget>> {
-        self.resolve_resource_budget(transport)
+        self.resolve_resource_budget(transport, peer)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn resolve_resource_budget(
         &self,
         transport: NvmeofTransport,
+        peer: (&str, u16),
     ) -> io::Result<Option<ControllerResourceBudget>> {
         if let Some(budget) = self.resource_budget {
             return Ok(Some(budget));
@@ -1112,14 +1117,16 @@ impl LiveControllerPool {
         if transport != NvmeofTransport::Rdma {
             return Ok(None);
         }
-        let cached = self.rdma_budget.get_or_init(|| match probe_rdma_budget() {
-            Ok(Some(budget)) => Ok(budget),
-            Ok(None) => Err((
-                io::ErrorKind::NotFound,
-                "RDMA controller budget unavailable: no RDMA device".to_owned(),
-            )),
-            Err(error) => Err((error.kind(), error.to_string())),
-        });
+        let cached =
+            self.rdma_budget
+                .get_or_init(|| match probe_rdma_budget(local_address_to(peer)) {
+                    Ok(Some(budget)) => Ok(budget),
+                    Ok(None) => Err((
+                        io::ErrorKind::NotFound,
+                        "RDMA controller budget unavailable: no RDMA device".to_owned(),
+                    )),
+                    Err(error) => Err((error.kind(), error.to_string())),
+                });
         match cached {
             Ok(budget) => Ok(Some(*budget)),
             Err((kind, message)) => Err(io::Error::new(*kind, message.clone())),
@@ -1156,7 +1163,8 @@ impl LiveControllerPool {
         LivePoolAcquisition,
         LivePoolTimings,
     )> {
-        let resource_budget = self.resolve_resource_budget(target.transport)?;
+        let resource_budget =
+            self.resolve_resource_budget(target.transport, (&target.address, target.service))?;
         self.enforce_adopt_budget(resource_budget)?;
         // One controller serves every namespace of a subsystem. Identity names
         // the subsystem, not the member that triggered this acquisition; the
