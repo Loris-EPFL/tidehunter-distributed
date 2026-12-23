@@ -4676,19 +4676,28 @@ fn archive_open_refuses_a_marked_truncated_sealed_file() {
         .set_len(4096)
         .unwrap();
     let geometry = LiveQueueGeometry::default();
-    let error = archive_exchange_error(
-        &node,
-        Request::OpenLiveArchive {
-            epoch: 2,
-            geometry,
-            archive_shards: 1,
-            write_geometry: geometry,
-        },
-    );
+    let refusal = || {
+        archive_exchange_error(
+            &node,
+            Request::OpenLiveArchive {
+                epoch: 2,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        )
+        .to_string()
+    };
+    // The first open takes the listing of the fence, so the export check
+    // refuses the file; a retry lists again and the listing refuses it.
+    let error = refusal();
     assert!(
-        error
-            .to_string()
-            .contains("marked sealed WAL file has invalid geometry"),
+        error.contains("WAL backing file identity, size or allocation changed"),
+        "a file truncated after the fence must be refused, not skipped: {error}"
+    );
+    let error = refusal();
+    assert!(
+        error.contains("marked sealed WAL file has invalid geometry"),
         "a marked truncated file must be refused, not skipped: {error}"
     );
 }
@@ -4894,6 +4903,70 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         assert!(ready.entry_count > 0, "retry must rebuild the snapshot");
         live_fencing::shutdown(&reopened, 3);
     }
+}
+
+#[test]
+fn a_fence_and_its_archive_open_list_and_stat_each_retained_file_once() {
+    let temp = tempdir::TempDir::new("archive-one-listing").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path());
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    node.stop_file_preparers_for_test();
+    // Three listing pages of 256 files.
+    const FILES: u64 = 3 * 256;
+    let epoch_dir = config.root.join("epoch_0000000000000001");
+    let file_bytes = config.partition.wal_file_bytes as usize;
+    for index in 0..FILES {
+        fs::write(
+            epoch_dir.join(format!("wal_{index:016x}")),
+            vec![0u8; file_bytes],
+        )
+        .unwrap();
+    }
+    node.with_lifecycle(|inventory, slot| {
+        NodeInventory::seal_epoch(inventory, slot, 1, |_| Ok(()))
+    })
+    .unwrap();
+    let listing_counts =
+        || node.with_lifecycle(|inventory, _| inventory.sealed_log_for_test(1).listing_counts());
+    let before = listing_counts();
+    let Response::Status(_) = live_fencing::extent_exchange(
+        &node,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+        },
+    ) else {
+        panic!("expected fence status");
+    };
+    let fenced = listing_counts();
+    assert_eq!(
+        (fenced.0 - before.0, fenced.1 - before.1),
+        (1, FILES),
+        "the fence report reads the directory once and stats each file once"
+    );
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(ready.entry_count, FILES);
+    assert_eq!(
+        listing_counts(),
+        fenced,
+        "the archive open takes the listing of the fence"
+    );
+    live_fencing::shutdown(&node, 2);
 }
 
 #[test]

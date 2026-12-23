@@ -618,6 +618,12 @@ pub struct PartitionLog {
     /// Bytes read from WAL files by recovery and page scans.
     #[cfg(test)]
     scan_read_bytes: AtomicU64,
+    /// Directory reads that list WAL files, and the file `stat`s of the
+    /// archive listing. Relaxed: test counters, they order nothing.
+    #[cfg(test)]
+    listing_scans: AtomicU64,
+    #[cfg(test)]
+    listing_stats: AtomicU64,
     // Appended/synced frontier of the durability layer. Set once by the node's
     // control owner, which also owns the single syncer thread. Appends publish
     // into it under `state`, so the frontier follows WAL order exactly.
@@ -824,6 +830,10 @@ impl PartitionLog {
             replay_decodes: AtomicU64::new(0),
             #[cfg(test)]
             scan_read_bytes: AtomicU64::new(0),
+            #[cfg(test)]
+            listing_scans: AtomicU64::new(0),
+            #[cfg(test)]
+            listing_stats: AtomicU64::new(0),
             frontier: std::sync::OnceLock::new(),
             sync_profile: Mutex::new(StorageWriteProfile::default()),
             persistence: Mutex::new(()),
@@ -3687,12 +3697,35 @@ impl PartitionLog {
         &self,
         file_index: u64,
     ) -> Result<super::nvmeof::live_storage::LiveWalSegment, StorageError> {
-        let config = self.config();
-        let path = config.layout().wal_file_name(
-            &self.path,
-            crate::wal::position::WalFileId::from_u64(file_index),
-        );
+        let path = self.live_file_path(file_index);
         let metadata = fs::metadata(&path)?;
+        self.live_segment_of(file_index, path, &metadata)
+    }
+
+    /// The `lstat` of one WAL file, `None` when it is gone.
+    pub(crate) fn live_file_metadata(
+        &self,
+        file_index: u64,
+    ) -> Result<Option<(PathBuf, fs::Metadata)>, StorageError> {
+        #[cfg(test)]
+        self.listing_stats.fetch_add(1, Ordering::Relaxed);
+        let path = self.live_file_path(file_index);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => Ok(Some((path, metadata))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The namespace segment of the WAL file at `path` that `metadata`
+    /// describes.
+    pub(crate) fn live_segment_of(
+        &self,
+        file_index: u64,
+        path: PathBuf,
+        metadata: &fs::Metadata,
+    ) -> Result<super::nvmeof::live_storage::LiveWalSegment, StorageError> {
+        let config = self.config();
         if metadata.len() != config.wal_file_bytes || !metadata.len().is_multiple_of(4096) {
             return Err(StorageError::Invalid("invalid live namespace geometry"));
         }
@@ -4099,6 +4132,46 @@ impl PartitionLog {
         self.references.receipt_page(start, limit)
     }
 
+    /// The indices of the WAL files that no retirement removed or is removing,
+    /// ascending: one directory read, no `stat` of a file. A log holds up to
+    /// thousands of files, and a paged listing would read the directory again
+    /// for every page.
+    pub(crate) fn retained_file_indices(&self) -> Result<Vec<u64>, StorageError> {
+        #[cfg(test)]
+        self.listing_scans.fetch_add(1, Ordering::Relaxed);
+        let mut indices = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            if let Some(id) = wal_file_id(&entry?)? {
+                indices.push(id);
+            }
+        }
+        indices.sort_unstable();
+        let file_bytes = self.config().wal_file_bytes;
+        {
+            let state = self.state.lock();
+            if let Some(root) = state.wal_root.as_ref() {
+                indices.retain(|id| {
+                    let start = id.saturating_mul(file_bytes);
+                    !root.retired.contains(start)
+                        && !root
+                            .cleanup_pending
+                            .iter()
+                            .any(|entry| entry.start == start)
+                });
+            }
+        }
+        Ok(indices)
+    }
+
+    /// Directory reads and file `stat`s of the archive listing so far.
+    #[cfg(test)]
+    pub(crate) fn listing_counts(&self) -> (u64, u64) {
+        (
+            self.listing_scans.load(Ordering::Relaxed),
+            self.listing_stats.load(Ordering::Relaxed),
+        )
+    }
+
     /// Existing file offsets in bounded sorted pages, not an ownership proof.
     pub fn wal_file_page(
         &self,
@@ -4109,6 +4182,8 @@ impl PartitionLog {
             return Err(StorageError::Invalid("invalid WAL file page limit"));
         }
         let mut result = Vec::with_capacity(limit);
+        #[cfg(test)]
+        self.listing_scans.fetch_add(1, Ordering::Relaxed);
         for entry in fs::read_dir(&self.path)? {
             let entry = entry?;
             let Some((id, _)) = wal_file_entry(&entry, self.config())? else {
@@ -4613,6 +4688,20 @@ fn wal_file_entry(
     entry: &fs::DirEntry,
     config: &PartitionConfig,
 ) -> Result<Option<(u64, u64)>, StorageError> {
+    let Some(id) = wal_file_id(entry)? else {
+        return Ok(None);
+    };
+    let metadata = entry.metadata()?;
+    if !entry.file_type()?.is_file() || metadata.len() > config.wal_file_bytes {
+        return Err(StorageError::Invalid("invalid WAL file"));
+    }
+    id.checked_mul(config.wal_file_bytes)
+        .ok_or(StorageError::Invalid("WAL file offset overflow"))?;
+    Ok(Some((id, metadata.len())))
+}
+
+/// The file index a log directory entry names, `None` for another file.
+fn wal_file_id(entry: &fs::DirEntry) -> Result<Option<u64>, StorageError> {
     let name = entry.file_name();
     let name = name
         .to_str()
@@ -4630,15 +4719,9 @@ fn wal_file_entry(
     {
         return Err(StorageError::Invalid("noncanonical WAL filename"));
     }
-    let id =
-        u64::from_str_radix(name, 16).map_err(|_| StorageError::Invalid("invalid WAL filename"))?;
-    let metadata = entry.metadata()?;
-    if !entry.file_type()?.is_file() || metadata.len() > config.wal_file_bytes {
-        return Err(StorageError::Invalid("invalid WAL file"));
-    }
-    id.checked_mul(config.wal_file_bytes)
-        .ok_or(StorageError::Invalid("WAL file offset overflow"))?;
-    Ok(Some((id, metadata.len())))
+    u64::from_str_radix(name, 16)
+        .map(Some)
+        .map_err(|_| StorageError::Invalid("invalid WAL filename"))
 }
 
 fn highest_wal_end(path: &Path, config: &PartitionConfig) -> Result<u64, StorageError> {
