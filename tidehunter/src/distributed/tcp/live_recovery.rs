@@ -144,34 +144,6 @@ impl RecoveryControl {
 }
 
 impl Client {
-    /// Replay whole WAL groups. `next` is a WAL byte offset, not a receipt ordinal.
-    /// Runs during bounded open/recovery, never on the shared read reactor. A
-    /// failed page fail-stops the client.
-    pub fn replay_live_wal_page(
-        &mut self,
-        authority_epoch: u64,
-        source_epoch: u64,
-        from: u64,
-        limit: usize,
-        require_end: u64,
-    ) -> Result<RecoveryPage, TcpError> {
-        let timeout = self
-            .live_config
-            .as_ref()
-            .map_or(Duration::from_secs(30), |config| {
-                Duration::from_millis(config.connect_timeout_ms)
-            });
-        let control = RecoveryControl::new(timeout);
-        self.replay_live_wal_page_controlled(
-            authority_epoch,
-            source_epoch,
-            from,
-            limit,
-            require_end,
-            &control,
-        )
-    }
-
     pub(crate) fn replay_live_wal_page_controlled(
         &mut self,
         authority_epoch: u64,
