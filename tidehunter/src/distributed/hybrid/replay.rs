@@ -47,7 +47,7 @@ use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescri
 use crate::key_shape::KeySpace;
 use crate::wal_replay::{ReplayFrame, ReplaySource};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -128,21 +128,24 @@ pub(crate) fn stream_starts(
     live_streams: &[(u32, u64)],
     fragment_bytes: u64,
 ) -> Result<(Vec<StreamStart>, u64), ReplaySourceError> {
+    // Sets: both lists hold one entry per retained stream, up to the bound.
+    let stored: HashSet<(u32, u64)> = fronts
+        .iter()
+        .map(|front| (front.partition, front.generation))
+        .collect();
     for &(partition, generation) in live_streams {
-        if !fronts
-            .iter()
-            .any(|front| front.partition == partition && front.generation == generation)
-        {
+        if !stored.contains(&(partition, generation)) {
             return Err(ReplaySourceError::MissingFront {
                 partition,
                 generation,
             });
         }
     }
+    let live: HashSet<(u32, u64)> = live_streams.iter().copied().collect();
     let mut skipped_dead = 0;
     let mut starts = Vec::with_capacity(fronts.len());
     for front in fronts {
-        if !live_streams.contains(&(front.partition, front.generation)) {
+        if !live.contains(&(front.partition, front.generation)) {
             skipped_dead += 1;
             continue;
         }
@@ -212,6 +215,9 @@ impl PrefetchedPages<'_, '_, '_> {
         let Some(generation) = self.starts.get(self.started).map(|start| start.generation) else {
             return Ok(());
         };
+        // Applying the generation before this one is local work: it must not
+        // count against the owner deadline.
+        self.control.progressed();
         while let Some(&stream) = self.starts.get(self.started) {
             if stream.generation != generation {
                 break;
@@ -268,9 +274,10 @@ impl OwnerPages for PrefetchedPages<'_, '_, '_> {
     ) -> Result<RecoveryPage, ReplaySourceError> {
         let index = self
             .starts
-            .iter()
-            .position(|start| (start.partition, start.generation) == (partition, generation))
-            .ok_or(ReplaySourceError::UnknownPartition(partition))?;
+            .binary_search_by_key(&(generation, partition), |start| {
+                (start.generation, start.partition)
+            })
+            .map_err(|_| ReplaySourceError::UnknownPartition(partition))?;
         if limit != self.page_limit {
             return Err(ReplaySourceError::InvalidPage(
                 "replay page limit changed between requests",

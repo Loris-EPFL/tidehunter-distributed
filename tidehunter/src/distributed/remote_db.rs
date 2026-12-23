@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 pub(crate) use std::collections::VecDeque;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 #[cfg(test)]
@@ -2347,47 +2347,50 @@ impl RemoteDatabase {
         // yet snapshotted) replays from its start. Batches below the loaded
         // region's cut are read again and dropped by the replay merge.
         let mut live_streams = Vec::new();
+        // One entry per retained stream, up to the bound: looked up, not
+        // scanned.
+        let opened_fronts: HashMap<(u32, u64), StreamFront> = table
+            .opened_fronts()
+            .iter()
+            .map(|front| ((front.partition, front.generation), *front))
+            .collect();
+        let complete_tails: HashSet<(u32, u64, u64)> = owner_tails
+            .iter()
+            .filter(|tail| tail.complete)
+            .map(|tail| (tail.partition, tail.generation, tail.durable_end))
+            .collect();
         // The retained streams that still hold a batch to replay.
         let mut pending_fronts = Vec::new();
         let mut pending_streams = Vec::new();
         for (node, partition) in partitions.iter().enumerate() {
             for generation in histories[node].iter().copied() {
                 live_streams.push((*partition, generation));
-                let front =
-                    match table.opened_fronts().iter().find(|front| {
-                        front.partition == *partition && front.generation == generation
-                    }) {
-                        Some(front) => *front,
-                        None => {
-                            recovery_stats.old_generation_replayed_from_zero += 1;
-                            StreamFront {
-                                partition: *partition,
-                                generation,
-                                replay_from: 0,
-                            }
+                let front = match opened_fronts.get(&(*partition, generation)) {
+                    Some(front) => *front,
+                    None => {
+                        recovery_stats.old_generation_replayed_from_zero += 1;
+                        StreamFront {
+                            partition: *partition,
+                            generation,
+                            replay_from: 0,
                         }
-                    };
+                    }
+                };
                 // A final tail at the stored front: every batch of the stream
                 // is in the stored index, so no page is asked for it. A tail
                 // below the front means the owner lost bytes the index covers;
                 // the page request then refuses the open.
-                let covered = owner_tails.iter().any(|tail| {
-                    tail.partition == *partition
-                        && tail.generation == generation
-                        && tail.complete
-                        && tail.durable_end == front.replay_from
-                });
-                if !covered {
+                if !complete_tails.contains(&(*partition, generation, front.replay_from)) {
                     pending_streams.push((*partition, generation));
                     pending_fronts.push(front);
                 }
             }
         }
+        let live: HashSet<(u32, u64)> = live_streams.iter().copied().collect();
         recovery_stats.stale_region_rows_skipped = u64::try_from(
-            table
-                .opened_fronts()
-                .iter()
-                .filter(|front| !live_streams.contains(&(front.partition, front.generation)))
+            opened_fronts
+                .keys()
+                .filter(|stream| !live.contains(stream))
                 .count(),
         )
         .unwrap_or(u64::MAX);
