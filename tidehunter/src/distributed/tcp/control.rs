@@ -3090,7 +3090,7 @@ impl ControlContext {
             Request::Status { protocol, database } => Ok(Response::Status(StatusReply::Database(
                 self.session_status(protocol, database, limits)?,
             ))),
-            Request::Fence { epoch, starts } => {
+            Request::Fence { epoch, starts, .. } => {
                 #[cfg(test)]
                 {
                     let before_fence = self.before_fence.lock().take();

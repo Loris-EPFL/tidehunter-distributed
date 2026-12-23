@@ -858,7 +858,15 @@ impl NodeInventory {
         self.status_snapshot(false)
     }
     fn status_snapshot(&self, healthy: bool) -> Result<NodeStatus, TcpError> {
+        let unsynced_wal_bytes = self
+            .manifest
+            .epochs
+            .last()
+            .filter(|entry| entry.state == EpochState::Active)
+            .and_then(|entry| self.logs.get(&entry.epoch))
+            .map_or(0, |log| log.unsynced_bytes_bound());
         Ok(NodeStatus {
+            unsynced_wal_bytes,
             partition: self.config.partition.clone(),
             shape_yaml: self.config.shape_yaml.clone(),
             highest_fenced_generation: self.manifest.highest_fenced_generation,

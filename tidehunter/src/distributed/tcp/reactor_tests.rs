@@ -110,12 +110,24 @@ fn correlated_lifecycle_control_expires_at_its_separate_deadline_under_stall() {
     let request = Request::Fence {
         epoch: 1,
         starts: Vec::new(),
+        unsynced_bytes: 0,
     };
     assert_eq!(request.timeout(client.timeout), LIFECYCLE_TIMEOUT);
     assert_eq!(
         request.timeout(Duration::from_secs(60)),
         Duration::from_secs(60),
         "an explicitly larger lifecycle budget must not shrink",
+    );
+    // The deadline grows with the bytes the owner may have to write back:
+    // 10 GiB at the budgeted 100 MiB/s.
+    let busy = Request::Fence {
+        epoch: 1,
+        starts: Vec::new(),
+        unsynced_bytes: 10 << 30,
+    };
+    assert_eq!(
+        busy.timeout(client.timeout),
+        LIFECYCLE_TIMEOUT + Duration::from_secs(103)
     );
     let inventory = server.node.inventory.lock();
     let started = Instant::now();
@@ -161,6 +173,7 @@ fn owner_session_deadlines_extend_fence() {
     let request = Request::Fence {
         epoch: 1,
         starts: Vec::new(),
+        unsynced_bytes: 0,
     };
     assert!(
         client
@@ -347,6 +360,7 @@ fn established_connection_survives_idle_timeout(transport: Transport) {
             Request::Fence {
                 epoch: 1,
                 starts: Vec::new(),
+                unsynced_bytes: 0,
             },
             limits,
         )
@@ -524,6 +538,7 @@ fn faulty_peer(fault: Fault, transport: Transport) {
             Request::Fence {
                 epoch: 1,
                 starts: Vec::new(),
+                unsynced_bytes: 0,
             },
             TcpLimits::default(),
         )
@@ -609,6 +624,7 @@ fn faulty_peer(fault: Fault, transport: Transport) {
     let request = Request::Fence {
         epoch: 1,
         starts: Vec::new(),
+        unsynced_bytes: 0,
     };
     assert!(
         client
@@ -748,6 +764,7 @@ fn correlated_deadline_error_names_the_fence_request() {
     let request = Request::Fence {
         epoch: 1,
         starts: Vec::new(),
+        unsynced_bytes: 0,
     };
     let deadline = Instant::now() + request.timeout(client.timeout);
     assert!(client.submit_control(&request, deadline).unwrap());

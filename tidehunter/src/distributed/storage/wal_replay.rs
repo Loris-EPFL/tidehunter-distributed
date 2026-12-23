@@ -1612,8 +1612,9 @@ impl PartitionLog {
             );
         }
         // The frames recovered here are older than every later sync, and the
-        // index will name them: sync every file and the directory now.
-        self.wal.persist_registered_files()?;
+        // index will name them: sync them and the directory now. Everything
+        // below `strict_end` was synced before that end was recorded.
+        self.wal.persist_registered_files_from(strict_end)?;
         // A durable end in a retired file: the scan cannot see its frames, so
         // without this floor it would end below `replay_from` and the
         // coordinator's `require_end` check would refuse the generation for

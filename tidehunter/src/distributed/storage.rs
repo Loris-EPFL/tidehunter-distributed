@@ -3071,6 +3071,19 @@ impl PartitionLog {
     /// Create (once) this log's frontier, starting at its durable end and already
     /// covering anything appended before the call. Appends publish into it under
     /// the state lock, so attaching can neither miss nor duplicate a group.
+    /// Upper bound of the bytes not yet durable: from the durable end to the
+    /// end of the granted extents, which hold whatever the target wrote.
+    pub(crate) fn unsynced_bytes_bound(&self) -> u64 {
+        let state = self.state.lock();
+        state
+            .open_live_extent
+            .iter()
+            .chain(&state.next_live_extent)
+            .map(|open| open.extent.end)
+            .fold(state.appended_end, u64::max)
+            .saturating_sub(state.durable_end)
+    }
+
     pub fn attach_frontier(
         &self,
         config: &super::durability::DurabilityConfig,
@@ -4375,7 +4388,7 @@ impl PartitionLog {
         drop(state.next_live_extent.take());
         drop(state.writer.take());
         state.sealed = true; // I/O errors must never reopen this writer.
-        if let Err(error) = self.wal.persist_registered_files() {
+        if let Err(error) = self.wal.persist_registered_files_from(state.durable_end) {
             state.poison = Some(WriterPoison::Fatal);
             return Err(StorageError::Unknown(WalError::Io(error)));
         }

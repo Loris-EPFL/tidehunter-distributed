@@ -195,7 +195,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// 54 sends each replayed batch without its values, and no export grant or
 /// pin with the page.
 /// 55 adds the optional scan cut of RelocationPage (payload change in place).
-const PROTOCOL: u32 = 55;
+/// 56 adds the unsynced WAL bytes to the status and to Fence, whose deadline
+/// grows with them (payloads change in place).
+const PROTOCOL: u32 = 56;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -360,6 +362,10 @@ pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_millis(34_500);
 /// shard it asks for (up to 1024 files), about 30 ms per file. A request to an
 /// owner that makes no progress still ends with a timeout error.
 const ARCHIVE_SHARD_BUDGET: Duration = Duration::from_secs(30);
+/// What `Fence` gets on top of `LIFECYCLE_TIMEOUT` for the bytes it may still
+/// have to write back: one second per this many, a slow disk. A stuck owner
+/// still ends with a timeout error.
+const FENCE_SYNC_BYTES_PER_SECOND: u64 = 100 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TcpLimits {
@@ -471,6 +477,9 @@ pub struct NodeStatus {
     /// frame with a valid frame after it (a hole below the recovered tail), or once
     /// this incarnation saw a persistence failure or a reader poison.
     pub recovery_clean: bool,
+    /// Upper bound of the WAL bytes of the active stream the next fence may
+    /// still have to write back. The fence deadline grows with it.
+    pub unsynced_wal_bytes: u64,
     /// Fence prepare report, present only on a Fence reply.
     pub fence_prepare: Option<Box<live_wire::FencePrepareReport>>,
 }
@@ -910,6 +919,9 @@ enum Request {
     Fence {
         epoch: u64,
         starts: Vec<(u64, ScanStart)>,
+        /// The owner's reported `unsynced_wal_bytes`: the deadline of both
+        /// ends grows with it.
+        unsynced_bytes: u64,
     },
     /// Tag 3.
     Seal { epoch: u64 },
@@ -1121,7 +1133,6 @@ impl Request {
         let lifecycle = match self {
             Self::RetirementFiles { .. }
             | Self::Status { .. }
-            | Self::Fence { .. }
             | Self::Seal { .. }
             | Self::RetireWalFiles { .. }
             // A directory scan with `lstat` per file, like retirement pages.
@@ -1151,6 +1162,12 @@ impl Request {
             Self::WaitLiveArchiveRetirementStatus { max_wait_ms, .. } => {
                 return data_timeout
                     .saturating_add(archive_retirement_wait::capped_wait(*max_wait_ms));
+            }
+            // The fence writes back the unsynced tail of the stream it seals.
+            Self::Fence { unsynced_bytes, .. } => {
+                let write_back =
+                    Duration::from_secs(unsynced_bytes.div_ceil(FENCE_SYNC_BYTES_PER_SECOND));
+                return data_timeout.max(LIFECYCLE_TIMEOUT.saturating_add(write_back));
             }
             // The owner exports every retained file before it replies.
             Self::OpenLiveArchive { archive_shards, .. } => {
@@ -2645,7 +2662,15 @@ impl Client {
         epoch: u64,
         starts: Vec<(u64, ScanStart)>,
     ) -> Result<NodeStatus, TcpError> {
-        match self.request(Request::Fence { epoch, starts })? {
+        let unsynced_bytes = self
+            .connected_status
+            .as_ref()
+            .map_or(0, |status| status.unsynced_wal_bytes);
+        match self.request(Request::Fence {
+            epoch,
+            starts,
+            unsynced_bytes,
+        })? {
             Response::Status(StatusReply::Database(status))
                 if status.active_epoch == Some(epoch) =>
             {
