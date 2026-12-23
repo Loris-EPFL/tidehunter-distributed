@@ -609,6 +609,38 @@ fn a_cold_page_asks_every_owner_at_once() {
 }
 
 #[test]
+fn a_cold_page_asks_once_per_file() {
+    let case = MultiOwnerCase::new(2, 3);
+    case.reads
+        .read_members_before(&case.positions, Instant::now() + WAIT, None)
+        .expect("the page reads");
+    assert_eq!(
+        case.reads.direct.resolves_sent_for_test(),
+        2,
+        "each owner's three members are in one file"
+    );
+}
+
+#[test]
+fn a_full_mailbox_is_blamed_and_holds_no_other_owner_back() {
+    let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
+    let stalled = case.reads.direct.stall_control_for_test(0);
+    case.reads.direct.fill_mailbox_for_test(0);
+    let error = case
+        .reads
+        .read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT, None)
+        .expect_err("the first owner takes no question");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(error.late_owners(), [0], "the full owner is named");
+    drop(stalled);
+    // The second owner was asked: its file is attached and needs no actor.
+    let _second = case.reads.direct.stall_control_for_test(1);
+    case.reads
+        .read_members_before(&case.positions[1..], Instant::now() + BLAME_TIMEOUT, None)
+        .expect("the second owner's file was attached");
+}
+
+#[test]
 fn an_owner_asked_with_little_time_left_is_not_blamed() {
     let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
     let stalled = case.reads.direct.stall_control_for_test(0);

@@ -209,6 +209,8 @@ type ShutdownReply = ();
 enum Asked {
     Attached(Arc<FileSlot>),
     Reply(mpsc::Receiver<ResolveReply>),
+    /// The owner's mailbox was full: ask again, waiting for room.
+    Full,
 }
 
 enum ControlCommand {
@@ -237,6 +239,9 @@ enum ControlCommand {
     ForceControllerLost { reply: mpsc::SyncSender<()> },
     #[cfg(test)]
     FailNextResolve { kind: io::ErrorKind },
+    /// Takes the client lock and does nothing.
+    #[cfg(test)]
+    Noop,
 }
 
 struct MailboxState {
@@ -432,6 +437,9 @@ struct RingSlab {
     next_ring: Mutex<Option<RingHook>>,
     #[cfg(test)]
     next_resolve_cold: AtomicBool,
+    /// Resolve questions sent to the control actors.
+    #[cfg(test)]
+    resolves_sent: std::sync::atomic::AtomicUsize,
     /// One-shot pause of a read after its submission.
     #[cfg(test)]
     submitted_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<bool>)>>,
@@ -470,6 +478,8 @@ impl RingSlab {
             next_ring: Mutex::new(None),
             #[cfg(test)]
             next_resolve_cold: AtomicBool::new(false),
+            #[cfg(test)]
+            resolves_sent: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1052,12 +1062,14 @@ impl DirectReads {
     }
 
     /// The attached file slot of a position from the owner's snapshot, or the
-    /// question to its control actor. Does not wait for the answer.
+    /// question to its control actor. Does not wait for the answer. With
+    /// `wait`, a full mailbox is waited on until `deadline`.
     fn ask(
         &self,
         node: usize,
         position: PhysicalValueAddress,
         deadline: Instant,
+        wait: bool,
     ) -> Result<Asked, LocalDbError> {
         let owner = self
             .owners
@@ -1092,8 +1104,15 @@ impl DirectReads {
             deadline,
             reply,
         };
-        match owner.send(command, deadline) {
-            Ok(()) => Ok(Asked::Reply(responses)),
+        let send_by = if wait { deadline } else { Instant::now() };
+        match owner.send(command, send_by) {
+            Ok(()) => {
+                // Relaxed: a count tests read after the call returned.
+                #[cfg(test)]
+                self.slab.resolves_sent.fetch_add(1, Ordering::Relaxed);
+                Ok(Asked::Reply(responses))
+            }
+            Err(ControlSendError::TimedOut) if !wait => Ok(Asked::Full),
             Err(ControlSendError::TimedOut) => Err(deadline_error("remote read deadline expired")),
             Err(ControlSendError::Closed) => Err(LocalDbError::new("read control actor stopped")),
         }
@@ -1121,6 +1140,10 @@ impl DirectReads {
             let responses = match asked {
                 Asked::Attached(slot) => return Ok(slot),
                 Asked::Reply(responses) => responses,
+                Asked::Full => {
+                    asked = self.ask(node, position, deadline, true)?;
+                    continue;
+                }
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1169,27 +1192,49 @@ impl DirectReads {
                     return Err(LocalDbError::new("read control actor stopped"));
                 }
             }
-            asked = self.ask(node, position, deadline)?;
+            asked = self.ask(node, position, deadline, true)?;
         }
     }
 
-    /// The file slot of every one of `files`, asking all their owners before it
-    /// waits for any, so that the call takes as long as its slowest owner. A
-    /// deadline names every owner that had time and did not answer.
+    /// The file slot of every one of `members`. Members of one file share one
+    /// question. Every owner is asked before any answer is waited for, so that
+    /// the call takes as long as its slowest owner. A deadline names every
+    /// owner that had time and did not answer.
     fn resolve_all(
         &self,
-        files: &[(usize, PhysicalValueAddress)],
+        members: &[(usize, PhysicalValueAddress)],
         deadline: Instant,
     ) -> Result<SmallVec<[Arc<FileSlot>; 1]>, LocalDbError> {
+        let file = |&(node, position): &(usize, PhysicalValueAddress)| {
+            (
+                node,
+                position.segment_generation,
+                position.partition,
+                position.offset / self.wal_file_bytes,
+            )
+        };
+        let mut files = SmallVec::<[(usize, PhysicalValueAddress); 1]>::new();
+        let of_member: SmallVec<[usize; 1]> = members
+            .iter()
+            .map(|member| {
+                files
+                    .iter()
+                    .position(|known| file(known) == file(member))
+                    .unwrap_or_else(|| {
+                        files.push(*member);
+                        files.len() - 1
+                    })
+            })
+            .collect();
         let sent = Instant::now();
         let mut asked = SmallVec::<[Asked; 1]>::with_capacity(files.len());
-        for (node, position) in files {
-            asked.push(self.ask(*node, *position, deadline)?);
+        for (node, position) in &files {
+            // A full mailbox must not hold back the other owners.
+            asked.push(self.ask(*node, *position, deadline, false)?);
         }
+        let mut slots = SmallVec::<[Arc<FileSlot>; 1]>::with_capacity(files.len());
         let mut asked = asked.into_iter();
-        let mut slots = SmallVec::with_capacity(files.len());
-        for (node, position) in files {
-            // One question per file.
+        for (node, position) in &files {
             let Some(question) = asked.next() else { break };
             match self.answer(*node, *position, deadline, question) {
                 Ok(slot) => slots.push(slot),
@@ -1212,7 +1257,7 @@ impl DirectReads {
                 Err(error) => return Err(error),
             }
         }
-        Ok(slots)
+        Ok(of_member.iter().map(|&at| Arc::clone(&slots[at])).collect())
     }
 
     /// Wait for owner control progress, a pin release or a cold snapshot
@@ -1906,6 +1951,27 @@ impl DirectReads {
         self.slab.next_resolve_cold.store(true, Ordering::SeqCst);
     }
 
+    /// Fill the mailbox of `node`'s stalled control actor: it holds one command
+    /// waiting for the client lock and takes no more.
+    #[cfg(test)]
+    pub(super) fn fill_mailbox_for_test(&self, node: usize) {
+        let owner = &self.owners[node];
+        let far = Instant::now() + Duration::from_secs(10);
+        owner
+            .send(ControlCommand::Noop, far)
+            .expect("read control actor takes the test command");
+        while !owner.mailbox.state.lock().queue.is_empty() {
+            assert!(Instant::now() < far, "the actor takes the command");
+            thread::yield_now();
+        }
+        while owner.send(ControlCommand::Noop, Instant::now()).is_ok() {}
+    }
+
+    #[cfg(test)]
+    pub(super) fn resolves_sent_for_test(&self) -> usize {
+        self.slab.resolves_sent.load(Ordering::Relaxed)
+    }
+
     /// Stall `node`'s control actor while the guard lives.
     #[cfg(test)]
     pub(super) fn stall_control_for_test(
@@ -2467,6 +2533,8 @@ fn run_owner_control(
             }
             #[cfg(test)]
             ControlCommand::FailNextResolve { kind } => cache.fail_next_resolve_for_test(kind),
+            #[cfg(test)]
+            ControlCommand::Noop => drop(client.lock()),
             #[cfg(test)]
             ControlCommand::ForceControllerLost { reply } => {
                 let client_guard = client.lock();
