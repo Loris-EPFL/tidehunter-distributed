@@ -599,7 +599,11 @@ fn eio_from_a_deleting_controller_is_a_data_break() {
         "the refusal names the data break: {error}"
     );
     assert!(client.live_write_failed, "the writer fail-stops");
-    assert_eq!(counters(&fixture).resume_refused, 1, "the refusal is counted");
+    assert_eq!(
+        counters(&fixture).resume_refused,
+        1,
+        "the refusal is counted"
+    );
 }
 
 /// The same `EIO`, but the pinned controller is still live: it is the device's
@@ -1645,7 +1649,11 @@ fn assert_big_confirmed(
         (0..count).collect::<Vec<_>>(),
         "one receipt per batch, with no gap and no duplicate"
     );
-    assert_eq!(released.len() as u64, count, "every frame was released once");
+    assert_eq!(
+        released.len() as u64,
+        count,
+        "every frame was released once"
+    );
     for (_, receipts) in released {
         let sequence = receipts[0].appended().version().sequence;
         assert_reads_back(fixture, &fixture.big_batch(sequence), &receipts[0]);

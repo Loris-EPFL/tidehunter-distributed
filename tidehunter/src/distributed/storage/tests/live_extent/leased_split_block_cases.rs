@@ -10,8 +10,11 @@ fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
     let mut digest = 0;
     let mut receipts = Vec::new();
     for (sequence, size) in [5000, 64, 14000, 64, 5000].into_iter().enumerate() {
-        let (group, frame) =
-            encoded(&config, vec![sized_batch(&config, sequence as u64, size)], end);
+        let (group, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence as u64, size)],
+            end,
+        );
         let receipt = expected(&config, &group, end, frame.len())[0];
         write(&extent, end, &frame);
         end += frame.len() as u64;
@@ -597,8 +600,11 @@ fn leased_round_publication_matches_frame_by_frame_authority() {
     let mut receipts = Vec::new();
     let mut serial_summary = None;
     for sequence in 0..12 {
-        let (group, frame) =
-            encoded(&config, vec![sized_batch(&config, sequence, 64 * 1024)], end);
+        let (group, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence, 64 * 1024)],
+            end,
+        );
         receipts.extend(expected(&config, &group, end, frame.len()));
         write(&extent, end, &frame);
         write(&other, end, &frame);
@@ -727,8 +733,11 @@ fn leased_concurrent_declared_adopters_share_one_round_and_publish_once() {
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
     for sequence in 0..4 {
-        let (_, frame) =
-            encoded(&config, vec![sized_batch(&config, sequence, 600 * 1024)], end);
+        let (_, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence, 600 * 1024)],
+            end,
+        );
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }
@@ -854,8 +863,11 @@ fn leased_crash_after_validation_before_publication_recovers_acknowledged_bytes(
     let mut end = 0;
     let mut receipts = Vec::new();
     for sequence in 0..3 {
-        let (group, frame) =
-            encoded(&config, vec![sized_batch(&config, sequence, 600 * 1024)], end);
+        let (group, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence, 600 * 1024)],
+            end,
+        );
         receipts.extend(expected(&config, &group, end, frame.len()));
         write(&extent, end, &frame);
         end += frame.len() as u64;

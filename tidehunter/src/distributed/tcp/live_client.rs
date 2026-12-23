@@ -680,7 +680,6 @@ impl SlotRing {
         self.slots[index].as_mut()
     }
 
-
     #[cfg(test)]
     fn front_mut(&mut self) -> Option<&mut Slot> {
         if self.is_empty() {
@@ -2437,9 +2436,7 @@ impl super::Client {
         if bytes == 0 {
             return None;
         }
-        (flush
-            || frames >= self.adoption_coalesce_frames()
-            || bytes >= ADOPTION_COALESCE_BYTES)
+        (flush || frames >= self.adoption_coalesce_frames() || bytes >= ADOPTION_COALESCE_BYTES)
             .then_some(PendingTarget::Current)
     }
 
@@ -3382,7 +3379,6 @@ impl super::Client {
         Ok(())
     }
 
-
     pub(crate) fn leased_write_window(&self) -> usize {
         self.live_config.as_ref().map_or(1, |config| {
             config
@@ -3413,29 +3409,28 @@ impl super::Client {
     /// inside a page write already in flight, or the page-write window is
     /// full. Both wait for a page completion; no timer is involved.
     pub(crate) fn leased_packed_seal_withheld(&mut self, frame_len: usize) -> bool {
-        let withheld =
-            if self.live_leased.packed.inflight.is_empty() {
-                false
-            } else if self.live_leased.packed.inflight.len() >= self.packed_page_inflight {
-                true
-            } else if let Some(current) = self.live_leased.current.as_ref() {
-                let cursor = current.cursor();
-                let highest_end = self
-                    .live_leased
-                    .packed
-                    .inflight
-                    .iter()
-                    .map(|write| write.end)
-                    .max()
-                    .unwrap_or(0);
-                let frame_end = u64::try_from(frame_len)
-                    .ok()
-                    .and_then(|len| cursor.checked_add(len))
-                    .unwrap_or(u64::MAX);
-                frame_end <= highest_end
-            } else {
-                false
-            };
+        let withheld = if self.live_leased.packed.inflight.is_empty() {
+            false
+        } else if self.live_leased.packed.inflight.len() >= self.packed_page_inflight {
+            true
+        } else if let Some(current) = self.live_leased.current.as_ref() {
+            let cursor = current.cursor();
+            let highest_end = self
+                .live_leased
+                .packed
+                .inflight
+                .iter()
+                .map(|write| write.end)
+                .max()
+                .unwrap_or(0);
+            let frame_end = u64::try_from(frame_len)
+                .ok()
+                .and_then(|len| cursor.checked_add(len))
+                .unwrap_or(u64::MAX);
+            frame_end <= highest_end
+        } else {
+            false
+        };
         #[cfg(test)]
         if withheld {
             self.live_leased.packed_seal_withhelds =
@@ -3616,10 +3611,7 @@ impl super::Client {
             .live_leased
             .slots
             .iter()
-            .find(|slot| {
-                !slot.completed
-                    && slot_has_flight(&self.live_leased.packed, slot)
-            })
+            .find(|slot| !slot.completed && slot_has_flight(&self.live_leased.packed, slot))
             .is_some_and(|slot| now >= slot.deadline)
             || packed_write_deadline(&self.live_leased.packed).is_some_and(|at| now >= at)
         {
@@ -3920,10 +3912,7 @@ impl super::Client {
             .live_leased
             .slots
             .iter()
-            .find(|slot| {
-                !slot.completed
-                    && slot_has_flight(&self.live_leased.packed, slot)
-            })
+            .find(|slot| !slot.completed && slot_has_flight(&self.live_leased.packed, slot))
             .is_some_and(|slot| harvested_at >= slot.deadline)
             || packed_write_deadline(&self.live_leased.packed).is_some_and(|at| harvested_at >= at)
         {
@@ -4097,10 +4086,7 @@ impl super::Client {
         self.live_leased
             .slots
             .iter()
-            .find(|slot| {
-                !slot.completed
-                    && slot_has_flight(&self.live_leased.packed, slot)
-            })
+            .find(|slot| !slot.completed && slot_has_flight(&self.live_leased.packed, slot))
             .map(|slot| slot.deadline)
             .into_iter()
             .chain(packed_write_deadline(&self.live_leased.packed))
@@ -4118,10 +4104,7 @@ impl super::Client {
             .live_leased
             .slots
             .iter()
-            .filter(|slot| {
-                !slot.completed
-                    && slot_has_flight(&self.live_leased.packed, slot)
-            })
+            .filter(|slot| !slot.completed && slot_has_flight(&self.live_leased.packed, slot))
             .map(|slot| slot.submitted_at)
             .min();
         let packed = self
@@ -4333,12 +4316,8 @@ impl super::Client {
                 .to_vec();
         }
         let offset = marker % current.lease.extent.segment.bytes;
-        let (id, deadline, submitted_at) = self.submit_leased_frame(
-            offset,
-            4096,
-            true,
-            &mut FrameSeal::Skip { lead: &lead },
-        )?;
+        let (id, deadline, submitted_at) =
+            self.submit_leased_frame(offset, 4096, true, &mut FrameSeal::Skip { lead: &lead })?;
         self.live_leased.slots.push(Slot {
             id,
             token,
@@ -4451,12 +4430,8 @@ impl super::Client {
         );
         let through = appended.min(write_end);
         let offset = base % segment_bytes;
-        let (id, deadline, submitted_at) = self.submit_leased_frame(
-            offset,
-            write_len,
-            true,
-            &mut FrameSeal::Page { base },
-        )?;
+        let (id, deadline, submitted_at) =
+            self.submit_leased_frame(offset, write_len, true, &mut FrameSeal::Page { base })?;
         let overlapped = !self.live_leased.packed.inflight.is_empty();
         self.live_leased.packed.inflight.push(PackedPendingWrite {
             id,
@@ -4754,8 +4729,7 @@ impl super::Client {
         }
         // Shape evidence of this frame, taken before the copies so it describes
         // exactly the bytes and members that are sealed.
-        let (frame_encoded_len, frame_payload_bytes, frame_members) =
-            Self::frame_shape(&group);
+        let (frame_encoded_len, frame_payload_bytes, frame_members) = Self::frame_shape(&group);
         // Member copies leave the ordering thread here (§5.5 step 1): the lanes
         // fill their blocks while this thread computes the frame's receipts and
         // prefix below. Nothing is reserved or submitted yet (I5), so a frame
@@ -4983,10 +4957,8 @@ impl super::Client {
             // this submission may have started: the flights count includes
             // it, as the worker's post-return sample did. The members are
             // the mutation values the frame sealed, not its batch count.
-            counters.record_leased_frame_shape(
-                frame_members,
-                self.leased_flights_in_flight() as u64,
-            );
+            counters
+                .record_leased_frame_shape(frame_members, self.leased_flights_in_flight() as u64);
         }
         Ok(LeasedSubmit::Submitted(id))
     }

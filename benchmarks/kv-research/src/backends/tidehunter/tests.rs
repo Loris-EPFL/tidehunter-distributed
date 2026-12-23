@@ -983,4 +983,3 @@ fn external_preparation_omits_removed_contract_mode_keys() {
     );
     let _: RemoteDatabaseConfig = serde_json::from_value(raw).unwrap();
 }
-

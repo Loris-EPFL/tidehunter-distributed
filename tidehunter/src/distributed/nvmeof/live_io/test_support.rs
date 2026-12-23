@@ -74,7 +74,6 @@ impl LiveIo {
         self.next_submit_result = Some(errno);
     }
 
-
     /// Fail the next waiting enter with `errno`, as a submit the kernel refuses
     /// does. SQEs already queued stay queued for the next progress call.
     pub(crate) fn override_enter_result(&mut self, errno: i32) {

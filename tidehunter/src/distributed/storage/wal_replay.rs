@@ -684,8 +684,8 @@ impl PartitionLog {
         offset: u64,
     ) -> Result<DecodedGroup, StorageError> {
         let header = self.frame_header(file, offset)?;
-        let frame_len = frame::declared_len(&header)
-            .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
+        let frame_len =
+            frame::declared_len(&header).map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
         if offset % self.config().fragment_bytes + frame_len as u64 > self.config().fragment_bytes {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }

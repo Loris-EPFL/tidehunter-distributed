@@ -172,8 +172,7 @@ fn append_live_fixture(log: &PartitionLog, config: &PartitionConfig, n: u64) -> 
     .unwrap();
     let span = group.len() as u64;
     let (extent, offset) = live_fixture_extent(log, config, span);
-    let (_, frame) =
-        LiveGroupDescriptor::from_group(&group, &log_stream(config), offset).unwrap();
+    let (_, frame) = LiveGroupDescriptor::from_group(&group, &log_stream(config), offset).unwrap();
     write_live_fixture(&extent, offset, &frame);
     let through = offset + span;
     log.adopt_live_extent(

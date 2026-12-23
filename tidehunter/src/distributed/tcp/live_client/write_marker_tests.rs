@@ -146,8 +146,8 @@ fn fill_extent(fixture: &Fixture) -> FullExtent {
         .end;
     let mut closing_frame_batches = Vec::new();
     let probe = fixture.big_batch(sequence);
-    let frame_len = LiveFrame::frame_len_for_batches(std::slice::from_ref(&probe))
-        .expect("frame length");
+    let frame_len =
+        LiveFrame::frame_len_for_batches(std::slice::from_ref(&probe)).expect("frame length");
     let total = usize::try_from(extent_bytes / frame_len as u64).expect("bounded count");
     assert!(total >= 4, "the fixture holds several frames");
     // Leave two slots plus the tail block: the closing frames leave room for
@@ -283,11 +283,11 @@ fn a_data_break_at_the_marker_keeps_every_confirmed_frame() {
     );
     // The first submission of the roll-over is the marker.
     client.leased_test_fail_submit(libc::ENODEV);
-    let error = match client.submit_leased_group(1, switch, &WriteTimeline::default(), 2, true, false)
-    {
-        Err(error) => error,
-        Ok(_) => panic!("a data break at the marker fail-stops"),
-    };
+    let error =
+        match client.submit_leased_group(1, switch, &WriteTimeline::default(), 2, true, false) {
+            Err(error) => error,
+            Ok(_) => panic!("a data break at the marker fail-stops"),
+        };
     assert!(
         error.to_string().contains("reopen required"),
         "the refusal asks for a reopen: {error}"
@@ -383,4 +383,3 @@ fn close_done_with_lost_reply_then_break_skips_closed_extent() {
         scenario.assert_all_readable();
     }
 }
-

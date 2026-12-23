@@ -20,12 +20,12 @@
 mod drop_cells;
 mod relocated;
 
+pub use super::frame::Stream;
+use super::frame::{self, Kind, RecordHeader};
 pub(crate) use super::types::{
     BatchId, BatchVersion, MutationVersion, PhysicalValueAddress, RecordDescriptor, RecordKind,
     ValueRecordReference,
 };
-pub use super::frame::Stream;
-use super::frame::{self, Kind, RecordHeader};
 use crate::cell::CellId;
 use crate::crc::IntoBytesFixed;
 use crate::db::{MAX_KEY_LEN, WalEntry};

@@ -24,8 +24,11 @@ fn leased_round_byte_cap_and_oversized_frame_bound_validation_work() {
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let mut end = 0;
         for (sequence, size) in sizes.into_iter().enumerate() {
-            let (_, frame) =
-                encoded(&config, vec![sized_batch(&config, sequence as u64, size)], end);
+            let (_, frame) = encoded(
+                &config,
+                vec![sized_batch(&config, sequence as u64, size)],
+                end,
+            );
             write(&extent, end, &frame);
             end += frame.len() as u64;
         }
@@ -75,8 +78,11 @@ fn leased_read_waits_for_validated_prefix_publication() {
     let mut end = 0;
     let mut reference = None;
     for sequence in 0..2 {
-        let (group, frame) =
-            encoded(&config, vec![sized_batch(&config, sequence, 600 * 1024)], end);
+        let (group, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence, 600 * 1024)],
+            end,
+        );
         let receipt = expected(&config, &group, end, frame.len())[0];
         reference = Some(
             group.batches()[0]

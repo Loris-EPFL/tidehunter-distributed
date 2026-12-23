@@ -639,7 +639,8 @@ fn leased_async_adoption_accepts_self_adopted_later_prefix() {
     let token = current.lease.extent.token;
     let epoch = current.lease.extent.segment.epoch;
     // Real owner self-adoption publishes the intermediate boundary.
-    let reference = fixture.page_batch(1, 1)
+    let reference = fixture
+        .page_batch(1, 1)
         .record_reference(
             crate::distributed::storage::receipt_for(
                 &fixture.config.partition,
@@ -2189,7 +2190,10 @@ fn leased_periodic_adoption_coalesces_a_prefix_and_a_lifecycle_flush_does_not_wa
     assert_eq!(counts.adoption_frontier_samples, 1);
     // A lifecycle flush adopts a sub-threshold prefix at once: a checkpoint,
     // seal or close must never wait for the frame trigger.
-    write(&mut client, &fixture.page_batch(ADOPTION_COALESCE_FRAMES as u64, 1));
+    write(
+        &mut client,
+        &fixture.page_batch(ADOPTION_COALESCE_FRAMES as u64, 1),
+    );
     client.submit_leased_adoption(false).unwrap();
     assert!(!client.leased_adoption_pending());
     client.submit_leased_adoption(true).unwrap();
@@ -2288,15 +2292,15 @@ fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
     let mut ids = Vec::new();
     for sequence in 0..4 {
         let submit = client
-                .submit_leased_group(
-                    1,
-                    vec![fixture.page_batch(sequence, 1)],
-                    &timeline,
-                    2,
-                    true,
-                    false
-                )
-                .unwrap();
+            .submit_leased_group(
+                1,
+                vec![fixture.page_batch(sequence, 1)],
+                &timeline,
+                2,
+                true,
+                false,
+            )
+            .unwrap();
         let LeasedSubmit::Submitted(id) = submit else {
             panic!("frame {sequence} was not sealed");
         };
@@ -2378,14 +2382,7 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
         let mut ids = Vec::new();
         for sequence in 0..window as u64 {
             let submit = client
-                .submit_leased_group(
-                    1,
-                    vec![fixture.batch(sequence)],
-                    &timeline,
-                    2,
-                    true,
-                    false,
-                )
+                .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, true, false)
                 .unwrap();
             let LeasedSubmit::Submitted(id) = submit else {
                 panic!("window {window}: the lone frame {sequence} was not sealed at once");
@@ -2444,15 +2441,15 @@ fn leased_switch_waits_for_frames_in_flight_and_recycles_after_adoption() {
     let mut ids = Vec::new();
     for sequence in 0..3 {
         let submit = client
-                .submit_leased_group(
-                    1,
-                    vec![fixture.page_batch(sequence, 1)],
-                    &timeline,
-                    2,
-                    true,
-                    false
-                )
-                .unwrap();
+            .submit_leased_group(
+                1,
+                vec![fixture.page_batch(sequence, 1)],
+                &timeline,
+                2,
+                true,
+                false,
+            )
+            .unwrap();
         let LeasedSubmit::Submitted(id) = submit else {
             panic!("frame {sequence} was not submitted on the first grant");
         };
@@ -2637,14 +2634,7 @@ fn an_unsealed_frame_reserves_no_wal_position_and_writes_no_byte() {
     ];
     client.live_leased.hold_dispatch = true;
     let LeasedSubmit::Deferred(returned) = client
-        .submit_leased_group(
-            1,
-            members,
-            &timeline,
-            2,
-            true,
-            false,
-        )
+        .submit_leased_group(1, members, &timeline, 2, true, false)
         .unwrap()
     else {
         panic!("the unsealed-frame seam admitted the frame");

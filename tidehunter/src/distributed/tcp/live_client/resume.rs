@@ -218,8 +218,6 @@ impl Client {
         }
     }
 
-
-
     /// Resume the leased write path after a transient break (W1).
     ///
     /// Decision rule (D25): the same owner incarnation, a valid unexpired
@@ -780,7 +778,6 @@ impl Client {
         result
     }
 
-
     /// Replace only the transport session, so every live field of this client
     /// (the writer state, the flights, the pools and the counters) survives.
     ///
@@ -1081,7 +1078,6 @@ impl Client {
         }
         Ok(())
     }
-
 
     /// A kept queue keeps its deadlines: the break consumed the budget the
     /// frame was granted, so the outstanding work gets one more window. This is
@@ -1414,7 +1410,6 @@ impl Client {
             )),
         }
     }
-
 }
 
 /// Classify a queue error without borrowing the client, so it can run while the

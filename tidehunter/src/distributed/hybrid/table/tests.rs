@@ -609,11 +609,7 @@ fn a_forced_pass_whose_cut_moved_is_an_ordinary_store() {
 #[test]
 fn the_fixture_member_address_is_the_member_frame() {
     let member = position(3, 128);
-    assert_eq!(
-        member.offset(),
-        136,
-        "128 + 8 (descriptor)"
-    );
+    assert_eq!(member.offset(), 136, "128 + 8 (descriptor)");
     assert_eq!(
         member.len(),
         24,

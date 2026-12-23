@@ -1272,7 +1272,12 @@ fn leased_worker_closes_old_extent_and_preleases_while_appends_continue() {
         thread::sleep(Duration::from_millis(1));
     }
     for sequence in 1..4 {
-        receive(worker.enqueue(1, vec![fixture.page_batch(sequence, 1)]).unwrap()).unwrap();
+        receive(
+            worker
+                .enqueue(1, vec![fixture.page_batch(sequence, 1)])
+                .unwrap(),
+        )
+        .unwrap();
     }
     let log = fixture.node.log_for_test(1);
     let (entered, resume) = log.pause_live(LivePausePoint::CloseSuffix);
@@ -1384,7 +1389,11 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
     // worker from forming a frame before all four are READY.
     let guard = worker.client.lock();
     for sequence in 0..4 {
-        replies.push(worker.enqueue(1, vec![fixture.page_batch(sequence, 1)]).unwrap());
+        replies.push(
+            worker
+                .enqueue(1, vec![fixture.page_batch(sequence, 1)])
+                .unwrap(),
+        );
     }
     drop(guard);
     let deadline = Instant::now() + PROGRESS_CAP;
@@ -1405,7 +1414,11 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
     // Four more arrive with the first frame still in flight. `K_target` rises
     // to two, so one further frame seals and the device is full.
     for sequence in 4..8 {
-        replies.push(worker.enqueue(1, vec![fixture.page_batch(sequence, 1)]).unwrap());
+        replies.push(
+            worker
+                .enqueue(1, vec![fixture.page_batch(sequence, 1)])
+                .unwrap(),
+        );
     }
     while fixture.metrics.snapshot().counts.max_leased_in_flight < 2 {
         assert!(
@@ -1418,7 +1431,11 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
     // A third cohort must wait for a completion: at `K_target` an unfull
     // frame does not seal, so no third frame is in flight.
     for sequence in 8..12 {
-        replies.push(worker.enqueue(1, vec![fixture.page_batch(sequence, 1)]).unwrap());
+        replies.push(
+            worker
+                .enqueue(1, vec![fixture.page_batch(sequence, 1)])
+                .unwrap(),
+        );
     }
     // The worker holds the client lock for its whole turn: an empty queue seen
     // under that lock means a turn took the cohort and made its seal decision.
@@ -1652,7 +1669,10 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
     {
         let fixture = Fixture::new(32768);
         let mut client = fixture.writer();
-        client.leased_test_set_window(4);
+        // Four frames in flight: each held frame holds its page write too, and
+        // both count against the frame window.
+        client.leased_test_set_window(8);
+        client.set_packed_page_inflight(4);
         client.leased_test_single_batch_groups();
         let _holds = [0, 1, 2, 3].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
         client.leased_test_fail_flight(2, -libc::EIO);

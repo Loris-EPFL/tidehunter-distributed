@@ -170,8 +170,7 @@ fn write_unfinished(
     )
     .unwrap();
     let (extent, offset) = live_fixture_extent(log, config, group.len() as u64);
-    let (_, frame) =
-        LiveGroupDescriptor::from_group(&group, &log_stream(config), offset).unwrap();
+    let (_, frame) = LiveGroupDescriptor::from_group(&group, &log_stream(config), offset).unwrap();
     write_live_fixture(&extent, offset, &frame);
     let item = &group.batches()[0];
     receipt_for(

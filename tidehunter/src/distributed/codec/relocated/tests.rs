@@ -75,24 +75,29 @@ fn the_kind_values_are_frozen() {
     )
     .unwrap();
     assert_eq!(&copy.encoded()[8..12], &(2u32 << 30 | 1).to_be_bytes());
-    let plain =
-        CompleteBatch::new(&shape(), id(), version(), vec![put(b"key1", b"v")], limits()).unwrap();
+    let plain = CompleteBatch::new(
+        &shape(),
+        id(),
+        version(),
+        vec![put(b"key1", b"v")],
+        limits(),
+    )
+    .unwrap();
     assert_eq!(&plain.encoded()[8..12], &1u32.to_be_bytes());
 }
 
 #[test]
 fn the_flag_survives_encode_decode_and_canonical_ownership() {
     let mutations = vec![put(b"key1", b"first"), put(b"key2", b"second")];
-    let copy =
-        CompleteBatch::new_relocated(&shape(), id(), version(), mutations.clone(), limits())
-            .unwrap();
+    let copy = CompleteBatch::new_relocated(&shape(), id(), version(), mutations.clone(), limits())
+        .unwrap();
     assert!(copy.is_relocated());
     let decoded =
         CompleteBatch::decode(&shape(), &stream(), copy.encoded().clone(), limits()).unwrap();
     assert!(decoded.is_relocated());
     assert_eq!(decoded.mutations(), mutations.as_slice());
-    let owned =
-        CompleteBatch::decode_owned(&shape(), &stream(), copy.encoded().to_vec(), limits()).unwrap();
+    let owned = CompleteBatch::decode_owned(&shape(), &stream(), copy.encoded().to_vec(), limits())
+        .unwrap();
     assert!(owned.is_relocated());
     // The same members as a point batch carry no marker.
     let plain = CompleteBatch::new(&shape(), id(), version(), mutations, limits()).unwrap();
@@ -177,8 +182,14 @@ fn only_put_members_are_accepted() {
 
 #[test]
 fn an_unknown_kind_is_refused() {
-    let plain =
-        CompleteBatch::new(&shape(), id(), version(), vec![put(b"key1", b"v")], limits()).unwrap();
+    let plain = CompleteBatch::new(
+        &shape(),
+        id(),
+        version(),
+        vec![put(b"key1", b"v")],
+        limits(),
+    )
+    .unwrap();
     let mut bytes = plain.encoded().to_vec();
     bytes[8..12].copy_from_slice(&(3u32 << 30 | 1).to_be_bytes());
     assert_eq!(

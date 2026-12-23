@@ -14,8 +14,11 @@ fn a_replay_from_a_batch_end_starts_at_the_group_that_contains_it() {
     // front reader returns the whole group so no batch below the front is lost.
     let (temp, config, log) = fixture();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (group, frame) =
-        encoded(&config, vec![batch(&config, 0), batch(&config, 1)], extent.start);
+    let (group, frame) = encoded(
+        &config,
+        vec![batch(&config, 0), batch(&config, 1)],
+        extent.start,
+    );
     write(&extent, extent.start, &frame);
     let end = extent.start + frame.len() as u64;
     log.adopt_live_extent(authority(&config), extent.token, end, false)

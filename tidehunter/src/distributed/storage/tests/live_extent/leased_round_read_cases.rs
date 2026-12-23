@@ -27,7 +27,11 @@ fn adopt_frames(sizes: &[usize]) -> LiveTestAdoption {
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
     for (sequence, &size) in sizes.iter().enumerate() {
-        let (_, frame) = encoded(&config, vec![sized_batch(&config, sequence as u64, size)], end);
+        let (_, frame) = encoded(
+            &config,
+            vec![sized_batch(&config, sequence as u64, size)],
+            end,
+        );
         write(&extent, end, &frame);
         end += frame.len() as u64;
     }

@@ -780,10 +780,7 @@ fn wait_for_flights(db: &RemoteDatabase, owner: usize, expected: usize) {
     let deadline = Instant::now() + PROGRESS_CAP;
     loop {
         // Frames, not the page writes that carry them.
-        let flights = db.core.clients[owner]
-            .client
-            .lock()
-            .leased_test_slots_len();
+        let flights = db.core.clients[owner].client.lock().leased_test_slots_len();
         assert!(
             flights <= expected,
             "worker exceeded its exact flight window"
@@ -1773,7 +1770,10 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
     drop(db);
     let mut reopened = fixture.open();
     for key in 800..803u32 {
-        assert_eq!(value(&mut reopened, key), Some(page_value((key - 800) as u8)));
+        assert_eq!(
+            value(&mut reopened, key),
+            Some(page_value((key - 800) as u8))
+        );
     }
     reopened.shutdown().unwrap();
 }

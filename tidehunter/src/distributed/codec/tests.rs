@@ -568,9 +568,14 @@ fn variable_keys_and_empty_values_preserve_native_semantics() {
     )
     .unwrap();
     assert_eq!(
-        CompleteBatch::decode(&variable_shape, &stream(), batch.encoded().clone(), limits())
-            .unwrap()
-            .mutations(),
+        CompleteBatch::decode(
+            &variable_shape,
+            &stream(),
+            batch.encoded().clone(),
+            limits()
+        )
+        .unwrap()
+        .mutations(),
         &mutations
     );
 }

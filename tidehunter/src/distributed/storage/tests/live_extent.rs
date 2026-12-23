@@ -42,8 +42,7 @@ fn encoded(
 ) -> (CompleteGroup, Vec<u8>) {
     let group =
         CompleteGroup::new(&shape(), items, config.batch_limits, config.group_limits).unwrap();
-    let (_, frame) =
-        LiveGroupDescriptor::from_group(&group, &log_stream(config), offset).unwrap();
+    let (_, frame) = LiveGroupDescriptor::from_group(&group, &log_stream(config), offset).unwrap();
     (group, frame)
 }
 

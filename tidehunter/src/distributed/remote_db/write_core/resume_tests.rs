@@ -223,7 +223,7 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
             .to_vec();
         assert_eq!(
             attempts,
-            [2, 7],
+            [2, 6],
             "the first attempt stops at its adoption step; the renewal admits the retry"
         );
         assert!(

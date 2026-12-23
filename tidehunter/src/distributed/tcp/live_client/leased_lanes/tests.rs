@@ -137,7 +137,8 @@ fn lane_encoded_frames_are_byte_identical_to_the_inline_encoder() {
             // First seal as the frame path finds it: the lanes may or may not
             // have finished, so this covers the opportunistic fallback too.
             let mut encoded = vec![0xa5; group.len()];
-            pool.seal(&group, &mut assembly, &STREAM, OFFSET, &mut encoded).unwrap();
+            pool.seal(&group, &mut assembly, &STREAM, OFFSET, &mut encoded)
+                .unwrap();
             assert_eq!(
                 encoded, expected,
                 "lane frame differs from encode_into: sizes={sizes:?} lanes={lanes}"
@@ -147,7 +148,8 @@ fn lane_encoded_frames_are_byte_identical_to_the_inline_encoder() {
             if staged {
                 pool.collect(&mut assembly, deadline()).unwrap();
                 let mut placed = vec![0xa5; group.len()];
-                pool.seal(&group, &mut assembly, &STREAM, OFFSET, &mut placed).unwrap();
+                pool.seal(&group, &mut assembly, &STREAM, OFFSET, &mut placed)
+                    .unwrap();
                 assert!(
                     assembly.used_blocks(),
                     "the seal fell back inline instead of placing lane blocks: sizes={sizes:?}"
@@ -234,7 +236,8 @@ fn a_resumed_submission_seals_the_same_blocks_twice() {
     pool.collect(&mut assembly, deadline()).unwrap();
     let mut first = vec![0u8; group.len()];
     let mut second = vec![0u8; group.len()];
-    pool.seal(&group, &mut assembly, &STREAM, OFFSET, &mut first).unwrap();
+    pool.seal(&group, &mut assembly, &STREAM, OFFSET, &mut first)
+        .unwrap();
     assert!(
         assembly.used_blocks(),
         "the first seal took the inline path"
@@ -242,7 +245,8 @@ fn a_resumed_submission_seals_the_same_blocks_twice() {
     // A write-resume retry acquires a fresh queue buffer and seals again into
     // it. The member blocks must still be there; consuming them on the first
     // seal would write a CRC-valid frame with zeroed members.
-    pool.seal(&group, &mut assembly, &STREAM, OFFSET, &mut second).unwrap();
+    pool.seal(&group, &mut assembly, &STREAM, OFFSET, &mut second)
+        .unwrap();
     assert!(
         assembly.used_blocks(),
         "the retry seal took the inline path instead of the retained blocks"
@@ -271,7 +275,8 @@ fn an_unsealed_assembly_does_not_poison_the_next_frame() {
     // Waiting for this frame's blocks also recycles the abandoned stage's.
     pool.collect(&mut assembly, deadline()).unwrap();
     let mut encoded = vec![0u8; next.len()];
-    pool.seal(&next, &mut assembly, &STREAM, OFFSET, &mut encoded).unwrap();
+    pool.seal(&next, &mut assembly, &STREAM, OFFSET, &mut encoded)
+        .unwrap();
     assert!(
         assembly.used_blocks(),
         "the seal took the inline path instead of the placement path"
@@ -335,7 +340,9 @@ fn a_full_lane_queue_copies_inline_and_stays_bounded() {
     }
     handmade.collect(&mut assembly, deadline()).unwrap();
     let mut encoded = vec![0u8; group.len()];
-    handmade.seal(&group, &mut assembly, &STREAM, OFFSET, &mut encoded).unwrap();
+    handmade
+        .seal(&group, &mut assembly, &STREAM, OFFSET, &mut encoded)
+        .unwrap();
     assert!(
         assembly.used_blocks(),
         "the mixed frame did not place its returned lane blocks"
@@ -351,7 +358,8 @@ fn a_full_lane_queue_copies_inline_and_stays_bounded() {
         copies += assembly.lane_jobs() + assembly.inline_jobs();
         real.collect(&mut assembly, deadline()).unwrap();
         let mut encoded = vec![0u8; group.len()];
-        real.seal(&group, &mut assembly, &STREAM, OFFSET, &mut encoded).unwrap();
+        real.seal(&group, &mut assembly, &STREAM, OFFSET, &mut encoded)
+            .unwrap();
         assert!(
             assembly.used_blocks(),
             "a repeated frame took the inline path"
@@ -441,7 +449,9 @@ fn leased_copy_seal_cost() {
     let mut c_seq = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
         let started = Instant::now();
-        lanes.seal(&group, &mut settled, &STREAM, OFFSET, &mut buffer).unwrap();
+        lanes
+            .seal(&group, &mut settled, &STREAM, OFFSET, &mut buffer)
+            .unwrap();
         c_seq.push(started.elapsed());
     }
     lanes.release(&mut settled);
@@ -453,7 +463,9 @@ fn leased_copy_seal_cost() {
         let mut assembly = lanes.dispatch(&group);
         // No collect: this is what the frame path pays, and it falls back to
         // the inline encode when the lane has not returned its blocks yet.
-        lanes.seal(&group, &mut assembly, &STREAM, OFFSET, &mut buffer).unwrap();
+        lanes
+            .seal(&group, &mut assembly, &STREAM, OFFSET, &mut buffer)
+            .unwrap();
         cold.push(started.elapsed());
         lanes.release(&mut assembly);
     }

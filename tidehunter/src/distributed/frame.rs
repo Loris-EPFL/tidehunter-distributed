@@ -93,7 +93,9 @@ pub(crate) fn push_record(
     ) {
         return Err(FrameError::Malformed);
     }
-    push_record_with(records, entry.len(), |records| entry.write_into_bytes(records))
+    push_record_with(records, entry.len(), |records| {
+        entry.write_into_bytes(records)
+    })
 }
 
 /// [`push_record`] for an entry of `len` bytes that `write` appends, without

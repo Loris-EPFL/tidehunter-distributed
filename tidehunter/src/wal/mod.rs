@@ -221,9 +221,7 @@ impl WalWriter {
     ) -> Result<WalGuard, WalError> {
         // Frame lengths fit the 30 bits of the flat index, as in `multi_write`.
         assert!(len < (1 << 30), "WAL frame size {len} exceeds 1 GiB limit");
-        let allocation_result = self
-            .allocator
-            .allocate(self.wal.layout.align(len as u64));
+        let allocation_result = self.allocator.allocate(self.wal.layout.align(len as u64));
         self.fp.fp_multi_write_after_allocate();
         if let Some(skip_marker_pos) = allocation_result.need_skip_marker() {
             self.write_skip_marker(skip_marker_pos);

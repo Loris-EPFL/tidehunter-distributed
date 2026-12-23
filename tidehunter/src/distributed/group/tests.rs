@@ -622,9 +622,7 @@ fn owned_decode_is_byte_identical_to_the_copied_member_path() {
             let frame = Bytes::from(frame_of(&group));
             let copied = copied_member_decode(&shape, &frame, &group, bl);
             assert!(
-                frame
-                    .range_of_slice(copied[0].encoded().as_ref())
-                    .is_none(),
+                frame.range_of_slice(copied[0].encoded().as_ref()).is_none(),
                 "the copying oracle must not share the frame: {context}"
             );
             let owned = decode(&shape, frame.clone(), bl, gl).unwrap();

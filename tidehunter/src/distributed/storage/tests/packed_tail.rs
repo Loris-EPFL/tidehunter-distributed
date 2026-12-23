@@ -70,11 +70,7 @@ fn frames_of(
 
 /// Encode `batches` as exact packed frames into the 4 KiB page at log offset
 /// `base` and return the page with its fill point. The frames must fit the page.
-fn packed_page(
-    config: &PartitionConfig,
-    base: u64,
-    batches: &[CompleteBatch],
-) -> (Vec<u8>, usize) {
+fn packed_page(config: &PartitionConfig, base: u64, batches: &[CompleteBatch]) -> (Vec<u8>, usize) {
     let mut page = vec![0u8; 4096];
     let mut fill = 0usize;
     for batch in batches {
@@ -99,7 +95,11 @@ fn packed_page(
 fn write_tail_marker(path: &Path, segment_bytes: u64, end: u64, extent_end: u64) {
     if end < extent_end {
         let marker = tail_marker_offset(end, extent_end);
-        write_at(path, marker % segment_bytes, CrcFrame::skip_marker().as_ref());
+        write_at(
+            path,
+            marker % segment_bytes,
+            CrcFrame::skip_marker().as_ref(),
+        );
     }
 }
 

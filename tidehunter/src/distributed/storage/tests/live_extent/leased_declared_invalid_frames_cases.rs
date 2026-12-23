@@ -23,9 +23,13 @@ fn leased_declared_invalid_frames_poison_only_the_unvalidated_suffix() {
             "version" => batch(&config, 0),
             _ => batch(&config, 1),
         };
-        let group =
-            CompleteGroup::new(&shape(), vec![item], config.batch_limits, config.group_limits)
-                .unwrap();
+        let group = CompleteGroup::new(
+            &shape(),
+            vec![item],
+            config.batch_limits,
+            config.group_limits,
+        )
+        .unwrap();
         let mut frame = vec![0; group.len()];
         group.encode_into(&stream, first_end, &mut frame).unwrap();
         if defect == "crc" {
@@ -1077,7 +1081,10 @@ fn leased_close_in_progress_is_typed_and_retryable() {
         .adopt_live_extent(authority(&config), token, through, false)
         .unwrap()
         .0;
-    assert_eq!(summary.adopted_end, through, "the frontier is still readable");
+    assert_eq!(
+        summary.adopted_end, through,
+        "the frontier is still readable"
+    );
     assert!(!summary.closed, "the close has not finished");
     assert!(
         log.state.lock().poison.is_none(),
