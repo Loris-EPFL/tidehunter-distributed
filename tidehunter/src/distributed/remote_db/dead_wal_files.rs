@@ -38,6 +38,7 @@
 //! check (also on an idle database), its start at open, and close.
 
 use super::file_inventory::{FileInventoryReply, MAX_FILE_INVENTORY_PAGE, WalFileObservation};
+use super::owner_sessions::OwnerSessions;
 use super::write_core::core::WriteCore;
 use super::{Client, LocalDbError};
 use crate::distributed::storage::{RetireProof, RetirementWitness, WalInode};
@@ -100,7 +101,7 @@ impl WriteCore {
             return;
         }
         let _retirement = self.retirement.lock();
-        if let Err(error) = core_retire_dead_wal_files(self)
+        if let Err(error) = core_retire_dead_wal_files(self, &mut OwnerSessions::new(self))
             // Relaxed: it only limits the log.
             && !self.retirement_warned.swap(true, Ordering::Relaxed)
         {
@@ -119,6 +120,7 @@ impl WriteCore {
 /// and stores that count in `core.retirement_left`. A later call takes them.
 pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     core: &WriteCore,
+    sessions: &mut OwnerSessions<'_>,
 ) -> Result<u64, LocalDbError> {
     let snapshot = take_snapshot(core)?;
     if snapshot.callback_starts.values().all(|&from| from == 0) {
@@ -128,37 +130,9 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     }
     // A failure below leaves the count non-zero, so it is retried.
     core.retirement_left.store(1, Ordering::Relaxed);
-    let tls_config = core
-        .config
-        .tls
-        .client_config_with_identity()
-        .map_err(LocalDbError::component)?;
     let mut left = 0u64;
     for node in 0..core.config.endpoints.len() {
         let endpoint = &core.config.endpoints[node];
-        let mut tls = core.config.tls.clone();
-        tls.server_name = endpoint.server_name.clone();
-        let mut client = Client::connect_shared(
-            &endpoint.address,
-            &tls,
-            tls_config.clone(),
-            core.config.timeout,
-            core.config.partition_config(1, endpoint.partition),
-            &core.shape,
-        )
-        .map_err(|error| {
-            LocalDbError::new(format!(
-                "retirement session to partition {} failed: {error}",
-                endpoint.partition
-            ))
-        })?;
-        // The retirement request first disconnects the coordinator's own idle
-        // read controllers of the victim files (`evict_retirement_files`). A
-        // session without the pool skips that step and the owner then finds
-        // the lanes' cached connection pins on the victims.
-        if let Some(pool) = &core.live_pool {
-            client.set_live_pool(pool.clone());
-        }
         let Some(generations) = snapshot.retained.get(node) else {
             continue;
         };
@@ -179,10 +153,11 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
             if watermark.callback_from == 0 {
                 continue;
             }
+            let client = sessions.get(node)?;
             if generation == core.epoch {
                 left += retire_serving_stream(
                     core,
-                    &mut client,
+                    client,
                     node,
                     endpoint.partition,
                     watermark,
@@ -191,7 +166,7 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
             } else {
                 left += retire_sealed_stream(
                     core,
-                    &mut client,
+                    client,
                     node,
                     endpoint.partition,
                     generation,

@@ -72,6 +72,9 @@ const MAX_START_RETRIES: u8 = 2;
 const MAX_RETIRE_RACES: u32 = 64;
 /// Bounded control-actor resolve rounds for one cold command.
 const MAX_RESOLVE_ROUNDS: u32 = 16;
+/// Resolves a control actor handles before it publishes the snapshot again,
+/// while more are queued.
+const RESOLVE_PUBLISH_BATCH: u32 = 64;
 /// Control mailbox slots beyond the admitted read bound for quiesce/evict
 /// commands. The mailbox total is `max_pending_reads + CONTROL_SLACK`.
 const CONTROL_SLACK: usize = 16;
@@ -184,6 +187,8 @@ struct MailboxState {
 
 /// Bounded command mailbox for one owner control actor. Senders never
 /// allocate queue nodes; a full mailbox waits on its deadline and retries.
+/// Lock order: the actor peeks `state` while it holds its client lock; no
+/// path takes a client lock while it holds `state`.
 struct Mailbox {
     state: Mutex<MailboxState>,
     capacity: usize,
@@ -205,6 +210,14 @@ impl Mailbox {
             }),
             capacity,
         }
+    }
+
+    /// Whether the actor's next command is a resolve.
+    fn next_is_resolve(&self) -> bool {
+        matches!(
+            self.state.lock().queue.front(),
+            Some(ControlCommand::Resolve { .. })
+        )
     }
 
     fn send(&self, command: ControlCommand, deadline: Instant) -> Result<(), ControlSendError> {
@@ -317,6 +330,9 @@ struct RingSlot {
     recorded: LiveIoStats,
 }
 
+#[cfg(test)]
+type RingHook = Box<dyn FnOnce(&mut LiveIo) + Send>;
+
 struct RingSlab {
     slots: Box<[CacheLine<Mutex<RingSlot>>]>,
     /// One metrics producer per slot, registered with its first ring, so that
@@ -336,6 +352,9 @@ struct RingSlab {
     next_enter: AtomicI32,
     #[cfg(test)]
     next_eio_exhausted: AtomicBool,
+    /// Runs on the ring of the next read before it submits.
+    #[cfg(test)]
+    next_ring: Mutex<Option<RingHook>>,
     #[cfg(test)]
     next_resolve_cold: AtomicBool,
 }
@@ -372,6 +391,8 @@ impl RingSlab {
             next_enter: AtomicI32::new(NO_TEST_OVERRIDE),
             #[cfg(test)]
             next_eio_exhausted: AtomicBool::new(false),
+            #[cfg(test)]
+            next_ring: Mutex::new(None),
             #[cfg(test)]
             next_resolve_cold: AtomicBool::new(false),
         }
@@ -472,6 +493,8 @@ struct ReaperShared {
     slab: Arc<RingSlab>,
     state: Arc<State>,
     owners: Arc<Box<[OwnerControl]>>,
+    #[cfg(test)]
+    held: AtomicBool,
 }
 
 impl ReaperShared {
@@ -632,6 +655,23 @@ impl<'a, 'f> ActiveCall<'a, 'f> {
         release
     }
 
+    /// End a call whose enter failed. With nothing in flight the ring is
+    /// dropped here; otherwise the reaper takes it, submits what is still
+    /// queued and waits for the completions. The failure belongs to this read.
+    fn fail_after_enter(mut self, error: &io::Error) -> LocalDbError {
+        self.direct
+            .state
+            .note_read_error(self.files.first().map_or(0, |(_, node)| *node));
+        let kind = error.kind();
+        let message = format!("live read ring enter: {error}");
+        if self.ring_mut().abandon_unsubmitted() {
+            let _ = self.finish();
+        } else {
+            self.quarantine();
+        }
+        LocalDbError::with_kind(kind, message)
+    }
+
     /// Move the ring, file-slot references and admission reservation to the
     /// reaper. The terminal CQE releases them later.
     fn quarantine(&mut self) {
@@ -750,57 +790,50 @@ impl DirectReads {
         let mut control_threads = Vec::with_capacity(owners_count);
         let mut io_timeouts = Vec::with_capacity(owners_count);
         let mut profile_clients = Vec::with_capacity(owners_count);
-        for (node, OwnerStartup { client, owner_pins }) in startup.into_iter().enumerate() {
+        let mut prepared: Vec<_> = startup
+            .into_iter()
+            .map(|OwnerStartup { client, owner_pins }| {
+                let mut cache = LiveReadCache::for_control();
+                let (counters, io_timeout, connect_timeout_ms) = {
+                    let client_guard = client.lock();
+                    let (counters, io_timeout, _pool, connect_timeout_ms, _metrics) =
+                        client_guard.read_context();
+                    (counters, io_timeout, connect_timeout_ms)
+                };
+                cache.set_read_context(counters, connect_timeout_ms);
+                cache.set_wal_file_bytes(wal_file_bytes);
+                cache.set_grant_capacity(grant_capacity);
+                cache.set_owner_pins(Arc::clone(&owner_pins));
+                cache.set_authority_handle(Arc::clone(&state.serving_generation));
+                (client, owner_pins, cache, io_timeout, connect_timeout_ms)
+            })
+            .collect();
+        // Owners connect in parallel: the open waits for the slowest one, not
+        // for their sum.
+        thread::scope(|scope| {
+            let state = &*state;
+            let mut handles = Vec::with_capacity(owners_count);
+            for (client, _, cache, ..) in &mut prepared {
+                let handle = thread::Builder::new()
+                    .name("wal-read-prefetch".into())
+                    .spawn_scoped(scope, move || prefetch_owner(state, epoch, client, cache))
+                    .map_err(LocalDbError::component)?;
+                handles.push(handle);
+            }
+            handles.into_iter().try_for_each(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        })?;
+        for (node, (client, owner_pins, cache, io_timeout, connect_timeout_ms)) in
+            prepared.into_iter().enumerate()
+        {
             let snapshot = Arc::new(ArcSwap::from_pointee(GrantSnapshot::default()));
             let session = Arc::new(AtomicU64::new(0));
             let retire_pending = Arc::new(AtomicBool::new(false));
             let wait = Arc::new(WaitNotify::new());
             let mailbox = Arc::new(Mailbox::new(mailbox_capacity));
-            let mut cache = LiveReadCache::for_control();
-            let (counters, io_timeout, connect_timeout_ms) = {
-                let client_guard = client.lock();
-                let (counters, io_timeout, _pool, connect_timeout_ms, _metrics) =
-                    client_guard.read_context();
-                (counters, io_timeout, connect_timeout_ms)
-            };
-            cache.set_read_context(counters, connect_timeout_ms);
-            cache.set_wal_file_bytes(wal_file_bytes);
-            cache.set_grant_capacity(grant_capacity);
-            cache.set_owner_pins(Arc::clone(&owner_pins));
-            cache.set_authority_handle(Arc::clone(&state.serving_generation));
-            {
-                let mut client_guard = client.lock();
-                if client_guard.live_nvme_configured() {
-                    let exports = client_guard.open_live_exports(epoch);
-                    if exports.is_err() {
-                        state
-                            .diagnostics
-                            .live_exports_prefetch_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    if client_guard.has_archive_plan() {
-                        client_guard
-                            .open_live_archive(epoch)
-                            .map_err(transport_error)?;
-                    }
-                    let connect_deadline =
-                        Instant::now() + Duration::from_millis(cache.connect_timeout_ms());
-                    if exports.is_ok() {
-                        cache.prefetch_current_grants(&mut client_guard, epoch, connect_deadline);
-                    }
-                    if client_guard.has_archive_plan() {
-                        cache
-                            .prefetch_archive_grants(&mut client_guard, epoch, connect_deadline)
-                            .map_err(transport_error)?;
-                    }
-                    if exports.is_ok() {
-                        state
-                            .diagnostics
-                            .live_exports_prefetched
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
             let owner_control = OwnerControl {
                 mailbox: Arc::clone(&mailbox),
                 snapshot: Arc::clone(&snapshot),
@@ -855,6 +888,8 @@ impl DirectReads {
             slab: Arc::clone(&slab),
             state: Arc::clone(&state),
             owners: Arc::clone(&owners),
+            #[cfg(test)]
+            held: AtomicBool::new(false),
         });
         let reaper_for_thread = Arc::clone(&reaper);
         let reaper_thread = thread::Builder::new()
@@ -1150,10 +1185,17 @@ impl DirectReads {
     }
 
     /// The owners of the reads still in flight on `ring`.
-    fn late_owners(ring: &LiveIo, files: &[(&Arc<FileSlot>, usize)]) -> SmallVec<[usize; 2]> {
+    fn late_owners(
+        &self,
+        ring: &LiveIo,
+        files: &[(&Arc<FileSlot>, usize)],
+        until: Instant,
+    ) -> SmallVec<[usize; 2]> {
         ring.pending_fds()
-            .filter_map(|fd| files.iter().find(|(slot, _)| slot.fd() == fd))
-            .map(|(_, node)| *node)
+            .filter_map(|(fd, sent)| {
+                let (_, node) = files.iter().find(|(slot, _)| slot.fd() == fd)?;
+                had_time(sent, until, self.owner_bound(*node)).then_some(*node)
+            })
             .collect()
     }
 
@@ -1366,6 +1408,10 @@ impl DirectReads {
                 call.ring_mut().override_enter_result(errno);
             }
             #[cfg(test)]
+            if let Some(hook) = self.slab.next_ring.lock().take() {
+                hook(call.ring_mut());
+            }
+            #[cfg(test)]
             if self.slab.next_eio_exhausted.swap(false, Ordering::SeqCst) {
                 call.ring_mut().override_read_eio_exhausted(REQUEST_ID);
             }
@@ -1510,7 +1556,6 @@ impl DirectReads {
             {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
-            let submitted = Instant::now();
             match call
                 .ring_mut()
                 .submit_planned_direct(REQUEST_ID, plan, io_deadline, trace)
@@ -1565,17 +1610,29 @@ impl DirectReads {
                             break;
                         }
                     }
-                    self.state.note_read_timeout(node);
-                    let mut late = Self::late_owners(call.ring(), &distinct);
-                    late.retain(|node| had_time(submitted, io_deadline, self.owner_bound(*node)));
-                    if call.ring().outstanding() > 0 {
-                        call.quarantine();
-                    } else {
-                        let _ = call.finish();
+                    // A failed enter is this ring's failure, not a late owner.
+                    if let Some(error) = call.ring().submit_failure() {
+                        return Err(call.fail_after_enter(&error));
                     }
+                    // Entries the kernel never took asked nothing of an owner.
+                    // With none in flight the ring drops here: no blame, and
+                    // the reaper has nothing to wait for.
+                    if call.ring_mut().abandon_unsubmitted() {
+                        self.state.note_read_error(node);
+                        let _ = call.finish();
+                        return Err(deadline_error("remote read I/O deadline expired"));
+                    }
+                    self.state.note_read_timeout(node);
+                    let late = self.late_owners(call.ring(), &distinct, io_deadline);
+                    call.quarantine();
                     return Err(
                         deadline_error("remote read I/O deadline expired").with_late_owners(late)
                     );
+                }
+                // `progress` flushes queued entries and keeps a failure of
+                // that enter on the ring.
+                if let Some(error) = call.ring().submit_failure() {
+                    return Err(call.fail_after_enter(&error));
                 }
                 let pending = call.ring().outstanding();
                 if pending == 0 {
@@ -1624,6 +1681,9 @@ impl DirectReads {
                 }
                 let waited = call.ring_mut().submit_and_wait_reads(pending, remaining);
                 if let Err(other) = waited {
+                    if let Some(error) = call.ring().submit_failure() {
+                        return Err(call.fail_after_enter(&error));
+                    }
                     let outstanding = call.ring().outstanding();
                     let local = self.ring_error(&other, node);
                     if outstanding > 0 {
@@ -1647,6 +1707,9 @@ impl DirectReads {
                 }
             }
             if let Some(error) = progress_error {
+                if let Some(failure) = call.ring().submit_failure() {
+                    return Err(call.fail_after_enter(&failure));
+                }
                 let outstanding = call.ring().outstanding();
                 let local = self.ring_error(&error, resolved.first().map_or(0, |(_, node)| *node));
                 if outstanding > 0 {
@@ -1753,10 +1816,6 @@ impl DirectReads {
         }
     }
 
-    pub(super) fn owner_count(&self) -> usize {
-        self.owners.len()
-    }
-
     pub(super) fn profiles(
         &self,
         enabled: bool,
@@ -1813,6 +1872,19 @@ impl DirectReads {
     #[cfg(test)]
     pub(super) fn control_session_broken_for_test(&self, node: usize) -> bool {
         self.clients[node].lock().session_broken_for_test()
+    }
+
+    /// Run `hook` on the ring of the next read before it submits.
+    #[cfg(test)]
+    pub(super) fn arm_next_ring_for_test(&self, hook: impl FnOnce(&mut LiveIo) + Send + 'static) {
+        *self.slab.next_ring.lock() = Some(Box::new(hook));
+    }
+
+    /// Keep the reaper from progressing the rings it holds while `held`.
+    #[cfg(test)]
+    pub(super) fn hold_reaper_for_test(&self, held: bool) {
+        self.reaper.held.store(held, Ordering::SeqCst);
+        let _ = crate::distributed::sys::signal_eventfd(self.reaper.wake.as_raw_fd());
     }
 
     #[cfg(test)]
@@ -2101,6 +2173,8 @@ fn run_owner_control(
     connect_timeout_ms: u64,
     state: &State,
 ) {
+    // Resolves handled since the snapshot was last published.
+    let mut unpublished = 0;
     loop {
         service_retire(
             &mut cache,
@@ -2182,13 +2256,22 @@ fn run_owner_control(
                         }
                     }
                 }
-                publish_snapshot(
-                    &cache,
-                    &client_guard,
-                    authority.load(Ordering::Acquire),
-                    &snapshot,
-                    &session,
-                );
+                // A publication copies every attached file, so a run of queued
+                // resolves shares one. The caller takes its slot from the reply.
+                unpublished += 1;
+                if unpublished >= RESOLVE_PUBLISH_BATCH
+                    || client_guard.read_session() != session.load(Ordering::Acquire)
+                    || !mailbox.next_is_resolve()
+                {
+                    publish_snapshot(
+                        &cache,
+                        &client_guard,
+                        authority.load(Ordering::Acquire),
+                        &snapshot,
+                        &session,
+                    );
+                    unpublished = 0;
+                }
                 wait.notify_all();
                 drop(client_guard);
                 let _ = reply.try_send(response);
@@ -2296,6 +2379,48 @@ fn service_retire(
     }
 }
 
+/// Opens the exports and connects the controllers and namespaces that one
+/// owner has at open, so that no read pays for them.
+fn prefetch_owner(
+    state: &State,
+    epoch: u64,
+    client: &Mutex<Client>,
+    cache: &mut LiveReadCache,
+) -> Result<(), LocalDbError> {
+    let mut client_guard = client.lock();
+    if !client_guard.live_nvme_configured() {
+        return Ok(());
+    }
+    let exports = client_guard.open_live_exports(epoch);
+    if exports.is_err() {
+        state
+            .diagnostics
+            .live_exports_prefetch_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if client_guard.has_archive_plan() {
+        client_guard
+            .open_live_archive(epoch)
+            .map_err(transport_error)?;
+    }
+    let connect_deadline = Instant::now() + Duration::from_millis(cache.connect_timeout_ms());
+    if exports.is_ok() {
+        cache.prefetch_current_grants(&mut client_guard, epoch, connect_deadline);
+    }
+    if client_guard.has_archive_plan() {
+        cache
+            .prefetch_archive_grants(&mut client_guard, epoch, connect_deadline)
+            .map_err(transport_error)?;
+    }
+    if exports.is_ok() {
+        state
+            .diagnostics
+            .live_exports_prefetched
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 fn publish_snapshot(
     cache: &LiveReadCache,
     client: &Client,
@@ -2327,6 +2452,14 @@ fn run_reaper(shared: &ReaperShared) {
         }
         if jobs.is_empty() && shared.stop.load(Ordering::SeqCst) {
             break;
+        }
+        #[cfg(test)]
+        if !jobs.is_empty()
+            && shared.held.load(Ordering::SeqCst)
+            && !shared.stop.load(Ordering::SeqCst)
+        {
+            thread::sleep(Duration::from_millis(1));
+            continue;
         }
         if jobs.is_empty() {
             let mut pollfd = libc::pollfd {
@@ -2417,6 +2550,12 @@ fn run_reaper(shared: &ReaperShared) {
                     continue;
                 }
                 Err(_) => {}
+            }
+            // With only entries the kernel never took left, no completion can
+            // arrive: drop them now instead of keeping them to the drain bound.
+            if job.ring.abandon_unsubmitted() {
+                finish_job(shared, job);
+                continue;
             }
             if Instant::now() >= job.drain_deadline && job.ring.outstanding() > 0 {
                 abort_reaper(
