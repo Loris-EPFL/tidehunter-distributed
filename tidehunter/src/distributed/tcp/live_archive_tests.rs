@@ -42,6 +42,15 @@ fn budget(max_mr: u64, max_qp: u64) -> ControllerResourceBudget {
     ControllerResourceBudget { max_mr, max_qp }
 }
 
+/// The plan of a run whose writer opens no further subsystem.
+fn plan_archive_open(
+    reports: &[FencePrepareReport],
+    config: &LiveClientConfig,
+    budget: Option<ControllerResourceBudget>,
+) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
+    super::plan_archive_open(reports, config, budget, 0)
+}
+
 fn irdma() -> Option<ControllerResourceBudget> {
     Some(ControllerResourceBudget::from_device(16383, 2044))
 }
@@ -106,13 +115,47 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
         },
         "the tightest fitting geometry is one I/O queue"
     );
-    let error = plan_archive_open(&reports, &config(write), Some(budget(8319, 65)))
-        .expect_err("one MR below the total must be refused");
-    assert_eq!(error.used.0, 8320, "the reconnect reserve is included");
-    assert_eq!(error.budget.max_mr, 8319);
-    let error = plan_archive_open(&reports, &config(write), Some(budget(8320, 64)))
-        .expect_err("one QP below the total must be refused");
-    assert_eq!(error.used.1, 65, "the reconnect reserve is included");
+    for below in [budget(8319, 65), budget(8320, 64)] {
+        let shrunk = plan_archive_open(&reports, &config(write), Some(below))
+            .expect("one below the total shrinks the write queues too");
+        assert_eq!(shrunk[0].write_geometry.io_queues, 3);
+        assert_eq!(shrunk[0].geometry.io_queues, 3);
+    }
+    // At one queue of 16: 32 MR and 2 QP per controller, so the reconnect
+    // reserve and five owners of a current and an archive controller and a
+    // spare need 512 MR and 32 QP.
+    let error = plan_archive_open(&reports, &config(write), Some(budget(511, 65)))
+        .expect_err("one MR below the smallest total must be refused");
+    assert_eq!(error.used.0, 512, "the reconnect reserve is included");
+    let error = plan_archive_open(&reports, &config(write), Some(budget(512, 31)))
+        .expect_err("one QP below the smallest total must be refused");
+    assert_eq!(error.used.1, 32, "the reconnect reserve is included");
+}
+
+#[test]
+fn writer_subsystems_shrink_the_queues_only_as_far_as_needed() {
+    let write = LiveQueueGeometry::default();
+    let geometry = |io_queues, queue_size| LiveQueueGeometry {
+        io_queues,
+        queue_size,
+        poll_queues: 0,
+    };
+    // Subsystems per owner of 32 TiB with 10 GiB, 1 GiB and 256 MiB files.
+    for (owners, writer_shards, expected) in [
+        (5, 4, write),
+        (10, 4, geometry(2, 128)),
+        (5, 32, geometry(2, 32)),
+        (10, 32, geometry(2, 16)),
+        (5, 128, geometry(1, 16)),
+    ] {
+        let reports: Vec<_> = (0..owners).map(|_| report(0, 1, 0)).collect();
+        let plans = super::plan_archive_open(&reports, &config(write), irdma(), writer_shards)
+            .expect("the current controllers fit");
+        assert_eq!(
+            plans[0].write_geometry, expected,
+            "{owners} owners of {writer_shards} subsystems"
+        );
+    }
 }
 
 #[test]
@@ -174,7 +217,7 @@ fn budget_exhaustion_is_typed_and_names_the_geometry() {
         error.geometry,
         LiveQueueGeometry {
             io_queues: 1,
-            queue_size: 128,
+            queue_size: 16,
             poll_queues: 0,
         },
         "the refusal names the selected archive geometry"
@@ -217,27 +260,13 @@ fn old_attached_controllers_are_charged_at_the_largest_geometry() {
     )
     .expect("the base geometry fits without the old controller");
     assert_eq!(without_old[0].geometry, write);
-    // With one old attached controller at the write geometry (640 MR, 5 QP)
-    // the budget gate reduces io_a to 1 and still charges the old controller
-    // at the write geometry: 640 reconnect + 1280 current + 256 archive + 640
-    // old = 2816 MR; 5 + 10 + 2 + 5 = 22 QP.
-    let error = plan_archive_open(
-        &[report(1024, 1, 1)],
-        &config(write),
-        Some(budget(2560, 20)),
-    )
-    .expect_err("the old attached controller must be charged");
-    assert_eq!(
-        error.geometry,
-        LiveQueueGeometry {
-            io_queues: 1,
-            queue_size: 128,
-            poll_queues: 0,
-        },
-        "the budget gate reduces io_a to one queue"
-    );
-    assert_eq!(error.used.0, 2816, "old controller MR charge");
-    assert_eq!(error.used.1, 22, "old controller QP charge");
+    // An old attached controller keeps the configured geometry (640 MR, 5 QP)
+    // however small the new ones are: at one queue of 16, 32 reconnect + 64
+    // current + 32 archive + 640 old = 768 MR; 2 + 4 + 2 + 5 = 13 QP.
+    let error = plan_archive_open(&[report(1024, 1, 1)], &config(write), Some(budget(767, 20)))
+        .expect_err("the old attached controller must be charged");
+    assert_eq!(error.used.0, 768, "old controller MR charge");
+    assert_eq!(error.used.1, 13, "old controller QP charge");
 }
 
 #[test]
@@ -294,7 +323,7 @@ fn rdma_like_limit_refuses_before_any_connect() {
         error.geometry,
         LiveQueueGeometry {
             io_queues: 1,
-            queue_size: 128,
+            queue_size: 16,
             poll_queues: 0,
         },
         "the refusal names the smallest archive geometry"

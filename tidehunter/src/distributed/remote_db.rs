@@ -2189,10 +2189,19 @@ impl RemoteDatabase {
             })
             .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
         }
+        // The writer keeps a controller of every subsystem it opens, up to a
+        // full stream per owner.
+        let writer_shards = super::storage::MAX_STREAM_END.div_ceil(
+            config
+                .storage
+                .wal_file_bytes
+                .saturating_mul(super::nvmeof::live_storage::FILES_PER_SUBSYSTEM),
+        );
         let archive_plans = super::tcp::live_archive::plan_archive_open(
             &reports,
             &config.live_nvme,
             archive_budget,
+            writer_shards,
         )
         .map_err(|error| {
             LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string())

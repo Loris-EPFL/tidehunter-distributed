@@ -238,10 +238,15 @@ impl Client {
         Ok(deleted)
     }
 
+    /// Keep the plan of this open, and connect the write queues and current
+    /// reads with its write geometry.
     pub(crate) fn set_archive_plan(
         &mut self,
         plan: crate::distributed::tcp::live_archive::ArchiveOpenPlan,
     ) {
+        if let Some(config) = &mut self.live_config {
+            config.queue_geometry = plan.write_geometry;
+        }
         self.archive_plan = Some(plan);
     }
     pub(crate) fn has_archive_plan(&self) -> bool {

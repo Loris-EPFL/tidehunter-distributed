@@ -50,14 +50,20 @@ pub(crate) fn archive_geometry(
 /// initiator MR/QP inequality with the extra-current and reconnect reserves.
 ///
 /// `budget` is the initiator device budget from the live controller pool:
-/// `None` for a transport with no MR/QP limit (TCP), `Some` for RDMA. The
-/// budget gate reduces `io_a` only when the base geometry does not fit.
+/// `None` for a transport with no MR/QP limit (TCP), `Some` for RDMA.
+/// `writer_shards` is the number of subsystems one owner's writer can open in
+/// this open: it keeps a controller of each. The configured geometry is kept
+/// when it fits; otherwise the first smaller one that does (archive queues,
+/// then queues of both, then queue depth). When no geometry holds every
+/// writer subsystem, the smallest one that holds today's controllers is used,
+/// and the resource bound is an error later.
 ///
 /// `reports` are in endpoint order. The returned plans are in the same order.
 pub(crate) fn plan_archive_open(
     reports: &[FencePrepareReport],
     config: &LiveClientConfig,
     budget: Option<ControllerResourceBudget>,
+    writer_shards: u64,
 ) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
     let write_geometry = config.queue_geometry;
     let base_geometry = archive_geometry(
@@ -93,37 +99,94 @@ pub(crate) fn plan_archive_open(
             })
             .collect());
     };
-    let mut last_error = None;
-    for io_queues in (1..=base_geometry.io_queues).rev() {
-        let geometry = LiveQueueGeometry {
-            io_queues,
-            ..base_geometry
-        };
-        match plan_archive_open_with_geometry(
+    let candidates = geometry_candidates(write_geometry, base_geometry);
+    // Old attached controllers were connected by an earlier open, at most at
+    // the configured geometry: they are charged at the largest one.
+    let old_geometry = LiveQueueGeometry {
+        io_queues: write_geometry.io_queues.max(base_geometry.io_queues),
+        poll_queues: write_geometry.poll_queues.max(base_geometry.poll_queues),
+        queue_size: write_geometry.queue_size.max(base_geometry.queue_size),
+    };
+    let plan = |&(write, archive): &(LiveQueueGeometry, LiveQueueGeometry), writer_shards| {
+        plan_archive_open_with_geometry(
             reports,
             &shard_counts,
-            write_geometry,
-            geometry,
+            write,
+            archive,
+            old_geometry,
             budget,
-        ) {
-            Ok(plans) => {
-                if geometry.io_queues < base_geometry.io_queues {
-                    eprintln!(
-                        "live archive budget gate reduced io_queues from {} to {} (max_mr={} max_qp={})",
-                        base_geometry.io_queues, geometry.io_queues, budget.max_mr, budget.max_qp,
-                    );
-                }
-                return Ok(plans);
-            }
-            Err(error) => last_error = Some(error),
+            writer_shards,
+        )
+    };
+    let fits = candidates
+        .iter()
+        .find_map(|candidate| plan(candidate, writer_shards).ok());
+    let plans = match fits {
+        Some(plans) => plans,
+        None => {
+            // The smallest geometry leaves the most room for the writers; when
+            // it cannot hold today's controllers, none can.
+            let plans = plan(&candidates[candidates.len() - 1], 0)?;
+            eprintln!(
+                "live controller budget (max_mr={} max_qp={}) cannot hold {writer_shards} writer subsystems per owner: writes that reach the bound fail",
+                budget.max_mr, budget.max_qp,
+            );
+            plans
         }
+    };
+    if let Some(chosen) = plans.first()
+        && (chosen.write_geometry != write_geometry || chosen.geometry != base_geometry)
+    {
+        eprintln!(
+            "live controller budget (max_mr={} max_qp={}) reduced the queues: write {:?} -> {:?}, archive {:?} -> {:?}",
+            budget.max_mr,
+            budget.max_qp,
+            write_geometry,
+            chosen.write_geometry,
+            base_geometry,
+            chosen.geometry,
+        );
     }
-    Err(last_error.unwrap_or(ControllerBudgetExhausted {
-        geometry: base_geometry,
-        used: (0, 0),
-        requested: (0, 0),
-        budget,
-    }))
+    Ok(plans)
+}
+
+/// The smallest queue the kernel fabrics layer creates
+/// (`NVMF_MIN_QUEUE_SIZE`).
+const MIN_QUEUE_SIZE: u32 = 16;
+
+/// `(write, archive)` geometries in order of preference: the configured ones,
+/// fewer archive queues, then fewer queues of both, then shallower queues.
+fn geometry_candidates(
+    write: LiveQueueGeometry,
+    archive: LiveQueueGeometry,
+) -> Vec<(LiveQueueGeometry, LiveQueueGeometry)> {
+    let mut candidates: Vec<_> = (1..=archive.io_queues)
+        .rev()
+        .map(|io_queues| {
+            (
+                write,
+                LiveQueueGeometry {
+                    io_queues,
+                    ..archive
+                },
+            )
+        })
+        .collect();
+    let mut queue_size = write.queue_size.max(archive.queue_size);
+    loop {
+        for io_queues in (1..=write.io_queues.max(archive.io_queues)).rev() {
+            let shrink = |geometry: LiveQueueGeometry| LiveQueueGeometry {
+                io_queues: geometry.io_queues.min(io_queues),
+                queue_size: geometry.queue_size.min(queue_size),
+                ..geometry
+            };
+            candidates.push((shrink(write), shrink(archive)));
+        }
+        if queue_size <= MIN_QUEUE_SIZE {
+            return candidates;
+        }
+        queue_size = (queue_size / 2).max(MIN_QUEUE_SIZE);
+    }
 }
 
 fn plan_archive_open_with_geometry(
@@ -131,17 +194,12 @@ fn plan_archive_open_with_geometry(
     shard_counts: &[u32],
     write_geometry: LiveQueueGeometry,
     archive_geometry: LiveQueueGeometry,
+    old_geometry: LiveQueueGeometry,
     budget: ControllerResourceBudget,
+    writer_shards: u64,
 ) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
     let (write_mr, write_qp) = controller_resources(write_geometry);
     let (archive_mr, archive_qp) = controller_resources(archive_geometry);
-    // The residual old attached controllers are charged conservatively at the
-    // largest of the write and archive geometries, matching the owner bound.
-    let old_geometry = LiveQueueGeometry {
-        io_queues: write_geometry.io_queues.max(archive_geometry.io_queues),
-        poll_queues: write_geometry.poll_queues.max(archive_geometry.poll_queues),
-        queue_size: write_geometry.queue_size.max(archive_geometry.queue_size),
-    };
     let (old_mr, old_qp) = controller_resources(old_geometry);
     let reconn_mr = write_mr.max(archive_mr);
     let reconn_qp = write_qp.max(archive_qp);
@@ -151,12 +209,13 @@ fn plan_archive_open_with_geometry(
     for (report, &archive_shards) in reports.iter().zip(shard_counts) {
         let current = u64::from(report.current_controllers);
         let old = u64::from(report.old_attached_controllers);
+        let write = current.saturating_add(1).max(writer_shards);
         used_mr = used_mr
-            .saturating_add(current.saturating_add(1).saturating_mul(write_mr))
+            .saturating_add(write.saturating_mul(write_mr))
             .saturating_add(u64::from(archive_shards).saturating_mul(archive_mr))
             .saturating_add(old.saturating_mul(old_mr));
         used_qp = used_qp
-            .saturating_add(current.saturating_add(1).saturating_mul(write_qp))
+            .saturating_add(write.saturating_mul(write_qp))
             .saturating_add(u64::from(archive_shards).saturating_mul(archive_qp))
             .saturating_add(old.saturating_mul(old_qp));
         plans.push(ArchiveOpenPlan {

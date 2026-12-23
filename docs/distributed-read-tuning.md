@@ -82,10 +82,30 @@ reduced queue count.
 - Client CPU: if utilisation is near 100%, more rings do not help. Use fewer
   callers or more vCPU.
 - Device: check owner NVMe IOPS and latency.
-- RDMA budget: check the QP and MR limits. The #413 gate logs the reduction.
+- RDMA budget: check the QP and MR limits. The open logs a reduction.
   Per owner, QPs are the current queues plus the archive queues plus one admin
   queue per controller. MRs are about `queues x queue_size` per controller.
   The measured irdma limit on `z4m` is 16383 MR and 2043 QP.
+
+### RDMA controller budget
+
+The writer keeps a controller of every subsystem (1,024 WAL files) it writes
+for the life of the open, and reads of the current generation use it. The open
+reserves the subsystems of 32 TiB per owner, the most one generation can hold.
+When they do not fit at the configured geometry, it takes the first smaller one
+that does: fewer archive queues, then fewer queues of every controller, then a
+shallower queue down to 16, the kernel minimum. A database that fits keeps the
+configured geometry. When not even the smallest geometry holds 32 TiB, the open
+takes the smallest one and logs it; a write or read that needs a controller
+past the device bound fails with `live controller resource bound exhausted`.
+
+With irdma (16383 MR), no archive, and the default 4 queues of 128:
+
+| WAL file | subsystems per owner | 5 owners | 10 owners |
+| --- | --- | --- | --- |
+| 10 GiB | 4 | 4 x 128 (configured) | 2 x 128 |
+| 1 GiB | 32 | 2 x 32 | 2 x 16 |
+| 256 MiB | 128 | 1 x 16, about 25 TiB per owner | 1 x 16, about 12 TiB per owner |
 
 ## 4. Measurement: archive queue count on irdma
 
