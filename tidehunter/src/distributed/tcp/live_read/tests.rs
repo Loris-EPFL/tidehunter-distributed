@@ -125,6 +125,30 @@ fn a_file_read_since_the_last_release_is_passed_over() {
 }
 
 #[test]
+fn a_reattached_file_outlives_later_files_that_were_not_read() {
+    let mut fixture = fixture();
+    let slots: Vec<_> = (0..3)
+        .map(|file| direct_file_slot(&fixture, (1, 2, 1, file)))
+        .collect();
+    let mut cache = direct_control_cache_with_grant(&mut fixture, &slots[0]);
+    cache.grants[0].scope.files_per_subsystem = 3;
+    cache.grants[0].scope.slots = vec![None; 3];
+    cache.files.insert((1, 1), Arc::clone(&slots[1]));
+    cache.files.insert((1, 2), Arc::clone(&slots[2]));
+    cache.release_one_idle_slot(None);
+
+    let again = direct_file_slot(&fixture, (1, 2, 1, 0));
+    again.try_acquire().expect("live slot");
+    again.release().expect("held reference");
+    cache.files.insert((1, 0), again);
+
+    cache.release_one_idle_slot(None);
+    cache.release_one_idle_slot(None);
+    assert!(cache.files.contains_key(&(1, 0)));
+    assert_eq!(cache.files.len(), 1);
+}
+
+#[test]
 fn resolve_direct_reopens_a_live_file_while_a_prior_slot_retires() {
     let mut fixture = fixture();
     let pool = Arc::new(

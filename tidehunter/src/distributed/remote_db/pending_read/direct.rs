@@ -1004,14 +1004,6 @@ impl DirectReads {
         })
     }
 
-    /// WAL files the owners export to this coordinator.
-    pub(super) fn attachable_wal_files(&self) -> u64 {
-        self.clients
-            .iter()
-            .map(|client| client.lock().attachable_wal_files(self.epoch))
-            .sum()
-    }
-
     /// The grant snapshots that hold the slot of every member, so that the call
     /// borrows the slots instead of counting a reference on each. `None` sends
     /// the call to the resolve path, which holds no snapshot while it waits for
@@ -2500,13 +2492,13 @@ fn prefetch_owner(
             .open_live_archive(epoch)
             .map_err(transport_error)?;
     }
-    let connect_deadline = Instant::now() + Duration::from_millis(cache.connect_timeout_ms());
+    let connect_timeout = Duration::from_millis(cache.connect_timeout_ms());
     if exports.is_ok() {
-        cache.prefetch_current_grants(&mut client_guard, epoch, connect_deadline);
+        cache.prefetch_current_grants(&mut client_guard, epoch, connect_timeout);
     }
     if client_guard.has_archive_plan() {
         cache
-            .prefetch_archive_grants(&mut client_guard, epoch, connect_deadline)
+            .prefetch_archive_grants(&mut client_guard, epoch, connect_timeout)
             .map_err(transport_error)?;
     }
     if exports.is_ok() {

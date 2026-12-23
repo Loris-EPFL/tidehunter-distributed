@@ -15,7 +15,7 @@
 //! Four substitutions, and nothing else:
 //!
 //! * **The flush frontier.** Native reads it from `WalTracker`; here it is
-//!   `min(durable cut, applied cut, lowest held latch)` ([`HybridLoader`]).
+//!   `min(applied cut, lowest held latch)` ([`HybridLoader`]).
 //! * **The byte cadence.** `set_last_processed` writes `cut.byte_position()`
 //!   natively, which is 0 for a [`BatchVersion`]; the loader supplies the
 //!   value-byte counter instead (A26/A27).
@@ -226,12 +226,16 @@ pub(crate) struct TableInner {
     /// Monotone `DropCells` floor: one above the highest dropped version, a
     /// whole `BatchVersion` published through the cut cell. Raised before the
     /// first cell clear and read after all cells are captured, so a stored
-    /// region cannot omit a clear that the durable cut does not cover.
+    /// region cannot omit a clear; the store gate covers it.
     ///
     /// Recovery replay does not raise this floor: the owner fence seals and
     /// syncs replayed DropCells bytes before the coordinator replays them, so
     /// a replayed clear is already device-durable and cannot be lost.
     drop_cells_floor: CutFront,
+    /// One above the highest version of a relocation copy an index entry was
+    /// re-pointed at. Raised before the re-point and read after all cells are
+    /// captured, so a store that names a copy waits for its sync.
+    relocation_floor: CutFront,
     /// Older-generation rows written without a known durable end (carried, not
     /// advanced). The coordinator seeds a position for every retained
     /// generation, so a non-zero value is a broken invariant that stays
@@ -502,6 +506,7 @@ impl HybridTable {
             streams: OnceLock::new(),
             latch_deferrals: AtomicU64::new(0),
             drop_cells_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
+            relocation_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
             older_rows_without_end: AtomicU64::new(0),
             pending_promotion_threads: (0..config.num_pending_promotion_threads.max(1))
                 .map(|_| OnceLock::new())
@@ -581,16 +586,17 @@ impl HybridTable {
         &self,
         older: &[OlderStream],
         durable_ends: &[(u32, &AtomicU64)],
+        durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
-        snapshot::rebuild_control_region(self, false, None, older, durable_ends)
+        snapshot::rebuild_control_region(self, false, None, older, durable_ends, durable)
     }
 
     /// [`Self::snapshot_with`] for an index-only table, which has no older
     /// generation.
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_with(&[], &[])
+        self.snapshot_with(&[], &[], |_| Ok(true))
     }
 
     /// A snapshot that must cover the relocation pass's scan cut `q` (A22/A23).
@@ -607,6 +613,7 @@ impl HybridTable {
         q: BatchVersion,
         older: &[OlderStream],
         durable_ends: &[(u32, &AtomicU64)],
+        durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
         let promotion_cut = self.last_processed();
@@ -617,10 +624,16 @@ impl HybridTable {
                 forced: false,
                 promotion_cut,
                 replay_from: snapshot::stored_serving_replay_from(self),
-                deferred_sync: None,
             });
         }
-        snapshot::rebuild_control_region(self, true, Some(promotion_cut), older, durable_ends)
+        snapshot::rebuild_control_region(
+            self,
+            true,
+            Some(promotion_cut),
+            older,
+            durable_ends,
+            durable,
+        )
     }
 
     /// [`Self::snapshot_for_relocation_with`] for an index-only table.
@@ -629,7 +642,7 @@ impl HybridTable {
         &self,
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_for_relocation_with(q, &[], &[])
+        self.snapshot_for_relocation_with(q, &[], &[], |_| Ok(true))
     }
 }
 
@@ -769,20 +782,19 @@ impl TableInner {
         self.region.lock().last_position()
     }
 
-    /// The cut the next store may name: `max(previous, min(durable, applied,
+    /// The cut the next store may name: `max(previous, min(applied,
     /// lowest held latch))` (A9), where `previous` is `self.stored_cut()`, the
     /// cut the stored control region names. Never moves back, so a checkpoint
     /// held below the region cut only makes the store a no-op.
     pub(crate) fn stored_target(&self) -> BatchVersion {
         next_stored_target(
             self.stored_cut(),
-            self.cuts.durable(),
             self.cuts.applied(),
             self.cuts.lowest_held(),
         )
     }
 
-    /// The native flush frontier: `min(durable, applied, held latch)` (I2/I6).
+    /// The native flush frontier: `min(applied, held latch)` (I2/I6).
     pub(crate) fn last_processed(&self) -> BatchVersion {
         self.loader.last_processed()
     }
@@ -1268,14 +1280,7 @@ impl TableInner {
     /// copying and no longer. `relocation_apply` needs the latch held until its
     /// compare-and-set has run (the re-pointed entries are lifted into the
     /// overlay below the flush frontier, the same hazard a request-time frontier
-    /// has), so the durable-copy wait of `flush_relocated` also runs under it.
-    ///
-    /// **The latch hold.** That wait (`WriteCore::await_copies_durable`) has no
-    /// time bound, as native's value WAL sync: it ends when the owners made the
-    /// copies durable, when one fails, or at shutdown. While the latch is held
-    /// `last_processed` cannot pass `q`, so no snapshot store moves the stored
-    /// cut beyond `q`: a slow owner delays index promotion and the retirement
-    /// witness that follows the stored cut.
+    /// has).
     pub(crate) fn relocation_view(
         &self,
         ks: KeySpace,
@@ -1720,9 +1725,6 @@ impl TableInner {
     /// the publisher is the only component that knows it. Publication inserts
     /// before it advances, so the applied cut and the publication watermark are
     /// the same prefix and are advanced together.
-    ///
-    /// The durable front is fed only by the persisted durable-cut record (A25),
-    /// never from here.
     pub(crate) fn advance_applied(&self, next: BatchVersion) {
         // Published first: an `applied` value is only ever visible after the
         // `published` value that covers it (a flusher that read `applied` is
@@ -1763,9 +1765,15 @@ impl TableInner {
         self.drop_cells_floor.get()
     }
 
-    /// The coordinator's durable cut, fed by the persisted durable-cut record.
-    pub(crate) fn durable_cut(&self) -> BatchVersion {
-        self.cuts.durable()
+    /// Records copies up to (excluding) `through` before a re-point names them.
+    pub(crate) fn raise_relocation_floor(&self, through: BatchVersion) {
+        self.relocation_floor.advance(through);
+    }
+
+    /// The exclusive version through which the copies a re-point may name must
+    /// be synced before a store names them.
+    pub(crate) fn relocation_floor(&self) -> BatchVersion {
+        self.relocation_floor.get()
     }
 
     /// Native `Db::check_background_health`: once a flusher (or any worker the

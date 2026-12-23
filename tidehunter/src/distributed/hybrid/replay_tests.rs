@@ -1209,7 +1209,6 @@ fn disk_after_a_store_at_cut_3(
     }
     cuts.set_applied(version(3));
     cuts.set_published(version(3));
-    cuts.set_durable(version(3));
     let stored = table.snapshot_for_relocation(version(3)).expect("store");
     assert!(stored.stored, "{stored:?}");
     assert_eq!(stored.cut, version(3));
@@ -1288,19 +1287,16 @@ fn replay_orders_same_key_writes_of_two_owners_by_version() {
             } else {
                 published_put(&table, &shape, 3, KEY, newer_stream, 256);
             }
+            // The applied prefix holds the stored cut; everything at or above it
+            // that is not covered by the blobs comes from replay.
+            let store_cut = match crash {
+                Crash::CutBetween | Crash::NewerLost => 3,
+                Crash::OlderHeld | Crash::OlderLost => 2,
+            };
             if !matches!(crash, Crash::OlderHeld) {
                 published_put(&table, &shape, 2, KEY, older_stream, 128);
-                advance(4);
+                advance(store_cut);
             }
-            // The durable prefix at the crash; everything at or above it that
-            // is not covered by the blobs comes from replay.
-            let (durable, store_cut) = match crash {
-                Crash::CutBetween => (3, 3),
-                Crash::OlderHeld => (4, 2),
-                Crash::OlderLost => (2, 2),
-                Crash::NewerLost => (3, 3),
-            };
-            cuts.set_durable(version(durable));
             let stored = table
                 .snapshot_for_relocation(version(store_cut))
                 .expect("store");
@@ -1477,7 +1473,6 @@ fn the_cut_comes_from_the_region_loaded_at_open_not_from_a_later_store() {
     published_put(&table, &shape(), 3, [5, 0, 0, 0], 1, 128);
     cuts.set_applied(version(5));
     cuts.set_published(version(5));
-    cuts.set_durable(version(5));
     let later = table
         .snapshot_for_relocation(version(5))
         .expect("later store");
@@ -1513,7 +1508,6 @@ fn a_range_clear_below_the_cut_is_skipped_and_resurrects_no_key() {
             .expect("range clear");
         cuts.set_applied(version(3));
         cuts.set_published(version(3));
-        cuts.set_durable(version(3));
         let stored = table.snapshot_for_relocation(version(3)).expect("store");
         assert!(stored.stored && stored.cut == version(3), "{stored:?}");
         assert!(indexed(&table, KEY).is_none(), "the clear is live");
